@@ -36,7 +36,7 @@ export interface CandidatePathChange {
 const REFLINK_FLAGS = fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE_FORCE;
 const BTRFS_SUPER_MAGIC = 0x9123683e;
 const VCS_NAMES = new Set([".git", ".hg", ".svn", ".jj", ".bzr", "_darcs", "CVS"]);
-const STATE_NAMES = new Set(["workflow-runs", "workflow-drafts"]);
+const STATE_NAMES = new Set(["workflow-runs", "workflow-drafts", "workflow-schedules"]);
 
 interface WalkState {
   root: string;

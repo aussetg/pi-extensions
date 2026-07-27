@@ -217,6 +217,54 @@ source, API declaration, and policy bytes; cache identity also binds the TypeScr
 runtime API, installed filename, and an explicit frontend/analyzer revision. Mtimes are not trusted,
 and exposure policy is reapplied independently on every refresh.
 
+## Scheduled authority and unattended execution
+
+Scheduling is human/RPC command authority. No model tool can create, confirm, enable, replace,
+renew, unblock, or delete a schedule. Creation, replacement, renewal, and deletion use short-lived,
+session-bound challenges over canonical reviewed content and exact durable preconditions. New or
+changed authority remains paused until a separate resume revalidates it.
+
+A schedule pins the exact workflow source and executable transform, arguments, profiles, routes,
+models, resources, safety policy, project root/device/inode/trust binding, calendar/timezone,
+catch-up policy, and finite lease. Each occurrence captures a fresh ordinary project snapshot, but
+changed standing authority is never adopted implicitly. Resume and unblock fail closed if the
+project, installed workflow, resources, routes, models, credentials, calendar, or lease no longer
+matches reviewed authority.
+
+systemd owns only persistent wakeups. A timer invokes a fixed Node entry with a schedule ID; it does
+not contain prompts, credentials, arbitrary executable authority, or a Pi session. The worker
+requires the exact systemd service cgroup and `INVOCATION_ID`. SQLite owns occurrence admission and
+preallocated run identity, so duplicate wakeups and process crashes cannot authorize two launches
+for one occurrence.
+
+The scheduler enforces no same-schedule overlap, a 15-minute minimum launch spacing, finite leases,
+a three-consecutive-launch-failure circuit breaker, and a machine-global limit of four nonterminal
+scheduled runs. The global count includes queued, running, waiting, paused, and crash-interrupted
+preparing work. Missing, corrupt, or unsafe admission evidence denies launch rather than assuming
+capacity.
+
+Pause and deletion revoke future timer launches but do not stop already-admitted runs. Such runs
+carry their schedule/definition/occurrence origin in their own database and remain recoverable after
+schedule storage is deleted. Replacement quiesces the old timer before publishing a new immutable
+revision. Content-addressed projection and deletion intents make SQLite/filesystem/systemd crash
+boundaries recoverable; ordinary timer admission refuses incomplete projection state.
+
+Scheduled runs do not bypass human workflow boundaries. `flow.ask()` and `flow.apply()` still enter
+durable waiting states requiring the ordinary human response or approval commands. Results and
+attention are projected into a project-scoped SQLite inbox; inbox polling never injects a message
+into an LLM turn and inbox acknowledgement/clearing never changes source run or schedule evidence.
+
+Generated units use fixed executables and argv, a fixed locale/path, no shell, resource limits,
+read-only system/home protection with narrow writable paths, and no embedded credential values.
+Environment-only provider credentials needed by unattended workers must exist in the systemd user
+manager environment. Any process under the same Unix account can inspect that environment; prefer
+Pi credential files and never place secrets in schedule arguments.
+
+User-manager availability remains an operational boundary, not execution authority. Without
+lingering, timers stop while the user manager is absent. Persistent catch-up may admit one missed
+occurrence when it returns, subject to every durable gate. Powered-off systems, unavailable
+encrypted mounts, and unavailable networks cannot be made reliable by the scheduler.
+
 ## Operational limits and non-goals
 
 The implementation does not provide:
@@ -242,7 +290,8 @@ re-entry, and malformed persistence/protocol data.
 
 Before trusting a changed build, also perform product trials with real providers and disposable
 projects: approval and rejection, extension reload, coordinator/agent `SIGKILL`, receiptless agent
-recovery, network failure, and explicit replay.
+recovery, network failure, explicit replay, schedule timer catch-up, user-manager restart, and
+scheduled ask/apply handoff.
 
 If a run behaves unexpectedly:
 
@@ -253,3 +302,16 @@ If a run behaves unexpectedly:
 5. Preserve the complete run directory before debugging corruption.
 6. Rotate provider/Kagi credentials if logs, artifacts, or snapshots may have exposed them.
 7. Rebuild storage rather than attempting an undocumented migration.
+
+If a schedule behaves unexpectedly:
+
+1. Run `/schedule doctor`; it is read-only and does not repair or enable anything.
+2. Pause the schedule if it is enabled. This prevents future activation without stopping admitted
+   runs.
+3. Inspect `/schedule inspect SCHEDULE`, `/schedule inbox --all`, and the associated `/flow` run.
+4. Inspect units and logs with `systemctl --user status`, `systemctl --user list-timers`, and
+   `journalctl --user-unit`; do not edit generated units in place.
+5. Preserve the schedule directory, associated run directories, inbox database, and relevant
+   journal output before debugging corruption.
+6. Delete only through the exact challenged `/schedule delete` path. A startup reconciler completes
+   interrupted deletion and projection intents.

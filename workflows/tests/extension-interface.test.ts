@@ -48,7 +48,12 @@ describe("workflow extension cutover", () => {
       expect(refresh).toHaveBeenCalledTimes(1);
       expect(refresh).toHaveBeenCalledWith(ctx.cwd, { includeProject: false });
       expect(tools.map(tool => tool.name).sort()).toEqual(["workflow", "workflow_draft"]);
-      expect(commands.sort()).toEqual(["execute-plan", "flow", "goal"]);
+      expect(commands.sort()).toEqual([
+        "execute-plan",
+        "flow",
+        "goal",
+        "schedule",
+      ]);
       const execution = tools.find(tool => tool.name === "workflow");
       expect(execution.parameters.oneOf).toHaveLength(6);
       expect(execution.parameters.oneOf.map((branch: any) => branch.properties.name.enum[0]).sort()).toEqual([
@@ -57,6 +62,8 @@ describe("workflow extension cutover", () => {
       const draft = tools.find(tool => tool.name === "workflow_draft");
       expect(JSON.stringify(draft.parameters)).not.toContain('"promote"');
       expect(pi.setActiveTools).toHaveBeenCalledWith(["workflow", "workflow_draft"]);
+      expect(pi.sendMessage).not.toHaveBeenCalled();
+      await events.get("session_shutdown")![0]!({}, ctx);
     } finally {
       if (prior === undefined) delete process.env.PI_CODING_AGENT_DIR;
       else process.env.PI_CODING_AGENT_DIR = prior;

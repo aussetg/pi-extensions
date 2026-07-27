@@ -32,8 +32,12 @@ import type {
   WorkflowRegistryPolicySnapshot,
 } from "../registry/workflow-policy.js";
 import { workflowExposure } from "../registry/workflow-policy.js";
+import {
+  assertWorkflowLaunchAuthority,
+  type WorkflowLaunchAuthority,
+} from "./workflow-launch-origin.js";
 
-export type WorkflowLaunchAuthority = "model" | "user" | "rpc";
+export type { WorkflowLaunchAuthority } from "./workflow-launch-origin.js";
 
 export interface WorkflowMetricOutputBinding {
   output: string;
@@ -258,9 +262,7 @@ export function assertWorkflowInvocationSnapshot(
     throw new Error("Workflow invocation exposure is invalid");
   }
   exactKeys(snapshot.launch, ["authority", "policyHash", "projectTrusted"], "Workflow launch binding");
-  if (!["model", "user", "rpc"].includes(snapshot.launch.authority)) {
-    throw new Error("Workflow invocation launch authority is invalid");
-  }
+  assertWorkflowLaunchAuthority(snapshot.launch.authority);
   if (typeof snapshot.launch.projectTrusted !== "boolean") {
     throw new Error("Workflow invocation project trust is invalid");
   }

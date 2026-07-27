@@ -17,6 +17,8 @@ import { WorkflowRunCoordinator } from "../src/runtime/run-coordinator.js";
 import { captureProjectSnapshot } from "../src/workspaces/project-snapshot.js";
 import { stableHash } from "../src/utils/hashes.js";
 import { stableJson } from "../src/utils/stable-json.js";
+import { WorkflowScheduleInboxService } from "../src/inbox/service.js";
+import { WorkflowScheduleInboxDatabase } from "../src/inbox/database.js";
 
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => fs.promises.rm(root, { recursive: true, force: true }))); });
@@ -90,6 +92,75 @@ describe("production workflow coordinator", () => {
     const database = WorkflowRunDatabase.open(fixture.databasePath);
     try { expect(database.readRun().reason).toMatchObject({ code: "coordinator-setup-failed", retryable: false }); }
     finally { database.close(); }
+  });
+
+  it("publishes scheduled completion to the durable project inbox", async () => {
+    const fixture = await createPreparedRun(`
+      import { workflow, schema as s } from "pi/workflows";
+      export default workflow({
+        description: "Scheduled inbox fixture",
+        input: s.object({ value: s.string() }),
+        output: s.object({ value: s.string() }),
+        async run(_flow, args) { return { value: args.value }; },
+      });
+    `, { value: "delivered" }, { scheduled: true });
+    const inboxRoot = path.join(fixture.root, "inbox");
+    const inbox = new WorkflowScheduleInboxService({ root: inboxRoot });
+
+    const outcome = await new WorkflowRunCoordinator(fixture.runDir, {
+      processIdentityCheck: false,
+      inbox,
+    }).run();
+    expect(outcome.status).toBe("completed");
+
+    const database = await WorkflowScheduleInboxDatabase.open(inboxRoot);
+    try {
+      expect(database.list(fixture.project)).toEqual([
+        expect.objectContaining({
+          kind: "run-completed",
+          runId: fixture.runId,
+          workflowId: "user:fixture",
+        }),
+      ]);
+    } finally {
+      database.close();
+    }
+  });
+
+  it("publishes scheduled human attention without starting a Pi turn", async () => {
+    const fixture = await createPreparedRun(`
+      import { workflow, schema as s } from "pi/workflows";
+      export default workflow({
+        description: "Scheduled question fixture",
+        input: s.object({ value: s.string() }),
+        output: s.object({ value: s.string() }),
+        async run(flow, args) {
+          await flow.ask({ prompt: "Continue?", response: s.string() });
+          return { value: args.value };
+        },
+      });
+    `, { value: "waiting" }, { scheduled: true });
+    const inboxRoot = path.join(fixture.root, "inbox");
+    const inbox = new WorkflowScheduleInboxService({ root: inboxRoot });
+
+    const outcome = await new WorkflowRunCoordinator(fixture.runDir, {
+      processIdentityCheck: false,
+      inbox,
+    }).run();
+    expect(outcome.status).toBe("waiting");
+
+    const database = await WorkflowScheduleInboxDatabase.open(inboxRoot);
+    try {
+      expect(database.list(fixture.project)).toEqual([
+        expect.objectContaining({
+          kind: "run-waiting-ask",
+          runId: fixture.runId,
+          interactionId: expect.stringMatching(/^interaction_/u),
+        }),
+      ]);
+    } finally {
+      database.close();
+    }
   });
 
   it("fails before control when the immutable launch snapshot tree was tampered", async () => {
@@ -227,7 +298,7 @@ describe("production workflow coordinator", () => {
         async run(_flow, args) { return { value: args.value }; },
       });
     `, { value: "done" }, {
-      launch: { mode: "async", sessionId: "owner", projectRoot: "project" },
+      launch: { mode: "async", sessionId: "owner" },
     });
     await new WorkflowRunCoordinator(fixture.runDir, { processIdentityCheck: false }).run();
     const pi = fakePi();
@@ -251,7 +322,10 @@ describe("production workflow coordinator", () => {
 async function createPreparedRun(
   source: string,
   input: Record<string, string>,
-  options: { launch?: { mode: "await" | "async"; sessionId: string; projectRoot: "project" } } = {},
+  options: {
+    launch?: { mode: "await" | "async"; sessionId: string };
+    scheduled?: boolean;
+  } = {},
 ) {
   const root = await fs.promises.mkdtemp(path.join(os.homedir(), ".wf-"));
   roots.push(root);
@@ -275,7 +349,7 @@ async function createPreparedRun(
     measurementEnvironment: new HostMeasurementEnvironmentProvider().describe(),
   });
   const snapshot = createWorkflowInvocationSnapshot(ref, input, {
-    authority: "user",
+    authority: options.scheduled ? "schedule" : "user",
     projectTrusted: true,
     measurementProfiles: prepared.measurementProfiles,
   });
@@ -296,7 +370,24 @@ async function createPreparedRun(
     routeSnapshotHash: prepared.routeSnapshotHash,
     staticResourcesHash: prepared.static.hash,
     contextIdentityHash: stableHash({ prepared: prepared.contextIdentityHash, project: projectSnapshot.manifestHash }),
-    ...(options.launch ? { launch: { ...options.launch, projectRoot: project } } : {}),
+    origin: options.scheduled
+      ? {
+          kind: "schedule",
+          authority: "schedule",
+          scheduleId:
+            "schedule_0123456789abcdef0123456789abcdef",
+          scheduleDefinitionHash: `sha256:${"a".repeat(64)}`,
+          occurrenceId:
+            "occurrence_0123456789abcdef0123456789abcdef",
+          triggeredAt: new Date().toISOString(),
+        }
+      : {
+          kind: "interactive",
+          authority: "user",
+          mode: options.launch?.mode ?? "await",
+          sessionId: options.launch?.sessionId ?? "coordinator-test",
+          projectRoot: project,
+        },
     safety: {
       concurrency: 2, maximumAgentLaunches: 16, memoryBytes: 1024 * 1024 * 1024, tasks: 128,
       cpuQuotaPercent: 200, cpuWeight: 100, outputBytes: 8 * 1024 * 1024, commandTimeoutMs: 60_000,

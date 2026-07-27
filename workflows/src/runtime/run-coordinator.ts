@@ -1,5 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
+import { workflowScheduleInboxRoot } from "../persistence/paths.js";
+import {
+  WorkflowScheduleInboxService,
+} from "../inbox/service.js";
 import {
   WorkflowRunDatabase,
   WorkflowRunDatabaseRevisionConflictError,
@@ -13,6 +17,9 @@ export interface WorkflowRunCoordinatorOptions {
   pollIntervalMs?: number;
   processIdentityCheck?: false | ((runId: string) => void | Promise<void>);
   execute?: (database: WorkflowRunDatabase, signal: AbortSignal) => Promise<unknown>;
+  inbox?: false | {
+    recordRunDirectory(runDirectory: string): Promise<number>;
+  };
 }
 
 /** Short-lived owner. Control requests are durable; systemd owns process lifetime. */
@@ -21,6 +28,11 @@ export class WorkflowRunCoordinator {
   private readonly pollIntervalMs: number;
   private readonly identityCheck: WorkflowRunCoordinatorOptions["processIdentityCheck"];
   private readonly execute: NonNullable<WorkflowRunCoordinatorOptions["execute"]>;
+  private readonly inbox:
+    | {
+        recordRunDirectory(runDirectory: string): Promise<number>;
+      }
+    | undefined;
 
   constructor(runDir: string, options: WorkflowRunCoordinatorOptions = {}) {
     this.runDir = path.resolve(runDir);
@@ -30,6 +42,9 @@ export class WorkflowRunCoordinator {
       : options.processIdentityCheck;
     this.execute = options.execute ?? (async (database, signal) =>
       await executePreparedWorkflowRun(this.runDir, database, signal));
+    this.inbox = options.inbox === false
+      ? undefined
+      : options.inbox ?? defaultInbox(this.runDir);
   }
 
   async run(signal?: AbortSignal): Promise<{ runId: string; status: string; processed: number }> {
@@ -42,7 +57,14 @@ export class WorkflowRunCoordinator {
       if (this.identityCheck) await this.identityCheck(initial.runId);
       processed += await drain(database);
       let current = database.readRun();
-      if (SETTLED.has(current.status)) return { runId: current.runId, status: current.status, processed };
+      if (SETTLED.has(current.status)) {
+        await this.publishAttention();
+        return {
+          runId: current.runId,
+          status: current.status,
+          processed,
+        };
+      }
 
       const execution = new AbortController();
       const external = () => execution.abort(signal?.reason ?? new Error("Coordinator received a signal"));
@@ -80,10 +102,16 @@ export class WorkflowRunCoordinator {
       }
       processed += await drain(database);
       current = database.readRun();
+      await this.publishAttention();
       return { runId: current.runId, status: current.status, processed };
     } finally {
       database.close();
     }
+  }
+
+  private async publishAttention(): Promise<void> {
+    await this.inbox?.recordRunDirectory(this.runDir)
+      .catch(() => undefined);
   }
 }
 
@@ -160,5 +188,15 @@ async function delay(ms: number, signal: AbortSignal): Promise<void> {
     const timer = setTimeout(done, ms);
     signal.addEventListener("abort", done, { once: true });
     function done() { clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); }
+  });
+}
+
+function defaultInbox(
+  runDirectory: string,
+): WorkflowScheduleInboxService | undefined {
+  const catalogRoot = path.dirname(runDirectory);
+  if (path.basename(catalogRoot) !== "workflow-runs") return undefined;
+  return new WorkflowScheduleInboxService({
+    root: workflowScheduleInboxRoot(path.dirname(catalogRoot)),
   });
 }

@@ -1,0 +1,325 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { sdkAgentWorkerDescriptor } from "../src/agents/sdk-descriptor.js";
+import { sandboxedCommandExecutorDescriptor } from "../src/commands/executor-descriptor.js";
+import { HostMeasurementEnvironmentProvider } from "../src/measurements/environment.js";
+import { WorkflowRunCatalog } from "../src/persistence/run-catalog.js";
+import { WorkflowRunDatabaseReader } from "../src/persistence/run-database.js";
+import {
+  readWorkflowInvocationSnapshot,
+  type WorkflowLaunchAuthority,
+} from "../src/persistence/workflow-invocation.js";
+import { readWorkflowRunProjection } from "../src/projection/run-projection.js";
+import { WorkflowRegistry } from "../src/registry/structured-workflows.js";
+import { WorkflowNamedService } from "../src/runtime/named-workflow-service.js";
+import { prepareWorkflowLaunchTemplate } from "../src/runtime/workflow-launch-template.js";
+import {
+  DEFAULT_WORKFLOW_SAFETY_CONFIGURATION,
+  materializeWorkflowRun,
+} from "../src/runtime/workflow-run-materializer.js";
+import { stableHash } from "../src/utils/hashes.js";
+import { stableJson } from "../src/utils/stable-json.js";
+
+const roots: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(roots.splice(0).map(root =>
+    fs.promises.rm(root, { recursive: true, force: true })));
+});
+
+describe("workflow launch pipeline", () => {
+  it("prepares exact launch authority without retaining a Pi context", async () => {
+    const fixture = await launchFixture();
+    const template = await prepare(fixture);
+
+    expect(Object.isFrozen(template)).toBe(true);
+    expect(Object.isFrozen(template.invocation)).toBe(true);
+    expect(Object.isFrozen(template.staticResources)).toBe(true);
+    expect(template.invocation).toMatchObject({
+      workflowId: "user:fixture",
+      input: { value: "prepared" },
+      launch: {
+        authority: "user",
+        projectTrusted: false,
+      },
+    });
+    expect(template.staticResources.definitionHash).toBe(fixture.definition.definitionHash);
+    expect(template.contextIdentityHash).toBe(stableHash({
+      definitionHash: fixture.definition.definitionHash,
+      staticResourcesHash: template.staticResources.hash,
+      routeSnapshotHash: template.routeSnapshotHash,
+    }));
+    expect(JSON.stringify(template)).not.toContain("sessionManager");
+  });
+
+  it("materializes and atomically publishes an ordinary queued run", async () => {
+    const fixture = await launchFixture();
+    const template = await prepare(fixture);
+    const catalog = new WorkflowRunCatalog(path.join(fixture.root, "runs"));
+    const createdAt = "2026-08-01T10:15:00.000Z";
+    const materialized = await materializeWorkflowRun({
+      catalog,
+      template,
+      cwd: fixture.project,
+      origin: {
+        kind: "interactive",
+        authority: "user",
+        mode: "async",
+        sessionId: "session-launch-test",
+      },
+      safety: DEFAULT_WORKFLOW_SAFETY_CONFIGURATION,
+      replay: {
+        sourceRunId: `flow_${"a".repeat(32)}`,
+        sourceRunDir: path.join(fixture.root, `flow_${"a".repeat(32)}`),
+        fresh: false,
+      },
+      createdAt,
+    });
+
+    expect(materialized.run).toMatchObject({
+      runId: materialized.runId,
+      status: "queued",
+      createdAt,
+      projectSnapshotHash: expect.stringMatching(/^sha256:[a-f0-9]{64}$/u),
+      routeSnapshotHash: template.routeSnapshotHash,
+      staticResourcesHash: template.staticResources.hash,
+      origin: {
+        kind: "interactive",
+        authority: "user",
+        mode: "async",
+        sessionId: "session-launch-test",
+        projectRoot: await fs.promises.realpath(fixture.project),
+      },
+    });
+    expect(await readWorkflowInvocationSnapshot(materialized.paths.root))
+      .toEqual(template.invocation);
+    expect(JSON.parse(await fs.promises.readFile(
+      materialized.paths.staticResources,
+      "utf8",
+    ))).toEqual(template.staticResources);
+    const replayPath = path.join(materialized.paths.context, "replay.json");
+    const replaySource = await fs.promises.readFile(replayPath, "utf8");
+    expect(replaySource).toBe(`${stableJson(JSON.parse(replaySource))}\n`);
+    expect(await fs.promises.readFile(
+      path.join(materialized.paths.projectSnapshot, "README.md"),
+      "utf8",
+    )).toBe("launch pipeline fixture\n");
+
+    const reader = WorkflowRunDatabaseReader.open(materialized.paths.database);
+    try {
+      expect(reader.listEvents({ limit: 1 })[0]).toMatchObject({
+        type: "run-created",
+        payload: {
+          origin: {
+            kind: "interactive",
+            authority: "user",
+            mode: "async",
+            sessionId: "session-launch-test",
+            projectRoot: await fs.promises.realpath(fixture.project),
+          },
+        },
+      });
+    } finally {
+      reader.close();
+    }
+    expect((await fs.promises.readdir(catalog.root))
+      .filter(name => name.startsWith(".launch-"))).toEqual([]);
+  });
+
+  it("removes all temporary evidence when materialization is rejected", async () => {
+    const fixture = await launchFixture();
+    const template = await prepare(fixture);
+    const catalog = new WorkflowRunCatalog(path.join(fixture.root, "runs"));
+
+    await expect(materializeWorkflowRun({
+      catalog,
+      template,
+      cwd: fixture.project,
+      origin: {
+        kind: "interactive",
+        authority: "user",
+        mode: "await",
+        sessionId: "session-launch-test",
+      },
+      safety: { ...DEFAULT_WORKFLOW_SAFETY_CONFIGURATION, concurrency: 0 },
+    })).rejects.toThrow("safety concurrency");
+
+    expect(await fs.promises.readdir(catalog.root)).toEqual([]);
+    expect(await catalog.list()).toEqual([]);
+
+    await expect(materializeWorkflowRun({
+      catalog,
+      template,
+      cwd: fixture.project,
+      origin: {
+        kind: "schedule",
+        authority: "schedule",
+        scheduleId: `schedule_${"a".repeat(32)}`,
+        scheduleDefinitionHash: stableHash("schedule-definition"),
+        occurrenceId: `occurrence_${"b".repeat(32)}`,
+        triggeredAt: "2026-08-01T10:15:00.000Z",
+      },
+      safety: DEFAULT_WORKFLOW_SAFETY_CONFIGURATION,
+    })).rejects.toThrow(
+      "Workflow launch origin authority differs from its launch template",
+    );
+    expect(await fs.promises.readdir(catalog.root)).toEqual([]);
+  });
+
+  it("persists a self-describing scheduled launch origin without a session binding", async () => {
+    const fixture = await launchFixture();
+    const template = await prepare(fixture, "schedule");
+    const catalog = new WorkflowRunCatalog(path.join(fixture.root, "runs"));
+    const origin = {
+      kind: "schedule",
+      authority: "schedule",
+      scheduleId: `schedule_${"a".repeat(32)}`,
+      scheduleDefinitionHash: stableHash("schedule-definition"),
+      occurrenceId: `occurrence_${"b".repeat(32)}`,
+      triggeredAt: "2026-08-01T10:15:00.000Z",
+      nominalTriggerAt: "2026-08-01T10:00:00.000Z",
+    } as const;
+    const materialized = await materializeWorkflowRun({
+      catalog,
+      template,
+      cwd: fixture.project,
+      origin,
+      safety: DEFAULT_WORKFLOW_SAFETY_CONFIGURATION,
+      createdAt: origin.triggeredAt,
+    });
+
+    expect(materialized.run.origin).toEqual(origin);
+    expect("sessionId" in materialized.run.origin).toBe(false);
+    expect(materialized.run).toMatchObject({
+      launch: { authority: "schedule" },
+      origin,
+    });
+    expect((await readWorkflowInvocationSnapshot(materialized.paths.root))
+      .launch.authority).toBe("schedule");
+
+    const reader = WorkflowRunDatabaseReader.open(materialized.paths.database);
+    try {
+      expect(reader.listEvents({ limit: 1 })[0]).toMatchObject({
+        type: "run-created",
+        payload: { origin },
+      });
+      expect(readWorkflowRunProjection(reader, template.invocation).origin)
+        .toEqual(origin);
+      reader.validateIntegrity();
+    } finally {
+      reader.close();
+    }
+  });
+
+  it("keeps the named service as a thin prepare, materialize, and launch client", async () => {
+    const fixture = await launchFixture();
+    const catalog = new WorkflowRunCatalog(path.join(fixture.root, "runs"));
+    const registry = new WorkflowRegistry();
+    await registry.refresh(fixture.project, {
+      builtinDir: path.join(fixture.root, "empty-builtins"),
+      userDir: path.join(fixture.root, "registry"),
+      includeProject: false,
+    });
+    vi.spyOn(registry, "refresh").mockResolvedValue();
+    const launch = vi.fn().mockResolvedValue(undefined);
+    const service = new WorkflowNamedService({
+      getThinkingLevel: () => "off",
+      sendMessage: vi.fn(),
+      appendEntry: vi.fn(),
+    } as never, {
+      registry,
+      catalog,
+      coordinator: { launch, launcher: { inspect: vi.fn() } } as never,
+    });
+    const context = {
+      cwd: fixture.project,
+      mode: "tui",
+      signal: new AbortController().signal,
+      isProjectTrusted: () => false,
+      modelRegistry: { getAvailable: () => [] },
+      model: undefined,
+      sessionManager: {
+        getSessionId: () => "session-named-service",
+        getHeader: () => ({ id: "session-named-service" }),
+        getEntries: () => [],
+      },
+      ui: { notify: vi.fn(), setStatus: vi.fn(), setWidget: vi.fn() },
+    };
+
+    try {
+      const result = await service.invoke({
+        name: "user:fixture",
+        args: { value: "through-service" },
+        mode: "async",
+      }, "user", context as never);
+      expect(result).toMatchObject({
+        status: "queued",
+        summary: {
+          workflowId: "user:fixture",
+          status: "queued",
+        },
+      });
+      expect(launch).toHaveBeenCalledOnce();
+      expect(launch).toHaveBeenCalledWith(path.join(catalog.root, result.runId));
+      expect((await catalog.list()).map(entry => entry.runId)).toEqual([result.runId]);
+    } finally {
+      service.detachContext();
+    }
+  });
+});
+
+async function launchFixture() {
+  const root = await fs.promises.mkdtemp(path.join(os.homedir(), ".wf-launch-pipeline-"));
+  roots.push(root);
+  const project = path.join(root, "project");
+  const registryRoot = path.join(root, "registry");
+  await Promise.all([
+    fs.promises.mkdir(project),
+    fs.promises.mkdir(registryRoot),
+  ]);
+  await fs.promises.writeFile(
+    path.join(project, "README.md"),
+    "launch pipeline fixture\n",
+    "utf8",
+  );
+  await fs.promises.writeFile(path.join(registryRoot, "fixture.flow.ts"), `
+    import { schema as s, workflow } from "pi/workflows";
+    export default workflow({
+      description: "Launch pipeline fixture.",
+      input: s.object({ value: s.string() }),
+      output: s.object({ value: s.string() }),
+      async run(_flow, args) { return { value: args.value }; },
+    });
+  `, "utf8");
+  const registry = new WorkflowRegistry();
+  await registry.refresh(project, {
+    builtinDir: path.join(root, "empty-builtins"),
+    userDir: registryRoot,
+    includeProject: false,
+  });
+  return {
+    root,
+    project,
+    definition: registry.resolve("user:fixture"),
+  };
+}
+
+function prepare(
+  fixture: Awaited<ReturnType<typeof launchFixture>>,
+  authority: WorkflowLaunchAuthority = "user",
+) {
+  return prepareWorkflowLaunchTemplate({
+    definition: fixture.definition,
+    input: { value: "prepared" },
+    authority,
+    cwd: fixture.project,
+    projectTrusted: false,
+    availableModels: [],
+    thinking: "off",
+    agentExecutor: sdkAgentWorkerDescriptor(),
+    commandExecutor: sandboxedCommandExecutorDescriptor(),
+    measurementEnvironment: new HostMeasurementEnvironmentProvider().describe(),
+  });
+}

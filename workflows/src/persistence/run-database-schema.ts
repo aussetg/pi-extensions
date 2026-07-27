@@ -17,7 +17,16 @@ CREATE TABLE runs (
   route_snapshot_hash TEXT NOT NULL,
   static_resources_hash TEXT NOT NULL,
   context_identity_hash TEXT NOT NULL,
-  launch_authority TEXT NOT NULL CHECK (launch_authority IN ('model', 'user', 'rpc')),
+  launch_authority TEXT NOT NULL CHECK (launch_authority IN ('model', 'user', 'rpc', 'schedule')),
+  launch_origin_kind TEXT NOT NULL CHECK (launch_origin_kind IN ('interactive', 'schedule')),
+  launch_mode TEXT CHECK (launch_mode IS NULL OR launch_mode IN ('await', 'async')),
+  launch_session_id TEXT,
+  launch_project_root TEXT,
+  launch_schedule_id TEXT,
+  launch_schedule_definition_hash TEXT,
+  launch_occurrence_id TEXT,
+  launch_triggered_at TEXT,
+  launch_nominal_trigger_at TEXT,
   exposure TEXT NOT NULL CHECK (exposure IN ('human', 'model')),
   policy_hash TEXT NOT NULL,
   project_trusted INTEGER NOT NULL CHECK (project_trusted IN (0, 1)),
@@ -41,6 +50,32 @@ CREATE TABLE runs (
   updated_at TEXT NOT NULL,
   ended_at TEXT,
   CHECK (launch_authority <> 'model' OR exposure = 'model'),
+  CHECK (
+    (
+      launch_origin_kind = 'interactive'
+      AND launch_authority IN ('model', 'user', 'rpc')
+      AND launch_mode IS NOT NULL
+      AND launch_session_id IS NOT NULL
+      AND launch_project_root IS NOT NULL
+      AND launch_schedule_id IS NULL
+      AND launch_schedule_definition_hash IS NULL
+      AND launch_occurrence_id IS NULL
+      AND launch_triggered_at IS NULL
+      AND launch_nominal_trigger_at IS NULL
+    )
+    OR
+    (
+      launch_origin_kind = 'schedule'
+      AND launch_authority = 'schedule'
+      AND launch_mode IS NULL
+      AND launch_session_id IS NULL
+      AND launch_project_root IS NULL
+      AND launch_schedule_id IS NOT NULL
+      AND launch_schedule_definition_hash IS NOT NULL
+      AND launch_occurrence_id IS NOT NULL
+      AND launch_triggered_at IS NOT NULL
+    )
+  ),
   CHECK (workflow_id NOT LIKE 'project:%' OR project_trusted = 1),
   CHECK ((status = 'completed') = (root_terminal_key IS NOT NULL)),
   CHECK ((status = 'completed') = (result_present = 1)),

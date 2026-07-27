@@ -2,12 +2,22 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { registerExecutePlanCommand } from "./commands/execute-plan-command.js";
 import { registerFlowCommand } from "./commands/flow-command.js";
 import { registerGoalCommand } from "./commands/goal-command.js";
+import {
+  registerWorkflowScheduleCommand,
+} from "./commands/schedule-command.js";
 import { WorkflowDraftService } from "./drafts/service.js";
 import { MeasurementProfileRegistry } from "./measurements/profiles.js";
 import { projectRoot } from "./persistence/paths.js";
 import { WorkflowRegistry } from "./registry/structured-workflows.js";
 import { WorkflowCoordinatorService } from "./runtime/coordinator-service.js";
 import { WorkflowNamedService } from "./runtime/named-workflow-service.js";
+import {
+  HostWorkflowScheduleReadinessProbe,
+} from "./schedules/readiness-probe.js";
+import { WorkflowScheduleService } from "./schedules/service.js";
+import {
+  SystemdWorkflowScheduleCalendarInspector,
+} from "./systemd/schedule-calendar.js";
 import { registerWorkflowNamedTool } from "./tool/named-workflow.js";
 import { registerWorkflowDraftTool } from "./tool/workflow-draft.js";
 import { FlowUiController } from "./ui/flow-ui-controller.js";
@@ -25,6 +35,12 @@ export async function createWorkflowExtension(
   const ui = new FlowUiController();
   const launcher = new WorkflowCoordinatorService();
   const workflows = new WorkflowNamedService(pi, { registry, coordinator: launcher });
+  const schedules = new WorkflowScheduleService(pi, {
+    registry,
+    coordinator: launcher,
+    calendarInspector: new SystemdWorkflowScheduleCalendarInspector(),
+    readinessProbe: new HostWorkflowScheduleReadinessProbe(),
+  });
   const drafts = new WorkflowDraftService(pi, {
     executorDescriptor: workflows.agentExecutorDescriptor,
   });
@@ -34,9 +50,77 @@ export async function createWorkflowExtension(
   registerFlowCommand(pi, { workflows, drafts });
   registerGoalCommand(pi, workflows);
   registerExecutePlanCommand(pi, workflows);
+  registerWorkflowScheduleCommand(pi, schedules);
   registerWorkflowCompletionRenderers(pi);
 
   let namedToolRegistered = false;
+  let inboxPoll: NodeJS.Timeout | undefined;
+  let inboxUnread = 0;
+  let inboxGeneration = 0;
+  const stopInboxPresentation = (ctx?: ExtensionContext): void => {
+    inboxGeneration++;
+    if (inboxPoll) clearInterval(inboxPoll);
+    inboxPoll = undefined;
+    inboxUnread = 0;
+    if (ctx?.hasUI) {
+      ctx.ui.setStatus("workflow-schedule-inbox", undefined);
+    }
+  };
+  const presentInbox = async (
+    ctx: ExtensionContext,
+    announce: boolean,
+  ): Promise<void> => {
+    if (!ctx.hasUI) return;
+    const counts = await schedules.inboxCounts(ctx);
+    ctx.ui.setStatus(
+      "workflow-schedule-inbox",
+      counts.unread > 0 ? `schedule inbox: ${counts.unread}` : undefined,
+    );
+    if (counts.unread > 0 && (announce || counts.unread > inboxUnread)) {
+      ctx.ui.notify(
+        `${counts.unread} unread scheduled workflow item(s); use /schedule inbox`,
+        "warning",
+      );
+    }
+    inboxUnread = counts.unread;
+  };
+  const startInboxPresentation = async (
+    ctx: ExtensionContext,
+  ): Promise<void> => {
+    stopInboxPresentation();
+    const generation = inboxGeneration;
+    try {
+      const report = await schedules.refreshInbox(ctx);
+      if (report.failures.length > 0 && ctx.hasUI) {
+        ctx.ui.notify(
+          `${report.failures.length} scheduled workflow inbox source(s) could not be reconciled`,
+          "warning",
+        );
+      }
+      await presentInbox(ctx, true);
+    } catch (error) {
+      if (ctx.hasUI) {
+        ctx.ui.notify(
+          `Scheduled workflow inbox unavailable: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+          "error",
+        );
+      }
+    }
+    if (!ctx.hasUI || generation !== inboxGeneration) return;
+    let polling = false;
+    inboxPoll = setInterval(() => {
+      if (generation !== inboxGeneration || polling) return;
+      polling = true;
+      void presentInbox(ctx, false)
+        .catch(() => undefined)
+        .finally(() => {
+          polling = false;
+        });
+    }, 2_000);
+    inboxPoll.unref?.();
+  };
   const startedContexts = new WeakSet<object>();
   const startSession = async (ctx: ExtensionContext): Promise<void> => {
     if (startedContexts.has(ctx)) return;
@@ -60,6 +144,7 @@ export async function createWorkflowExtension(
       pi.setActiveTools([...new Set([...active, ...required])]);
     }
     await workflows.restoreAsyncNotifications(ctx);
+    await startInboxPresentation(ctx);
   };
   pi.on("session_start", async (_event, ctx) => { await startSession(ctx); });
 
@@ -71,6 +156,7 @@ export async function createWorkflowExtension(
   pi.on("session_shutdown", async (_event, ctx) => {
     // This drops only local polling/rendering state. It never stops a unit.
     workflows.detachContext();
+    stopInboxPresentation(ctx);
     ui.clear(ctx);
   });
 

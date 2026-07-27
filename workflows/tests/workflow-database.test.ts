@@ -87,6 +87,13 @@ describe("workflow run database", () => {
         snapshotHash: fixture.snapshot.snapshotHash,
       },
       launch: { authority: "user", exposure: "human", projectTrusted: false },
+      origin: {
+        kind: "interactive",
+        authority: "user",
+        mode: "await",
+        sessionId: "database-test",
+        projectRoot: fixture.root,
+      },
       status: "queued",
       rootScopeId: expect.stringMatching(/^scope_[a-f0-9]{32}$/),
     });
@@ -104,6 +111,15 @@ describe("workflow run database", () => {
       revision: 1,
       type: "run-created",
       scopeId: root.scopeId,
+      payload: expect.objectContaining({
+        origin: {
+          kind: "interactive",
+          authority: "user",
+          mode: "await",
+          sessionId: "database-test",
+          projectRoot: fixture.root,
+        },
+      }),
     })]);
     fixture.database.validateIntegrity();
 
@@ -472,6 +488,13 @@ describe("workflow run database", () => {
       routeSnapshotHash: hash("resource-routes"),
       staticResourcesHash: hash("resource-static-resources"),
       contextIdentityHash: hash("resource-context"),
+      origin: {
+        kind: "interactive",
+        authority: "user",
+        mode: "await",
+        sessionId: "database-resource-test",
+        projectRoot: root,
+      },
       safety: safety(),
       createdAt: NOW,
     }));
@@ -1115,6 +1138,13 @@ function createDatabase() {
     routeSnapshotHash: hash("routes"),
     staticResourcesHash: hash("static-resources"),
     contextIdentityHash: hash("context"),
+    origin: {
+      kind: "interactive",
+      authority: "user",
+      mode: "await",
+      sessionId: "database-test",
+      projectRoot: root,
+    },
     safety: safety(),
     createdAt: NOW,
   }));

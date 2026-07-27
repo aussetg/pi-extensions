@@ -87,6 +87,7 @@ export function readWorkflowRunProjection(
       revision: run.revision,
       status: run.status,
       launch: structuredClone(run.launch),
+      origin: structuredClone(run.origin),
       capabilities: [...run.capabilities],
       safety: {
         concurrency: run.safety.concurrency,
@@ -469,6 +470,7 @@ function assertSnapshotRunBinding(
     || run.workflow.runtimeApiHash !== snapshot.runtimeApiHash
     || run.resourcesHash !== snapshot.resourcesHash
     || run.launch.authority !== snapshot.launch.authority
+    || run.origin.authority !== snapshot.launch.authority
     || run.launch.exposure !== snapshot.exposure
     || run.launch.policyHash !== snapshot.launch.policyHash
     || run.launch.projectTrusted !== snapshot.launch.projectTrusted) {

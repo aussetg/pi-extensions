@@ -436,6 +436,13 @@ function createFixture() {
     routeSnapshotHash: sha256("routes"),
     staticResourcesHash: sha256("static-resources"),
     contextIdentityHash: sha256("context"),
+    origin: {
+      kind: "interactive",
+      authority: "user",
+      mode: "await",
+      sessionId: "artifacts-test",
+      projectRoot: root,
+    },
     safety: {
       concurrency: 4,
       maximumAgentLaunches: 100,

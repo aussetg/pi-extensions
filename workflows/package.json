@@ -17,12 +17,13 @@
     "test:conformance": "node --test tests/conformance/reference/**/*.case.mjs",
     "test:commands": "vitest run tests/command-executor.test.ts",
     "test:systemd": "vitest run tests/systemd-substrate.test.ts tests/command-executor.test.ts",
+    "test:schedule-systemd": "npm run build && node scripts/systemd-schedule-integration.mjs",
     "test:coordinator": "vitest run tests/workflow-coordinator.test.ts",
     "test:semantic-engine": "vitest run tests/workflow-semantic-engine.test.ts",
     "test:production": "npm run build && node scripts/production-smoke.mjs",
     "test:unit": "vitest run --no-file-parallelism",
     "test": "npm run test:unit && npm run test:conformance",
-    "check": "npm run typecheck && npm run typecheck:flows && npm run typecheck:conformance && npm run test:production && npm test"
+    "check": "npm run typecheck && npm run typecheck:flows && npm run typecheck:conformance && npm run test:production && npm run test:schedule-systemd && npm test"
   },
   "dependencies": {
     "acorn": "8.16.0",

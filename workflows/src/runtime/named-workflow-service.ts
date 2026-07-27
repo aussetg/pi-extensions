@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -6,11 +5,10 @@ import { sdkAgentWorkerDescriptor } from "../agents/sdk-descriptor.js";
 import { sandboxedCommandExecutorDescriptor } from "../commands/executor-descriptor.js";
 import { HostMeasurementEnvironmentProvider, type MeasurementEnvironmentDescriptor } from "../measurements/environment.js";
 import { WorkflowRunCatalog, workflowShortRunIds, type WorkflowRunCatalogEntry } from "../persistence/run-catalog.js";
-import { WorkflowRunDatabase, WorkflowRunDatabaseReader } from "../persistence/run-database.js";
+import { WorkflowRunDatabaseReader } from "../persistence/run-database.js";
+import type { WorkflowRunRecord } from "../persistence/run-database-types.js";
 import {
-  createWorkflowInvocationSnapshot,
   readWorkflowInvocationSnapshot,
-  writeWorkflowInvocationSnapshot,
 } from "../persistence/workflow-invocation.js";
 import { readWorkflowInspectorPage } from "../projection/inspector-pages.js";
 import { readWorkflowRunProjection } from "../projection/run-projection.js";
@@ -18,7 +16,6 @@ import type { WorkflowInspectorPageKind, WorkflowRunProjection } from "../projec
 import { projectRoot } from "../persistence/paths.js";
 import { WorkflowRegistry } from "../registry/structured-workflows.js";
 import type { JsonObject, JsonValue } from "../types.js";
-import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
 import type { ProjectSnapshotManifest } from "../workspaces/project-snapshot.js";
 import { coordinatorUnitName } from "./coordinator-identity.js";
@@ -192,22 +189,25 @@ export class WorkflowNamedService implements WorkflowNamedClient {
     replay?: { sourceRunId: string; sourceRunDir: string; fresh: boolean },
   ): Promise<{
     entry: WorkflowRunCatalogEntry;
-    run: ReturnType<WorkflowRunDatabase["readRun"]>;
+    run: WorkflowRunRecord;
     binding: WorkflowLaunchBinding;
   }> {
-    await this.catalog.ensureRoot();
-    const [{ prepareWorkflowResources }, { captureProjectSnapshot }] = await Promise.all([
-      import("./prepare-resources.js"),
-      import("../workspaces/project-snapshot.js"),
+    const [{ prepareWorkflowLaunchTemplate }, {
+      DEFAULT_WORKFLOW_SAFETY_CONFIGURATION,
+      materializeWorkflowRun,
+    }] = await Promise.all([
+      import("./workflow-launch-template.js"),
+      import("./workflow-run-materializer.js"),
     ]);
     const ref = this.registry.resolve(workflowId);
     const availableModels = ctx.modelRegistry.getAvailable().map(model => `${model.provider}/${model.id}`);
     const defaultModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : availableModels[0];
-    const prepared = await prepareWorkflowResources({
-      workflow: ref.parsed,
-      definitionHash: ref.definitionHash,
+    const template = await prepareWorkflowLaunchTemplate({
+      definition: ref,
+      input: args,
+      authority,
       cwd: ctx.cwd,
-      includeProject: ctx.isProjectTrusted(),
+      projectTrusted: ctx.isProjectTrusted(),
       availableModels,
       ...(defaultModel ? { defaultModel } : {}),
       thinking: this.pi.getThinkingLevel(),
@@ -215,78 +215,45 @@ export class WorkflowNamedService implements WorkflowNamedClient {
       commandExecutor: this.commandExecutorDescriptor,
       measurementEnvironment: this.measurementEnvironmentDescriptor,
     });
-    const snapshot = createWorkflowInvocationSnapshot(ref, args, {
-      authority,
-      projectTrusted: ctx.isProjectTrusted(),
-      measurementProfiles: prepared.measurementProfiles,
-    });
-    const { runId, paths } = this.catalog.allocate();
-    const temporary = path.join(this.catalog.root, `.launch-${runId}-${crypto.randomUUID()}`);
-    let database: WorkflowRunDatabase | undefined;
-    let published = false;
-    let coordinatorStarted = false;
-    try {
-      await writeWorkflowInvocationSnapshot(temporary, snapshot);
-      const temporaryPaths = { ...paths, root: temporary, database: path.join(temporary, "run.sqlite"),
-        context: path.join(temporary, "context"), projectSnapshot: path.join(temporary, "context", "project"),
-        projectManifest: path.join(temporary, "context", "project-manifest.json"),
-        staticResources: path.join(temporary, "context", "static-resources.json") };
-      for (const directory of ["sessions", "workspaces/candidates", "workspaces/checkpoints", "artifacts", "outputs"]) {
-        await fs.promises.mkdir(path.join(temporary, directory), { recursive: true, mode: 0o700 });
-      }
-      const sourceRoot = await fs.promises.realpath(projectRoot(ctx.cwd));
-      const sourceCwd = await fs.promises.realpath(ctx.cwd);
-      const binding: WorkflowLaunchBinding = {
+    const materialized = await materializeWorkflowRun({
+      catalog: this.catalog,
+      template,
+      cwd: ctx.cwd,
+      origin: {
+        kind: "interactive",
+        authority,
         mode,
         sessionId: sessionId(ctx)!,
-        projectRoot: sourceRoot,
-      };
-      const project = await captureProjectSnapshot(sourceRoot, sourceCwd, temporaryPaths.projectSnapshot);
-      await Promise.all([
-        writeCanonical(temporaryPaths.projectManifest, project),
-        writeCanonical(temporaryPaths.staticResources, prepared.static),
-        ...(replay ? [writeCanonical(path.join(temporaryPaths.context, "replay.json"), { ...replay })] : []),
-      ]);
-      database = WorkflowRunDatabase.create(temporaryPaths.database, {
-        runId,
-        snapshot,
-        projectSnapshotHash: project.treeHash,
-        routeSnapshotHash: prepared.routeSnapshotHash,
-        staticResourcesHash: prepared.static.hash,
-        contextIdentityHash: stableHash({ prepared: prepared.contextIdentityHash, project: project.manifestHash }),
-        launch: binding,
-        safety: {
-          concurrency: 4,
-          maximumAgentLaunches: 1_000,
-          memoryBytes: 2 * 1024 * 1024 * 1024,
-          tasks: 256,
-          cpuQuotaPercent: 400,
-          cpuWeight: 100,
-          outputBytes: 64 * 1024 * 1024,
-          commandTimeoutMs: 10 * 60_000,
-        },
-        createdAt: new Date().toISOString(),
-      });
-      database.close(); database = undefined;
-      await fs.promises.rename(temporary, paths.root);
-      published = true;
-      try { await this.coordinator.launch(paths.root); }
+      },
+      safety: DEFAULT_WORKFLOW_SAFETY_CONFIGURATION,
+      ...(replay ? { replay } : {}),
+    });
+    let coordinatorStarted = false;
+    try {
+      const binding = materialized.run.origin;
+      if (binding.kind !== "interactive") {
+        throw new Error("Interactive workflow materialization lacks a launch binding");
+      }
+      try { await this.coordinator.launch(materialized.paths.root); }
       catch (error) {
         if (!(error instanceof WorkflowCoordinatorAlreadyRunningError)) throw error;
       }
       coordinatorStarted = true;
-      const reader = WorkflowRunDatabaseReader.open(paths.database);
+      const reader = WorkflowRunDatabaseReader.open(materialized.paths.database);
       try {
         const run = reader.readRun();
-        const entry = { runId, paths, run };
+        const entry = { ...materialized, run };
         await this.emit(entry);
         return { entry, run, binding };
-      } finally { reader.close(); }
+      } finally {
+        reader.close();
+      }
     } catch (error) {
-      database?.close();
-      await fs.promises.rm(temporary, { recursive: true, force: true }).catch(() => undefined);
-      if (published && !coordinatorStarted) {
-        await fs.promises.rm(paths.root, { recursive: true, force: true }).catch(() => undefined);
+      if (!coordinatorStarted) {
+        await fs.promises.rm(materialized.paths.root, {
+          recursive: true,
+          force: true,
+        }).catch(() => undefined);
       }
       throw error;
     }
@@ -442,11 +409,6 @@ function corruptSummary(entry: WorkflowRunCatalogEntry, shortRunId = entry.runId
   };
 }
 
-async function writeCanonical(file: string, value: unknown): Promise<void> {
-  const handle = await fs.promises.open(file, "wx", 0o600);
-  try { await handle.writeFile(`${stableJson(value)}\n`, "utf8"); await handle.sync(); } finally { await handle.close(); }
-}
-
 function validateMode(mode: string, host: ExtensionContext["mode"]): void {
   if (mode !== "await" && mode !== "async") throw new Error("Workflow mode must be await or async");
   if (mode === "async" && host !== "tui" && host !== "rpc") throw new Error(`Async workflows are unavailable in ${host} mode`);
@@ -459,19 +421,8 @@ function plainRecord(value: unknown): Record<string, unknown> | undefined {
 }
 
 function readLaunchBinding(entry: WorkflowRunCatalogEntry): WorkflowLaunchBinding | undefined {
-  if (!entry.run) return undefined;
-  const reader = WorkflowRunDatabaseReader.open(entry.paths.database);
-  try {
-    const event = reader.listEvents({ limit: 1 })[0];
-    const payload = plainRecord(event?.payload);
-    const mode = payload?.mode;
-    const owner = payload?.sessionId;
-    const root = payload?.projectRoot;
-    return event?.type === "run-created" && (mode === "await" || mode === "async")
-      && typeof owner === "string" && typeof root === "string" && path.isAbsolute(root)
-      ? { mode, sessionId: owner, projectRoot: root }
-      : undefined;
-  } finally { reader.close(); }
+  const origin = entry.run?.origin;
+  return origin?.kind === "interactive" ? origin : undefined;
 }
 
 async function assertReplayProject(manifestPath: string, cwd: string): Promise<void> {

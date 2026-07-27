@@ -3,9 +3,12 @@ import { boundedWorkflowProjectionText } from "./run-projection.js";
 
 /** Plain deterministic inspector text shared by snapshots, headless output, and the future TUI adapter. */
 export function renderWorkflowRunProjection(projection: WorkflowRunProjection): string[] {
+  const origin = projection.origin.kind === "interactive"
+    ? `${projection.origin.authority} · ${projection.origin.mode}`
+    : `schedule · ${projection.origin.scheduleId.slice("schedule_".length, "schedule_".length + 8)}`;
   const lines = [
     `${projection.title ?? humanize(projection.workflowName)} · ${projection.status} · ${sumCounts(projection.operationCounts)} operations`,
-    `launch · ${projection.launch.authority} · ${projection.launch.exposure} exposure · concurrency ${projection.safety.concurrency}`,
+    `launch · ${origin} · ${projection.launch.exposure} exposure · concurrency ${projection.safety.concurrency}`,
   ];
 
   for (const resource of projection.resources) {

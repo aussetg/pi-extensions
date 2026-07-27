@@ -444,6 +444,13 @@ function createFixture(runId: string, maximumAgentLaunches = 100) {
     routeSnapshotHash: sha256("routes"),
     staticResourcesHash: sha256("static-resources"),
     contextIdentityHash: sha256("context"),
+    origin: {
+      kind: "interactive",
+      authority: "user",
+      mode: "await",
+      sessionId: "semantic-engine-test",
+      projectRoot: root,
+    },
     safety: {
       concurrency: 4,
       maximumAgentLaunches,

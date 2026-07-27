@@ -3,6 +3,10 @@ import type { JsonObject, JsonValue } from "../types.js";
 import type { SafetyConfiguration } from "../runtime/durable-types.js";
 import type { MetricCohortDelta, PersistedMetricState } from "../measurements/metrics.js";
 import type { MeasurementProfileSnapshot } from "../measurements/profiles.js";
+import type {
+  WorkflowLaunchAuthority,
+  WorkflowLaunchOrigin,
+} from "./workflow-launch-origin.js";
 
 export type WorkflowRunStatus =
   | "queued"
@@ -56,11 +60,12 @@ export interface WorkflowRunRecord {
   staticResourcesHash: string;
   contextIdentityHash: string;
   launch: {
-    authority: "model" | "user" | "rpc";
+    authority: WorkflowLaunchAuthority;
     exposure: "human" | "model";
     policyHash: string;
     projectTrusted: boolean;
   };
+  origin: WorkflowLaunchOrigin;
   capabilities: string[];
   safety: SafetyConfiguration;
   status: WorkflowRunStatus;

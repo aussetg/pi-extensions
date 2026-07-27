@@ -684,6 +684,13 @@ function createRun(runDir: string, runId: string, workflowId: string, source = S
     routeSnapshotHash: hash("routes"),
     staticResourcesHash: hash("static-resources"),
     contextIdentityHash: hash("context"),
+    origin: {
+      kind: "interactive",
+      authority: "user",
+      mode: "await",
+      sessionId: "replay-test",
+      projectRoot: runDir,
+    },
     safety: safety(),
     createdAt: iso(0),
   }));

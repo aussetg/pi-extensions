@@ -11,6 +11,16 @@ import type { SafetyConfiguration } from "../runtime/durable-types.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
 import {
+  assertWorkflowLaunchOrigin,
+  normalizeWorkflowLaunchOrigin,
+  type WorkflowInteractiveLaunchAuthority,
+  type WorkflowLaunchOrigin,
+} from "./workflow-launch-origin.js";
+import type {
+  WorkflowScheduleId,
+  WorkflowScheduleOccurrenceId,
+} from "../schedules/types.js";
+import {
   applyMetricCohortDeltaToSnapshot,
   applyMetricDispositionToSnapshot,
   normalizeMetricCohortDelta,
@@ -100,11 +110,7 @@ export interface CreateWorkflowRunDatabaseOptions {
   /** Exact reviewed descriptor/profile authority. */
   staticResourcesHash: string;
   contextIdentityHash: string;
-  launch?: {
-    mode: "await" | "async";
-    sessionId: string;
-    projectRoot: string;
-  };
+  origin: WorkflowLaunchOrigin;
   safety: SafetyConfiguration;
   createdAt: string;
 }
@@ -337,6 +343,7 @@ export class WorkflowRunDatabaseReader implements Disposable {
         policyHash: requiredString(row, "policy_hash"),
         projectTrusted: requiredNumber(row, "project_trusted") === 1,
       },
+      origin: launchOriginFromRow(row),
       capabilities,
       safety: safetyFromRow(row),
       status: requiredString(row, "status") as WorkflowRunStatus,
@@ -746,6 +753,17 @@ export class WorkflowRunDatabaseReader implements Disposable {
     const foreign = this.database.prepare("PRAGMA foreign_key_check").all();
     if (foreign.length > 0) throw corrupt("Workflow database has broken foreign keys");
     const run = this.readRun();
+    const created = this.listEvents({ limit: 1 })[0];
+    if (!created || created.runId !== run.runId || created.sequence !== 1
+      || created.revision !== 1 || created.type !== "run-created"
+      || created.scopeId !== run.rootScopeId || created.at !== run.createdAt
+      || stableHash(created.payload) !== stableHash({
+        workflowId: run.workflow.id,
+        snapshotHash: run.workflow.snapshotHash,
+        origin: run.origin,
+      })) {
+      throw corrupt("Workflow database has an invalid run-created event");
+    }
     const scopes = this.listScopes();
     const root = scopes.filter((scope) => scope.kind === "root");
     if (root.length !== 1 || root[0]!.scopeId !== run.rootScopeId || root[0]!.path !== "run"
@@ -1306,7 +1324,8 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
     options: CreateWorkflowRunDatabaseOptions,
   ): WorkflowRunDatabase {
     const databasePath = path.resolve(databasePathInput);
-    assertCreateOptions(options);
+    const origin = normalizeWorkflowLaunchOrigin(options.origin);
+    assertCreateOptions(options, origin);
     const rootScopeId = workflowScopeId(options.runId, "run");
     let placeholder: number | undefined;
     let database: DatabaseSync | undefined;
@@ -1321,7 +1340,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       database.exec("BEGIN IMMEDIATE");
       try {
         database.exec(WORKFLOW_RUN_DATABASE_SQL);
-        insertInitialRun(database, options, rootScopeId);
+        insertInitialRun(database, options, origin, rootScopeId);
         insertInitialRootScope(database, options, rootScopeId);
         insertInitialResources(database, options);
         insertEvent(database, {
@@ -1333,11 +1352,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
           payload: {
             workflowId: options.snapshot.workflowId,
             snapshotHash: options.snapshot.snapshotHash,
-            ...(options.launch ? {
-              mode: options.launch.mode,
-              sessionId: options.launch.sessionId,
-              projectRoot: options.launch.projectRoot,
-            } : {}),
+            origin: origin as unknown as JsonObject,
           },
           at: options.createdAt,
         });
@@ -3277,6 +3292,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
 function insertInitialRun(
   database: DatabaseSync,
   options: CreateWorkflowRunDatabaseOptions,
+  origin: WorkflowLaunchOrigin,
   rootScopeId: string,
 ): void {
   const snapshot = options.snapshot;
@@ -3285,11 +3301,18 @@ function insertInitialRun(
       singleton, run_id, revision, workflow_id, workflow_name, workflow_source_hash,
       workflow_definition_hash, invocation_snapshot_hash, runtime_api_hash, invocation_hash,
       resources_hash, project_snapshot_hash, route_snapshot_hash, static_resources_hash, context_identity_hash,
-      launch_authority, exposure, policy_hash, project_trusted, status,
+      launch_authority, launch_origin_kind, launch_mode, launch_session_id, launch_project_root,
+      launch_schedule_id, launch_schedule_definition_hash, launch_occurrence_id,
+      launch_triggered_at, launch_nominal_trigger_at,
+      exposure, policy_hash, project_trusted, status,
       safety_concurrency, safety_maximum_agent_launches, safety_memory_bytes, safety_tasks,
       safety_cpu_quota_percent, safety_cpu_weight, safety_output_bytes, safety_command_timeout_ms,
       root_scope_id, result_present, created_at, updated_at
-    ) VALUES (1, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+    ) VALUES (
+      1, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+      ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?
+    )
   `).run(
     options.runId,
     snapshot.workflowId,
@@ -3305,6 +3328,15 @@ function insertInitialRun(
     options.staticResourcesHash,
     options.contextIdentityHash,
     snapshot.launch.authority,
+    origin.kind,
+    origin.kind === "interactive" ? origin.mode : null,
+    origin.kind === "interactive" ? origin.sessionId : null,
+    origin.kind === "interactive" ? origin.projectRoot : null,
+    origin.kind === "schedule" ? origin.scheduleId : null,
+    origin.kind === "schedule" ? origin.scheduleDefinitionHash : null,
+    origin.kind === "schedule" ? origin.occurrenceId : null,
+    origin.kind === "schedule" ? origin.triggeredAt : null,
+    origin.kind === "schedule" ? origin.nominalTriggerAt ?? null : null,
     snapshot.exposure,
     snapshot.launch.policyHash,
     snapshot.launch.projectTrusted ? 1 : 0,
@@ -3787,7 +3819,10 @@ function candidateApplyAuthority(
   });
 }
 
-function assertCreateOptions(options: CreateWorkflowRunDatabaseOptions): void {
+function assertCreateOptions(
+  options: CreateWorkflowRunDatabaseOptions,
+  origin: WorkflowLaunchOrigin,
+): void {
   assertIdentifier(options.runId, "workflow run id");
   assertWorkflowInvocationSnapshot(options.snapshot);
   if (options.snapshot.runtimeApiHash !== WORKFLOW_RUNTIME_API_HASH) {
@@ -3797,14 +3832,10 @@ function assertCreateOptions(options: CreateWorkflowRunDatabaseOptions): void {
   assertHash(options.routeSnapshotHash, "workflow route snapshot hash");
   assertHash(options.staticResourcesHash, "workflow static resources hash");
   assertHash(options.contextIdentityHash, "workflow context identity hash");
-  if (options.launch) {
-    if (options.launch.mode !== "await" && options.launch.mode !== "async") {
-      throw new TypeError("Workflow launch mode is invalid");
-    }
-    assertText(options.launch.sessionId, "workflow launch session", 256);
-    if (!path.isAbsolute(options.launch.projectRoot)) {
-      throw new TypeError("Workflow launch project root must be absolute");
-    }
+  if (origin.authority !== options.snapshot.launch.authority) {
+    throw new TypeError(
+      "Workflow launch origin authority differs from its invocation snapshot",
+    );
   }
   assertSafety(options.safety);
   assertIsoDate(options.createdAt, "workflow run createdAt");
@@ -3833,7 +3864,13 @@ function assertRunRecord(run: WorkflowRunRecord): void {
   if (run.workflow.runtimeApiHash !== WORKFLOW_RUNTIME_API_HASH) {
     throw corrupt("Workflow run uses another runtime API hash");
   }
-  if (!new Set(["model", "user", "rpc"]).has(run.launch.authority)
+  try {
+    assertWorkflowLaunchOrigin(run.origin);
+  } catch {
+    throw corrupt("Workflow run has invalid launch origin");
+  }
+  if (!new Set(["model", "user", "rpc", "schedule"]).has(run.launch.authority)
+    || run.origin.authority !== run.launch.authority
     || !new Set(["human", "model"]).has(run.launch.exposure)
     || (run.launch.authority === "model" && run.launch.exposure !== "model")
     || (run.workflow.id.startsWith("project:") && !run.launch.projectTrusted)) {
@@ -3859,6 +3896,33 @@ function assertRunRecord(run: WorkflowRunRecord): void {
   if (run.startedAt) assertIsoDate(run.startedAt, "workflow run startedAt");
   assertIsoDate(run.updatedAt, "workflow run updatedAt");
   if (run.endedAt) assertIsoDate(run.endedAt, "workflow run endedAt");
+}
+
+function launchOriginFromRow(row: SqlRow): WorkflowLaunchOrigin {
+  const authority = requiredString(row, "launch_authority");
+  const kind = requiredString(row, "launch_origin_kind");
+  if (kind === "interactive") {
+    return {
+      kind,
+      authority: authority as WorkflowInteractiveLaunchAuthority,
+      mode: requiredString(row, "launch_mode") as "await" | "async",
+      sessionId: requiredString(row, "launch_session_id"),
+      projectRoot: requiredString(row, "launch_project_root"),
+    };
+  }
+  if (kind === "schedule") {
+    const nominalTriggerAt = optionalString(row, "launch_nominal_trigger_at");
+    return {
+      kind,
+      authority: authority as "schedule",
+      scheduleId: requiredString(row, "launch_schedule_id") as WorkflowScheduleId,
+      scheduleDefinitionHash: requiredString(row, "launch_schedule_definition_hash"),
+      occurrenceId: requiredString(row, "launch_occurrence_id") as WorkflowScheduleOccurrenceId,
+      triggeredAt: requiredString(row, "launch_triggered_at"),
+      ...(nominalTriggerAt ? { nominalTriggerAt } : {}),
+    };
+  }
+  throw corrupt("Workflow run has invalid launch origin kind");
 }
 
 function assertResourceRecord(resource: WorkflowInvocationResourceRecord, runId: string): void {

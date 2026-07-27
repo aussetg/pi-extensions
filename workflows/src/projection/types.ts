@@ -7,6 +7,10 @@ import type {
   WorkflowRunStatus,
   WorkflowScopeKind,
 } from "../persistence/run-database-types.js";
+import type {
+  WorkflowLaunchAuthority,
+  WorkflowLaunchOrigin,
+} from "../persistence/workflow-launch-origin.js";
 import type { JsonObject, JsonSchema, JsonValue } from "../types.js";
 
 export const WORKFLOW_PROJECTION_LIMITS = Object.freeze({
@@ -207,11 +211,12 @@ export interface WorkflowRunProjection {
   revision: number;
   status: WorkflowRunStatus;
   launch: {
-    authority: "model" | "user" | "rpc";
+    authority: WorkflowLaunchAuthority;
     exposure: "human" | "model";
     policyHash: string;
     projectTrusted: boolean;
   };
+  origin: WorkflowLaunchOrigin;
   capabilities: string[];
   safety: { concurrency: number; maximumAgentLaunches: number };
   operationCounts: Partial<Record<WorkflowOperationStatus, number>>;
@@ -277,7 +282,7 @@ export interface WorkflowDefinitionReviewProjection {
   };
   launchBinding?: {
     snapshotHash: string;
-    authority: "model" | "user" | "rpc";
+    authority: WorkflowLaunchAuthority;
     projectTrusted: boolean;
     resources: WorkflowResourceProjection[];
   };
