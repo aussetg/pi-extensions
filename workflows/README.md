@@ -275,6 +275,154 @@ export default workflow({
 });
 ```
 
+The mutation lifecycle is easier to see in this abbreviated version of `builtin:goal`. This is an
+API sketch, not a complete definition: schemas, detailed prompts, bounded handoff/retry loops, and
+result-shaping helpers are omitted.
+
+```ts
+const inspectGoal = agent({
+  profile: "builtin:researcher",
+  network: "research",
+  output: WorkerOutcome,
+});
+
+const implementGoal = agent({
+  profile: "builtin:implementer",
+  workspace: "candidate",
+  network: "research",
+  output: WorkerOutcome,
+});
+
+export default workflow({
+  // Description and schema declarations omitted.
+  input: Input,
+  output: Result,
+
+  async run(flow, { objective }) {
+    const inspection = await flow.agent(inspectGoal, { prompt: objective });
+
+    if (inspection.output.outcome === "blocked") {
+      const answer = await flow.ask({
+        prompt: inspection.output.blocker ?? inspection.output.summary,
+        response: BlockedResponse,
+      });
+      if (answer.action === "stop") return blocked(inspection.output);
+    }
+
+    const candidate = await flow.candidate(async workspace =>
+      (await flow.agent(implementGoal, {
+        workspace,
+        prompt: objective,
+        artifacts: { inspection },
+      })).output
+    );
+
+    const verification = await flow.verify(candidate, "builtin:coding");
+    if (!verification.passed) {
+      await flow.reject(candidate, { verification, reason: verification.status });
+      return blocked(candidate.output);
+    }
+
+    const accepted = await flow.accept(candidate, { verification });
+    const applied = await flow.apply(accepted);
+    return completed(candidate.output, applied.changedPaths);
+  },
+});
+```
+
+The same abbreviated view of `builtin:execute-plan` shows sequential candidate work and replanning.
+Schemas, ledger bookkeeping, bounds, prompts, and result helpers are omitted.
+
+```ts
+const createPlan = agent({
+  profile: "builtin:researcher",
+  network: "research",
+  output: Plan,
+});
+
+const executePoint = agent({
+  profile: "builtin:implementer",
+  workspace: "candidate",
+  network: "research",
+  output: PointOutcome,
+});
+
+const revisePlan = agent({
+  profile: "builtin:researcher",
+  workspace: "candidate",
+  network: "research",
+  output: Plan,
+});
+
+export default workflow({
+  // Description and schema declarations omitted.
+  input: Input,
+  output: Result,
+
+  async run(flow, { objective }) {
+    const initial = await flow.agent(createPlan, { prompt: objective });
+
+    const candidate = await flow.candidate(async workspace => {
+      let plan = initial.output;
+      let planArtifact = initial.artifact;
+      let pointIndex = 0;
+
+      while (pointIndex < plan.points.length) {
+        const point = plan.points[pointIndex];
+        const outcome = await flow.agent(executePoint, {
+          workspace,
+          prompt: point.objective,
+          artifacts: { currentPlan: planArtifact },
+        });
+
+        if (outcome.output.outcome === "replan") {
+          const revision = await flow.agent(revisePlan, {
+            workspace,
+            prompt: outcome.output.nextWork.join("\n"),
+            artifacts: { priorPoint: outcome },
+          });
+          plan = revision.output;
+          planArtifact = revision.artifact;
+          pointIndex = 0;
+        } else if (outcome.output.outcome === "blocked" || outcome.output.outcome === "failed") {
+          return stopped(outcome.output);
+        } else {
+          pointIndex++;
+        }
+      }
+
+      return ready(plan);
+    });
+
+    if (candidate.output.status === "failed") {
+      await flow.reject(candidate, { reason: candidate.output.summary });
+      return failed(candidate.output);
+    }
+
+    if (candidate.output.status === "blocked") {
+      const answer = await flow.ask({
+        prompt: "Verify the completed candidate work, or stop?",
+        response: BlockedResponse,
+      });
+      if (answer.action === "stop") {
+        await flow.reject(candidate, { reason: candidate.output.summary });
+        return blocked(candidate.output);
+      }
+    }
+
+    const verification = await flow.verify(candidate, "builtin:coding");
+    if (!verification.passed) {
+      await flow.reject(candidate, { verification, reason: verification.status });
+      return verificationFailed(candidate.output);
+    }
+
+    const accepted = await flow.accept(candidate, { verification });
+    const applied = await flow.apply(accepted);
+    return completed(candidate.output, applied.changedPaths);
+  },
+});
+```
+
 `workflow-api.d.ts` is the canonical editor and compiler contract. Validation first performs strict
 TypeScript checking, strips types, parses the resulting JavaScript, and derives a static authority
 review. Validation never invokes `run()`.
