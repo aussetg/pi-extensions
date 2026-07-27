@@ -32,7 +32,7 @@ The runtime intentionally fails closed unless all of these are available:
   `PI_CODING_AGENT_DIR` path), on the same filesystem;
 - Bubblewrap at `/usr/bin/bwrap`;
 - Node.js 22 or newer, available at `/usr/bin/node` for coordinators;
-- Pi `0.80.10` and `typebox` `1.1.39`, matching `package.json`;
+- Pi `>=0.81.0` and `typebox` `1.1.39`, matching `package.json`;
 - enough local space for project snapshots, candidate clones, agent sessions, artifacts, and
   checkpoints.
 

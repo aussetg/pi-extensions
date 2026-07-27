@@ -3,7 +3,7 @@
  *
  * `render` (default) changes only TUI Markdown. `rewrite` changes loaded and
  * future user/assistant messages, including what is sent to the model.
- * Pi 0.80 exposes custom renderers only for `custom` messages, so render mode
+ * Pi exposes custom renderers only for `custom` messages, so render mode
  * patches Markdown's input as the narrowest display-only hook available.
  */
 
