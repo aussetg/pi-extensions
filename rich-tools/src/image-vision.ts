@@ -566,12 +566,16 @@ export function registerImageVision(pi: ExtensionAPI): void {
     label: "Read Image",
     description:
       "Analyze an image file using a vision-capable model. Use this when you need to understand, describe, or answer questions about an image.",
-    parameters: Type.Object({
-      path: Type.String({ description: "Path to the image file (relative or absolute)" }),
-      prompt: Type.String({
-        description: 'What you want to know about the image, e.g., "Describe this image" or "What text is shown?"',
-      }),
-    }),
+    parameters: Type.Object(
+      {
+        path: Type.String({ description: "Path to the image file (relative or absolute)" }),
+        prompt: Type.String({
+          description: 'What you want to know about the image, e.g., "Describe this image" or "What text is shown?"',
+        }),
+      },
+      { additionalProperties: false },
+    ),
+    constrainedSampling: { type: "json_schema", strict: "prefer" },
 
     async execute(
       _toolCallId: string,

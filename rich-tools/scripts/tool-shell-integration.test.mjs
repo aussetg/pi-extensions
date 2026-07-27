@@ -78,6 +78,10 @@ test("view_image renders its image inside the self-painted tool shell", (t) => {
 
   assert.ok(viewImage, "view_image was not registered");
   assert.equal(viewImage.renderShell, "self");
+  assert.deepEqual(viewImage.constrainedSampling, {
+    type: "json_schema",
+    strict: "prefer",
+  });
 
   const imagePath = "/tmp/view-image-tool-shell.png";
   const row = new actualCodingAgent.ToolExecutionComponent(

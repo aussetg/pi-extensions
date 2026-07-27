@@ -39,15 +39,9 @@ export function registerToolProfileTools(pi: ExtensionAPI): void {
     if (activeTools.has("apply_patch")) {
       lines.push(
         "- Use apply_patch for file edits.",
-        "- Use exactly one of these two forms for file edits.",
-        "- Patch envelope form: set patch to a complete patch string with *** Begin Patch, one or more *** Add/Update/Delete File sections, and *** End Patch.",
-        "- Structured JSON form: set operations to an array of create_file | update_file | delete_file objects.",
-        "- In structured JSON form, diff contains only the file section body, not the full envelope.",
-        "- Structured create_file diff: Add File body; every content line starts with '+'.",
-        "- Structured update_file diff: Update File hunks; each non-empty diff line starts with @@, space, +, or -.",
-        "- Do not include *** Begin Patch, *** End Patch, or *** Add/Update/Delete File lines inside operations[].diff; if you want those markers, use patch instead.",
-        "- Structured delete_file: no diff.",
-        "- Use create_file for new files and update_file for existing files.",
+        "- Send one complete patch beginning with *** Begin Patch, containing one or more *** Add/Update/Delete File sections, and ending with *** End Patch.",
+        "- In *** Add File sections, prefix every content line with '+'.",
+        "- In *** Update File sections, use @@ hunks whose lines begin with space, '+', or '-'.",
       );
     }
 

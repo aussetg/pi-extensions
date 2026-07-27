@@ -28,6 +28,7 @@ async function tempDir(t) {
 function applyPatchTool() {
   let registered;
   registerApplyPatchTool({
+    on() {},
     registerTool(tool) {
       registered = tool;
     },
@@ -35,6 +36,17 @@ function applyPatchTool() {
   assert.ok(registered);
   return registered;
 }
+
+test("apply_patch advertises one grammar-constrained patch string", () => {
+  const tool = applyPatchTool();
+  assert.deepEqual(Object.keys(tool.parameters.properties), ["patch"]);
+  assert.equal(tool.parameters.additionalProperties, false);
+  assert.equal(tool.constrainedSampling.type, "grammar");
+  assert.match(
+    tool.constrainedSampling.variants.openai_lark,
+    /^start: begin_patch hunk\+ end_patch/,
+  );
+});
 
 test("apply_patch throws when every operation fails", async (t) => {
   const cwd = await tempDir(t);

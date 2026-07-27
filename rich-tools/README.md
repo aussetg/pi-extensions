@@ -1,12 +1,16 @@
 # rich-tools
 
+Requires Pi 0.82.0 or newer.
+
 One Pi extension for rich model-facing tools and richer built-in tool rendering:
 
 - model-aware tool profiles: OpenAI-family models get `bash` / `apply_patch` / `view_image`, while other families keep Pi's native tools.
 - `web_search`: searches the web through Kagi Search, with result workflows, lenses, filters, personalizations, pagination, and optional inline extraction.
 - `web_fetch`: extracts markdown from up to ten web pages through Kagi Extract.
 - `read_image`: delegates image analysis to a vision-capable model when the active model cannot see images.
-- `apply_patch`: structured or envelope file edits with Pierre diff previews.
+- `apply_patch`: grammar-constrained patch-envelope edits on capable OpenAI models, with a JSON
+  function-tool fallback elsewhere and Pierre diff previews. Historical calls are normalized during
+  replay so existing sessions remain resumable.
 - `read`: Pierre line-numbered code view with tree-sitter/TextMate highlighting.
 - `write`: Pierre create/update diff preview.
 - `edit`: Pierre diff preview from the built-in numbered diff.
@@ -22,6 +26,12 @@ One Pi extension for rich model-facing tools and richer built-in tool rendering:
 - Collapsed views follow Pi's built-in 10-line preview behavior; `read` counts rendered terminal lines, and expanding the tool row shows the full rendered content.
 
 Pi currently customizes built-in tool rendering by re-registering the tool name. This extension does that with delegating overrides: it starts from Pi's own `createBashTool`, `createReadToolDefinition`, `createWriteToolDefinition`, and `createEditToolDefinition`, preserves their execution/argument/prompt metadata, and only replaces rendering plus a small bash spawn hook for PTY color capture.
+
+For replay compatibility, historical `patchText` and `operations[]` arguments are converted to the
+current patch-envelope shape before provider serialization. Pi 0.82.1 also preserves historical
+`fc_*` item IDs when it
+reserializes a call as `custom_tool_call`; the extension omits only those incompatible item IDs while
+retaining `call_id`, so matching tool results and the rest of the session history remain unchanged.
 
 `write` previews are snapshotted from the `tool_call` event before Pi's original `write` implementation runs; the snapshot is only used for rendering the diff preview.
 

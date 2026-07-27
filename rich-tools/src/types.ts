@@ -6,9 +6,7 @@ export interface ApplyPatchOperation {
   type: ApplyPatchOpType;
   path: string;
   /**
-   * Structured JSON form only: apply_patch section body, not a full
-   * *** Begin/End Patch envelope. Full envelopes belong in the tool-level
-   * `patch` argument.
+   * Internal apply_patch section body, not a full *** Begin/End Patch envelope.
    * - create_file: Add File body; every content line starts with '+'
    * - update_file: Update File hunks; @@ sections with +/-/space lines
    */

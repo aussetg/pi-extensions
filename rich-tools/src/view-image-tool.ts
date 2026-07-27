@@ -28,6 +28,7 @@ export function registerViewImageTool(pi: ExtensionAPI): void {
     promptSnippet: "View an image file",
     promptGuidelines: ["Use view_image when you need to inspect an image file."],
     parameters: VIEW_IMAGE_PARAMS,
+    constrainedSampling: { type: "json_schema", strict: "prefer" },
     renderShell: "self",
 
     renderCall(args: unknown, theme: ThemeLike, context?: ShellContextLike) {
