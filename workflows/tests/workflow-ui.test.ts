@@ -52,6 +52,9 @@ describe("workflow ambient presentation", () => {
     const failed = workflowConsoleFixture().runs[3]!;
     controller.updateRunCandidate(failed.runId, failed);
     expect(setStatus).toHaveBeenLastCalledWith("flow", "workflow !1");
+    const failedFactory = setWidget.mock.calls.at(-1)![1];
+    expect(failedFactory(undefined, theme).render(80).join("\n"))
+      .toContain("× Repair release automation");
   });
 
   it("prioritizes attention, caps the strip at two rows, and reports omissions", () => {
@@ -146,8 +149,14 @@ describe("workflow tool receipt", () => {
       createdAt: projection.createdAt,
       updatedAt: projection.updatedAt,
     };
-    const claimToolRun = vi.fn();
-    const releaseToolRun = vi.fn();
+    const setStatus = vi.fn();
+    const setWidget = vi.fn();
+    const presentation = new FlowUiController();
+    presentation.bind({
+      mode: "tui",
+      hasUI: true,
+      ui: { setStatus, setWidget },
+    });
     const updates: any[] = [];
     const invoke = vi.fn(async (
       _input: unknown,
@@ -159,6 +168,8 @@ describe("workflow tool receipt", () => {
       },
     ) => {
       await callbacks.onStarted?.(summary);
+      presentation.updateRunCandidate(projection.runId, projection);
+      expect(setStatus).toHaveBeenLastCalledWith("flow", undefined);
       await callbacks.onUpdate?.(summary);
       return {
         runId: projection.runId,
@@ -172,7 +183,7 @@ describe("workflow tool receipt", () => {
       { registerTool: (value: unknown) => { tool = value; } } as never,
       { invoke, open: vi.fn().mockResolvedValue(projection) } as never,
       { definitions: [], measurementProfiles: [] },
-      { claimToolRun, releaseToolRun },
+      presentation,
     );
 
     const result = await tool.execute(
@@ -182,8 +193,8 @@ describe("workflow tool receipt", () => {
       (update: unknown) => updates.push(update),
       {},
     );
-    expect(claimToolRun).toHaveBeenCalledWith(projection.runId);
-    expect(releaseToolRun).toHaveBeenCalledWith(projection.runId);
+    expect(setStatus).toHaveBeenLastCalledWith("flow", "workflow ●1");
+    expect(typeof setWidget.mock.calls.at(-1)![1]).toBe("function");
     expect(updates[0].details.projection).toEqual(projection);
     expect(result.details.projection).toEqual(projection);
   });

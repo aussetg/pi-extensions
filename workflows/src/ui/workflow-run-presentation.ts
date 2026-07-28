@@ -175,6 +175,7 @@ export function statusPresentation(
   requiresAttention = false,
 ): { glyph: string; color: ThemeColor } {
   if (requiresAttention) {
+    if (status === "failed") return { glyph: "×", color: "error" };
     return status === "paused"
       ? { glyph: "‖", color: "warning" }
       : { glyph: "!", color: "warning" };

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseWorkflow } from "../src/definition/workflow-frontend.js";
 import {
   createWorkflowInvocationSnapshot,
@@ -29,8 +29,14 @@ import {
   WORKFLOW_CONSOLE_READ_LIMITS,
   type WorkflowConsoleDefinitionSource,
 } from "../src/ui/workflow-console-read-model.js";
+import {
+  WorkflowConsoleComponent,
+  type WorkflowConsoleAction,
+  type WorkflowConsoleTheme,
+} from "../src/ui/workflow-console.js";
 import { stableHash } from "../src/utils/hashes.js";
 import { stableJson } from "../src/utils/stable-json.js";
+import { visibleWidth } from "../src/utils/truncate.js";
 
 const roots: string[] = [];
 const API = path.resolve("workflow-api.d.ts");
@@ -45,6 +51,11 @@ const SAFETY = {
   outputBytes: 8 * 1024 * 1024,
   commandTimeoutMs: 60_000,
 } as const;
+const CONSOLE_THEME: WorkflowConsoleTheme = {
+  fg: (_color, text) => text,
+  bg: (_color, text) => text,
+  bold: text => text,
+};
 
 afterEach(async () => {
   await Promise.all(roots.splice(0).map(root =>
@@ -127,6 +138,26 @@ describe("workflow console read model", () => {
       WORKFLOW_CONSOLE_READ_LIMITS.snapshotBytes,
     );
     expect(snapshot.issues).toEqual([]);
+
+    const onAction = vi.fn<(action: WorkflowConsoleAction) => void>();
+    const component = new WorkflowConsoleComponent({
+      snapshot,
+      theme: CONSOLE_THEME,
+      viewportRows: 20,
+      onAction,
+    });
+    for (const width of [120, 80, 48, 24]) {
+      const lines = component.render(width);
+      expect(lines).toHaveLength(20);
+      expect(lines.every(line => visibleWidth(line) <= width)).toBe(true);
+      expect(lines.join("\n")).toContain("WORKFLOWS");
+    }
+    component.handleInput("a");
+    expect(onAction).toHaveBeenCalledWith({
+      kind: "review",
+      attentionId: "interaction_console_ask",
+      runId: `flow_${"1".repeat(32)}`,
+    });
   });
 
   it("reports omissions and unreadable evidence without losing a readable run", async () => {

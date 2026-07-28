@@ -107,6 +107,9 @@ export class WorkflowConsoleComponent implements Component {
   }
 
   setSnapshot(snapshot: WorkflowConsoleSnapshot): void {
+    const attentionRunId = this.state.section === "attention"
+      ? this.selectedAttention()?.runId
+      : undefined;
     const selectedKeys = {
       runs: this.selectedKey("runs"),
       library: this.selectedKey("library"),
@@ -120,6 +123,18 @@ export class WorkflowConsoleComponent implements Component {
       this.state.selected[section] = preserved >= 0
         ? preserved
         : clamp(this.state.selected[section], 0, Math.max(0, keys.length - 1));
+    }
+    if (this.state.section === "attention"
+      && snapshot.attention.length === 0
+      && snapshot.runs.length > 0) {
+      this.state.section = "runs";
+      if (attentionRunId) {
+        const runIndex = snapshot.runs.findIndex(run =>
+          run.runId === attentionRunId);
+        if (runIndex >= 0) this.state.selected.runs = runIndex;
+      }
+      this.state.focus = "list";
+      this.state.narrowDetail = false;
     }
     if (this.itemCount(this.state.section) === 0) {
       this.state.focus = "list";
