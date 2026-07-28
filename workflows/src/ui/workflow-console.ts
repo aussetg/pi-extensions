@@ -1,0 +1,1072 @@
+import type { Theme } from "@earendil-works/pi-coding-agent";
+import { Key, matchesKey, type Component } from "@earendil-works/pi-tui";
+import type {
+  WorkflowDefinitionReviewProjection,
+  WorkflowOperationProjection,
+  WorkflowRunProjection,
+} from "../projection/types.js";
+import type { JsonObject, JsonValue } from "../types.js";
+import {
+  clamp,
+  padToWidth,
+  sanitizeRenderedLine,
+  truncateToWidth,
+  visibleWidth,
+} from "../utils/truncate.js";
+
+const WIDE_LAYOUT_COLUMNS = 110;
+const MINIMUM_FRAME_COLUMNS = 32;
+const DEFAULT_VIEWPORT_ROWS = 24;
+const MINIMUM_VIEWPORT_ROWS = 12;
+const MAXIMUM_VIEWPORT_ROWS = 48;
+
+export type WorkflowConsoleSection = "runs" | "library" | "attention";
+export type WorkflowConsoleTheme = Pick<Theme, "fg" | "bg" | "bold">;
+
+export interface WorkflowConsoleAttention {
+  id: string;
+  kind: "ask" | "apply" | "failure" | "blocked" | "draft";
+  title: string;
+  summary: string;
+  createdAt: string;
+  workflowId?: string;
+  runId?: string;
+  shortRunId?: string;
+  operationTitle?: string;
+  facts?: readonly { label: string; value: string }[];
+}
+
+/**
+ * Fixture-shaped input for the first console shell.
+ *
+ * A later read-model adapter can construct this snapshot. The component itself
+ * has no persistence or service dependencies.
+ */
+export interface WorkflowConsoleSnapshot {
+  projectLabel: string;
+  observedAt: string;
+  runs: readonly WorkflowRunProjection[];
+  definitions: readonly WorkflowDefinitionReviewProjection[];
+  attention: readonly WorkflowConsoleAttention[];
+}
+
+export type WorkflowConsoleAction =
+  | { kind: "pause" | "resume" | "stop" | "replay"; runId: string }
+  | { kind: "launch"; workflowId: string }
+  | { kind: "review"; attentionId: string; runId?: string };
+
+export interface WorkflowConsoleOptions {
+  snapshot: WorkflowConsoleSnapshot;
+  theme: WorkflowConsoleTheme;
+  viewportRows?: number;
+  onAction?: (action: WorkflowConsoleAction) => void;
+  onChange?: () => void;
+  onClose?: () => void;
+}
+
+interface ConsoleState {
+  section: WorkflowConsoleSection;
+  focus: "list" | "detail";
+  narrowDetail: boolean;
+  selected: Record<WorkflowConsoleSection, number>;
+  detailOffset: number;
+}
+
+/** Keyboard-driven, deterministic master/detail shell. */
+export class WorkflowConsoleComponent implements Component {
+  private snapshot: WorkflowConsoleSnapshot;
+  private readonly theme: WorkflowConsoleTheme;
+  private readonly onAction?: (action: WorkflowConsoleAction) => void;
+  private readonly onChange?: () => void;
+  private readonly onClose?: () => void;
+  private viewportRows: number;
+  private state: ConsoleState = {
+    section: "runs",
+    focus: "list",
+    narrowDetail: false,
+    selected: { runs: 0, library: 0, attention: 0 },
+    detailOffset: 0,
+  };
+  private cachedWidth?: number;
+  private cachedLines?: string[];
+  private lastWidth = 0;
+  private lastListPageSize = 1;
+  private lastDetailLineCount = 0;
+  private lastDetailPageSize = 1;
+
+  constructor(options: WorkflowConsoleOptions) {
+    this.snapshot = options.snapshot;
+    this.theme = options.theme;
+    this.viewportRows = normalizeRows(options.viewportRows);
+    this.onAction = options.onAction;
+    this.onChange = options.onChange;
+    this.onClose = options.onClose;
+    this.selectFirstAttentionWhenUseful();
+  }
+
+  setSnapshot(snapshot: WorkflowConsoleSnapshot): void {
+    const selectedKeys = {
+      runs: this.selectedKey("runs"),
+      library: this.selectedKey("library"),
+      attention: this.selectedKey("attention"),
+    };
+    this.snapshot = snapshot;
+    for (const section of sections()) {
+      const key = selectedKeys[section];
+      const keys = this.itemKeys(section);
+      const preserved = key === undefined ? -1 : keys.indexOf(key);
+      this.state.selected[section] = preserved >= 0
+        ? preserved
+        : clamp(this.state.selected[section], 0, Math.max(0, keys.length - 1));
+    }
+    if (this.itemCount(this.state.section) === 0) {
+      this.state.focus = "list";
+      this.state.narrowDetail = false;
+    }
+    this.state.detailOffset = 0;
+    this.changed();
+  }
+
+  setViewportRows(rows: number): void {
+    const normalized = normalizeRows(rows);
+    if (normalized === this.viewportRows) return;
+    this.viewportRows = normalized;
+    this.changed();
+  }
+
+  handleInput(data: string): void {
+    if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) {
+      this.backOrClose();
+      return;
+    }
+    if (matchesKey(data, "1")) {
+      this.changeSection("runs");
+      return;
+    }
+    if (matchesKey(data, "2")) {
+      this.changeSection("library");
+      return;
+    }
+    if (matchesKey(data, "3")) {
+      this.changeSection("attention");
+      return;
+    }
+    if (matchesKey(data, Key.tab) && this.isWide()) {
+      this.state.focus = this.state.focus === "list" ? "detail" : "list";
+      this.changed();
+      return;
+    }
+    if (matchesKey(data, Key.left)) {
+      if (this.detailHasFocus()) this.backToList();
+      else this.cycleSection(-1);
+      return;
+    }
+    if (matchesKey(data, Key.right)) {
+      if (!this.detailHasFocus()) this.cycleSection(1);
+      return;
+    }
+    if (matchesKey(data, Key.up) || matchesKey(data, "k")) {
+      this.move(-1);
+      return;
+    }
+    if (matchesKey(data, Key.down) || matchesKey(data, "j")) {
+      this.move(1);
+      return;
+    }
+    if (matchesKey(data, Key.pageUp)) {
+      this.movePage(-1);
+      return;
+    }
+    if (matchesKey(data, Key.pageDown)) {
+      this.movePage(1);
+      return;
+    }
+    if (matchesKey(data, Key.home)) {
+      this.moveToBoundary("start");
+      return;
+    }
+    if (matchesKey(data, Key.end)) {
+      this.moveToBoundary("end");
+      return;
+    }
+    if (matchesKey(data, Key.enter)) {
+      this.enter();
+      return;
+    }
+    if (matchesKey(data, "l")) {
+      const definition = this.state.section === "library"
+        ? this.selectedDefinition()
+        : undefined;
+      if (definition) this.onAction?.({ kind: "launch", workflowId: definition.workflowId });
+      return;
+    }
+    if (matchesKey(data, "a")) {
+      const attention = this.selectedAttentionForAction();
+      if (attention) this.emitReview(attention);
+      return;
+    }
+    if (matchesKey(data, Key.space)) {
+      if (this.state.section === "runs") this.emitPauseOrResume();
+      return;
+    }
+    if (matchesKey(data, "x")) {
+      const run = this.state.section === "runs" ? this.selectedRun() : undefined;
+      if (run && !isTerminal(run.status)) this.onAction?.({ kind: "stop", runId: run.runId });
+      return;
+    }
+    if (matchesKey(data, "r")) {
+      const run = this.state.section === "runs" ? this.selectedRun() : undefined;
+      if (run && isTerminal(run.status)) this.onAction?.({ kind: "replay", runId: run.runId });
+    }
+  }
+
+  render(width: number): string[] {
+    const safeWidth = Math.max(1, Math.trunc(width));
+    this.lastWidth = safeWidth;
+    if (this.cachedLines && this.cachedWidth === safeWidth) return this.cachedLines;
+
+    const lines = safeWidth < MINIMUM_FRAME_COLUMNS
+      ? this.renderTiny(safeWidth)
+      : this.renderFrame(safeWidth);
+    this.cachedWidth = safeWidth;
+    this.cachedLines = lines;
+    return lines;
+  }
+
+  invalidate(): void {
+    this.cachedWidth = undefined;
+    this.cachedLines = undefined;
+  }
+
+  private renderFrame(width: number): string[] {
+    const bodyRows = this.viewportRows - 6;
+    const lines = [
+      topBorder(width, this.topTitle(), this.theme),
+      frameLine(this.renderTabs(width - 2), width),
+      this.isWide(width) ? splitBorder(width) : middleBorder(width),
+      ...(this.isWide(width)
+        ? this.renderWideBody(width, bodyRows)
+        : this.renderSingleBody(width, bodyRows)),
+      middleBorder(width),
+      frameLine(this.renderActionBar(width - 2), width),
+      bottomBorder(width),
+    ];
+    return lines.map(line => truncateToWidth(line, width, ""));
+  }
+
+  private renderTiny(width: number): string[] {
+    const item = this.selectedItemLabel();
+    const tabs = `1 Runs ${this.snapshot.runs.length}  2 Library ${this.snapshot.definitions.length}  3 !${this.snapshot.attention.length}`;
+    const lines = [
+      this.theme.fg("accent", this.theme.bold("WORKFLOWS")),
+      this.theme.fg("dim", clean(this.snapshot.projectLabel, 128)),
+      tabs,
+      "",
+      this.theme.fg("text", item || "No items"),
+      this.theme.fg("dim", "1–3 section · Esc close"),
+    ];
+    while (lines.length < this.viewportRows) lines.push("");
+    return lines.slice(0, this.viewportRows)
+      .map(line => padToWidth(truncateToWidth(line, width, ""), width));
+  }
+
+  private renderWideBody(width: number, height: number): string[] {
+    const innerWidth = width - 2;
+    const leftWidth = clamp(Math.floor(innerWidth * 0.36), 34, 44);
+    const rightWidth = innerWidth - leftWidth - 1;
+    const left = this.renderListPane(leftWidth, height, this.state.focus === "list");
+    const right = this.renderDetailPane(rightWidth, height, this.state.focus === "detail");
+    return Array.from({ length: height }, (_, index) =>
+      `│${padToWidth(left[index] ?? "", leftWidth)}│${padToWidth(right[index] ?? "", rightWidth)}│`);
+  }
+
+  private renderSingleBody(width: number, height: number): string[] {
+    const innerWidth = width - 2;
+    const detail = this.state.narrowDetail;
+    const pane = detail
+      ? this.renderDetailPane(innerWidth, height, true)
+      : this.renderListPane(innerWidth, height, true);
+    return pane.map(line => frameLine(line, width));
+  }
+
+  private renderListPane(width: number, height: number, focused: boolean): string[] {
+    const section = this.state.section;
+    const count = this.itemCount(section);
+    const selected = this.state.selected[section];
+    const itemHeight = 2;
+    const itemRows = Math.max(0, height - 1);
+    const pageSize = Math.max(1, Math.floor(itemRows / itemHeight));
+    this.lastListPageSize = pageSize;
+    const start = windowStart(selected, count, pageSize);
+    const header = paneHeader(
+      `${sectionLabel(section).toUpperCase()} · ${count}`,
+      focused,
+      width,
+      this.theme,
+    );
+    const lines = [header];
+
+    if (!count) {
+      lines.push(this.theme.fg("dim", `  No ${sectionLabel(section).toLowerCase()}.`));
+    } else {
+      for (let index = start; index < Math.min(count, start + pageSize); index++) {
+        const selectedItem = index === selected;
+        const itemLines = this.renderListItem(section, index, width, selectedItem);
+        lines.push(...itemLines);
+      }
+      if (count > pageSize && lines.length < height) {
+        const end = Math.min(count, start + pageSize);
+        lines.push(this.theme.fg("dim", `  ${start + 1}–${end} of ${count}`));
+      }
+    }
+    return fill(lines, height, width);
+  }
+
+  private renderDetailPane(width: number, height: number, focused: boolean): string[] {
+    const detail = this.renderDetail(width);
+    const pageSize = Math.max(1, height - 1);
+    this.lastDetailLineCount = detail.length;
+    this.lastDetailPageSize = pageSize;
+    const maximumOffset = Math.max(0, detail.length - pageSize);
+    this.state.detailOffset = clamp(this.state.detailOffset, 0, maximumOffset);
+    const range = detail.length > pageSize
+      ? `${this.state.detailOffset + 1}–${Math.min(detail.length, this.state.detailOffset + pageSize)}/${detail.length}`
+      : undefined;
+    const header = paneHeader(
+      this.detailTitle(),
+      focused,
+      width,
+      this.theme,
+      range,
+    );
+    return fill([
+      header,
+      ...detail.slice(this.state.detailOffset, this.state.detailOffset + pageSize),
+    ], height, width);
+  }
+
+  private renderListItem(
+    section: WorkflowConsoleSection,
+    index: number,
+    width: number,
+    selected: boolean,
+  ): string[] {
+    const marker = selected ? this.theme.fg("accent", "›") : " ";
+    let lines: [string, string];
+    if (section === "runs") {
+      const run = this.snapshot.runs[index]!;
+      const title = runTitle(run);
+      const duration = formatDuration(run.startedAt ?? run.createdAt, run.endedAt ?? this.snapshot.observedAt);
+      lines = [
+        columns(
+          `${marker} ${statusGlyph(run.status, this.theme)} ${this.theme.fg("text", title)}`,
+          this.theme.fg("dim", duration),
+          width,
+        ),
+        truncateToWidth(`    ${this.theme.fg(attentionColor(run), runSummary(run))}`, width),
+      ];
+    } else if (section === "library") {
+      const definition = this.snapshot.definitions[index]!;
+      const title = definition.title ?? humanize(definition.name);
+      lines = [
+        columns(
+          `${marker} ${this.theme.fg("text", clean(title, 192))}`,
+          this.theme.fg("dim", definition.exposure),
+          width,
+        ),
+        truncateToWidth(`    ${this.theme.fg("muted", authoritySummary(definition))}`, width),
+      ];
+    } else {
+      const attention = this.snapshot.attention[index]!;
+      const color = attention.kind === "failure" ? "error" : "warning";
+      lines = [
+        columns(
+          `${marker} ${this.theme.fg(color, attention.kind === "failure" ? "×" : "!")} ${this.theme.fg("text", clean(attention.title, 192))}`,
+          this.theme.fg("dim", formatAge(attention.createdAt, this.snapshot.observedAt)),
+          width,
+        ),
+        truncateToWidth(`    ${this.theme.fg("muted", clean(attention.summary, 512))}`, width),
+      ];
+    }
+    return selected
+      ? lines.map(line => this.theme.bg("selectedBg", padToWidth(line, width)))
+      : lines;
+  }
+
+  private renderDetail(width: number): string[] {
+    if (this.state.section === "runs") {
+      const run = this.selectedRun();
+      return run ? this.renderRunDetail(run, width) : [this.theme.fg("dim", "No run selected.")];
+    }
+    if (this.state.section === "library") {
+      const definition = this.selectedDefinition();
+      return definition
+        ? this.renderDefinitionDetail(definition, width)
+        : [this.theme.fg("dim", "No definition selected.")];
+    }
+    const attention = this.selectedAttention();
+    return attention
+      ? this.renderAttentionDetail(attention, width)
+      : [this.theme.fg("dim", "Nothing needs attention.")];
+  }
+
+  private renderRunDetail(run: WorkflowRunProjection, width: number): string[] {
+    const current = currentOperation(run);
+    const lines = [
+      columns(
+        `${statusGlyph(run.status, this.theme)} ${this.theme.bold(this.theme.fg("text", runTitle(run)))}`,
+        this.theme.fg(statusColor(run.status), run.status.toUpperCase()),
+        width,
+      ),
+      this.theme.fg("muted", clean(run.description, 2_000)),
+      field("run", `${run.shortRunId} · ${originLabel(run)} · updated ${formatAge(run.updatedAt, this.snapshot.observedAt)}`, this.theme),
+      field(
+        "limits",
+        `concurrency ${run.safety.concurrency} · max ${run.safety.maximumAgentLaunches} agents · ${sumOperations(run)} admitted`,
+        this.theme,
+      ),
+      ...(current ? [field("current", operationLabel(current), this.theme)] : []),
+      "",
+      sectionHeading("Execution", this.theme),
+      ...run.operations.map(operation => renderOperation(operation, this.snapshot.observedAt, width, this.theme)),
+      ...(run.operationOmittedCount
+        ? [this.theme.fg("dim", `  … ${run.operationOmittedCount} operations omitted`)]
+        : []),
+    ];
+
+    for (const candidate of run.candidates) {
+      lines.push(
+        "",
+        sectionHeading("Candidate", this.theme),
+        field("state", `${candidate.state} · ${candidate.changedPathCount} changed path${candidate.changedPathCount === 1 ? "" : "s"}`, this.theme),
+      );
+      for (const path of candidate.changedPathPreview) {
+        lines.push(`  ${this.theme.fg("muted", clean(path, 1_024))}`);
+      }
+      for (const verification of candidate.verification) {
+        const color = verification.status === "passed"
+          ? "success"
+          : verification.status === "blocked"
+            ? "warning"
+            : "error";
+        lines.push(field("verify", verification.status, this.theme, color));
+      }
+    }
+
+    if (run.attention.length) {
+      lines.push("", sectionHeading("Attention", this.theme));
+      for (const attention of run.attention) {
+        lines.push(`${this.theme.fg("warning", "!")} ${this.theme.fg("text", clean(attention.summary, 1_024))}`);
+      }
+    }
+    const failed = run.operations.find(operation => operation.failure);
+    if (failed?.failure) {
+      lines.push("", sectionHeading("Failure", this.theme));
+      lines.push(this.theme.fg("error", clean(JSON.stringify(failed.failure), 2_000)));
+    }
+    return lines.map(line => truncateToWidth(line, width));
+  }
+
+  private renderDefinitionDetail(
+    definition: WorkflowDefinitionReviewProjection,
+    width: number,
+  ): string[] {
+    const title = definition.title ?? humanize(definition.name);
+    const concurrency = definition.concurrency ?? 1;
+    const lines = [
+      columns(
+        this.theme.bold(this.theme.fg("text", clean(title, 192))),
+        this.theme.fg(definition.exposure === "model" ? "warning" : "muted", definition.exposure.toUpperCase()),
+        width,
+      ),
+      this.theme.fg("muted", clean(definition.description, 2_000)),
+      field("id", definition.workflowId, this.theme),
+      field("limits", `concurrency ${concurrency}`, this.theme),
+      "",
+      sectionHeading("Authority", this.theme),
+      `  ${definition.authority.capabilities.length
+        ? definition.authority.capabilities.map(capabilityLabel).join(" · ")
+        : "No effects"}`,
+      "",
+      sectionHeading("Workers", this.theme),
+      ...(definition.authority.descriptors.length
+        ? definition.authority.descriptors.map(descriptor =>
+          `  ${humanize(descriptor.binding)} · ${descriptor.profile} · ${
+            descriptor.kind === "agent-task"
+              ? `${descriptor.workspace} · network ${descriptor.network}`
+              : descriptor.effect
+          }`)
+        : [this.theme.fg("dim", "  No agent or command descriptors.")]),
+      "",
+      sectionHeading("Input", this.theme),
+      ...schemaLines(definition.inputSchema, this.theme),
+    ];
+    return lines.map(line => truncateToWidth(line, width));
+  }
+
+  private renderAttentionDetail(
+    attention: WorkflowConsoleAttention,
+    width: number,
+  ): string[] {
+    const color = attention.kind === "failure" ? "error" : "warning";
+    const lines = [
+      columns(
+        this.theme.bold(this.theme.fg("text", clean(attention.title, 192))),
+        this.theme.fg(color, attention.kind.toUpperCase()),
+        width,
+      ),
+      this.theme.fg("text", clean(attention.summary, 2_000)),
+      "",
+      ...(attention.workflowId ? [field("workflow", attention.workflowId, this.theme)] : []),
+      ...(attention.shortRunId ? [field("run", attention.shortRunId, this.theme)] : []),
+      ...(attention.operationTitle ? [field("operation", attention.operationTitle, this.theme)] : []),
+      field("waiting", formatAge(attention.createdAt, this.snapshot.observedAt), this.theme),
+      ...(attention.facts?.length
+        ? ["", sectionHeading("Facts", this.theme), ...attention.facts.map(fact =>
+          field(fact.label, clean(fact.value, 2_000), this.theme))]
+        : []),
+      "",
+      this.theme.fg("dim", "Closing the console leaves this durable item waiting."),
+    ];
+    return lines.map(line => truncateToWidth(line, width));
+  }
+
+  private renderTabs(width: number): string {
+    const compact = width < 64;
+    const labels: Array<[WorkflowConsoleSection, string]> = compact
+      ? [
+          ["runs", `1 Runs ${this.snapshot.runs.length}`],
+          ["library", `2 Library ${this.snapshot.definitions.length}`],
+          ["attention", `3 !${this.snapshot.attention.length}`],
+        ]
+      : [
+          ["runs", `1 Runs ${this.snapshot.runs.length}`],
+          ["library", `2 Library ${this.snapshot.definitions.length}`],
+          ["attention", `3 Attention ${this.snapshot.attention.length}`],
+        ];
+    const rendered = labels.map(([section, label]) => {
+      if (section === this.state.section) return this.theme.fg("accent", this.theme.bold(label));
+      if (section === "attention" && this.snapshot.attention.length) return this.theme.fg("warning", label);
+      return this.theme.fg("muted", label);
+    }).join(this.theme.fg("dim", "  ·  "));
+    return truncateToWidth(` ${rendered}`, width);
+  }
+
+  private renderActionBar(width: number): string {
+    const hints: string[] = [];
+    if (this.detailHasFocus()) {
+      if (this.state.section === "library") hints.push("l launch");
+      if (this.state.section === "attention") hints.push("Enter review");
+      hints.push("↑↓ scroll", "← back", "Esc back");
+    } else {
+      if (this.state.section === "runs") {
+        const run = this.selectedRun();
+        if (run?.status === "running" || run?.status === "queued") hints.push("Space pause");
+        if (run?.status === "paused") hints.push("Space resume");
+        if (run?.status === "waiting" && this.attentionForRun(run.runId)) hints.push("a review");
+        if (run && !isTerminal(run.status)) hints.push("x stop");
+        if (run && isTerminal(run.status)) hints.push("r replay");
+      }
+      if (this.state.section === "library") hints.push("l launch");
+      if (this.state.section === "attention") hints.push("a review");
+      hints.push("↑↓ select", "Enter inspect", "←→ section", "Esc close");
+    }
+    return this.theme.fg("dim", fitHints(hints, width));
+  }
+
+  private topTitle(): string {
+    return `${this.theme.fg("accent", this.theme.bold("WORKFLOWS"))} ${this.theme.fg("dim", `· ${clean(this.snapshot.projectLabel, 256)}`)}`;
+  }
+
+  private detailTitle(): string {
+    const suffix = this.state.section === "runs"
+      ? this.selectedRun()?.shortRunId
+      : this.state.section === "library"
+        ? this.selectedDefinition()?.workflowId
+        : this.selectedAttention()?.kind;
+    return `DETAIL${suffix ? ` · ${clean(suffix, 128)}` : ""}`;
+  }
+
+  private selectedItemLabel(): string {
+    if (this.state.section === "runs") {
+      const run = this.selectedRun();
+      return run ? `${run.status} · ${runTitle(run)}` : "";
+    }
+    if (this.state.section === "library") {
+      const definition = this.selectedDefinition();
+      return definition ? definition.title ?? humanize(definition.name) : "";
+    }
+    return this.selectedAttention()?.title ?? "";
+  }
+
+  private selectFirstAttentionWhenUseful(): void {
+    if (!this.snapshot.attention.length) return;
+    this.state.section = "attention";
+  }
+
+  private backOrClose(): void {
+    if (this.detailHasFocus()) {
+      this.backToList();
+      return;
+    }
+    this.onClose?.();
+  }
+
+  private backToList(): void {
+    this.state.focus = "list";
+    this.state.narrowDetail = false;
+    this.state.detailOffset = 0;
+    this.changed();
+  }
+
+  private changeSection(section: WorkflowConsoleSection): void {
+    if (this.state.section === section && !this.detailHasFocus()) return;
+    this.state.section = section;
+    this.state.focus = "list";
+    this.state.narrowDetail = false;
+    this.state.detailOffset = 0;
+    this.changed();
+  }
+
+  private cycleSection(direction: -1 | 1): void {
+    const all = sections();
+    const index = all.indexOf(this.state.section);
+    this.changeSection(all[(index + direction + all.length) % all.length]!);
+  }
+
+  private move(direction: -1 | 1): void {
+    if (this.detailHasFocus()) {
+      this.scrollDetail(direction);
+      return;
+    }
+    const count = this.itemCount(this.state.section);
+    if (!count) return;
+    const current = this.state.selected[this.state.section];
+    const next = clamp(current + direction, 0, count - 1);
+    if (next === current) return;
+    this.state.selected[this.state.section] = next;
+    this.state.detailOffset = 0;
+    this.changed();
+  }
+
+  private movePage(direction: -1 | 1): void {
+    if (this.detailHasFocus()) {
+      this.scrollDetail(direction * this.lastDetailPageSize);
+      return;
+    }
+    const count = this.itemCount(this.state.section);
+    if (!count) return;
+    const current = this.state.selected[this.state.section];
+    const next = clamp(current + direction * this.lastListPageSize, 0, count - 1);
+    if (next === current) return;
+    this.state.selected[this.state.section] = next;
+    this.state.detailOffset = 0;
+    this.changed();
+  }
+
+  private moveToBoundary(boundary: "start" | "end"): void {
+    if (this.detailHasFocus()) {
+      const next = boundary === "start"
+        ? 0
+        : Math.max(0, this.lastDetailLineCount - this.lastDetailPageSize);
+      if (next !== this.state.detailOffset) {
+        this.state.detailOffset = next;
+        this.changed();
+      }
+      return;
+    }
+    const count = this.itemCount(this.state.section);
+    if (!count) return;
+    const next = boundary === "start" ? 0 : count - 1;
+    if (next === this.state.selected[this.state.section]) return;
+    this.state.selected[this.state.section] = next;
+    this.state.detailOffset = 0;
+    this.changed();
+  }
+
+  private scrollDetail(delta: number): void {
+    const maximum = Math.max(0, this.lastDetailLineCount - this.lastDetailPageSize);
+    const next = clamp(this.state.detailOffset + delta, 0, maximum);
+    if (next === this.state.detailOffset) return;
+    this.state.detailOffset = next;
+    this.changed();
+  }
+
+  private enter(): void {
+    if (!this.itemCount(this.state.section)) return;
+    if (!this.detailHasFocus()) {
+      if (this.isWide()) this.state.focus = "detail";
+      else this.state.narrowDetail = true;
+      this.state.detailOffset = 0;
+      this.changed();
+      return;
+    }
+    if (this.state.section === "library") {
+      const definition = this.selectedDefinition();
+      if (definition) this.onAction?.({ kind: "launch", workflowId: definition.workflowId });
+    } else if (this.state.section === "attention") {
+      const attention = this.selectedAttention();
+      if (attention) this.emitReview(attention);
+    }
+  }
+
+  private emitPauseOrResume(): void {
+    const run = this.selectedRun();
+    if (!run) return;
+    if (run.status === "running" || run.status === "queued") {
+      this.onAction?.({ kind: "pause", runId: run.runId });
+    } else if (run.status === "paused") {
+      this.onAction?.({ kind: "resume", runId: run.runId });
+    }
+  }
+
+  private emitReview(attention: WorkflowConsoleAttention): void {
+    this.onAction?.({
+      kind: "review",
+      attentionId: attention.id,
+      ...(attention.runId ? { runId: attention.runId } : {}),
+    });
+  }
+
+  private selectedAttentionForAction(): WorkflowConsoleAttention | undefined {
+    if (this.state.section === "attention") return this.selectedAttention();
+    if (this.state.section === "runs") {
+      const run = this.selectedRun();
+      return run ? this.attentionForRun(run.runId) : undefined;
+    }
+    return undefined;
+  }
+
+  private attentionForRun(runId: string): WorkflowConsoleAttention | undefined {
+    return this.snapshot.attention.find(attention => attention.runId === runId);
+  }
+
+  private detailHasFocus(): boolean {
+    return this.isWide() ? this.state.focus === "detail" : this.state.narrowDetail;
+  }
+
+  private isWide(width = this.lastWidth): boolean {
+    return width >= WIDE_LAYOUT_COLUMNS;
+  }
+
+  private selectedRun(): WorkflowRunProjection | undefined {
+    return this.snapshot.runs[this.state.selected.runs];
+  }
+
+  private selectedDefinition(): WorkflowDefinitionReviewProjection | undefined {
+    return this.snapshot.definitions[this.state.selected.library];
+  }
+
+  private selectedAttention(): WorkflowConsoleAttention | undefined {
+    return this.snapshot.attention[this.state.selected.attention];
+  }
+
+  private itemCount(section: WorkflowConsoleSection): number {
+    if (section === "runs") return this.snapshot.runs.length;
+    if (section === "library") return this.snapshot.definitions.length;
+    return this.snapshot.attention.length;
+  }
+
+  private selectedKey(section: WorkflowConsoleSection): string | undefined {
+    return this.itemKeys(section)[this.state.selected[section]];
+  }
+
+  private itemKeys(section: WorkflowConsoleSection): string[] {
+    if (section === "runs") return this.snapshot.runs.map(run => run.runId);
+    if (section === "library") return this.snapshot.definitions.map(definition => definition.workflowId);
+    return this.snapshot.attention.map(attention => attention.id);
+  }
+
+  private changed(): void {
+    this.invalidate();
+    this.onChange?.();
+  }
+}
+
+function sections(): WorkflowConsoleSection[] {
+  return ["runs", "library", "attention"];
+}
+
+function sectionLabel(section: WorkflowConsoleSection): string {
+  if (section === "runs") return "Runs";
+  if (section === "library") return "Library";
+  return "Attention";
+}
+
+function normalizeRows(rows: number | undefined): number {
+  return clamp(
+    Math.trunc(rows ?? DEFAULT_VIEWPORT_ROWS),
+    MINIMUM_VIEWPORT_ROWS,
+    MAXIMUM_VIEWPORT_ROWS,
+  );
+}
+
+function topBorder(width: number, title: string, theme: WorkflowConsoleTheme): string {
+  const inner = width - 2;
+  const label = truncateToWidth(` ${title} `, inner, "");
+  const fillWidth = Math.max(0, inner - visibleWidth(label));
+  return `${theme.fg("borderMuted", "┌")}${label}${theme.fg("borderMuted", "─".repeat(fillWidth))}${theme.fg("borderMuted", "┐")}`;
+}
+
+function middleBorder(width: number): string {
+  return `├${"─".repeat(Math.max(0, width - 2))}┤`;
+}
+
+function splitBorder(width: number): string {
+  const inner = width - 2;
+  const left = clamp(Math.floor(inner * 0.36), 34, 44);
+  const right = inner - left - 1;
+  return `├${"─".repeat(left)}┼${"─".repeat(right)}┤`;
+}
+
+function bottomBorder(width: number): string {
+  return `└${"─".repeat(Math.max(0, width - 2))}┘`;
+}
+
+function frameLine(content: string, width: number): string {
+  return `│${padToWidth(content, Math.max(0, width - 2))}│`;
+}
+
+function paneHeader(
+  label: string,
+  focused: boolean,
+  width: number,
+  theme: WorkflowConsoleTheme,
+  range?: string,
+): string {
+  return columns(
+    `${focused ? theme.fg("accent", "▶") : theme.fg("dim", "·")} ${
+      focused ? theme.fg("accent", theme.bold(clean(label, 256))) : theme.fg("muted", clean(label, 256))
+    }`,
+    range ? theme.fg("dim", range) : "",
+    width,
+  );
+}
+
+function fill(lines: string[], height: number, width: number): string[] {
+  const bounded = lines.slice(0, height).map(line => truncateToWidth(line, width));
+  while (bounded.length < height) bounded.push("");
+  return bounded;
+}
+
+function windowStart(selected: number, count: number, pageSize: number): number {
+  if (count <= pageSize) return 0;
+  return clamp(selected - Math.floor(pageSize / 2), 0, count - pageSize);
+}
+
+function columns(left: string, right: string, width: number): string {
+  if (!right) return truncateToWidth(left, width);
+  const rightWidth = visibleWidth(right);
+  if (rightWidth + 2 >= width) return truncateToWidth(left, width);
+  const leftWidth = width - rightWidth - 1;
+  const clippedLeft = truncateToWidth(left, leftWidth);
+  return `${clippedLeft}${" ".repeat(Math.max(1, width - visibleWidth(clippedLeft) - rightWidth))}${right}`;
+}
+
+function fitHints(hints: readonly string[], width: number): string {
+  if (!hints.length) return "";
+  const mandatory = hints.at(-1)!;
+  const selected: string[] = [];
+  for (const hint of hints.slice(0, -1)) {
+    const candidate = [...selected, hint, mandatory].join(" · ");
+    if (visibleWidth(candidate) > width) break;
+    selected.push(hint);
+  }
+  const result = [...selected, mandatory].join(" · ");
+  return truncateToWidth(result, width);
+}
+
+function runTitle(run: WorkflowRunProjection): string {
+  return clean(run.title ?? humanize(run.workflowName), 192);
+}
+
+function runSummary(run: WorkflowRunProjection): string {
+  const attention = run.attention[0]?.summary;
+  if (attention) return clean(attention, 512);
+  const current = currentOperation(run);
+  if (current) {
+    const structural = run.structures.find(structure => structure.operationId === current.operationId);
+    if (structural?.lanes.length) {
+      const settled = structural.lanes.filter(lane => lane.outcome !== "active").length;
+      return `${operationLabel(current)} · ${settled}/${structural.lanes.length}`;
+    }
+    return operationLabel(current);
+  }
+  if (run.status === "completed") return "Completed";
+  if (run.status === "failed") return "Failed";
+  if (run.status === "stopped") return "Stopped";
+  return humanize(run.status);
+}
+
+function currentOperation(run: WorkflowRunProjection): WorkflowOperationProjection | undefined {
+  return [...run.operations].reverse().find(operation =>
+    operation.status === "running" || operation.status === "waiting")
+    ?? run.operations.at(-1);
+}
+
+function operationLabel(operation: WorkflowOperationProjection): string {
+  const label = operation.title
+    ?? (operation.descriptor?.binding ? humanize(operation.descriptor.binding) : undefined)
+    ?? humanize(operation.kind);
+  return clean(operation.laneKey ? `${operation.laneKey} · ${label}` : label, 512);
+}
+
+function renderOperation(
+  operation: WorkflowOperationProjection,
+  observedAt: string,
+  width: number,
+  theme: WorkflowConsoleTheme,
+): string {
+  const indent = "  ".repeat(Math.min(4, operation.depth + 1));
+  const replay = operation.replay ? `${theme.fg("accent", "↻")} ` : "";
+  const left = `${indent}${statusGlyph(operation.status, theme)} ${replay}${theme.fg("text", operationLabel(operation))}`;
+  const right = theme.fg(
+    "dim",
+    formatDuration(operation.createdAt, operation.endedAt ?? observedAt),
+  );
+  return columns(left, right, width);
+}
+
+function statusGlyph(
+  status: WorkflowRunProjection["status"] | WorkflowOperationProjection["status"],
+  theme: WorkflowConsoleTheme,
+): string {
+  const glyph = status === "queued"
+    ? "○"
+    : status === "running"
+      ? "●"
+      : status === "waiting"
+        ? "!"
+        : status === "paused"
+          ? "‖"
+          : status === "completed"
+            ? "✓"
+            : status === "failed"
+              ? "×"
+              : "■";
+  return theme.fg(statusColor(status), glyph);
+}
+
+function statusColor(
+  status: WorkflowRunProjection["status"] | WorkflowOperationProjection["status"] | "passed",
+): "accent" | "success" | "warning" | "error" | "dim" {
+  if (status === "running") return "accent";
+  if (status === "completed" || status === "passed") return "success";
+  if (status === "waiting" || status === "paused") return "warning";
+  if (status === "failed") return "error";
+  return "dim";
+}
+
+function attentionColor(run: WorkflowRunProjection): "warning" | "error" | "muted" {
+  if (run.status === "failed") return "error";
+  if (run.attention.length || run.status === "waiting") return "warning";
+  return "muted";
+}
+
+function originLabel(run: WorkflowRunProjection): string {
+  if (run.origin.kind === "schedule") {
+    return `schedule ${run.origin.scheduleId.slice("schedule_".length, "schedule_".length + 8)}`;
+  }
+  return `${run.origin.authority} · ${run.origin.mode}`;
+}
+
+function sumOperations(run: WorkflowRunProjection): number {
+  return Object.values(run.operationCounts).reduce(
+    (total, value) => total + (value ?? 0),
+    0,
+  );
+}
+
+function authoritySummary(definition: WorkflowDefinitionReviewProjection): string {
+  const capabilities = definition.authority.capabilities.map(capabilityLabel);
+  return capabilities.length ? capabilities.join(" · ") : "No effects";
+}
+
+function capabilityLabel(capability: string): string {
+  if (capability === "read-project") return "read project";
+  if (capability === "candidate-write") return "candidate write";
+  if (capability === "host-command") return "commands";
+  if (capability === "mediated-network") return "research network";
+  if (capability === "human-input") return "human input";
+  return humanize(capability);
+}
+
+function schemaLines(
+  schema: JsonObject,
+  theme: WorkflowConsoleTheme,
+): string[] {
+  const properties = plainObject(schema.properties);
+  if (!properties || !Object.keys(properties).length) {
+    return [theme.fg("dim", "  No input fields.")];
+  }
+  const required = new Set(
+    Array.isArray(schema.required)
+      ? schema.required.filter((value): value is string => typeof value === "string")
+      : [],
+  );
+  return Object.entries(properties).map(([name, value]) => {
+    const fieldSchema = plainObject(value);
+    const type = typeof fieldSchema?.type === "string"
+      ? fieldSchema.type
+      : Array.isArray(fieldSchema?.enum)
+        ? "choice"
+        : "value";
+    const choices = Array.isArray(fieldSchema?.enum)
+      ? ` · ${fieldSchema.enum.map(item => String(item)).join("/")}`
+      : "";
+    return `  ${theme.fg("text", clean(name, 128))} · ${type}${required.has(name) ? " · required" : ""}${choices}`;
+  });
+}
+
+function plainObject(value: JsonValue | undefined): JsonObject | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  return value;
+}
+
+function field(
+  label: string,
+  value: string,
+  theme: WorkflowConsoleTheme,
+  color: "text" | "muted" | "success" | "warning" | "error" = "text",
+): string {
+  return `${theme.fg("dim", `${label.padEnd(10)} `)}${theme.fg(color, clean(value, 4_096))}`;
+}
+
+function sectionHeading(label: string, theme: WorkflowConsoleTheme): string {
+  return theme.fg("accent", theme.bold(label.toUpperCase()));
+}
+
+function formatDuration(start: string, end: string): string {
+  const milliseconds = Math.max(0, date(end) - date(start));
+  const seconds = Math.floor(milliseconds / 1_000);
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m${String(seconds % 60).padStart(2, "0")}s`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h${String(minutes % 60).padStart(2, "0")}m`;
+  return `${Math.floor(hours / 24)}d${String(hours % 24).padStart(2, "0")}h`;
+}
+
+function formatAge(start: string, end: string): string {
+  return `${formatDuration(start, end)} ago`;
+}
+
+function date(value: string): number {
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function isTerminal(status: WorkflowRunProjection["status"]): boolean {
+  return status === "completed" || status === "failed" || status === "stopped";
+}
+
+function humanize(value: string): string {
+  return clean(value, 512)
+    .replace(/([a-z0-9])([A-Z])/gu, "$1 $2")
+    .replace(/[-_]+/gu, " ")
+    .replace(/(^|\s)\S/gu, part => part.toUpperCase());
+}
+
+function clean(value: unknown, maximum = 4_096): string {
+  return sanitizeRenderedLine(value, maximum);
+}
