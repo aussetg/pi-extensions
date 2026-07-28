@@ -135,7 +135,7 @@ export async function createWorkflowExtension(
       registerWorkflowNamedTool(pi, workflows, {
         definitions: registry.list(),
         measurementProfiles: measurements.list(),
-      });
+      }, ui);
       namedToolRegistered = true;
     }
     const active = pi.getActiveTools();

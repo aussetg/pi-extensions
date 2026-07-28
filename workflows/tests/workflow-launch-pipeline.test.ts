@@ -249,11 +249,14 @@ describe("workflow launch pipeline", () => {
     };
 
     try {
+      const onStarted = vi.fn(() => {
+        throw new Error("presentation unavailable");
+      });
       const result = await service.invoke({
         name: "user:fixture",
         args: { value: "through-service" },
         mode: "async",
-      }, "user", context as never);
+      }, "user", context as never, { onStarted });
       expect(result).toMatchObject({
         status: "queued",
         summary: {
@@ -261,6 +264,10 @@ describe("workflow launch pipeline", () => {
           status: "queued",
         },
       });
+      expect(onStarted).toHaveBeenCalledWith(expect.objectContaining({
+        runId: result.runId,
+        status: "queued",
+      }));
       expect(launch).toHaveBeenCalledOnce();
       expect(launch).toHaveBeenCalledWith(path.join(catalog.root, result.runId));
       expect((await catalog.list()).map(entry => entry.runId)).toEqual([result.runId]);

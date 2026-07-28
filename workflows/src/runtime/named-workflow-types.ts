@@ -46,7 +46,10 @@ export interface WorkflowNamedClient {
   refreshDefinitions(ctx: ExtensionContext): Promise<void>;
   restoreAsyncNotifications(ctx: ExtensionContext): Promise<void>;
   invoke(input: { name: string; args: JsonObject; mode: "await" | "async" }, authority: "model" | "user" | "rpc", ctx: ExtensionContext,
-    options?: { onUpdate?: (summary: WorkflowRunSummary) => void | Promise<void> }): Promise<WorkflowNamedResult>;
+    options?: {
+      onStarted?: (summary: WorkflowRunSummary) => void | Promise<void>;
+      onUpdate?: (summary: WorkflowRunSummary) => void | Promise<void>;
+    }): Promise<WorkflowNamedResult>;
   replay(input: { sourceRunRef: string; args?: JsonObject; mode: "await" | "async"; fresh: boolean }, authority: "model" | "user" | "rpc", ctx: ExtensionContext): Promise<WorkflowNamedResult>;
   list(ctx: ExtensionContext): Promise<WorkflowRunSummary[]>;
   open(runRef: string, ctx: ExtensionContext): Promise<WorkflowRunProjection>;

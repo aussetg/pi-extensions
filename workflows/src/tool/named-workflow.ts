@@ -19,6 +19,11 @@ export interface WorkflowNamedToolArguments {
   mode?: "await" | "async";
 }
 
+export interface WorkflowToolPresentationOwner {
+  claimToolRun(runId: string): void;
+  releaseToolRun(runId: string): void;
+}
+
 /**
  * Build the session-local model tool schema after project trust and registries are known.
  */
@@ -74,6 +79,7 @@ export function registerWorkflowNamedTool(
   pi: ExtensionAPI,
   workflows: WorkflowNamedClient,
   options: { definitions: readonly WorkflowDefinitionRef[]; measurementProfiles: readonly MeasurementProfileSnapshot[] },
+  presentation?: WorkflowToolPresentationOwner,
 ): void {
   pi.registerTool({
     name: "workflow",
@@ -89,34 +95,60 @@ export function registerWorkflowNamedTool(
     renderCall: (args, theme) => renderNamedWorkflowCall(args, theme),
     renderResult: (result, options, theme, context) => renderNamedWorkflowResult(result as any, options, theme, context),
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
-      const result = await workflows.invoke({
-        name: params.name,
-        args: params.args,
-        mode: params.mode ?? "await",
-      }, "model", ctx, {
-        onUpdate: async summary => {
-          if (signal?.aborted) return;
-          onUpdate?.({ content: [{ type: "text", text: `${summary.workflowId} (${summary.shortRunId}) · ${summary.status} · r${summary.revision}` }],
-            details: { runId: summary.runId, status: summary.status, revision: summary.revision } });
-        },
-      });
-      const projection = await workflows.open(result.runId, ctx);
-      const text = truncateBytes(
-        `${result.summary.workflowId} (${result.summary.shortRunId}) · ${result.status} · r${result.summary.revision}\n${stableJson({
+      const mode = params.mode ?? "await";
+      let ownedRunId: string | undefined;
+      try {
+        const result = await workflows.invoke({
+          name: params.name,
+          args: params.args,
+          mode,
+        }, "model", ctx, {
+          onStarted: summary => {
+            if (mode !== "await") return;
+            ownedRunId = summary.runId;
+            try { presentation?.claimToolRun(summary.runId); } catch { /* best effort */ }
+          },
+          onUpdate: async summary => {
+            if (signal?.aborted) return;
+            let projection;
+            try { projection = await workflows.open(summary.runId, ctx); }
+            catch { /* retain a bounded summary when projection evidence is transiently unavailable */ }
+            onUpdate?.({
+              content: [{
+                type: "text",
+                text: `${summary.workflowId} (${summary.shortRunId}) · ${summary.status}`,
+              }],
+              details: {
+                runId: summary.runId,
+                status: summary.status,
+                revision: summary.revision,
+                ...(projection ? { projection } : {}),
+              },
+            });
+          },
+        });
+        const projection = await workflows.open(result.runId, ctx);
+        const text = truncateBytes(
+          `${result.summary.workflowId} (${result.summary.shortRunId}) · ${result.status}\n${stableJson({
+            handoff: result.handoff,
+            ...(result.result !== undefined ? { result: result.result } : {}),
+            attention: projection.attention,
+          })}`,
+          48 * 1024,
+          "\n[… workflow result truncated; inspect the run by id …]",
+        );
+        return { content: [{ type: "text", text }], details: {
+          runId: result.runId,
+          status: result.status,
           handoff: result.handoff,
+          projection,
           ...(result.result !== undefined ? { result: result.result } : {}),
-          attention: projection.attention,
-        })}`,
-        48 * 1024,
-        "\n[… workflow result truncated; inspect the run by id …]",
-      );
-      return { content: [{ type: "text", text }], details: {
-        runId: result.runId,
-        status: result.status,
-        handoff: result.handoff,
-        projection,
-        ...(result.result !== undefined ? { result: result.result } : {}),
-      } };
+        } };
+      } finally {
+        if (ownedRunId) {
+          try { presentation?.releaseToolRun(ownedRunId); } catch { /* best effort */ }
+        }
+      }
     },
   });
 }

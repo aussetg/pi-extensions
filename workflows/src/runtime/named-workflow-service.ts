@@ -26,6 +26,7 @@ import { WorkflowControlClient } from "./workflow-control-client.js";
 const SETTLED = new Set(["waiting", "paused", "completed", "failed", "stopped"]);
 const TERMINAL = new Set(["completed", "failed", "stopped"]);
 const COORDINATOR_PROBE_MS = 1_000;
+const PRESENTATION_UPDATE_MS = 500;
 
 interface WorkflowLaunchBinding {
   mode: "await" | "async";
@@ -77,13 +78,24 @@ export class WorkflowNamedService implements WorkflowNamedClient {
     input: { name: string; args: JsonObject; mode: "await" | "async" },
     authority: "model" | "user" | "rpc",
     ctx: ExtensionContext,
-    options: { onUpdate?: (summary: WorkflowRunSummary) => void | Promise<void> } = {},
+    options: {
+      onStarted?: (summary: WorkflowRunSummary) => void | Promise<void>;
+      onUpdate?: (summary: WorkflowRunSummary) => void | Promise<void>;
+    } = {},
   ): Promise<WorkflowNamedResult> {
     this.assertPrimary(ctx);
     validateMode(input.mode, ctx.mode);
     await this.refreshDefinitions(ctx);
     const ref = this.registry.resolve(input.name);
-    const launched = await this.launch(ref.id, input.args, authority, input.mode, ctx);
+    const launched = await this.launch(
+      ref.id,
+      input.args,
+      authority,
+      input.mode,
+      ctx,
+      undefined,
+      options.onStarted,
+    );
     if (input.mode === "async") {
       this.watch(launched, launched.binding);
       return await this.result(launched);
@@ -193,6 +205,7 @@ export class WorkflowNamedService implements WorkflowNamedClient {
     mode: "await" | "async",
     ctx: ExtensionContext,
     replay?: { sourceRunId: string; sourceRunDir: string; fresh: boolean },
+    onStarted?: (summary: WorkflowRunSummary) => void | Promise<void>,
   ): Promise<{
     entry: WorkflowRunCatalogEntry;
     run: WorkflowRunRecord;
@@ -249,6 +262,10 @@ export class WorkflowNamedService implements WorkflowNamedClient {
       try {
         const run = reader.readRun();
         const entry = { ...materialized, run };
+        await presentBestEffort(
+          onStarted,
+          summary(run, await this.shortId(run.runId)),
+        );
         await this.emit(entry);
         return { entry, run, binding };
       } finally {
@@ -271,14 +288,25 @@ export class WorkflowNamedService implements WorkflowNamedClient {
     onUpdate?: (summary: WorkflowRunSummary) => void | Promise<void>,
   ) {
     let revision = -1;
+    let lastPresentation = Number.NEGATIVE_INFINITY;
     for (;;) {
       if (signal?.aborted) throw signal.reason ?? new Error("Workflow wait was cancelled");
       const reader = WorkflowRunDatabaseReader.open(launched.entry.paths.database);
       const run = (() => { try { return reader.readRun(); } finally { reader.close(); } })();
-      if (run.revision !== revision) {
+      const revisionChanged = run.revision !== revision;
+      if (revisionChanged) {
         revision = run.revision;
         await this.emit({ ...launched.entry, run });
-        await onUpdate?.(summary(run, await this.shortId(run.runId)));
+      }
+      const now = Date.now();
+      if (onUpdate && (
+        revisionChanged || now - lastPresentation >= PRESENTATION_UPDATE_MS
+      )) {
+        lastPresentation = now;
+        await presentBestEffort(
+          onUpdate,
+          summary(run, await this.shortId(run.runId)),
+        );
       }
       if (SETTLED.has(run.status)) return run;
       const unit = await this.coordinator.launcher.inspect(coordinatorUnitName(run.runId));
@@ -346,7 +374,9 @@ export class WorkflowNamedService implements WorkflowNamedClient {
     this.notified.add(run.runId);
     const content = `Workflow ${run.workflowId} (${run.shortRunId}) ended ${run.status}.`;
     const data = { runId: run.runId, shortRunId: run.shortRunId,
-      workflowId: run.workflowId, status: run.status, revision: run.revision };
+      workflowId: run.workflowId, workflowName: run.workflowName,
+      status: run.status, revision: run.revision,
+      createdAt: run.createdAt, ...(run.endedAt ? { endedAt: run.endedAt } : {}) };
     this.pi.sendMessage(
       {
         customType: "workflow-completion",
@@ -432,6 +462,14 @@ function plainRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
     : undefined;
+}
+
+async function presentBestEffort<T>(
+  callback: ((value: T) => void | Promise<void>) | undefined,
+  value: T,
+): Promise<void> {
+  if (!callback) return;
+  try { await callback(value); } catch { /* presentation never controls execution */ }
 }
 
 function readLaunchBinding(entry: WorkflowRunCatalogEntry): WorkflowLaunchBinding | undefined {
