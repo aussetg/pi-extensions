@@ -946,7 +946,10 @@ describe("workflow run database", () => {
       operationId: operation.operationId,
       kind: "apply",
       status: "waiting",
+      interactionId: interaction.interactionId,
       approvalId: interaction.interactionId,
+      request,
+      requestedAt: interaction.requestedAt,
     }]);
 
     database.enqueueControlRequest({

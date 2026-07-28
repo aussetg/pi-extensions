@@ -197,8 +197,11 @@ export interface WorkflowHumanInteractionProjection {
   kind: "ask" | "apply";
   status: WorkflowOperationStatus;
   title?: string;
+  interactionId?: string;
   approvalId?: string;
   receiptId?: string;
+  request?: JsonObject;
+  requestedAt?: string;
 }
 
 export interface WorkflowRunProjection {

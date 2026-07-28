@@ -1,0 +1,451 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { parseWorkflow } from "../src/definition/workflow-frontend.js";
+import {
+  createWorkflowInvocationSnapshot,
+  writeWorkflowInvocationSnapshot,
+} from "../src/persistence/workflow-invocation.js";
+import {
+  WorkflowRunCatalog,
+} from "../src/persistence/run-catalog.js";
+import {
+  WorkflowRunDatabase,
+} from "../src/persistence/run-database.js";
+import type {
+  WorkflowLaunchOrigin,
+} from "../src/persistence/workflow-launch-origin.js";
+import {
+  workflowDefinitionHash,
+  type InvalidWorkflowDefinitionRef,
+  type WorkflowDefinitionRef,
+} from "../src/registry/structured-workflows.js";
+import {
+  defaultWorkflowRegistryPolicy,
+} from "../src/registry/workflow-policy.js";
+import {
+  WorkflowConsoleReadModel,
+  WORKFLOW_CONSOLE_READ_LIMITS,
+  type WorkflowConsoleDefinitionSource,
+} from "../src/ui/workflow-console-read-model.js";
+import { stableHash } from "../src/utils/hashes.js";
+import { stableJson } from "../src/utils/stable-json.js";
+
+const roots: string[] = [];
+const API = path.resolve("workflow-api.d.ts");
+const OBSERVED_AT = "2026-08-02T12:00:00.000Z";
+const SAFETY = {
+  concurrency: 2,
+  maximumAgentLaunches: 16,
+  memoryBytes: 1024 * 1024 * 1024,
+  tasks: 64,
+  cpuQuotaPercent: 200,
+  cpuWeight: 100,
+  outputBytes: 8 * 1024 * 1024,
+  commandTimeoutMs: 60_000,
+} as const;
+
+afterEach(async () => {
+  await Promise.all(roots.splice(0).map(root =>
+    fs.promises.rm(root, { recursive: true, force: true })));
+});
+
+describe("workflow console read model", () => {
+  it("reads one bounded current-project snapshot and derives exact attention", async () => {
+    const fixture = await fixtureRoot();
+    const definition = workflowDefinition(fixture.root, "fixture");
+    const registry = definitionSource([definition]);
+    await createRun({
+      catalogRoot: fixture.catalogRoot,
+      projectRoot: fixture.project,
+      definition,
+      runId: `flow_${"1".repeat(32)}`,
+      createdAt: "2026-08-02T11:55:00.000Z",
+      state: "ask",
+    });
+    await createRun({
+      catalogRoot: fixture.catalogRoot,
+      projectRoot: fixture.project,
+      definition,
+      runId: `flow_${"2".repeat(32)}`,
+      createdAt: "2026-08-02T11:50:00.000Z",
+      state: "failed",
+    });
+    await createRun({
+      catalogRoot: fixture.catalogRoot,
+      projectRoot: fixture.otherProject,
+      definition,
+      runId: `flow_${"3".repeat(32)}`,
+      createdAt: "2026-08-02T11:59:00.000Z",
+      state: "queued",
+    });
+
+    const snapshot = await new WorkflowConsoleReadModel({
+      registry,
+      catalog: new WorkflowRunCatalog(fixture.catalogRoot),
+      now: () => new Date(OBSERVED_AT),
+    }).read({
+      projectRoot: fixture.project,
+      projectTrusted: false,
+    });
+
+    expect(snapshot.projectLabel).toBe("project");
+    expect(snapshot.observedAt).toBe(OBSERVED_AT);
+    expect(snapshot.runs.map(run => run.runId)).toEqual([
+      `flow_${"1".repeat(32)}`,
+      `flow_${"2".repeat(32)}`,
+    ]);
+    expect(snapshot.definitions.map(value => value.workflowId))
+      .toEqual(["user:fixture"]);
+    expect(snapshot.attention).toHaveLength(2);
+    expect(snapshot.attention[0]).toMatchObject({
+      id: "interaction_console_ask",
+      interactionId: "interaction_console_ask",
+      kind: "ask",
+      title: "Choose the next step",
+      summary: "Continue with the verified candidate?",
+      runId: `flow_${"1".repeat(32)}`,
+      request: {
+        kind: "ask",
+        title: "Choose the next step",
+        prompt: "Continue with the verified candidate?",
+      },
+    });
+    expect(snapshot.attention[1]).toMatchObject({
+      id: `run-failure:flow_${"2".repeat(32)}`,
+      kind: "failure",
+      summary: "Fixture verification failed",
+    });
+    expect(snapshot.coverage).toMatchObject({
+      catalog: { available: 3, scanned: 3, omitted: 0, unavailable: 0 },
+      runs: { matched: 2, included: 2, omitted: 0, unreadable: 0 },
+      definitions: { available: 1, included: 1, omitted: 0 },
+      attention: { available: 2, included: 2, omitted: 0 },
+    });
+    expect(snapshot.coverage.snapshotBytes).toBeLessThanOrEqual(
+      WORKFLOW_CONSOLE_READ_LIMITS.snapshotBytes,
+    );
+    expect(snapshot.issues).toEqual([]);
+  });
+
+  it("reports omissions and unreadable evidence without losing a readable run", async () => {
+    const fixture = await fixtureRoot();
+    const first = workflowDefinition(fixture.root, "first");
+    const second = workflowDefinition(fixture.root, "second");
+    const invalid: InvalidWorkflowDefinitionRef = {
+      kind: "definition",
+      namespace: "user",
+      path: path.join(fixture.root, "broken.flow.ts"),
+      name: "broken",
+      error: "Fixture definition is invalid",
+    };
+    await createRun({
+      catalogRoot: fixture.catalogRoot,
+      projectRoot: fixture.project,
+      definition: first,
+      runId: `flow_${"4".repeat(32)}`,
+      createdAt: "2026-08-02T11:55:00.000Z",
+      state: "queued",
+      writeInvocation: false,
+    });
+    await createRun({
+      catalogRoot: fixture.catalogRoot,
+      projectRoot: fixture.project,
+      definition: first,
+      runId: `flow_${"5".repeat(32)}`,
+      createdAt: "2026-08-02T11:50:00.000Z",
+      state: "queued",
+    });
+    await createRun({
+      catalogRoot: fixture.catalogRoot,
+      projectRoot: fixture.project,
+      definition: first,
+      runId: `flow_${"6".repeat(32)}`,
+      createdAt: "2026-08-02T11:45:00.000Z",
+      state: "queued",
+    });
+
+    const snapshot = await new WorkflowConsoleReadModel({
+      registry: definitionSource([first, second], [invalid]),
+      catalog: new WorkflowRunCatalog(fixture.catalogRoot),
+      now: () => new Date(OBSERVED_AT),
+      limits: {
+        runs: 1,
+        definitions: 1,
+        runReads: 1,
+      },
+    }).read({
+      projectRoot: fixture.project,
+      projectTrusted: false,
+    });
+
+    expect(snapshot.runs.map(run => run.runId))
+      .toEqual([`flow_${"5".repeat(32)}`]);
+    expect(snapshot.definitions).toHaveLength(1);
+    expect(snapshot.coverage.runs).toMatchObject({
+      matched: 3,
+      included: 1,
+      omitted: 2,
+      unreadable: 1,
+    });
+    expect(snapshot.coverage.definitions).toMatchObject({
+      available: 2,
+      included: 1,
+      omitted: 1,
+      invalid: 1,
+    });
+    expect(snapshot.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        source: "run",
+        reference: `flow_${"4".repeat(32)}`,
+      }),
+      {
+        source: "definition",
+        reference: "user:broken",
+        summary: "Fixture definition is invalid",
+      },
+    ]));
+  });
+
+  it("scopes scheduled runs through their canonical project manifest", async () => {
+    const fixture = await fixtureRoot();
+    const definition = workflowDefinition(fixture.root, "scheduled");
+    await createRun({
+      catalogRoot: fixture.catalogRoot,
+      projectRoot: fixture.project,
+      definition,
+      runId: `flow_${"7".repeat(32)}`,
+      createdAt: "2026-08-02T11:55:00.000Z",
+      state: "queued",
+      scheduled: true,
+    });
+    await createRun({
+      catalogRoot: fixture.catalogRoot,
+      projectRoot: fixture.otherProject,
+      definition,
+      runId: `flow_${"8".repeat(32)}`,
+      createdAt: "2026-08-02T11:56:00.000Z",
+      state: "queued",
+      scheduled: true,
+    });
+
+    const snapshot = await new WorkflowConsoleReadModel({
+      registry: definitionSource([definition]),
+      catalog: new WorkflowRunCatalog(fixture.catalogRoot),
+      now: () => new Date(OBSERVED_AT),
+    }).read({
+      projectRoot: fixture.project,
+      projectTrusted: false,
+    });
+
+    expect(snapshot.runs.map(run => run.runId))
+      .toEqual([`flow_${"7".repeat(32)}`]);
+    expect(snapshot.runs[0]?.origin.kind).toBe("schedule");
+    expect(snapshot.coverage.runs.matched).toBe(1);
+  });
+});
+
+async function fixtureRoot() {
+  const root = await fs.promises.mkdtemp(
+    path.join(os.tmpdir(), "workflow-console-read-model-"),
+  );
+  roots.push(root);
+  const catalogRoot = path.join(root, "runs");
+  const project = path.join(root, "project");
+  const otherProject = path.join(root, "other-project");
+  await Promise.all([
+    fs.promises.mkdir(catalogRoot),
+    fs.promises.mkdir(project),
+    fs.promises.mkdir(otherProject),
+  ]);
+  return { root, catalogRoot, project, otherProject };
+}
+
+function definitionSource(
+  definitions: WorkflowDefinitionRef[],
+  invalid: InvalidWorkflowDefinitionRef[] = [],
+): WorkflowConsoleDefinitionSource {
+  return {
+    list: () => [...definitions],
+    listInvalid: () => [...invalid],
+  };
+}
+
+function workflowDefinition(
+  root: string,
+  name: string,
+): WorkflowDefinitionRef {
+  const source = `
+import { schema as s, workflow } from "pi/workflows";
+export default workflow({
+  title: ${JSON.stringify(name.replace(/^./u, value => value.toUpperCase()))},
+  description: "Console read-model fixture.",
+  input: s.object({ value: s.string() }),
+  output: s.object({ value: s.string() }),
+  async run(_flow, input) { return input; },
+});
+`;
+  const installedPath = path.join(root, `${name}.flow.ts`);
+  const parsed = parseWorkflow(source, {
+    fileName: installedPath,
+    apiPath: API,
+  });
+  const policy = defaultWorkflowRegistryPolicy(root, "user");
+  const id = `user:${name}` as const;
+  return {
+    id,
+    namespace: "user",
+    name,
+    title: parsed.metadata.title,
+    description: parsed.metadata.description,
+    input: parsed.metadata.input,
+    output: parsed.metadata.output,
+    exposure: "human",
+    policy,
+    path: installedPath,
+    source,
+    sourceHash: parsed.sourceHash,
+    definitionHash: workflowDefinitionHash(id, parsed),
+    parsed,
+  };
+}
+
+async function createRun(options: {
+  catalogRoot: string;
+  projectRoot: string;
+  definition: WorkflowDefinitionRef;
+  runId: string;
+  createdAt: string;
+  state: "queued" | "ask" | "failed";
+  writeInvocation?: boolean;
+  scheduled?: boolean;
+}): Promise<void> {
+  const authority = options.scheduled ? "schedule" : "user";
+  const snapshot = createWorkflowInvocationSnapshot(
+    options.definition,
+    { value: "fixture" },
+    { authority },
+  );
+  const runDirectory = path.join(options.catalogRoot, options.runId);
+  if (options.writeInvocation === false) {
+    await fs.promises.mkdir(runDirectory);
+  } else {
+    await writeWorkflowInvocationSnapshot(runDirectory, snapshot);
+  }
+  if (options.scheduled) {
+    await writeProjectManifest(runDirectory, options.projectRoot);
+  }
+  const origin: WorkflowLaunchOrigin = options.scheduled
+    ? {
+        kind: "schedule",
+        authority: "schedule",
+        scheduleId: `schedule_${options.runId.slice(5)}`,
+        scheduleDefinitionHash: stableHash(
+          `schedule:${options.runId}`,
+        ),
+        occurrenceId: `occurrence_${options.runId.slice(5)}`,
+        triggeredAt: options.createdAt,
+      }
+    : {
+        kind: "interactive",
+        authority: "user",
+        mode: "async",
+        sessionId: "console-read-model-test",
+        projectRoot: await fs.promises.realpath(options.projectRoot),
+      };
+  const database = WorkflowRunDatabase.create(
+    path.join(runDirectory, "run.sqlite"),
+    {
+      runId: options.runId,
+      snapshot,
+      projectSnapshotHash: stableHash(`project:${options.runId}`),
+      routeSnapshotHash: stableHash(`routes:${options.runId}`),
+      staticResourcesHash: stableHash(`resources:${options.runId}`),
+      contextIdentityHash: stableHash(`context:${options.runId}`),
+      origin,
+      safety: SAFETY,
+      createdAt: options.createdAt,
+    },
+  );
+  try {
+    if (options.state === "queued") return;
+    database.transitionRun(database.readRun().revision, {
+      status: "running",
+      at: plusSeconds(options.createdAt, 1),
+    });
+    if (options.state === "failed") {
+      database.transitionRun(database.readRun().revision, {
+        status: "failed",
+        reason: {
+          category: "verification",
+          code: "fixture-failed",
+          summary: "Fixture verification failed",
+          retryable: false,
+        },
+        at: plusSeconds(options.createdAt, 2),
+      });
+      return;
+    }
+    const operation = database.claimOperation({
+      expectedRevision: database.readRun().revision,
+      scopeId: database.readRun().rootScopeId,
+      cursor: 0,
+      kind: "ask",
+      sourceSite: "site-console-ask",
+      title: "Choose the next step",
+      semanticInputHash: stableHash("console-ask"),
+      at: plusSeconds(options.createdAt, 2),
+    }).operation;
+    const request = {
+      kind: "ask",
+      operationId: operation.operationId,
+      title: "Choose the next step",
+      prompt: "Continue with the verified candidate?",
+      responseSchema: {
+        type: "object",
+        properties: { continue: { type: "boolean" } },
+        required: ["continue"],
+      },
+    };
+    database.requestHumanInteraction({
+      expectedRevision: database.readRun().revision,
+      interactionId: "interaction_console_ask",
+      operationId: operation.operationId,
+      kind: "ask",
+      challengeHash: stableHash(request),
+      request,
+      at: plusSeconds(options.createdAt, 3),
+    });
+  } finally {
+    database.close();
+  }
+}
+
+async function writeProjectManifest(
+  runDirectory: string,
+  projectRoot: string,
+): Promise<void> {
+  const body = {
+    sourceRoot: await fs.promises.realpath(projectRoot),
+    cwd: ".",
+    rootMode: 0o755,
+    entries: [],
+    exclusions: [],
+    fileCount: 0,
+    totalBytes: 0,
+    treeHash: stableHash("empty-project"),
+  };
+  const manifest = { ...body, manifestHash: stableHash(body) };
+  const context = path.join(runDirectory, "context");
+  await fs.promises.mkdir(context, { recursive: true });
+  await fs.promises.writeFile(
+    path.join(context, "project-manifest.json"),
+    `${stableJson(manifest)}\n`,
+    "utf8",
+  );
+}
+
+function plusSeconds(value: string, seconds: number): string {
+  return new Date(Date.parse(value) + seconds * 1_000).toISOString();
+}

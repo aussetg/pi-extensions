@@ -29,6 +29,8 @@ export interface WorkflowConsoleAttention {
   title: string;
   summary: string;
   createdAt: string;
+  interactionId?: string;
+  request?: JsonObject;
   workflowId?: string;
   runId?: string;
   shortRunId?: string;

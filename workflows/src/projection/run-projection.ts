@@ -373,6 +373,11 @@ function projectHumanInteractions(
       kind: "ask" as const,
       status: operation.status,
       ...(operation.title ? { title: operation.title } : {}),
+      ...(interaction ? {
+        interactionId: bounded(interaction.interactionId, 512),
+        request: boundedJson(interaction.request, 32 * 1024) as JsonObject,
+        requestedAt: interaction.requestedAt,
+      } : {}),
       ...(approvalId ? { approvalId: bounded(approvalId, 512) } : {}),
     };
   });
@@ -384,14 +389,20 @@ function projectHumanInteractions(
       operationId: interaction.operationId,
       kind: "ask" as const,
       status: "waiting" as const,
+      interactionId: bounded(interaction.interactionId, 512),
       approvalId: bounded(interaction.interactionId, 512),
+      request: boundedJson(interaction.request, 32 * 1024) as JsonObject,
+      requestedAt: interaction.requestedAt,
     }));
   const waitingApplies = waiting.filter(interaction => interaction.kind === "apply")
     .map(interaction => ({
       operationId: interaction.operationId,
       kind: "apply" as const,
       status: "waiting" as const,
+      interactionId: bounded(interaction.interactionId, 512),
       approvalId: bounded(interaction.interactionId, 512),
+      request: boundedJson(interaction.request, 32 * 1024) as JsonObject,
+      requestedAt: interaction.requestedAt,
     }));
   const completedApplies = candidates.flatMap(candidate => candidate.apply ? [{
     operationId: candidate.apply.operationId,
