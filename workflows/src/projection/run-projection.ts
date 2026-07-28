@@ -356,11 +356,18 @@ function projectHumanInteractions(
   operations: readonly WorkflowOperationProjection[],
   candidates: readonly WorkflowCandidateProjection[],
 ): WorkflowHumanInteractionProjection[] {
+  const waiting = database.listWaitingHumanInteractions();
+  const waitingByOperation = new Map(waiting.map(interaction => [
+    interaction.operationId,
+    interaction,
+  ]));
   const asks = operations.filter(operation => operation.kind === "ask").map(operation => {
     const result = database.readOperation(operation.operationId)?.result;
-    const approvalId = plainRecord(result) && typeof result.approvalId === "string"
-      ? result.approvalId
-      : undefined;
+    const interaction = waitingByOperation.get(operation.operationId);
+    const approvalId = interaction?.interactionId
+      ?? (plainRecord(result) && typeof result.approvalId === "string"
+        ? result.approvalId
+        : undefined);
     return {
       operationId: operation.operationId,
       kind: "ask" as const,
@@ -369,14 +376,31 @@ function projectHumanInteractions(
       ...(approvalId ? { approvalId: bounded(approvalId, 512) } : {}),
     };
   });
-  const applies = candidates.flatMap(candidate => candidate.apply ? [{
+  const askOperationIds = new Set(asks.map(ask => ask.operationId));
+  const omittedWaitingAsks = waiting
+    .filter(interaction => interaction.kind === "ask"
+      && !askOperationIds.has(interaction.operationId))
+    .map(interaction => ({
+      operationId: interaction.operationId,
+      kind: "ask" as const,
+      status: "waiting" as const,
+      approvalId: bounded(interaction.interactionId, 512),
+    }));
+  const waitingApplies = waiting.filter(interaction => interaction.kind === "apply")
+    .map(interaction => ({
+      operationId: interaction.operationId,
+      kind: "apply" as const,
+      status: "waiting" as const,
+      approvalId: bounded(interaction.interactionId, 512),
+    }));
+  const completedApplies = candidates.flatMap(candidate => candidate.apply ? [{
     operationId: candidate.apply.operationId,
     kind: "apply" as const,
     status: "completed" as const,
     approvalId: candidate.apply.approvalId,
     receiptId: candidate.apply.receiptId,
   }] : []);
-  return [...asks, ...applies];
+  return [...asks, ...omittedWaitingAsks, ...waitingApplies, ...completedApplies];
 }
 
 function projectResource(

@@ -3039,15 +3039,14 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       UPDATE attempts SET status = 'running', updated_at = ?
       WHERE operation_id = ? AND status = 'waiting'
     `).run(at, interaction.operationId);
-    this.updateControlledRun(run, nextRevision, "paused", {
-      category: "human",
-      code: `${interaction.kind}-${status}`,
-      summary: interaction.kind === "ask"
-        ? "Human response committed; workflow is ready to resume"
-        : `Apply ${status}; workflow is ready to resume`,
-      retryable: true,
-      interactionId: interaction.interactionId,
-    }, at, interaction.operationId);
+    this.updateControlledRun(
+      run,
+      nextRevision,
+      "queued",
+      undefined,
+      at,
+      interaction.operationId,
+    );
   }
 
   private updateControlledRun(

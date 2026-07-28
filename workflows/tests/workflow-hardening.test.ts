@@ -7,6 +7,10 @@ import { WorkflowRunCatalog } from "../src/persistence/run-catalog.js";
 import {
   applyWorkflowCandidateTree,
 } from "../src/runtime/production-effects.js";
+import {
+  generateCandidateReviewDiff,
+  WorkflowCandidateReviewDiffError,
+} from "../src/candidates/review-diff.js";
 import { withWorkflowApplyLock } from "../src/workspaces/apply-lock.js";
 import { scanProjectSource } from "../src/workspaces/project-snapshot.js";
 import { stableHash } from "../src/utils/hashes.js";
@@ -18,6 +22,81 @@ afterEach(async () => {
 });
 
 describe("workflow production hardening", () => {
+  it("generates a complete candidate review patch with deleted content", async () => {
+    const root = await temporary("workflow-review-diff-");
+    const baseline = path.join(root, "baseline-tree");
+    const candidate = path.join(root, "candidate-tree");
+    const scratch = path.join(root, "scratch");
+    await Promise.all([
+      fs.promises.mkdir(path.join(baseline, "src"), { recursive: true }),
+      fs.promises.mkdir(path.join(candidate, "src"), { recursive: true }),
+    ]);
+    await Promise.all([
+      fs.promises.writeFile(
+        path.join(baseline, "src", "index.ts"),
+        "export const retained = true;\nexport const removed = true;\n",
+      ),
+      fs.promises.writeFile(
+        path.join(candidate, "src", "index.ts"),
+        "export const retained = true;\nexport const added = true;\n",
+      ),
+      fs.promises.writeFile(
+        path.join(baseline, "src", "deleted.ts"),
+        "export const deletedImplementation = 42;\n",
+      ),
+      fs.promises.writeFile(
+        path.join(candidate, "src", "created.ts"),
+        "export const createdImplementation = 43;\n",
+      ),
+      fs.promises.writeFile(
+        path.join(baseline, "src", "asset.bin"),
+        Buffer.from([0, 1, 2, 3]),
+      ),
+      fs.promises.writeFile(
+        path.join(candidate, "src", "asset.bin"),
+        Buffer.from([0, 1, 2, 4]),
+      ),
+    ]);
+
+    const diff = await generateCandidateReviewDiff({
+      baselineRoot: baseline,
+      candidateRoot: candidate,
+      temporaryRoot: scratch,
+      maximumBytes: 1024 * 1024,
+      signal: new AbortController().signal,
+    });
+
+    expect(diff).toContain("diff --git a/baseline/src/index.ts b/candidate/src/index.ts");
+    expect(diff).toContain("-export const removed = true;");
+    expect(diff).toContain("+export const added = true;");
+    expect(diff).toContain("-export const deletedImplementation = 42;");
+    expect(diff).toContain("+export const createdImplementation = 43;");
+    expect(diff).toContain("GIT binary patch");
+    expect(await fs.promises.readdir(scratch)).toEqual([]);
+  });
+
+  it("fails closed instead of truncating an oversized candidate review diff", async () => {
+    const root = await temporary("workflow-review-diff-limit-");
+    const baseline = path.join(root, "baseline");
+    const candidate = path.join(root, "candidate");
+    await Promise.all([
+      fs.promises.mkdir(baseline),
+      fs.promises.mkdir(candidate),
+    ]);
+    await Promise.all([
+      fs.promises.writeFile(path.join(baseline, "large.txt"), `${"before\n".repeat(128)}`),
+      fs.promises.writeFile(path.join(candidate, "large.txt"), `${"after\n".repeat(128)}`),
+    ]);
+
+    await expect(generateCandidateReviewDiff({
+      baselineRoot: baseline,
+      candidateRoot: candidate,
+      temporaryRoot: path.join(root, "scratch"),
+      maximumBytes: 64,
+      signal: new AbortController().signal,
+    })).rejects.toBeInstanceOf(WorkflowCandidateReviewDiffError);
+  });
+
   it("applies only exact candidate paths and remains idempotent after partial mutation", async () => {
     const root = await temporary("workflow-apply-tree-");
     const launch = path.join(root, "launch");

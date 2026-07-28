@@ -89,7 +89,9 @@ export class WorkflowNamedService implements WorkflowNamedClient {
       return await this.result(launched);
     }
     const settled = await this.awaitSettled(launched, ctx.signal, options.onUpdate);
-    return await this.result({ ...launched, run: settled });
+    const result = { ...launched, run: settled };
+    if (!TERMINAL.has(settled.status)) this.watch(result, launched.binding);
+    return await this.result(result);
   }
 
   async replay(
@@ -115,7 +117,9 @@ export class WorkflowNamedService implements WorkflowNamedClient {
     );
     if (input.mode === "async") { this.watch(launched, launched.binding); return await this.result(launched); }
     const settled = await this.awaitSettled(launched, ctx.signal);
-    return await this.result({ ...launched, run: settled });
+    const result = { ...launched, run: settled };
+    if (!TERMINAL.has(settled.status)) this.watch(result, launched.binding);
+    return await this.result(result);
   }
 
   async list(_ctx: ExtensionContext): Promise<WorkflowRunSummary[]> {
@@ -171,12 +175,14 @@ export class WorkflowNamedService implements WorkflowNamedClient {
       const boundProject = binding
         ? await fs.promises.realpath(binding.projectRoot).catch(() => "")
         : "";
-      if (!binding || binding.mode !== "async" || binding.sessionId !== owner
+      if (!binding || binding.sessionId !== owner
         || boundProject !== currentProject) continue;
       try { await assertReplayProject(entry.paths.projectManifest, ctx.cwd); } catch { continue; }
       const value = { entry, run: entry.run, binding };
-      if (TERMINAL.has(entry.run.status)) this.notify(summary(entry.run, await this.shortId(entry.runId)));
-      else this.watch(value, binding);
+      if (!TERMINAL.has(entry.run.status)) this.watch(value, binding);
+      else if (binding.mode === "async") {
+        this.notify(summary(entry.run, await this.shortId(entry.runId)));
+      }
     }
   }
 
@@ -341,7 +347,15 @@ export class WorkflowNamedService implements WorkflowNamedClient {
     const content = `Workflow ${run.workflowId} (${run.shortRunId}) ended ${run.status}.`;
     const data = { runId: run.runId, shortRunId: run.shortRunId,
       workflowId: run.workflowId, status: run.status, revision: run.revision };
-    this.pi.sendMessage({ customType: "workflow-completion", content, display: true, details: data }, { deliverAs: "nextTurn" });
+    this.pi.sendMessage(
+      {
+        customType: "workflow-completion",
+        content,
+        display: false,
+        details: data,
+      },
+      { deliverAs: "nextTurn" },
+    );
     this.pi.appendEntry("workflow-completion", data);
     this.context.ui.notify(content, run.status === "failed" ? "error" : "info");
   }

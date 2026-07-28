@@ -20,7 +20,7 @@ const WorkerOutcome = s.object({
   summary: s.string({ minLength: 1, maxLength: 8_000 }),
   outputs: s.array(OutputDescriptor, { maxItems: 16 }),
   nextWork: s.array(s.string({ minLength: 1, maxLength: 2_000 }), { maxItems: 16 }),
-  workspace: s.enum(["read-only", "candidate"]),
+  nextWorkspace: s.enum(["read-only", "candidate"]),
   blocker: s.nullable(s.string({ minLength: 1, maxLength: 4_000 })),
 });
 type WorkerOutcome = Infer<typeof WorkerOutcome>;
@@ -83,7 +83,8 @@ export default workflow({
           `Explicit next work: ${JSON.stringify(nextWork)}`,
           "Inspect, research, or synthesize without editing the project.",
           "Return completed only with enough evidence, handoff for fresh work, or blocked for a concrete human decision.",
-          "Set workspace=candidate when project mutation is required.",
+          "nextWorkspace describes the workspace required by the next worker, not your current workspace.",
+          "Set nextWorkspace=candidate when the remaining work requires any project mutation or command execution.",
         ].join("\n\n"),
         ...(latestReadWorker ? { artifacts: { priorWorker: latestReadWorker } } : {}),
       });
@@ -96,7 +97,7 @@ export default workflow({
       if (worker.output.outcome === "completed") {
         readCompleted = true;
       } else if (worker.output.outcome === "handoff") {
-        mutationRequired = worker.output.workspace === "candidate";
+        mutationRequired = worker.output.nextWorkspace === "candidate";
       } else {
         const response = await flow.ask({
           title: "Goal worker is blocked",
@@ -160,7 +161,7 @@ export default workflow({
           summary: "The shared candidate worker handoff limit was reached without evidence of completion.",
           outputs: priorWorker.output.outputs,
           nextWork: priorWorker.output.nextWork,
-          workspace: "candidate",
+          nextWorkspace: "candidate",
           blocker: "Candidate worker handoff limit reached.",
         };
       });

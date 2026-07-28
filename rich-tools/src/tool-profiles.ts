@@ -9,8 +9,8 @@ export function registerToolProfileTools(pi: ExtensionAPI): void {
   registerApplyPatchTool(pi);
   registerViewImageTool(pi);
 
-  pi.on("session_start", async (_event, ctx) => {
-    policy.captureBaseline();
+  pi.on("session_start", async (event, ctx) => {
+    policy.captureBaseline(event.reason);
     policy.apply(ctx);
   });
 

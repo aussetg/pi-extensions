@@ -1,14 +1,11 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { StaticTextComponent } from "./simple-components.js";
 
-/** Completion messages are bounded context; entries are the matching TUI-only event. */
+/** Completion messages are hidden context; entries are the matching TUI-only event. */
 export function registerWorkflowCompletionRenderers(pi: ExtensionAPI): void {
-  pi.registerMessageRenderer("workflow-completion", (message, _options, theme) => (
-    new StaticTextComponent(
-      theme.fg("success", bounded(typeof message.content === "string" ? message.content : "Workflow completed", 2_048)),
-      { preserveAnsi: true },
-    )
-  ));
+  // Suppress legacy display:true messages that were queued before completion
+  // messages became hidden. Their matching durable entry remains visible.
+  pi.registerMessageRenderer("workflow-completion", () => new StaticTextComponent([]));
   pi.registerEntryRenderer("workflow-completion", (entry, _options, theme) => {
     const data = entry.data as { shortRunId?: unknown; workflowId?: unknown; status?: unknown } | undefined;
     const workflowId = typeof data?.workflowId === "string" ? data.workflowId : "workflow";

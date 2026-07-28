@@ -10,10 +10,14 @@ import { WorkflowRunDatabase } from "../src/persistence/run-database.js";
 import { WorkflowRunCatalog } from "../src/persistence/run-catalog.js";
 import { WorkflowRegistry } from "../src/registry/structured-workflows.js";
 import { prepareWorkflowResources } from "../src/runtime/prepare-resources.js";
-import { WorkflowCoordinatorService } from "../src/runtime/coordinator-service.js";
+import {
+  WorkflowCoordinatorAlreadyRunningError,
+  WorkflowCoordinatorService,
+} from "../src/runtime/coordinator-service.js";
 import { coordinatorUnitName } from "../src/runtime/coordinator-identity.js";
 import { WorkflowNamedService } from "../src/runtime/named-workflow-service.js";
 import { WorkflowRunCoordinator } from "../src/runtime/run-coordinator.js";
+import { WorkflowControlClient } from "../src/runtime/workflow-control-client.js";
 import { captureProjectSnapshot } from "../src/workspaces/project-snapshot.js";
 import { stableHash } from "../src/utils/hashes.js";
 import { stableJson } from "../src/utils/stable-json.js";
@@ -237,24 +241,54 @@ describe("production workflow coordinator", () => {
         requestedAt: new Date().toISOString(),
       });
     } finally { waiting.close(); }
-    const second = await new WorkflowRunCoordinator(fixture.runDir, { processIdentityCheck: false }).run();
-    expect(second.status).toBe("paused");
-    const paused = WorkflowRunDatabase.open(fixture.databasePath);
-    try {
-      paused.enqueueControlRequest({
-        requestId: "request_resume_00000000000000001",
-        runId: paused.readRun().runId,
-        kind: "resume",
-        actor: "human:test",
-        status: "pending",
-        requestedAt: new Date().toISOString(),
-      });
-    } finally { paused.close(); }
-    const third = await new WorkflowRunCoordinator(fixture.runDir, { processIdentityCheck: false }).run();
-    expect(third.status).toBe("completed");
+    const second = await new WorkflowRunCoordinator(
+      fixture.runDir,
+      { processIdentityCheck: false },
+    ).run();
+    expect(second.status).toBe("completed");
     const settled = WorkflowRunDatabase.open(fixture.databasePath);
     try { expect(settled.readRun().result).toEqual({ answer: "kept:yes" }); }
     finally { settled.close(); }
+  });
+
+  it("relaunches after a pending control request outlives a shutting-down coordinator", async () => {
+    const fixture = await createPreparedRun(`
+      import { workflow, schema as s } from "pi/workflows";
+      export default workflow({
+        description: "Control relaunch fixture",
+        input: s.object({ value: s.string() }),
+        output: s.object({ value: s.string() }),
+        async run(_flow, args) { return { value: args.value }; },
+      });
+    `, { value: "paused" });
+    const launch = vi.fn(async () => {
+      if (launch.mock.calls.length === 1) {
+        throw new WorkflowCoordinatorAlreadyRunningError(
+          fixture.runId,
+          coordinatorUnitName(fixture.runId),
+        );
+      }
+      const database = WorkflowRunDatabase.open(fixture.databasePath);
+      try {
+        const request = database.listPendingControlRequests(1)[0];
+        if (request) database.processControlRequest(request.requestId, new Date().toISOString());
+      } finally {
+        database.close();
+      }
+      return {};
+    });
+    const controls = new WorkflowControlClient(
+      new WorkflowRunCatalog(fixture.root),
+      { launcher: {}, launch } as never,
+    );
+
+    const result = await controls.pause(
+      fixture.runId,
+      extensionContext("owner", fixture.project, "tui") as never,
+    );
+
+    expect(launch).toHaveBeenCalledTimes(2);
+    expect(result.status).toBe("paused");
   });
 
   it("rejects cross-project replay and host-incompatible replay modes before launch", async () => {
@@ -314,8 +348,76 @@ describe("production workflow coordinator", () => {
     await service.restoreAsyncNotifications(owner as never);
     await service.restoreAsyncNotifications(owner as never);
     expect(pi.sendMessage).toHaveBeenCalledTimes(1);
+    expect(pi.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        customType: "workflow-completion",
+        display: false,
+      }),
+      { deliverAs: "nextTurn" },
+    );
     expect(pi.appendEntry).toHaveBeenCalledTimes(1);
     expect(owner.ui.notify).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores and follows an await run handed off for human input", async () => {
+    const fixture = await createPreparedRun(`
+      import { workflow, schema as s } from "pi/workflows";
+      export default workflow({
+        description: "Await handoff presentation fixture",
+        input: s.object({ value: s.string() }),
+        output: s.object({ value: s.string() }),
+        async run(flow, args) {
+          const answer = await flow.ask({ prompt: "Continue?", response: s.string() });
+          return { value: args.value + answer };
+        },
+      });
+    `, { value: "restored:" }, {
+      launch: { mode: "await", sessionId: "owner" },
+    });
+    expect((await new WorkflowRunCoordinator(
+      fixture.runDir,
+      { processIdentityCheck: false },
+    ).run()).status).toBe("waiting");
+
+    const pi = fakePi();
+    const service = new WorkflowNamedService(pi as never, {
+      catalog: new WorkflowRunCatalog(fixture.root),
+      coordinator: { launcher: {}, launch: vi.fn() } as never,
+    });
+    const statuses: string[] = [];
+    service.subscribeProjection(projection => statuses.push(projection.status));
+    const owner = extensionContext("owner", fixture.project, "tui");
+    await service.restoreAsyncNotifications(owner as never);
+    await waitUntil(() => statuses.includes("waiting"));
+
+    const database = WorkflowRunDatabase.open(fixture.databasePath);
+    try {
+      const interaction = database.listWaitingHumanInteractions()[0]!;
+      database.enqueueControlRequest({
+        requestId: "request_response_restored_0000001",
+        runId: fixture.runId,
+        kind: "ask-response",
+        targetId: interaction.interactionId,
+        challengeHash: interaction.challengeHash,
+        value: "done",
+        actor: "human:test",
+        status: "pending",
+        requestedAt: new Date().toISOString(),
+      });
+    } finally { database.close(); }
+    expect((await new WorkflowRunCoordinator(
+      fixture.runDir,
+      { processIdentityCheck: false },
+    ).run()).status).toBe("completed");
+
+    await waitUntil(() =>
+      statuses.includes("completed") && pi.sendMessage.mock.calls.length === 1);
+    expect(pi.sendMessage).toHaveBeenCalledTimes(1);
+    expect(pi.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ display: false }),
+      { deliverAs: "nextTurn" },
+    );
+    service.detachContext();
   });
 });
 
@@ -422,6 +524,14 @@ function fakePi() {
     sendMessage: vi.fn(),
     appendEntry: vi.fn(),
   };
+}
+
+async function waitUntil(predicate: () => boolean): Promise<void> {
+  const deadline = Date.now() + 3_000;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error("Timed out waiting for workflow presentation");
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
 }
 
 async function writeCanonical(file: string, value: unknown): Promise<void> {

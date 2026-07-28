@@ -32,6 +32,7 @@ import type {
   WorkflowScopeKind,
   WorkflowStructuralJoinLaneRecord,
 } from "../src/persistence/run-database-types.js";
+import { readWorkflowRunProjection } from "../src/projection/run-projection.js";
 
 const roots: string[] = [];
 const open = new Set<{ close(): void }>();
@@ -917,7 +918,7 @@ describe("workflow run database", () => {
     expect(database.readRun().revision).toBe(revision);
   });
 
-  it("accepts only the exact apply challenge and requires explicit resume after approval", () => {
+  it("accepts only the exact apply challenge and queues the approved run", () => {
     const fixture = createRunningDatabase();
     const database = fixture.database;
     const operation = database.claimOperation({
@@ -941,6 +942,12 @@ describe("workflow run database", () => {
       at: later(database.readRun().revision + 1),
     });
     expect(database.readRun().status).toBe("waiting");
+    expect(readWorkflowRunProjection(database, fixture.snapshot).humanInteractions).toEqual([{
+      operationId: operation.operationId,
+      kind: "apply",
+      status: "waiting",
+      approvalId: interaction.interactionId,
+    }]);
 
     database.enqueueControlRequest({
       requestId: "request_stale_apply",
@@ -974,21 +981,10 @@ describe("workflow run database", () => {
     ).status).toBe("processed");
     expect(database.readHumanInteraction(interaction.interactionId)?.status).toBe("approved");
     expect(database.readRun()).toMatchObject({
-      status: "paused",
+      status: "queued",
       currentOperationId: operation.operationId,
     });
     expect(database.readOperation(operation.operationId)?.status).toBe("running");
-
-    database.enqueueControlRequest({
-      requestId: "request_resume_apply",
-      runId: database.readRun().runId,
-      kind: "resume",
-      actor: "human:test",
-      status: "pending",
-      requestedAt: later(database.readRun().revision + 1),
-    });
-    database.processControlRequest("request_resume_apply", later(database.readRun().revision + 1));
-    expect(database.readRun().status).toBe("queued");
     database.validateIntegrity();
   });
 

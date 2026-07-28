@@ -10,16 +10,24 @@ import type {
   AgentWorkspaceHandle,
 } from "../agents/executor.js";
 import type { AgentProtocolServer } from "../agents/sdk-protocol-server.js";
+import { materializeWorkflowAgentInputs } from "../artifacts/agent-inputs.js";
+import { workflowArtifactManifest } from "../artifacts/manifest.js";
+import { WorkflowEffectProductFactory } from "../artifacts/products.js";
 import type { HostCommandExecutor, HostCommandResult } from "../commands/executor.js";
 import type { CommandProfileSnapshot } from "../commands/profiles.js";
 import { DEFINITION_LIMITS } from "../definition/limits.js";
 import type { WorkflowAgentDescriptor } from "../definition/workflow-types.js";
 import type { WorkflowRunDatabase } from "../persistence/run-database.js";
+import type { WorkflowInvocationSnapshot } from "../persistence/workflow-invocation.js";
 import type { JsonObject, JsonSchema, JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
 import type { VerificationProfileSnapshot, VerificationCommandGate } from "../verification/profiles.js";
 import { verificationCommandProfile } from "../verification/environment.js";
+import {
+  generateCandidateReviewDiff,
+  WorkflowCandidateReviewDiffError,
+} from "../candidates/review-diff.js";
 import { scanCandidateTree } from "../candidates/tree.js";
 import type {
   WorkflowAgentEffectExecutor,
@@ -217,6 +225,8 @@ export class WorkflowProductionVerificationExecutor implements WorkflowVerificat
     private readonly runDir: string,
     private readonly command: HostCommandExecutor,
     private readonly agent: WorkflowProductionAgentExecutor,
+    private readonly products: WorkflowEffectProductFactory,
+    private readonly invocation: Pick<WorkflowInvocationSnapshot, "workflowId" | "input">,
   ) {}
 
   async verify(request: Parameters<WorkflowVerificationExecutor["verify"]>[0]) {
@@ -259,25 +269,74 @@ export class WorkflowProductionVerificationExecutor implements WorkflowVerificat
         location: { line: 1, column: 1 },
       };
       const reviewInputs = path.join(this.runDir, "sessions", request.operation.operationId, "review-inputs");
-      await fs.promises.mkdir(reviewInputs, { recursive: true, mode: 0o700 });
-      const result = await this.agent.execute({
-        run: request.run,
-        operation: request.operation,
-        attempt: request.attempt,
-        descriptor,
-        binding: {
-          selector: descriptor.profile,
-          authority: reviewer,
-          hash: stableHash({ selector: descriptor.profile, authority: reviewer }),
+      const metadata = this.products.store.database.readArtifact(request.candidate.diffArtifactDigest);
+      if (!metadata) throw new Error("Candidate diff metadata is unavailable for adversarial review");
+      const context = await this.products.store.putJson({
+        kind: "verification-review-context",
+        value: {
+          workflowId: this.invocation.workflowId,
+          input: this.invocation.input,
+          candidateOutput: request.candidate.output,
+          changedPaths: request.candidate.changedPaths,
+          gates: {
+            tests: evidence.tests,
+            diagnostics: evidence.diagnostics,
+          },
+          deterministicFailures: failures,
         },
-        prompt: "Inspect the exact candidate workspace. Report passed only when it is safe, correct, scoped, and adequately tested.",
-        artifacts: { entries: [], hash: stableHash([]) },
-        inputs: { root: reviewInputs, entries: [], hash: stableHash([]) },
-        workspace: request.workspace,
-        signal: request.signal,
       });
-      evidence.review = result.finish.output;
-      if (result.finish.output.status !== "passed") failures.push(`adversarial review ${String(result.finish.output.status)}`);
+      const maximumDiffBytes = Math.min(
+        request.run.safety.outputBytes,
+        DEFINITION_LIMITS.agentInputTotalBytes - metadata.bytes - context.record.bytes,
+      );
+      try {
+        const diff = await this.captureReviewDiff(
+          request,
+          maximumDiffBytes,
+          path.dirname(reviewInputs),
+        );
+        const reviewArtifacts = workflowArtifactManifest(this.products, {
+          candidateDiff: this.products.artifact(diff),
+          candidateMetadata: this.products.artifact(metadata),
+          verificationContext: this.products.artifact(context.record),
+        });
+        const inputs = await materializeWorkflowAgentInputs({
+          store: this.products.store,
+          root: reviewInputs,
+          manifest: reviewArtifacts,
+        });
+        const result = await this.agent.execute({
+          run: request.run,
+          operation: request.operation,
+          attempt: request.attempt,
+          descriptor,
+          binding: {
+            selector: descriptor.profile,
+            authority: reviewer,
+            hash: stableHash({ selector: descriptor.profile, authority: reviewer }),
+          },
+          prompt: [
+            "Inspect the exact candidate workspace and all three attached inputs.",
+            "candidateDiff is the complete Git binary patch for file contents, symlinks, and regular-file modes.",
+            "candidateMetadata is the authoritative tree delta, including directory changes; paths absent from it are unchanged baseline.",
+            "verificationContext contains the reviewed workflow input, candidate claims, changed paths, and configured gate results.",
+            "Judge the delta against that exact objective and evidence. Do not require unrelated or unconfigured repository-wide checks.",
+            "Report passed only when the delta is safe, correct, scoped, and adequately tested.",
+          ].join("\n"),
+          artifacts: reviewArtifacts,
+          inputs,
+          workspace: request.workspace,
+          signal: request.signal,
+        });
+        evidence.review = result.finish.output;
+        if (result.finish.output.status !== "passed") {
+          failures.push(`adversarial review ${String(result.finish.output.status)}`);
+        }
+      } catch (error) {
+        if (!(error instanceof WorkflowCandidateReviewDiffError)) throw error;
+        evidence.review = { status: "blocked", summary: error.message };
+        failures.push(`adversarial review blocked: ${error.message}`);
+      }
     }
     return {
       status: failures.length ? "failed" as const : "passed" as const,
@@ -317,6 +376,81 @@ export class WorkflowProductionVerificationExecutor implements WorkflowVerificat
       results.push({ id: command.id, passed, status: result.status, exitCode: result.exitCode ?? null });
     }
     return results;
+  }
+
+  private async captureReviewDiff(
+    request: Parameters<WorkflowVerificationExecutor["verify"]>[0],
+    maximumBytes: number,
+    temporaryRoot: string,
+  ) {
+    const workspace = request.workspace.record;
+    if (workspace.runId !== request.run.runId
+      || workspace.workspaceId !== request.candidate.workspaceId
+      || workspace.state !== "frozen"
+      || path.resolve(request.workspace.root)
+        !== containedRunPath(this.runDir, workspace.rootPath)) {
+      throw new Error("Candidate review workspace authority is corrupt");
+    }
+    let baselineRoot: string;
+    let expectedBaselineTreeHash: string;
+    if (request.candidate.parentCandidateId) {
+      const parent = this.products.store.database.readCandidate(
+        request.candidate.parentCandidateId,
+      );
+      const parentWorkspace = parent
+        ? this.products.store.database.readCandidateWorkspace(parent.workspaceId)
+        : undefined;
+      if (!parent || !parentWorkspace
+        || parent.runId !== request.run.runId
+        || parentWorkspace.runId !== request.run.runId
+        || parentWorkspace.state !== "frozen"
+        || workspace.parentCandidateId !== parent.candidateId
+        || parent.treeHash !== workspace.initialTreeHash) {
+        throw new Error("Candidate review baseline authority is unavailable");
+      }
+      baselineRoot = containedRunPath(this.runDir, parentWorkspace.rootPath);
+      expectedBaselineTreeHash = parent.treeHash;
+    } else {
+      if (workspace.parentCandidateId
+        || workspace.initialTreeHash !== request.run.projectSnapshotHash) {
+        throw new Error("Candidate review launch baseline authority is corrupt");
+      }
+      baselineRoot = path.join(this.runDir, "context", "project");
+      expectedBaselineTreeHash = request.run.projectSnapshotHash;
+    }
+
+    const [baselineBefore, candidateBefore] = await Promise.all([
+      scanCandidateTree(baselineRoot),
+      scanCandidateTree(request.workspace.root),
+    ]);
+    if (baselineBefore.treeHash !== expectedBaselineTreeHash
+      || candidateBefore.treeHash !== request.candidate.treeHash) {
+      throw new Error("Candidate review trees differ from their frozen authority");
+    }
+    const text = await generateCandidateReviewDiff({
+      baselineRoot,
+      candidateRoot: request.workspace.root,
+      temporaryRoot,
+      maximumBytes,
+      signal: request.signal,
+    });
+    const [baselineAfter, candidateAfter] = await Promise.all([
+      scanCandidateTree(baselineRoot),
+      scanCandidateTree(request.workspace.root),
+    ]);
+    if (baselineAfter.treeHash !== baselineBefore.treeHash
+      || candidateAfter.treeHash !== candidateBefore.treeHash) {
+      throw new Error("Candidate review tree changed while its diff was captured");
+    }
+    return (await this.products.store.putText({
+      kind: "candidate-review-diff",
+      text,
+      maximumBytes,
+      metadata: {
+        baseTreeHash: baselineBefore.treeHash,
+        candidateTreeHash: candidateBefore.treeHash,
+      },
+    })).record;
   }
 }
 
@@ -610,6 +744,17 @@ function safePath(rootInput: string, relative: string): string {
   const rel = path.relative(root, target);
   if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
     throw new Error("Workflow apply path escapes project root");
+  }
+  return target;
+}
+
+function containedRunPath(runDirInput: string, relative: string): string {
+  const runDir = path.resolve(runDirInput);
+  const target = path.resolve(runDir, relative);
+  const contained = path.relative(runDir, target);
+  if (!contained || contained === ".." || contained.startsWith(`..${path.sep}`)
+    || path.isAbsolute(contained)) {
+    throw new Error("Workflow candidate workspace path escapes its run");
   }
   return target;
 }

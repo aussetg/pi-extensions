@@ -7,6 +7,7 @@ import {
   canonicalJsonValue,
   type CanonicalJsonLimits,
 } from "../definition/canonical-json.js";
+import { DEFINITION_LIMITS } from "../definition/limits.js";
 import type { WorkflowArtifactRecord } from "../persistence/run-database-types.js";
 import {
   WorkflowRunDatabase,
@@ -24,7 +25,10 @@ const DIGEST = /^sha256:([a-f0-9]{64})$/u;
 
 const BODY_LIMITS = {
   maxDepth: 64,
-  maxNodes: 100_000,
+  // Candidate manifests contain one object plus up to six scalar fields for
+  // every admitted tree entry. Keep the artifact bound aligned with the tree
+  // scanner instead of failing well below its reviewed entry limit.
+  maxNodes: DEFINITION_LIMITS.candidateScanEntries * 8 + 64,
   maxStringScalars: 4_000_000,
 } as const;
 

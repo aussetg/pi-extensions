@@ -493,7 +493,7 @@ exports[`workflow TypeScript frontend > derives the exact review surface for all
       {
         "binding": "inspectGoal",
         "identity": {
-          "definitionHash": "sha256:d1b301b63f857ec509e18b0f6f2af7cefca1def0ea0567113dc7e50110ecd174",
+          "definitionHash": "sha256:fe6f76c40aa8be2bae0839c7303184d67e3f52438b2a56dbe712557e33868332",
           "kind": "agent-task",
           "sourceSite": "descriptor-000000",
         },
@@ -503,14 +503,14 @@ exports[`workflow TypeScript frontend > derives the exact review surface for all
           "line": 43,
         },
         "network": "research",
-        "output": "sha256:a0dc848c01648c682dd1891145eadd899277f57b206680493e4821aed35fc49e",
+        "output": "sha256:f7f4a477ac280333caddfcccb91d1fc4773438944227f6b562d323737645d48f",
         "profile": "builtin:researcher",
         "workspace": "snapshot",
       },
       {
         "binding": "implementGoal",
         "identity": {
-          "definitionHash": "sha256:9ee01a564c6a754ec336ce056a9e5c4c17009cda2f1b7fc076d9104ef75432fa",
+          "definitionHash": "sha256:b58ef2fef1ccd71ff653a78cdc7dde5893ca045b7ae6d8209d98245c7589aa4e",
           "kind": "agent-task",
           "sourceSite": "descriptor-000001",
         },
@@ -520,7 +520,7 @@ exports[`workflow TypeScript frontend > derives the exact review surface for all
           "line": 49,
         },
         "network": "research",
-        "output": "sha256:a0dc848c01648c682dd1891145eadd899277f57b206680493e4821aed35fc49e",
+        "output": "sha256:f7f4a477ac280333caddfcccb91d1fc4773438944227f6b562d323737645d48f",
         "profile": "builtin:implementer",
         "workspace": "candidate",
       },
@@ -534,7 +534,7 @@ exports[`workflow TypeScript frontend > derives the exact review surface for all
         "effects": [],
         "location": {
           "column": 20,
-          "line": 111,
+          "line": 112,
         },
         "name": "finish",
       },
@@ -568,7 +568,7 @@ exports[`workflow TypeScript frontend > derives the exact review surface for all
         "function": "run",
         "location": {
           "column": 32,
-          "line": 101,
+          "line": 102,
         },
         "method": "ask",
         "sourceSite": "site-000001",
@@ -580,7 +580,7 @@ exports[`workflow TypeScript frontend > derives the exact review surface for all
         "function": "run",
         "location": {
           "column": 57,
-          "line": 128,
+          "line": 129,
         },
         "method": "candidate",
         "sourceSite": "site-000002",
@@ -590,10 +590,10 @@ exports[`workflow TypeScript frontend > derives the exact review surface for all
           "candidate",
         ],
         "descriptorSourceSite": "descriptor-000001",
-        "function": "<callback@128:72>",
+        "function": "<callback@129:72>",
         "location": {
           "column": 73,
-          "line": 136,
+          "line": 137,
         },
         "method": "agent",
         "sourceSite": "site-000003",
@@ -605,7 +605,7 @@ exports[`workflow TypeScript frontend > derives the exact review surface for all
         "function": "run",
         "location": {
           "column": 32,
-          "line": 174,
+          "line": 175,
         },
         "method": "ask",
         "sourceSite": "site-000004",
@@ -617,7 +617,7 @@ exports[`workflow TypeScript frontend > derives the exact review surface for all
         "function": "run",
         "location": {
           "column": 15,
-          "line": 179,
+          "line": 180,
         },
         "method": "reject",
         "sourceSite": "site-000005",
@@ -629,7 +629,7 @@ exports[`workflow TypeScript frontend > derives the exact review surface for all
         "function": "run",
         "location": {
           "column": 34,
-          "line": 191,
+          "line": 192,
         },
         "method": "verify",
         "sourceSite": "site-000006",
@@ -641,7 +641,7 @@ exports[`workflow TypeScript frontend > derives the exact review surface for all
         "function": "run",
         "location": {
           "column": 15,
-          "line": 194,
+          "line": 195,
         },
         "method": "reject",
         "sourceSite": "site-000007",
@@ -653,7 +653,7 @@ exports[`workflow TypeScript frontend > derives the exact review surface for all
         "function": "run",
         "location": {
           "column": 30,
-          "line": 205,
+          "line": 206,
         },
         "method": "accept",
         "sourceSite": "site-000008",
@@ -665,7 +665,7 @@ exports[`workflow TypeScript frontend > derives the exact review surface for all
         "function": "run",
         "location": {
           "column": 29,
-          "line": 206,
+          "line": 207,
         },
         "method": "apply",
         "sourceSite": "site-000009",
@@ -715,7 +715,7 @@ exports[`workflow TypeScript frontend > derives the exact review surface for all
           "kind": "for",
           "location": {
             "column": 5,
-            "line": 127,
+            "line": 128,
           },
         },
         {
@@ -724,7 +724,7 @@ exports[`workflow TypeScript frontend > derives the exact review surface for all
           "kind": "for",
           "location": {
             "column": 9,
-            "line": 135,
+            "line": 136,
           },
         },
       ],

@@ -11,6 +11,12 @@ const GLOBAL_POLICY_STATE_KEY = "__piRichToolsToolProfilePolicyState";
 
 export type ModelToolFamily = "openai" | "anthropic" | "google" | "mistral";
 export type ToolProfileName = ModelToolFamily;
+export type ToolProfileSessionStartReason =
+  | "startup"
+  | "reload"
+  | "new"
+  | "resume"
+  | "fork";
 
 type PolicyMode = ToolProfileName | null;
 
@@ -146,8 +152,42 @@ function sameTools(left: string[], right: string[]): boolean {
   );
 }
 
+function appendMissingTools(baselineTools: string[], activeTools: string[]): string[] {
+  return [...new Set([...baselineTools, ...activeTools])];
+}
+
 function withoutProfileInjectedTools(tools: string[]): string[] {
   return tools.filter((tool) => !PROFILE_INJECTED_TOOLS.has(tool));
+}
+
+function reconcileOpenAIBaseline(
+  baselineTools: string[],
+  activeTools: string[],
+): string[] {
+  const active = new Set(activeTools);
+  const visibleProfile = toolsForProfile("openai", baselineTools);
+  if (
+    activeTools.some((tool) => OPENAI_HIDDEN_BASELINE_TOOLS.has(tool))
+    && !visibleProfile.every((tool) => active.has(tool))
+  ) {
+    // A tool preset or another extension exposed the native tools explicitly.
+    // Treat a replacement set as fresh authority. A purely additive activation
+    // still contains the complete visible profile and is reconciled below.
+    return withoutProfileInjectedTools(activeTools);
+  }
+
+  const reconciled = baselineTools.filter((tool) => {
+    if (PROFILE_INJECTED_TOOLS.has(tool)) return false;
+    if (MUTATING_BASELINE_TOOLS.has(tool) && !active.has("apply_patch")) return false;
+    if (IMAGE_VIEW_BASELINE_TOOLS.has(tool) && !active.has("view_image")) return false;
+    if (OPENAI_HIDDEN_BASELINE_TOOLS.has(tool)) return true;
+    return active.has(tool);
+  });
+
+  return appendMissingTools(
+    reconciled,
+    withoutProfileInjectedTools(activeTools),
+  );
 }
 
 function hasMutationCapability(tools: string[]): boolean {
@@ -175,7 +215,7 @@ export function createToolProfilePolicy(pi: ExtensionAPI) {
   const state = globalPolicyState();
 
   const setActiveToolsIfChanged = (tools: string[]) => {
-    const current = pi.getActiveTools();
+    const current: string[] = pi.getActiveTools();
     if (
       current.length === tools.length &&
       current.every((tool, index) => tool === tools[index])
@@ -193,6 +233,15 @@ export function createToolProfilePolicy(pi: ExtensionAPI) {
     if (profile === "openai") {
       if (state.policyMode !== "openai") {
         state.baselineTools = withoutProfileInjectedTools(pi.getActiveTools());
+      } else if (state.baselineTools) {
+        // Other extensions may register and activate tools after session_start.
+        // Reconcile the visible profile instead of blindly unioning it with the
+        // baseline: additions survive, while removing apply_patch also removes
+        // the hidden mutation capability that produced it.
+        state.baselineTools = reconcileOpenAIBaseline(
+          state.baselineTools,
+          pi.getActiveTools(),
+        );
       }
 
       const baseline = state.baselineTools ?? withoutProfileInjectedTools(pi.getActiveTools());
@@ -203,6 +252,10 @@ export function createToolProfilePolicy(pi: ExtensionAPI) {
     }
 
     if (state.policyMode === "openai" && state.baselineTools) {
+      state.baselineTools = reconcileOpenAIBaseline(
+        state.baselineTools,
+        pi.getActiveTools(),
+      );
       state.policyMode = profile;
       setActiveToolsIfChanged(toolsForProfile(profile, state.baselineTools));
       return;
@@ -214,8 +267,16 @@ export function createToolProfilePolicy(pi: ExtensionAPI) {
     setActiveToolsIfChanged(toolsForProfile(profile, normalTools));
   }
 
-  function captureBaseline(): void {
-    const activeTools = pi.getActiveTools();
+  function captureBaseline(reason: ToolProfileSessionStartReason): void {
+    const activeTools: string[] = pi.getActiveTools();
+    if (reason !== "reload") {
+      // Global state exists only to bridge extension hot reloads. A replacement
+      // session must trust its own active tool set, never the previous session.
+      state.baselineTools = withoutProfileInjectedTools(activeTools);
+      state.policyMode = null;
+      return;
+    }
+
     if (
       state.policyMode &&
       state.baselineTools &&
@@ -224,6 +285,17 @@ export function createToolProfilePolicy(pi: ExtensionAPI) {
       // Hot reload while a profile is selected leaves Pi's active tools in the
       // reduced profile shape. Keep the real pre-policy baseline so switching
       // away can restore hidden tools such as read/edit/write.
+      return;
+    }
+
+    if (state.policyMode === "openai" && state.baselineTools) {
+      // A hot reload can retain the reduced OpenAI profile with additions or
+      // removals. Reconstruct its baseline capabilities from that exact visible
+      // set rather than inheriting stale edit/write authority.
+      state.baselineTools = reconcileOpenAIBaseline(
+        state.baselineTools,
+        activeTools,
+      );
       return;
     }
 

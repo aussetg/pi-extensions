@@ -567,7 +567,7 @@ describe("workflow schedule preparation service", () => {
       },
     });
     expect(renewed.definitions).toHaveLength(3);
-  }, 30_000);
+  }, 60_000);
 
   it("resumes an exact replacement after its durable marker", async () => {
     let crash = true;

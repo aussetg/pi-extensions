@@ -98,7 +98,13 @@ export async function executePreparedWorkflowRun(
     commandExecutor,
     { root: projectRoot, cwd: projectCwd },
   );
-  const verification = new WorkflowProductionVerificationExecutor(runDir, commandExecutor, agent);
+  const verification = new WorkflowProductionVerificationExecutor(
+    runDir,
+    commandExecutor,
+    agent,
+    products,
+    snapshot,
+  );
   const ask = new WorkflowProductionAskExecutor(database);
   const apply = new WorkflowProductionApplyExecutor(
     database,

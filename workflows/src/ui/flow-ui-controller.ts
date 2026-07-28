@@ -34,12 +34,15 @@ export class FlowUiController {
     if (!ctx?.hasUI || (ctx.mode !== undefined && ctx.mode !== "tui")) return;
     const runs = [...this.active.values()];
     if (!runs.length) {
-      ctx.ui?.setStatus?.("flow", undefined);
+      ctx.ui?.setStatus?.("flow", "flow · idle");
       ctx.ui?.setWidget?.("flow", undefined);
       return;
     }
     const waiting = runs.filter(run => run.status === "waiting" || run.status === "paused").length;
     const effects = runs.reduce((count, run) => count + (run.operationCounts.running ?? 0), 0);
-    ctx.ui?.setStatus?.("flow", `${runs.length} workflow${runs.length === 1 ? "" : "s"} · ${effects} effects${waiting ? ` · ${waiting} waiting` : ""}`);
+    const status = runs.length === 1
+      ? `${runs[0]!.workflowId} (${runs[0]!.shortRunId}) · ${runs[0]!.status} · ${effects} effects`
+      : `${runs.length} workflows · ${effects} effects${waiting ? ` · ${waiting} waiting` : ""}`;
+    ctx.ui?.setStatus?.("flow", status);
   }
 }

@@ -79,6 +79,40 @@ describe("workflow artifacts and products", () => {
     fixture.database.validateIntegrity();
   });
 
+  it("stores candidate manifests above the generic 100,000-node boundary", async () => {
+    const fixture = createFixture();
+    const entries = Array.from({ length: 15_000 }, (_, index) => ({
+      path: `src/file-${String(index).padStart(5, "0")}.ts`,
+      type: "file",
+      mode: 0o644,
+      nodeHash: sha256(`node-${index}`),
+      bytes: index,
+      digest: sha256(`file-${index}`),
+    }));
+
+    const stored = await fixture.store.putJson({
+      kind: "candidate-manifest",
+      value: {
+        operationId: "operation_large_manifest",
+        workspaceId: "workspace_large_manifest",
+        tree: {
+          rootMode: 0o755,
+          entries,
+          fileCount: entries.length,
+          totalBytes: entries.reduce((sum, entry) => sum + entry.bytes, 0),
+          treeHash: sha256("large-tree"),
+        },
+        lineageHash: sha256("large-lineage"),
+        writeScopeHash: sha256("large-write-scope"),
+        changedPaths: ["src/file-00000.ts"],
+      },
+    });
+
+    expect(stored.record.bytes).toBeGreaterThan(1_000_000);
+    expect(await fixture.store.read(stored.record)).toEqual(stored);
+    fixture.database.validateIntegrity();
+  });
+
   it("recovers a body and metadata published before SQLite admission", async () => {
     const fixture = createFixture();
     let crashed = false;

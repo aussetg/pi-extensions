@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { DEFINITION_LIMITS } from "../src/definition/limits.js";
 import { parseWorkflow } from "../src/definition/workflow-frontend.js";
 import { createWorkflowInvocationSnapshot } from "../src/persistence/workflow-invocation.js";
 import { WorkflowRunDatabase } from "../src/persistence/run-database.js";
@@ -155,6 +156,10 @@ describe("workflow metric sets and invocation-selected evaluators", () => {
       },
     });
     expect(fixture.executor.requests).toHaveLength(2);
+    expect(fixture.executor.requests[0]).toMatchObject({
+      maximumOutputBytes: DEFINITION_LIMITS.measurementStreamBytes,
+      inlineLimitBytes: DEFINITION_LIMITS.commandInlineBytes,
+    });
     expect(fixture.database.listMetricSets()[0]).toMatchObject({
       policy: { primary: { output: "latency" } },
       states: expect.arrayContaining([
@@ -166,6 +171,28 @@ describe("workflow metric sets and invocation-selected evaluators", () => {
     expect(fixture.database.readCandidateMeasurement(measurement.candidateId!)).toMatchObject({ status: "accepted" });
     expect(fixture.database.listExperiments()).toHaveLength(1);
     fixture.database.validateIntegrity();
+  });
+
+  it("clamps inline measurement output to a smaller run safety ceiling", async () => {
+    const outputBytes = DEFINITION_LIMITS.commandInlineBytes / 2;
+    const fixture = createFixture(
+      "metric-small-output-ceiling",
+      [protocol(100, 100), protocol(80, 103)],
+      {},
+      "flow_test_metric_small_output_ceiling",
+      outputBytes,
+    );
+
+    const outcome = await fixture.runtime().run();
+
+    expect(outcome).toMatchObject({ status: "completed" });
+    expect(fixture.executor.requests).toHaveLength(2);
+    for (const request of fixture.executor.requests) {
+      expect(request).toMatchObject({
+        maximumOutputBytes: outputBytes,
+        inlineLimitBytes: outputBytes,
+      });
+    }
   });
 
   it("rejects a candidate that violates a guardrail without advancing accepted metric state", async () => {
@@ -311,6 +338,7 @@ function createFixture(
   outputs: string[],
   profileChange: Partial<MeasurementProfileDefinition> = {},
   runId = `flow_test_${name.replace(/-/gu, "_")}`,
+  outputBytes = 64 * 1024 * 1024,
 ) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `workflow-${name}-`));
   roots.push(root);
@@ -402,7 +430,7 @@ function createFixture(
       tasks: 128,
       cpuQuotaPercent: 400,
       cpuWeight: 100,
-      outputBytes: 64 * 1024 * 1024,
+      outputBytes,
       commandTimeoutMs: 60_000,
     },
     createdAt: new Date(BASE_TIME).toISOString(),

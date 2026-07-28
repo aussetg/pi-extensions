@@ -415,12 +415,10 @@ mode:
 /flow respond RUN
 /flow approve RUN
 /flow reject RUN
-/flow resume RUN
 ```
 
-The response or decision is committed first, then the run becomes `paused`. An explicit
-`/flow resume` makes the human boundary visible and prevents an approval from silently restarting
-execution.
+The response or decision is committed first, then the run is queued and its coordinator resumes it.
+The exact challenge keeps the human boundary explicit without requiring a second command.
 
 Outside TUI mode, the first `respond`, `approve`, or `reject` request returns a challenge token.
 Repeat the command with that exact token; ask responses also require JSON:
@@ -428,7 +426,6 @@ Repeat the command with that exact token; ask responses also require JSON:
 ```text
 /flow respond RUN --challenge sha256:... --value '{"action":"continue","guidance":"..."}'
 /flow approve RUN --challenge sha256:...
-/flow resume RUN
 ```
 
 Stale challenges are rejected.

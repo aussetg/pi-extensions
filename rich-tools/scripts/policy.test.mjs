@@ -35,14 +35,14 @@ test("openai profile restores pre-profile baseline after extension reload", () =
 
   const beforeReloadPi = fakePi(["read", "edit", "write", "bash"]);
   const beforeReloadPolicy = createToolProfilePolicy(beforeReloadPi);
-  beforeReloadPolicy.captureBaseline();
+  beforeReloadPolicy.captureBaseline("startup");
   beforeReloadPolicy.apply(openaiCtx);
 
   assert.deepEqual(beforeReloadPi.activeTools, ["bash", "view_image", "apply_patch"]);
 
   const afterReloadPi = fakePi(beforeReloadPi.activeTools);
   const afterReloadPolicy = createToolProfilePolicy(afterReloadPi);
-  afterReloadPolicy.captureBaseline();
+  afterReloadPolicy.captureBaseline("reload");
   afterReloadPolicy.apply(normalCtx);
 
   assert.deepEqual(afterReloadPi.activeTools, ["read", "edit", "write", "bash"]);
@@ -53,15 +53,164 @@ test("openai profile captures a fresh baseline when active tools are not the pre
 
   const firstPi = fakePi(["read", "edit", "write", "bash"]);
   const firstPolicy = createToolProfilePolicy(firstPi);
-  firstPolicy.captureBaseline();
+  firstPolicy.captureBaseline("startup");
   firstPolicy.apply(openaiCtx);
 
   const nextPi = fakePi(["read", "grep", "edit"]);
   const nextPolicy = createToolProfilePolicy(nextPi);
-  nextPolicy.captureBaseline();
+  nextPolicy.captureBaseline("reload");
   nextPolicy.apply(openaiCtx);
 
   assert.deepEqual(nextPi.activeTools, ["view_image", "apply_patch"]);
+});
+
+test("openai profile preserves tools activated after baseline capture", () => {
+  resetPolicyState();
+
+  const pi = fakePi(["read", "edit", "write", "bash"]);
+  const policy = createToolProfilePolicy(pi);
+  policy.captureBaseline("startup");
+  policy.apply(openaiCtx);
+
+  pi.setActiveTools([...pi.getActiveTools(), "workflow_draft", "workflow"]);
+  policy.apply(openaiCtx);
+
+  assert.deepEqual(pi.activeTools, [
+    "bash",
+    "workflow_draft",
+    "workflow",
+    "view_image",
+    "apply_patch",
+  ]);
+
+  policy.apply(normalCtx);
+  assert.deepEqual(pi.activeTools, [
+    "read",
+    "edit",
+    "write",
+    "bash",
+    "workflow_draft",
+    "workflow",
+  ]);
+});
+
+test("openai profile preserves existing capability after a hidden tool is activated additively", () => {
+  resetPolicyState();
+
+  const pi = fakePi(["read", "edit", "write", "bash"]);
+  const policy = createToolProfilePolicy(pi);
+  policy.captureBaseline("startup");
+  policy.apply(openaiCtx);
+
+  pi.setActiveTools([...pi.getActiveTools(), "read"]);
+  policy.apply(openaiCtx);
+
+  assert.deepEqual(pi.activeTools, ["bash", "view_image", "apply_patch"]);
+  policy.apply(normalCtx);
+  assert.deepEqual(pi.activeTools, ["read", "edit", "write", "bash"]);
+});
+
+test("openai profile preserves late tool activation across extension reload", () => {
+  resetPolicyState();
+
+  const beforeReloadPi = fakePi(["read", "edit", "write", "bash"]);
+  const beforeReloadPolicy = createToolProfilePolicy(beforeReloadPi);
+  beforeReloadPolicy.captureBaseline("startup");
+  beforeReloadPolicy.apply(openaiCtx);
+  beforeReloadPi.setActiveTools([...beforeReloadPi.getActiveTools(), "workflow"]);
+
+  const afterReloadPi = fakePi(beforeReloadPi.activeTools);
+  const afterReloadPolicy = createToolProfilePolicy(afterReloadPi);
+  afterReloadPolicy.captureBaseline("reload");
+  afterReloadPolicy.apply(normalCtx);
+
+  assert.deepEqual(afterReloadPi.activeTools, ["read", "edit", "write", "bash", "workflow"]);
+});
+
+test("openai profile preserves existing capability when a hidden tool is activated before reload", () => {
+  resetPolicyState();
+
+  const beforeReloadPi = fakePi(["read", "edit", "write", "bash"]);
+  const beforeReloadPolicy = createToolProfilePolicy(beforeReloadPi);
+  beforeReloadPolicy.captureBaseline("startup");
+  beforeReloadPolicy.apply(openaiCtx);
+  beforeReloadPi.setActiveTools([...beforeReloadPi.getActiveTools(), "read"]);
+
+  const afterReloadPi = fakePi(beforeReloadPi.activeTools);
+  const afterReloadPolicy = createToolProfilePolicy(afterReloadPi);
+  afterReloadPolicy.captureBaseline("reload");
+  afterReloadPolicy.apply(openaiCtx);
+
+  assert.deepEqual(afterReloadPi.activeTools, ["bash", "view_image", "apply_patch"]);
+  afterReloadPolicy.apply(normalCtx);
+  assert.deepEqual(afterReloadPi.activeTools, ["read", "edit", "write", "bash"]);
+});
+
+test("openai profile does not restore mutation capability removed before reapply", () => {
+  resetPolicyState();
+
+  const pi = fakePi(["read", "edit", "write", "bash"]);
+  const policy = createToolProfilePolicy(pi);
+  policy.captureBaseline("startup");
+  policy.apply(openaiCtx);
+
+  pi.setActiveTools(["bash"]);
+  policy.apply(openaiCtx);
+
+  assert.deepEqual(pi.activeTools, ["bash"]);
+  policy.apply(normalCtx);
+  assert.deepEqual(pi.activeTools, ["bash"]);
+});
+
+test("switching away from openai does not restore removed mutation capability", () => {
+  resetPolicyState();
+
+  const pi = fakePi(["read", "edit", "write", "bash"]);
+  const policy = createToolProfilePolicy(pi);
+  policy.captureBaseline("startup");
+  policy.apply(openaiCtx);
+
+  pi.setActiveTools(["bash"]);
+  policy.apply(normalCtx);
+
+  assert.deepEqual(pi.activeTools, ["bash"]);
+});
+
+test("read-only session does not inherit the previous session's mutation capability", () => {
+  resetPolicyState();
+
+  const previousPi = fakePi(["read", "edit", "write", "bash"]);
+  const previousPolicy = createToolProfilePolicy(previousPi);
+  previousPolicy.captureBaseline("startup");
+  previousPolicy.apply(openaiCtx);
+
+  const nextPi = fakePi(["bash"]);
+  const nextPolicy = createToolProfilePolicy(nextPi);
+  nextPolicy.captureBaseline("new");
+  nextPolicy.apply(openaiCtx);
+
+  assert.deepEqual(nextPi.activeTools, ["bash"]);
+  nextPolicy.apply(normalCtx);
+  assert.deepEqual(nextPi.activeTools, ["bash"]);
+});
+
+test("read-only profile survives extension reload without stale mutation capability", () => {
+  resetPolicyState();
+
+  const beforeReloadPi = fakePi(["read", "edit", "write", "bash"]);
+  const beforeReloadPolicy = createToolProfilePolicy(beforeReloadPi);
+  beforeReloadPolicy.captureBaseline("startup");
+  beforeReloadPolicy.apply(openaiCtx);
+  beforeReloadPi.setActiveTools(["bash"]);
+
+  const afterReloadPi = fakePi(beforeReloadPi.activeTools);
+  const afterReloadPolicy = createToolProfilePolicy(afterReloadPi);
+  afterReloadPolicy.captureBaseline("reload");
+  afterReloadPolicy.apply(openaiCtx);
+
+  assert.deepEqual(afterReloadPi.activeTools, ["bash"]);
+  afterReloadPolicy.apply(normalCtx);
+  assert.deepEqual(afterReloadPi.activeTools, ["bash"]);
 });
 
 test("tool policy keeps injected tools hidden outside openai profile", () => {
@@ -69,7 +218,7 @@ test("tool policy keeps injected tools hidden outside openai profile", () => {
 
   const pi = fakePi(["read", "apply_patch", "view_image", "edit"]);
   const policy = createToolProfilePolicy(pi);
-  policy.captureBaseline();
+  policy.captureBaseline("startup");
   policy.apply(normalCtx);
 
   assert.deepEqual(pi.activeTools, ["read", "edit"]);

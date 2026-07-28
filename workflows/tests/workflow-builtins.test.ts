@@ -208,9 +208,9 @@ describe("workflow builtins", () => {
       sampling: { warmups: 0, samples: 1 },
       maxIterations: 4,
     }, optimizeScript(), { profile, benchmark: true });
-    let measures = 0;
     const outcome = await recoverOnce(fixture, (point, operation) =>
-      point === "after-effect-settled" && operation?.kind === "measure" && ++measures === 2);
+      point === "after-operation-complete"
+      && operation?.kind === "record-experiment");
     expect(outcome).toMatchObject({
       status: "completed",
       result: {
@@ -803,7 +803,7 @@ function goalScript(): BuiltinScript {
         summary: "project mutation is required",
         outputs: [{ id: "inspection", kind: "finding", summary: "cache boundary located" }],
         nextWork: ["implement invalidation"],
-        workspace: "candidate",
+        nextWorkspace: "candidate",
         blocker: null,
       } };
       const attempt = Number(/Candidate attempt (\d+)/u.exec(request.prompt)?.[1] ?? "1");
@@ -813,7 +813,7 @@ function goalScript(): BuiltinScript {
           summary: `candidate attempt ${attempt} completed`,
           outputs: [{ id: `change-${attempt}`, kind: "change", summary: "invalidation implemented" }],
           nextWork: [],
-          workspace: "candidate",
+          nextWorkspace: "candidate",
           blocker: null,
         },
         change: { path: "src/goal.ts", contents: `export const attempt = ${attempt};\n` },

@@ -8,6 +8,10 @@ import { coordinatorUnitName } from "./coordinator-identity.js";
 import { WorkflowCoordinatorAlreadyRunningError, WorkflowCoordinatorService } from "./coordinator-service.js";
 import type { WorkflowDeletionChallenge, WorkflowHumanChallenge, WorkflowRunSummary } from "./named-workflow-types.js";
 
+const CONTROL_WAIT_TIMEOUT_MS = 10_000;
+const CONTROL_POLL_INTERVAL_MS = 50;
+const CONTROL_WAKE_RETRY_MS = 250;
+
 export class WorkflowControlClient {
   constructor(readonly catalog: WorkflowRunCatalog, readonly coordinator: WorkflowCoordinatorService) {}
 
@@ -18,11 +22,12 @@ export class WorkflowControlClient {
   async stopEffect(runRef: string, operationRef: string, ctx: ExtensionContext): Promise<WorkflowRunSummary> {
     const entry = await this.catalog.resolve(runRef);
     const database = WorkflowRunDatabase.open(entry.paths.database);
+    let requestId: string;
     try {
       const operation = resolveOperation(database, operationRef);
-      this.enqueue(database, "stop-effect", ctx, { targetId: operation.operationId });
+      requestId = this.enqueue(database, "stop-effect", ctx, { targetId: operation.operationId });
     } finally { database.close(); }
-    await this.wake(entry);
+    await this.awaitControlRequest(entry, requestId, ctx.signal);
     return await this.summary(entry);
   }
 
@@ -53,17 +58,18 @@ export class WorkflowControlClient {
   ): Promise<WorkflowRunSummary> {
     const entry = await this.catalog.resolve(runRef);
     const database = WorkflowRunDatabase.open(entry.paths.database);
+    let requestId: string;
     try {
       const interaction = interactionId
         ? database.readHumanInteraction(interactionId)
         : database.listWaitingHumanInteractions().find(item => item.kind === "ask");
       if (!interaction || interaction.kind !== "ask" || interaction.status !== "waiting") throw new Error("There is no matching waiting workflow ask");
       if (interaction.challengeHash !== challenge) throw new Error("Workflow ask challenge is stale");
-      this.enqueue(database, "ask-response", ctx, {
+      requestId = this.enqueue(database, "ask-response", ctx, {
         targetId: interaction.interactionId, challengeHash: challenge, value,
       });
     } finally { database.close(); }
-    await this.wake(entry);
+    await this.awaitControlRequest(entry, requestId, ctx.signal);
     return await this.summary(entry);
   }
 
@@ -75,14 +81,15 @@ export class WorkflowControlClient {
   ): Promise<WorkflowRunSummary> {
     const entry = await this.catalog.resolve(runRef);
     const database = WorkflowRunDatabase.open(entry.paths.database);
+    let requestId: string;
     try {
       const interaction = database.listWaitingHumanInteractions().find(item => item.kind === "apply");
       if (!interaction || interaction.challengeHash !== challenge) throw new Error("Workflow apply challenge is stale");
-      this.enqueue(database, decision === "approve" ? "apply-approve" : "apply-reject", ctx, {
+      requestId = this.enqueue(database, decision === "approve" ? "apply-approve" : "apply-reject", ctx, {
         targetId: interaction.interactionId, challengeHash: challenge,
       });
     } finally { database.close(); }
-    await this.wake(entry);
+    await this.awaitControlRequest(entry, requestId, ctx.signal);
     return await this.summary(entry);
   }
 
@@ -107,8 +114,9 @@ export class WorkflowControlClient {
   private async simple(runRef: string, kind: "pause" | "resume" | "stop", ctx: ExtensionContext) {
     const entry = await this.catalog.resolve(runRef);
     const database = WorkflowRunDatabase.open(entry.paths.database);
-    try { this.enqueue(database, kind, ctx); } finally { database.close(); }
-    await this.wake(entry);
+    let requestId: string;
+    try { requestId = this.enqueue(database, kind, ctx); } finally { database.close(); }
+    await this.awaitControlRequest(entry, requestId, ctx.signal);
     return await this.summary(entry);
   }
 
@@ -117,10 +125,11 @@ export class WorkflowControlClient {
     kind: Parameters<WorkflowRunDatabase["enqueueControlRequest"]>[0]["kind"],
     ctx: ExtensionContext,
     fields: { targetId?: string; challengeHash?: string; value?: JsonValue } = {},
-  ): void {
+  ): string {
     const run = database.readRun();
+    const requestId = `request_${crypto.randomBytes(16).toString("hex")}`;
     database.enqueueControlRequest({
-      requestId: `request_${crypto.randomBytes(16).toString("hex")}`,
+      requestId,
       runId: run.runId,
       kind,
       ...fields,
@@ -128,6 +137,39 @@ export class WorkflowControlClient {
       status: "pending",
       requestedAt: new Date().toISOString(),
     });
+    return requestId;
+  }
+
+  private async awaitControlRequest(
+    entry: WorkflowRunCatalogEntry,
+    requestId: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const deadline = Date.now() + CONTROL_WAIT_TIMEOUT_MS;
+    let nextWakeAt = 0;
+    for (;;) {
+      const database = WorkflowRunDatabase.open(entry.paths.database);
+      let request;
+      try { request = database.readControlRequest(requestId); }
+      finally { database.close(); }
+      if (!request) throw new Error(`Workflow control request ${requestId} disappeared`);
+      if (request.status === "processed") return;
+      if (request.status === "rejected") {
+        throw new Error(
+          typeof request.reason?.summary === "string"
+            ? request.reason.summary
+            : `Workflow ${request.kind} request was rejected`,
+        );
+      }
+      if (signal?.aborted) throw signal.reason ?? new Error("Workflow control wait aborted");
+      const now = Date.now();
+      if (now >= deadline) throw new Error(`Workflow ${request.kind} request did not settle`);
+      if (now >= nextWakeAt) {
+        await this.wake(entry);
+        nextWakeAt = Date.now() + CONTROL_WAKE_RETRY_MS;
+      }
+      await delay(CONTROL_POLL_INTERVAL_MS, signal);
+    }
   }
 
   private async wake(entry: WorkflowRunCatalogEntry): Promise<void> {
@@ -170,4 +212,16 @@ function resolveOperation(database: WorkflowRunDatabase, reference: string) {
 
 function safeActor(value: string): string {
   return Array.from(value.replace(/[^A-Za-z0-9._:@+-]/gu, "-")).slice(0, 128).join("") || "primary-session";
+}
+
+async function delay(milliseconds: number, signal?: AbortSignal): Promise<void> {
+  await new Promise<void>(resolve => {
+    const timer = setTimeout(done, milliseconds);
+    signal?.addEventListener("abort", done, { once: true });
+    function done() {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    }
+  });
 }

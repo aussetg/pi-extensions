@@ -197,6 +197,11 @@ export class WorkflowMeasurementEffectAdapter implements WorkflowSemanticEffectA
       await finishAttempt(this.options.database, attempt, "completed", this.now);
       return storedMeasurement(existing, undefined, resolved.metricSet) as unknown as JsonValue;
     }
+    if (resolved.candidate && resolved.candidate.state !== "pending") {
+      throw new Error(
+        `Candidate ${resolved.candidate.candidateId} is ${resolved.candidate.state}`,
+      );
+    }
     const attempt = await admitAttempt(this.options.database, context.operation, this.now);
     try {
       const values = new Map<string, number[]>();
@@ -212,6 +217,10 @@ export class WorkflowMeasurementEffectAdapter implements WorkflowSemanticEffectA
           operationId: context.operation.operationId,
           ordinal,
         }).slice(7, 39)}`;
+        const maximumOutputBytes = Math.min(
+          context.run.safety.outputBytes,
+          DEFINITION_LIMITS.measurementStreamBytes,
+        );
         const result = await this.options.executor.execute({
           runId: context.run.runId,
           operationPath: context.operation.path,
@@ -224,8 +233,11 @@ export class WorkflowMeasurementEffectAdapter implements WorkflowSemanticEffectA
           arguments: {},
           effect: "read-only",
           safety: context.run.safety,
-          maximumOutputBytes: Math.min(context.run.safety.outputBytes, DEFINITION_LIMITS.measurementStreamBytes),
-          inlineLimitBytes: DEFINITION_LIMITS.measurementStreamBytes,
+          maximumOutputBytes,
+          inlineLimitBytes: Math.min(
+            maximumOutputBytes,
+            DEFINITION_LIMITS.commandInlineBytes,
+          ),
           unitKind: "measurement",
           ...(resolved.profile.cpuAffinity
             ? { physicalCoreAffinity: resolved.profile.cpuAffinity.physicalCores } : {}),
@@ -435,7 +447,6 @@ export class WorkflowMeasurementEffectAdapter implements WorkflowSemanticEffectA
     let workspaceTreeHash = this.options.launchWorkspace.treeHash;
     if (input.candidate !== undefined) {
       candidate = this.options.candidates.candidate(input.candidate);
-      if (candidate.state !== "pending") throw new Error(`Candidate ${candidate.candidateId} is ${candidate.state}`);
       const record = this.options.database.readCandidateWorkspace(candidate.workspaceId);
       if (!record) throw new Error(`Candidate ${candidate.candidateId} has no workspace`);
       workspaceRoot = path.join(this.options.products.store.runDir, record.rootPath);

@@ -134,8 +134,10 @@ and candidate effects bind only the selected candidate. There is no host-process
 Verification binds the candidate tree, lineage, write scope, project snapshot, profile hash,
 executor environment, ordered gate evidence, and optional reviewer finish receipt. Verification
 commands are networkless and read-only over the frozen candidate. The adversarial reviewer receives
-only its pinned reviewed tools. Changed source or stale bindings prevent a passing result from being
-used.
+only its pinned reviewed tools, the complete bounded Git binary patch, authoritative tree-delta
+metadata, the workflow input and candidate claims, and configured gate results. An unrepresentable
+or oversized review patch fails closed. Changed source or stale bindings prevent a passing result
+from being used.
 
 Acceptance binds the exact candidate and passed verification, plus measurement evidence when
 provided. Measurement observations remain pending until the candidate is accepted or rejected; the
@@ -143,7 +145,7 @@ disposition and metric-state transition commit together.
 
 `flow.apply` always creates a durable human interaction. Its challenge binds the operation,
 candidate tree, verification/measurement evidence, changed paths, and observed live-project tree.
-After approval, the run becomes paused and must be explicitly resumed.
+After approval, the run is queued and its coordinator resumes it.
 
 Apply is serialized across coordinators with a kernel `flock`. Under that lock it repeats all
 candidate and live-project drift checks, rejects symlink ancestors, touches only the verified delta,
