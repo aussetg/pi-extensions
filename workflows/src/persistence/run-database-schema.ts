@@ -282,6 +282,52 @@ CREATE TABLE attempts (
 ) STRICT;
 CREATE INDEX attempts_run_status ON attempts(run_id, status, updated_at);
 
+CREATE TABLE agent_telemetry (
+  attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  operation_id TEXT NOT NULL REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  execution_id TEXT NOT NULL,
+  phase TEXT NOT NULL CHECK (phase IN (
+    'starting', 'idle', 'model', 'tool', 'retrying', 'yielded',
+    'stopping', 'finished', 'failed', 'stopped'
+  )),
+  agent_session_id TEXT,
+  model TEXT,
+  last_event_type TEXT NOT NULL,
+  progress_json TEXT NOT NULL CHECK (json_valid(progress_json)),
+  activity_count INTEGER NOT NULL CHECK (activity_count >= 0),
+  omitted_activity_count INTEGER NOT NULL CHECK (omitted_activity_count >= 0),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (run_id, attempt_id),
+  UNIQUE (run_id, execution_id)
+) STRICT;
+CREATE INDEX agent_telemetry_run_updated ON agent_telemetry(run_id, updated_at, attempt_id);
+
+CREATE TABLE agent_activities (
+  attempt_id TEXT NOT NULL REFERENCES agent_telemetry(attempt_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  ordinal INTEGER NOT NULL CHECK (ordinal >= 1),
+  source_sequence INTEGER NOT NULL CHECK (source_sequence >= 1),
+  type TEXT NOT NULL,
+  payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
+  payload_bytes INTEGER NOT NULL CHECK (payload_bytes >= 2),
+  at TEXT NOT NULL,
+  PRIMARY KEY (attempt_id, ordinal)
+) STRICT;
+CREATE INDEX agent_activities_attempt_time ON agent_activities(attempt_id, at, ordinal);
+
+CREATE TABLE coordinator_telemetry (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  run_id TEXT NOT NULL UNIQUE REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  state TEXT NOT NULL CHECK (state IN ('active', 'settled', 'exited')),
+  unit TEXT NOT NULL,
+  pid INTEGER NOT NULL CHECK (pid >= 1),
+  started_at TEXT NOT NULL,
+  heartbeat_at TEXT NOT NULL,
+  ended_at TEXT,
+  CHECK ((state = 'active') = (ended_at IS NULL))
+) STRICT;
+
 CREATE TABLE workspace_checkpoints (
   checkpoint_id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,

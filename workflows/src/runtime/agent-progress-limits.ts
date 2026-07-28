@@ -11,3 +11,12 @@ export const AGENT_PROGRESS_LIMITS = Object.freeze({
   recentWorkspacePaths: 64,
   workspacePathScalars: 4_096,
 } as const);
+
+/** Hard storage bounds for concise durable agent instrumentation. */
+export const AGENT_TELEMETRY_LIMITS = Object.freeze({
+  retainedActivities: 64,
+  activityBytes: 256 * 1024,
+  activityPayloadBytes: 24 * 1024,
+  overviewActivities: 8,
+  freshnessTouchMs: 1_000,
+} as const);

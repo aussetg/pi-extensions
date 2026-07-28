@@ -12,6 +12,7 @@ import {
   WorkflowRunDatabaseReader,
   WorkflowRunDatabaseRevisionConflictError,
 } from "../src/persistence/run-database.js";
+import { WorkflowAgentTelemetrySink } from "../src/agents/telemetry.js";
 import {
   workflowDefinitionHash,
   type WorkflowDefinitionRef,
@@ -1104,6 +1105,95 @@ describe("workflow run database", () => {
     expect(stopped.database.readAttempt("attempt_stopped")?.status).toBe("stopped");
     expect(stopped.database.readOperation(stoppedOperation.operationId)?.status).toBe("stopped");
     stopped.database.validateIntegrity();
+  });
+
+  it("persists bounded agent telemetry without advancing semantic revision", async () => {
+    const fixture = createRunningDatabase();
+    const database = fixture.database;
+    const operation = database.claimOperation({
+      expectedRevision: database.readRun().revision,
+      scopeId: database.readRun().rootScopeId,
+      cursor: 0,
+      kind: "agent",
+      sourceSite: "site-agent-telemetry",
+      semanticInputHash: hash("agent-telemetry-input"),
+      at: later(database.readRun().revision + 1),
+    }).operation;
+    const attempt = database.insertAttempt(database.readRun().revision, {
+      attemptId: "attempt_agent_telemetry",
+      runId: database.readRun().runId,
+      operationId: operation.operationId,
+      number: 1,
+      effect: "agent",
+      executionId: "execution_agent_telemetry",
+      status: "running",
+      usage: {},
+      createdAt: later(database.readRun().revision + 1),
+      updatedAt: later(database.readRun().revision + 1),
+    });
+    const revision = database.readRun().revision;
+    const sink = new WorkflowAgentTelemetrySink(database, {
+      limits: { retainedActivities: 3, activityBytes: 1_024 },
+    });
+    const base = {
+      executionId: attempt.executionId!,
+      operationId: operation.operationId,
+      attemptId: attempt.attemptId,
+    };
+    for (let sequence = 1; sequence <= 5; sequence++) {
+      await sink.emit({
+        ...base,
+        sequence,
+        at: later(database.readRun().revision + sequence),
+        type: "result-log",
+        message: `Finding ${sequence}`,
+      });
+    }
+    await sink.emit({
+      ...base,
+      sequence: 6,
+      at: later(database.readRun().revision + 6),
+      type: "model-end",
+      turn: 1,
+      usage: {
+        inputTokens: 100,
+        outputTokens: 25,
+        cacheReadTokens: 10,
+        cacheWriteTokens: 0,
+        providerRequests: 1,
+        cost: 0.01,
+        elapsedMs: 50,
+        complete: true,
+      },
+    });
+
+    expect(database.readRun().revision).toBe(revision);
+    expect(database.readAgentTelemetry(attempt.attemptId)).toMatchObject({
+      phase: "idle",
+      activityCount: 6,
+      omittedActivityCount: 3,
+      progress: {
+        usage: {
+          inputTokens: 100,
+          outputTokens: 25,
+          providerRequests: 1,
+          cost: 0.01,
+        },
+      },
+    });
+    expect(database.listRecentAgentActivities(attempt.attemptId, 64)
+      .map(activity => activity.type)).toEqual([
+        "result-log",
+        "result-log",
+        "model-end",
+      ]);
+    const projection = readWorkflowRunProjection(database, fixture.snapshot);
+    const projectedAttempt = projection.observability.attempts[0]!;
+    expect(projectedAttempt.attemptId).toBe(attempt.attemptId);
+    expect(projectedAttempt.agent?.recentActivity.some(
+      activity => activity.summary === "Result · Finding 5",
+    )).toBe(true);
+    database.validateIntegrity();
   });
 });
 

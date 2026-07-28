@@ -22,6 +22,7 @@ import {
   type WorkflowDefinitionReviewProjection,
   type WorkflowExperimentProjection,
   type WorkflowHumanInteractionProjection,
+  type WorkflowAttemptProjection,
   type WorkflowMeasurementProjection,
   type WorkflowMetricSetProjection,
   type WorkflowOperationProjection,
@@ -76,6 +77,9 @@ export function readWorkflowRunProjection(
       .filter(operation => operation.kind === "parallel" || operation.kind === "map" || operation.kind === "candidate")
       .map(operation => projectStructure(database, operation, projectedOperations));
     const humanInteractions = projectHumanInteractions(database, projectedOperations, candidates);
+    const attemptRecords = database.listOverviewAttempts(LIMITS.overviewAttempts);
+    const attempts = attemptRecords.map(attempt => projectAttempt(database, attempt));
+    const coordinator = database.readCoordinatorTelemetry();
     const attention = projectAttention(run.reason, projectedOperations, candidates, humanInteractions);
     const projection: WorkflowRunProjection = {
       runId: run.runId,
@@ -104,6 +108,13 @@ export function readWorkflowRunProjection(
       resources,
       humanInteractions,
       artifacts: database.listArtifacts({ limit: LIMITS.overviewArtifacts }).map(projectArtifact),
+      observability: {
+        attempts,
+        attemptOmittedCount: Math.max(0, database.countAttempts() - attempts.length),
+        ...(coordinator
+          ? { coordinator: structuredClone(coordinator) }
+          : {}),
+      },
       attention,
       latestEventSequence: database.latestEventSequence(),
       createdAt: run.createdAt,
@@ -114,6 +125,86 @@ export function readWorkflowRunProjection(
     boundProjection(projection);
     return projection;
   });
+}
+
+function projectAttempt(
+  database: WorkflowRunDatabaseReader,
+  attempt: ReturnType<WorkflowRunDatabaseReader["listOverviewAttempts"]>[number],
+): WorkflowAttemptProjection {
+  const telemetry = attempt.effect === "agent"
+    ? database.readAgentTelemetry(attempt.attemptId)
+    : undefined;
+  const recent = telemetry
+    ? database.listRecentAgentActivities(
+        attempt.attemptId,
+        LIMITS.overviewAgentActivities,
+      )
+    : [];
+  return {
+    attemptId: attempt.attemptId,
+    operationId: attempt.operationId,
+    number: attempt.number,
+    effect: attempt.effect,
+    ...(attempt.executionId ? { executionId: attempt.executionId } : {}),
+    status: attempt.status,
+    usage: structuredClone(attempt.usage),
+    ...(attempt.resources ? { resources: structuredClone(attempt.resources) } : {}),
+    createdAt: attempt.createdAt,
+    updatedAt: attempt.updatedAt,
+    ...(attempt.endedAt ? { endedAt: attempt.endedAt } : {}),
+    ...(telemetry ? {
+      agent: {
+        phase: telemetry.phase,
+        ...(telemetry.agentSessionId ? { agentSessionId: telemetry.agentSessionId } : {}),
+        ...(telemetry.model ? { model: bounded(telemetry.model, 512) } : {}),
+        lastEventType: telemetry.lastEventType,
+        progress: structuredClone(telemetry.progress),
+        recentActivity: recent.map(activity => ({
+          ordinal: activity.ordinal,
+          type: activity.type,
+          summary: activitySummary(activity.type, activity.payload),
+          at: activity.at,
+        })),
+        activityOmittedCount: telemetry.omittedActivityCount
+          + Math.max(0, telemetry.activityCount - telemetry.omittedActivityCount - recent.length),
+        updatedAt: telemetry.updatedAt,
+      },
+    } : {}),
+  };
+}
+
+function activitySummary(type: string, payload: JsonObject): string {
+  const text = (key: string) => typeof payload[key] === "string"
+    ? bounded(payload[key] as string, 512)
+    : undefined;
+  if (type === "model-start") return `Model turn ${payload.turn ?? "?"} · ${text("model") ?? "unknown model"}`;
+  if (type === "model-end") return `Model turn ${payload.turn ?? "?"} ended${text("stopReason") ? ` · ${text("stopReason")}` : ""}`;
+  if (type === "tool-start") return `${text("toolName") ?? "Tool"} started`;
+  if (type === "tool-end") return `${text("toolName") ?? "Tool"} ${payload.isError === true ? "failed" : "finished"}`;
+  if (type === "progress") {
+    const message = text("message") ?? "Progress reported";
+    return payload.current !== undefined && payload.total !== undefined
+      ? `${message} · ${payload.current}/${payload.total}`
+      : message;
+  }
+  if (type === "result-log") return `Result · ${text("message") ?? "logged"}`;
+  if (type === "artifact-published") return `Artifact published${text("name") ? ` · ${text("name")}` : ""}`;
+  if (type === "workspace-change") {
+    return `Workspace changed · ${Array.isArray(payload.changedPaths) ? payload.changedPaths.length : 0} paths`;
+  }
+  if (type === "provider-retry") return `Provider retry${text("message") ? ` · ${text("message")}` : ""}`;
+  if (type === "infrastructure-retry") {
+    return `Infrastructure recovery ${payload.failure ?? "?"} · retry in ${payload.delayMs ?? 0}ms`;
+  }
+  if (type === "compaction-start") return "Compacting context";
+  if (type === "compaction-end") return `Context compacted · ${payload.summaryBytes ?? 0} B`;
+  if (type === "finish-requested") return "Final result requested";
+  if (type === "finish-committed") return "Final result committed";
+  if (type === "termination") return `Worker ${text("outcome") ?? "ended"}`;
+  if (type === "session-open") return payload.resumed === true ? "Session resumed" : "Session opened";
+  if (type === "execution-start") return "Worker started";
+  if (type === "cancel-requested") return `Cancellation requested · ${text("reason") ?? "unknown"}`;
+  return bounded(type.replaceAll("-", " "), 512);
 }
 
 export function projectWorkflowDefinitionReview(
@@ -514,6 +605,22 @@ function assertSnapshotRunBinding(
 }
 
 function boundProjection(projection: WorkflowRunProjection): void {
+  while (bytes(projection) > LIMITS.projectionBytes
+    && projection.observability.attempts.some(attempt => attempt.agent?.recentActivity.length)) {
+    const attempt = projection.observability.attempts.find(value =>
+      value.agent?.recentActivity.length);
+    if (!attempt?.agent) break;
+    attempt.agent.recentActivity.shift();
+    attempt.agent.activityOmittedCount++;
+  }
+  while (bytes(projection) > LIMITS.projectionBytes
+    && projection.observability.attempts.length > 1) {
+    const terminal = projection.observability.attempts.findIndex(attempt =>
+      !["running", "waiting"].includes(attempt.status));
+    if (terminal < 0) break;
+    projection.observability.attempts.splice(terminal, 1);
+    projection.observability.attemptOmittedCount++;
+  }
   while (bytes(projection) > LIMITS.projectionBytes && projection.operations.length > 1) {
     projection.operations.pop();
     projection.operationOmittedCount++;

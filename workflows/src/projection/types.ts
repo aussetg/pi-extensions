@@ -8,6 +8,12 @@ import type {
   WorkflowScopeKind,
 } from "../persistence/run-database-types.js";
 import type {
+  AgentProgress,
+} from "../runtime/durable-types.js";
+import type {
+  WorkflowAgentTelemetryPhase,
+} from "../persistence/run-database-types.js";
+import type {
   WorkflowLaunchAuthority,
   WorkflowLaunchOrigin,
 } from "../persistence/workflow-launch-origin.js";
@@ -20,6 +26,8 @@ export const WORKFLOW_PROJECTION_LIMITS = Object.freeze({
   overviewMeasurements: 64,
   overviewExperiments: 64,
   overviewCheckpoints: 32,
+  overviewAttempts: 64,
+  overviewAgentActivities: 8,
   changedPathPreview: 16,
   pageEntries: 64,
   pageBytes: 256 * 1024,
@@ -204,6 +212,50 @@ export interface WorkflowHumanInteractionProjection {
   requestedAt?: string;
 }
 
+export interface WorkflowAgentActivityProjection {
+  ordinal: number;
+  type: string;
+  summary: string;
+  at: string;
+}
+
+export interface WorkflowAttemptProjection {
+  attemptId: string;
+  operationId: string;
+  number: number;
+  effect: "agent" | "command" | "measurement" | "verification" | "apply";
+  executionId?: string;
+  status: "running" | "waiting" | "completed" | "failed" | "stopped" | "cancelled";
+  usage: JsonObject;
+  resources?: JsonObject;
+  createdAt: string;
+  updatedAt: string;
+  endedAt?: string;
+  agent?: {
+    phase: WorkflowAgentTelemetryPhase;
+    agentSessionId?: string;
+    model?: string;
+    lastEventType: string;
+    progress: AgentProgress;
+    recentActivity: WorkflowAgentActivityProjection[];
+    activityOmittedCount: number;
+    updatedAt: string;
+  };
+}
+
+export interface WorkflowObservabilityProjection {
+  attempts: WorkflowAttemptProjection[];
+  attemptOmittedCount: number;
+  coordinator?: {
+    state: "active" | "settled" | "exited";
+    unit: string;
+    pid: number;
+    startedAt: string;
+    heartbeatAt: string;
+    endedAt?: string;
+  };
+}
+
 export interface WorkflowRunProjection {
   runId: string;
   shortRunId: string;
@@ -233,6 +285,7 @@ export interface WorkflowRunProjection {
   resources: WorkflowResourceProjection[];
   humanInteractions: WorkflowHumanInteractionProjection[];
   artifacts: WorkflowArtifactProjection[];
+  observability: WorkflowObservabilityProjection;
   attention: Array<{ code: string; summary: string; operationId?: string }>;
   latestEventSequence: number;
   createdAt: string;

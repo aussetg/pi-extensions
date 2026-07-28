@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import type {
   AgentContextBundle,
+  AgentEventSink,
+  AgentExecutionResult,
   AgentExecutionRequest,
   AgentExecutor,
   AgentProfileSnapshot,
@@ -29,14 +31,15 @@ import {
   WorkflowCandidateReviewDiffError,
 } from "../candidates/review-diff.js";
 import { scanCandidateTree } from "../candidates/tree.js";
-import type {
-  WorkflowAgentEffectExecutor,
-  WorkflowAgentExecutionRequest,
-  WorkflowApplyExecutor,
-  WorkflowAskExecutor,
-  WorkflowCommandEffectExecutor,
-  WorkflowStaticEffectBinding,
-  WorkflowVerificationExecutor,
+import {
+  WorkflowAgentEffectExecutionError,
+  type WorkflowAgentEffectExecutor,
+  type WorkflowAgentExecutionRequest,
+  type WorkflowApplyExecutor,
+  type WorkflowAskExecutor,
+  type WorkflowCommandEffectExecutor,
+  type WorkflowStaticEffectBinding,
+  type WorkflowVerificationExecutor,
 } from "./effect-adapters.js";
 import { WorkflowHumanSuspension } from "./semantic-engine.js";
 import { scanProjectSource } from "../workspaces/project-snapshot.js";
@@ -48,6 +51,7 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
     private readonly executor: AgentExecutor,
     private readonly protocol: AgentProtocolServer,
     private readonly launchWorkspace: { root: string; cwd: string; treeHash: string },
+    private readonly eventSink: AgentEventSink = { emit: async () => undefined },
   ) {}
 
   async execute(request: WorkflowAgentExecutionRequest) {
@@ -79,6 +83,7 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
             treeHash: this.launchWorkspace.treeHash,
           },
         };
+    let observed: AgentExecutionResult | undefined;
     const protocol = await this.protocol.authorize({
       executionId,
       operationId: request.operation.operationId,
@@ -121,17 +126,27 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
             resume: false,
           },
         };
-        const handle = await this.executor.start(executionRequest, { emit: async () => undefined });
+        const handle = await this.executor.start(executionRequest, this.eventSink);
         const outcome = await handle.wait();
         await handle.dispose?.();
         if (outcome.outcome !== "finished") {
-          throw new Error(`Workflow agent ended ${outcome.outcome}${"reason" in outcome && outcome.reason ? `: ${outcome.reason.summary}` : ""}`);
+          throw new WorkflowAgentEffectExecutionError(
+            `Workflow agent ended ${outcome.outcome}${"reason" in outcome && outcome.reason ? `: ${outcome.reason.summary}` : ""}`,
+            structuredClone(outcome.usage) as unknown as JsonObject,
+            outcome.resources
+              ? structuredClone(outcome.resources) as unknown as JsonObject
+              : undefined,
+          );
         }
+        observed = outcome;
       }
       const finish = await this.protocol.finish(executionId);
       if (!finish || finish.value === undefined || typeof finish.value !== "object" || Array.isArray(finish.value)) {
         throw new Error("Workflow agent completed without its exact finish_work receipt");
       }
+      const telemetryUsage = this.protocol.database
+        .readAgentTelemetry(request.attempt.attemptId)
+        ?.progress.usage;
       return {
         finish: {
           receiptId: `${executionId}-${finish.toolCallId}`,
@@ -139,6 +154,12 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
           output: finish.value as JsonObject,
         },
         published: await this.protocol.published(executionId),
+        ...((observed?.usage ?? telemetryUsage) ? {
+          usage: structuredClone(observed?.usage ?? telemetryUsage!) as unknown as JsonObject,
+        } : {}),
+        ...(observed?.resources ? {
+          resources: structuredClone(observed.resources) as unknown as JsonObject,
+        } : {}),
       };
     } finally {
       this.protocol.revoke(executionId);

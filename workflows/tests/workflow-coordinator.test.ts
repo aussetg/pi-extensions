@@ -47,6 +47,12 @@ describe("production workflow coordinator", () => {
     const database = WorkflowRunDatabase.open(fixture.databasePath);
     try {
       expect(database.readRun()).toMatchObject({ status: "completed", result: { value: "ready!" } });
+      expect(database.readCoordinatorTelemetry()).toMatchObject({
+        state: "settled",
+        unit: coordinatorUnitName(fixture.runId),
+        pid: process.pid,
+        endedAt: expect.any(String),
+      });
       database.validateIntegrity();
     } finally { database.close(); }
   });

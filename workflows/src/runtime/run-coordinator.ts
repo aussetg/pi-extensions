@@ -8,7 +8,10 @@ import {
   WorkflowRunDatabase,
   WorkflowRunDatabaseRevisionConflictError,
 } from "../persistence/run-database.js";
-import { assertCurrentCoordinatorProcessIdentity } from "./coordinator-identity.js";
+import {
+  assertCurrentCoordinatorProcessIdentity,
+  coordinatorUnitName,
+} from "./coordinator-identity.js";
 import { executePreparedWorkflowRun } from "./prepared-workflow-run.js";
 
 const SETTLED = new Set(["waiting", "paused", "completed", "failed", "stopped"]);
@@ -51,10 +54,20 @@ export class WorkflowRunCoordinator {
     await assertRunDirectory(this.runDir);
     const database = WorkflowRunDatabase.open(path.join(this.runDir, "run.sqlite"));
     let processed = 0;
+    let observation: { unit: string; pid: number } | undefined;
     try {
       const initial = database.readRun();
       if (path.basename(this.runDir) !== initial.runId) throw new Error("Coordinator run directory and database identity differ");
       if (this.identityCheck) await this.identityCheck(initial.runId);
+      const coordinator = { unit: coordinatorUnitName(initial.runId), pid: process.pid };
+      try {
+        if (database.startCoordinatorTelemetry({
+          ...coordinator,
+          at: new Date().toISOString(),
+        })) {
+          observation = coordinator;
+        }
+      } catch { /* health evidence never controls workflow execution */ }
       processed += await drain(database);
       let current = database.readRun();
       if (SETTLED.has(current.status)) {
@@ -71,10 +84,22 @@ export class WorkflowRunCoordinator {
       signal?.addEventListener("abort", external, { once: true });
       if (signal?.aborted) external();
       let pumping = true;
+      let lastHeartbeat = Date.now();
       const pump = (async () => {
         while (pumping && !execution.signal.aborted) {
           await delay(this.pollIntervalMs, execution.signal);
           if (!pumping || execution.signal.aborted) break;
+          if (observation && Date.now() - lastHeartbeat >= 1_000) {
+            try {
+              database.heartbeatCoordinatorTelemetry({
+                ...observation,
+                at: new Date().toISOString(),
+              });
+            } catch {
+              observation = undefined;
+            }
+            lastHeartbeat = Date.now();
+          }
           const count = await drain(database);
           processed += count;
           if (count > 0) {
@@ -105,6 +130,16 @@ export class WorkflowRunCoordinator {
       await this.publishAttention();
       return { runId: current.runId, status: current.status, processed };
     } finally {
+      if (observation) {
+        try {
+          const status = database.readRun().status;
+          database.finishCoordinatorTelemetry({
+            ...observation,
+            state: SETTLED.has(status) ? "settled" : "exited",
+            at: new Date().toISOString(),
+          });
+        } catch { /* health evidence must never replace the execution outcome */ }
+      }
       database.close();
     }
   }

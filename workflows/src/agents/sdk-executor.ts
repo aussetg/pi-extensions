@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { zeroUsage } from "../runtime/durable-types.js";
+import { toResourceMeasurement, type CgroupMetrics } from "../systemd/cgroup-metrics.js";
 import {
   SystemdUserUnitLauncher,
   workflowUnitName,
@@ -259,10 +260,16 @@ abstract class SystemdCycle implements AgentExecutionHandle {
     await fs.promises.rm(this.resultPath, { force: true }).catch(() => undefined);
   }
 
-  protected async resultOrFailure(summary: string): Promise<AgentExecutionResult> {
+  protected async resultOrFailure(
+    summary: string,
+    metrics?: CgroupMetrics,
+  ): Promise<AgentExecutionResult> {
     if (this.settled) return this.settled;
     const reported = await readWorkerResult(this.resultPath);
-    this.settled = reconcileWorkerResult(this.request, reported, this.cancelled, summary);
+    const result = reconcileWorkerResult(this.request, reported, this.cancelled, summary);
+    this.settled = metrics
+      ? { ...result, resources: toResourceMeasurement(metrics) }
+      : result;
     return this.settled;
   }
 }
@@ -277,7 +284,10 @@ class LaunchedSystemdCycle extends SystemdCycle {
   async wait(): Promise<AgentExecutionResult> {
     if (this.settled) return this.settled;
     const completion = await this.service.wait();
-    const result = await this.resultOrFailure(`SDK worker unit ended with ${completion.outcome}`);
+    const result = await this.resultOrFailure(
+      `SDK worker unit ended with ${completion.outcome}`,
+      completion.metrics,
+    );
     await this.service.collect().catch(() => undefined);
     return result;
   }
@@ -299,8 +309,11 @@ class ExistingSystemdCycle extends SystemdCycle {
 
   async wait(): Promise<AgentExecutionResult> {
     while (active((await this.launcher.inspect(this.unit)).activeState)) await delay(50);
-    const result = await this.resultOrFailure("Recovered SDK worker unit emitted no result receipt");
-    await this.launcher.collect(this.unit).catch(() => undefined);
+    const cleanup = await this.launcher.collect(this.unit).catch(() => undefined);
+    const result = await this.resultOrFailure(
+      "Recovered SDK worker unit emitted no result receipt",
+      cleanup?.metrics,
+    );
     return result;
   }
 

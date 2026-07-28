@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { SdkAgentWorkerExecutor } from "../agents/sdk-executor.js";
+import { WorkflowAgentTelemetrySink } from "../agents/telemetry.js";
 import { AgentProtocolServer } from "../agents/sdk-protocol-server.js";
 import { HostAgentMediatedToolExecutor } from "../agents/host-mediator.js";
 import { KagiWebMediator } from "../agents/kagi-mediator.js";
@@ -86,12 +87,17 @@ export async function executePreparedWorkflowRun(
     ...(webKey ? { web: new KagiWebMediator({ apiKey: webKey }) } : {}),
     maximumCommandOutputBytes: 8 * 1024 * 1024,
   });
-  const protocol = new AgentProtocolServer(runDir, database, artifacts, { mediatedTools: mediated });
+  const telemetry = new WorkflowAgentTelemetrySink(database);
+  const protocol = new AgentProtocolServer(runDir, database, artifacts, {
+    mediatedTools: mediated,
+    eventSink: telemetry,
+  });
   await protocol.start();
   const agent = new WorkflowProductionAgentExecutor(
     new SdkAgentWorkerExecutor(),
     protocol,
     { root: projectRoot, cwd: projectCwd, treeHash: manifest.treeHash },
+    telemetry,
   );
   const command = new WorkflowProductionCommandExecutor(
     runDir,

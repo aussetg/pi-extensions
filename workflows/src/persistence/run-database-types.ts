@@ -1,6 +1,9 @@
 import type { WorkflowMeasurementResourceBinding } from "./workflow-invocation.js";
 import type { JsonObject, JsonValue } from "../types.js";
-import type { SafetyConfiguration } from "../runtime/durable-types.js";
+import type {
+  AgentProgress,
+  SafetyConfiguration,
+} from "../runtime/durable-types.js";
 import type { MetricCohortDelta, PersistedMetricState } from "../measurements/metrics.js";
 import type { MeasurementProfileSnapshot } from "../measurements/profiles.js";
 import type {
@@ -265,6 +268,54 @@ export interface WorkflowAttemptRecord {
   resources?: JsonObject;
   createdAt: string;
   updatedAt: string;
+  endedAt?: string;
+}
+
+export type WorkflowAgentTelemetryPhase =
+  | "starting"
+  | "idle"
+  | "model"
+  | "tool"
+  | "retrying"
+  | "yielded"
+  | "stopping"
+  | "finished"
+  | "failed"
+  | "stopped";
+
+export interface WorkflowAgentTelemetryRecord {
+  attemptId: string;
+  runId: string;
+  operationId: string;
+  executionId: string;
+  phase: WorkflowAgentTelemetryPhase;
+  agentSessionId?: string;
+  model?: string;
+  lastEventType: string;
+  progress: AgentProgress;
+  activityCount: number;
+  omittedActivityCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkflowAgentActivityRecord {
+  attemptId: string;
+  ordinal: number;
+  sourceSequence: number;
+  type: string;
+  payload: JsonObject;
+  payloadBytes: number;
+  at: string;
+}
+
+export interface WorkflowCoordinatorTelemetryRecord {
+  runId: string;
+  state: "active" | "settled" | "exited";
+  unit: string;
+  pid: number;
+  startedAt: string;
+  heartbeatAt: string;
   endedAt?: string;
 }
 

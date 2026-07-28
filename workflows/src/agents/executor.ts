@@ -4,6 +4,7 @@ import type {
   AgentProgress,
   ArtifactRef,
   SafetyConfiguration,
+  ResourceMeasurement,
   StructuredReason,
   UsageMeasurement,
   WorkspaceRef,
@@ -172,13 +173,14 @@ export type AgentEvent = AgentEventBase &
     | { type: "compaction-start" }
     | { type: "compaction-end"; summaryBytes: number }
     | { type: "provider-retry"; delayMs?: number; message?: string }
+    | { type: "infrastructure-retry"; failure: number; delayMs: number; reason: StructuredReason }
     | { type: "finish-requested"; toolCallId: string }
     | { type: "finish-committed"; finish: AgentFinishRecord }
     | { type: "cancel-requested"; reason: AgentCancellationReason }
     | { type: "termination"; outcome: "finished" | "yielded" | "failed" | "stopped"; reason?: StructuredReason }
   );
 
-export type AgentExecutionResult =
+export type AgentExecutionResult = (
   | {
       outcome: "finished";
       finish: AgentFinishRecord;
@@ -212,7 +214,8 @@ export type AgentExecutionResult =
       reason?: StructuredReason;
       usage: UsageMeasurement;
       transcriptComplete: boolean;
-    };
+    }
+  ) & { resources?: ResourceMeasurement };
 
 export type AgentCancellationReason = "run-stop" | "scope-failure" | "stop-effect" | "coordinator-shutdown";
 

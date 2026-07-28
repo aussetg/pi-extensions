@@ -7,7 +7,15 @@ import { WORKFLOW_RUNTIME_API_HASH } from "../definition/workflow-language.js";
 import type { WorkflowInvocationSnapshot } from "./workflow-invocation.js";
 import { assertWorkflowInvocationSnapshot } from "./workflow-invocation.js";
 import type { JsonObject, JsonSchema, JsonValue } from "../types.js";
-import type { SafetyConfiguration } from "../runtime/durable-types.js";
+import type {
+  AgentProgress,
+  SafetyConfiguration,
+  UsageMeasurement,
+} from "../runtime/durable-types.js";
+import {
+  AGENT_PROGRESS_LIMITS,
+  AGENT_TELEMETRY_LIMITS,
+} from "../runtime/agent-progress-limits.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
 import {
@@ -59,6 +67,8 @@ import type {
   CompleteWorkflowStructuralJoinInput,
   CreateWorkflowChildScopeSpec,
   SettleWorkflowEffectInput,
+  WorkflowAgentActivityRecord,
+  WorkflowAgentTelemetryRecord,
   WorkflowArtifactRecord,
   WorkflowAttemptRecord,
   WorkflowCandidateApplyRecord,
@@ -69,6 +79,7 @@ import type {
   WorkflowCandidateWorkspaceRecord,
   WorkflowEffectSettlementRecord,
   WorkflowControlRequestRecord,
+  WorkflowCoordinatorTelemetryRecord,
   WorkflowHumanInteractionRecord,
   WorkflowInvocationResourceRecord,
   WorkflowExperimentRecord,
@@ -196,6 +207,22 @@ export interface CompleteWorkflowAttemptInput {
   at: string;
 }
 
+export interface WriteWorkflowAgentTelemetryInput {
+  state: WorkflowAgentTelemetryRecord;
+  activity?: WorkflowAgentActivityRecord;
+  limits?: {
+    retainedActivities?: number;
+    activityBytes?: number;
+    activityPayloadBytes?: number;
+  };
+}
+
+export interface StartWorkflowCoordinatorTelemetryInput {
+  unit: string;
+  pid: number;
+  at: string;
+}
+
 export class WorkflowRunDatabaseRevisionConflictError extends Error {
   constructor(readonly expected: number, readonly actual: number) {
     super(`Workflow run revision changed: expected ${expected}, found ${actual}`);
@@ -258,6 +285,7 @@ export function workflowInvocationIdentityHash(snapshot: WorkflowInvocationSnaps
 
 export class WorkflowRunDatabaseReader implements Disposable {
   protected closed = false;
+  private observabilitySchemaAvailable?: boolean;
 
   protected constructor(
     protected readonly database: DatabaseSync,
@@ -624,6 +652,67 @@ export class WorkflowRunDatabaseReader implements Disposable {
       .map(attemptFromRow);
   }
 
+  listOverviewAttempts(limit = 64): WorkflowAttemptRecord[] {
+    this.assertOpen();
+    const bounded = pageLimit(limit);
+    return (this.database.prepare(`
+      SELECT * FROM attempts
+      ORDER BY
+        CASE WHEN status IN ('running', 'waiting') THEN 0 ELSE 1 END,
+        updated_at DESC,
+        attempt_id DESC
+      LIMIT ?
+    `).all(bounded) as SqlRow[]).map(attemptFromRow);
+  }
+
+  countAttempts(): number {
+    this.assertOpen();
+    return requiredNumber(
+      this.database.prepare("SELECT count(*) AS value FROM attempts").get() as SqlRow,
+      "value",
+    );
+  }
+
+  readAgentTelemetry(attemptId: string): WorkflowAgentTelemetryRecord | undefined {
+    this.assertOpen();
+    assertIdentifier(attemptId, "workflow agent telemetry attempt id");
+    if (!this.hasObservabilitySchema()) return undefined;
+    const row = this.database.prepare(
+      "SELECT * FROM agent_telemetry WHERE attempt_id = ?",
+    ).get(attemptId) as SqlRow | undefined;
+    return row ? agentTelemetryFromRow(row) : undefined;
+  }
+
+  listRecentAgentActivities(
+    attemptId: string,
+    limit: number = AGENT_TELEMETRY_LIMITS.overviewActivities,
+  ): WorkflowAgentActivityRecord[] {
+    this.assertOpen();
+    assertIdentifier(attemptId, "workflow agent activity attempt id");
+    const bounded = Math.min(
+      pageLimit(limit),
+      AGENT_TELEMETRY_LIMITS.retainedActivities,
+    );
+    if (!this.hasObservabilitySchema()) return [];
+    return (this.database.prepare(`
+      SELECT * FROM (
+        SELECT * FROM agent_activities
+        WHERE attempt_id = ?
+        ORDER BY ordinal DESC
+        LIMIT ?
+      ) ORDER BY ordinal
+    `).all(attemptId, bounded) as SqlRow[]).map(agentActivityFromRow);
+  }
+
+  readCoordinatorTelemetry(): WorkflowCoordinatorTelemetryRecord | undefined {
+    this.assertOpen();
+    if (!this.hasObservabilitySchema()) return undefined;
+    const row = this.database.prepare(
+      "SELECT * FROM coordinator_telemetry WHERE singleton = 1",
+    ).get() as SqlRow | undefined;
+    return row ? coordinatorTelemetryFromRow(row) : undefined;
+  }
+
   listWorkspaceCheckpoints(options: {
     after?: { createdAt: string; checkpointId: string };
     limit?: number;
@@ -800,6 +889,33 @@ export class WorkflowRunDatabaseReader implements Disposable {
       assertControlRequestRecord(control);
       if (control.runId !== run.runId) throw corrupt(`Workflow control request ${control.requestId} belongs to another run`);
     }
+    if (this.hasObservabilitySchema()) {
+      for (const attempt of this.listOverviewAttempts(256)) {
+        const telemetry = this.readAgentTelemetry(attempt.attemptId);
+        if (!telemetry) continue;
+        assertAgentTelemetryRecord(telemetry);
+        if (attempt.effect !== "agent"
+          || telemetry.runId !== run.runId
+          || telemetry.operationId !== attempt.operationId
+          || telemetry.executionId !== attempt.executionId) {
+          throw corrupt(`Workflow agent telemetry ${telemetry.attemptId} is corrupt`);
+        }
+        for (const activity of this.listRecentAgentActivities(
+          attempt.attemptId,
+          AGENT_TELEMETRY_LIMITS.retainedActivities,
+        )) {
+          assertAgentActivityRecord(activity);
+          if (activity.attemptId !== telemetry.attemptId
+            || activity.ordinal > telemetry.activityCount) {
+            throw corrupt(`Workflow agent activity ${activity.ordinal} is corrupt`);
+          }
+        }
+      }
+      const coordinator = this.readCoordinatorTelemetry();
+      if (coordinator && coordinator.runId !== run.runId) {
+        throw corrupt("Workflow coordinator telemetry belongs to another run");
+      }
+    }
     if (run.status === "completed") {
       const rootScope = this.readScope(run.rootScopeId)!;
       if (rootScope.status !== "completed" || rootScope.terminalKey !== run.rootTerminalKey) {
@@ -829,6 +945,21 @@ export class WorkflowRunDatabaseReader implements Disposable {
 
   protected assertOpen(): void {
     if (this.closed) throw new Error("Workflow run database connection is closed");
+  }
+
+  protected hasObservabilitySchema(): boolean {
+    this.assertOpen();
+    if (this.observabilitySchemaAvailable !== undefined) {
+      return this.observabilitySchemaAvailable;
+    }
+    const rows = this.database.prepare(`
+      SELECT name FROM sqlite_master
+      WHERE type = 'table'
+        AND name IN ('agent_telemetry', 'agent_activities', 'coordinator_telemetry')
+      ORDER BY name
+    `).all() as SqlRow[];
+    this.observabilitySchemaAvailable = rows.length === 3;
+    return this.observabilitySchemaAvailable;
   }
 
   protected expectedPreviousCallKey(scope: WorkflowScopeRecord, cursor?: number): string {
@@ -2057,6 +2188,229 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       return {};
     });
     return this.readAttempt(input.attemptId)!;
+  }
+
+  /**
+   * Observability is durable evidence, not workflow authority. These writes do
+   * not advance the semantic run revision or alter run/operation state.
+   */
+  writeAgentTelemetry(
+    input: WriteWorkflowAgentTelemetryInput,
+  ): WorkflowAgentTelemetryRecord | undefined {
+    this.assertOpen();
+    if (!this.hasObservabilitySchema()) return undefined;
+    assertAgentTelemetryRecord(input.state);
+    if (input.activity) assertAgentActivityRecord(input.activity);
+    const retainedActivities = loweredObservabilityLimit(
+      input.limits?.retainedActivities,
+      AGENT_TELEMETRY_LIMITS.retainedActivities,
+      "retained agent activities",
+    );
+    const activityBytes = loweredObservabilityLimit(
+      input.limits?.activityBytes,
+      AGENT_TELEMETRY_LIMITS.activityBytes,
+      "agent activity bytes",
+    );
+    const activityPayloadBytes = loweredObservabilityLimit(
+      input.limits?.activityPayloadBytes,
+      AGENT_TELEMETRY_LIMITS.activityPayloadBytes,
+      "agent activity payload bytes",
+    );
+    if (input.activity && input.activity.payloadBytes > activityPayloadBytes) {
+      throw new TypeError("Agent activity payload exceeds its storage bound");
+    }
+
+    this.database.exec("BEGIN IMMEDIATE");
+    try {
+      const run = this.readRun();
+      const attempt = this.readAttempt(input.state.attemptId);
+      const operation = this.readOperation(input.state.operationId);
+      if (!attempt || !operation
+        || input.state.runId !== run.runId
+        || attempt.runId !== run.runId
+        || attempt.operationId !== operation.operationId
+        || attempt.effect !== "agent"
+        || attempt.executionId !== input.state.executionId) {
+        throw state("Agent telemetry differs from its exact operation attempt");
+      }
+      const previous = this.readAgentTelemetry(input.state.attemptId);
+      if (previous) {
+        const expectedActivityCount = previous.activityCount
+          + (input.activity ? 1 : 0);
+        if (input.state.createdAt !== previous.createdAt
+          || input.state.activityCount !== expectedActivityCount
+          || input.state.omittedActivityCount !== previous.omittedActivityCount) {
+          throw state("Agent telemetry counters changed unexpectedly");
+        }
+      } else if (input.state.activityCount !== (input.activity ? 1 : 0)
+        || input.state.omittedActivityCount !== 0) {
+        throw state("Initial agent telemetry counters are invalid");
+      }
+      if (input.activity
+        && (input.activity.attemptId !== input.state.attemptId
+          || input.activity.ordinal !== input.state.activityCount)) {
+        throw state("Agent activity differs from its telemetry state");
+      }
+
+      this.database.prepare(`
+        INSERT INTO agent_telemetry(
+          attempt_id, run_id, operation_id, execution_id, phase,
+          agent_session_id, model, last_event_type, progress_json,
+          activity_count, omitted_activity_count, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(attempt_id) DO UPDATE SET
+          phase = excluded.phase,
+          agent_session_id = excluded.agent_session_id,
+          model = excluded.model,
+          last_event_type = excluded.last_event_type,
+          progress_json = excluded.progress_json,
+          activity_count = excluded.activity_count,
+          omitted_activity_count = excluded.omitted_activity_count,
+          updated_at = excluded.updated_at
+      `).run(
+        input.state.attemptId,
+        input.state.runId,
+        input.state.operationId,
+        input.state.executionId,
+        input.state.phase,
+        input.state.agentSessionId ?? null,
+        input.state.model ?? null,
+        input.state.lastEventType,
+        json(input.state.progress as unknown as JsonValue),
+        input.state.activityCount,
+        input.state.omittedActivityCount,
+        input.state.createdAt,
+        input.state.updatedAt,
+      );
+      if (input.activity) {
+        this.database.prepare(`
+          INSERT INTO agent_activities(
+            attempt_id, ordinal, source_sequence, type,
+            payload_json, payload_bytes, at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          input.activity.attemptId,
+          input.activity.ordinal,
+          input.activity.sourceSequence,
+          input.activity.type,
+          json(input.activity.payload),
+          input.activity.payloadBytes,
+          input.activity.at,
+        );
+      }
+
+      const before = requiredNumber(this.database.prepare(
+        "SELECT count(*) AS value FROM agent_activities WHERE attempt_id = ?",
+      ).get(input.state.attemptId) as SqlRow, "value");
+      this.database.prepare(`
+        DELETE FROM agent_activities
+        WHERE attempt_id = ? AND ordinal IN (
+          SELECT ordinal FROM agent_activities
+          WHERE attempt_id = ?
+          ORDER BY ordinal DESC
+          LIMIT -1 OFFSET ?
+        )
+      `).run(input.state.attemptId, input.state.attemptId, retainedActivities);
+      for (;;) {
+        const total = requiredNumber(this.database.prepare(
+          "SELECT coalesce(sum(payload_bytes), 0) AS value FROM agent_activities WHERE attempt_id = ?",
+        ).get(input.state.attemptId) as SqlRow, "value");
+        if (total <= activityBytes) break;
+        this.database.prepare(`
+          DELETE FROM agent_activities
+          WHERE attempt_id = ? AND ordinal = (
+            SELECT min(ordinal) FROM agent_activities WHERE attempt_id = ?
+          )
+        `).run(input.state.attemptId, input.state.attemptId);
+      }
+      const after = requiredNumber(this.database.prepare(
+        "SELECT count(*) AS value FROM agent_activities WHERE attempt_id = ?",
+      ).get(input.state.attemptId) as SqlRow, "value");
+      const omitted = input.state.omittedActivityCount
+        + Math.max(0, before - after);
+      if (omitted !== input.state.omittedActivityCount) {
+        this.database.prepare(`
+          UPDATE agent_telemetry SET omitted_activity_count = ?
+          WHERE attempt_id = ?
+        `).run(omitted, input.state.attemptId);
+      }
+      this.database.exec("COMMIT");
+    } catch (error) {
+      try { this.database.exec("ROLLBACK"); } catch { /* preserve original error */ }
+      throw error;
+    }
+    return this.readAgentTelemetry(input.state.attemptId);
+  }
+
+  startCoordinatorTelemetry(
+    input: StartWorkflowCoordinatorTelemetryInput,
+  ): WorkflowCoordinatorTelemetryRecord | undefined {
+    this.assertOpen();
+    if (!this.hasObservabilitySchema()) return undefined;
+    assertText(input.unit, "workflow coordinator unit", 512);
+    assertPositiveInteger(input.pid, "workflow coordinator pid");
+    assertIsoDate(input.at, "workflow coordinator start time");
+    const run = this.readRun();
+    this.database.prepare(`
+      INSERT INTO coordinator_telemetry(
+        singleton, run_id, state, unit, pid, started_at, heartbeat_at, ended_at
+      ) VALUES (1, ?, 'active', ?, ?, ?, ?, NULL)
+      ON CONFLICT(singleton) DO UPDATE SET
+        run_id = excluded.run_id,
+        state = 'active',
+        unit = excluded.unit,
+        pid = excluded.pid,
+        started_at = excluded.started_at,
+        heartbeat_at = excluded.heartbeat_at,
+        ended_at = NULL
+    `).run(run.runId, input.unit, input.pid, input.at, input.at);
+    return this.readCoordinatorTelemetry();
+  }
+
+  heartbeatCoordinatorTelemetry(
+    input: StartWorkflowCoordinatorTelemetryInput,
+  ): WorkflowCoordinatorTelemetryRecord | undefined {
+    this.assertOpen();
+    if (!this.hasObservabilitySchema()) return undefined;
+    assertText(input.unit, "workflow coordinator unit", 512);
+    assertPositiveInteger(input.pid, "workflow coordinator pid");
+    assertIsoDate(input.at, "workflow coordinator heartbeat time");
+    const changed = this.database.prepare(`
+      UPDATE coordinator_telemetry SET heartbeat_at = ?
+      WHERE singleton = 1 AND state = 'active' AND unit = ? AND pid = ?
+    `).run(input.at, input.unit, input.pid).changes;
+    if (changed !== 1) {
+      throw state("Workflow coordinator heartbeat differs from its active observation");
+    }
+    return this.readCoordinatorTelemetry();
+  }
+
+  finishCoordinatorTelemetry(input: {
+    unit: string;
+    pid: number;
+    state: "settled" | "exited";
+    at: string;
+  }): WorkflowCoordinatorTelemetryRecord | undefined {
+    this.assertOpen();
+    if (!this.hasObservabilitySchema()) return undefined;
+    assertText(input.unit, "workflow coordinator unit", 512);
+    assertPositiveInteger(input.pid, "workflow coordinator pid");
+    assertIsoDate(input.at, "workflow coordinator finish time");
+    const changed = this.database.prepare(`
+      UPDATE coordinator_telemetry
+      SET state = ?, heartbeat_at = ?, ended_at = ?
+      WHERE singleton = 1 AND state = 'active' AND unit = ? AND pid = ?
+    `).run(
+      input.state,
+      input.at,
+      input.at,
+      input.unit,
+      input.pid,
+    ).changes;
+    if (changed !== 1) {
+      throw state("Workflow coordinator finish differs from its active observation");
+    }
+    return this.readCoordinatorTelemetry();
   }
 
   insertWorkspaceCheckpoint(
@@ -3633,6 +3987,62 @@ function attemptFromRow(row: SqlRow): WorkflowAttemptRecord {
   };
 }
 
+function agentTelemetryFromRow(row: SqlRow): WorkflowAgentTelemetryRecord {
+  const result: WorkflowAgentTelemetryRecord = {
+    attemptId: requiredString(row, "attempt_id"),
+    runId: requiredString(row, "run_id"),
+    operationId: requiredString(row, "operation_id"),
+    executionId: requiredString(row, "execution_id"),
+    phase: requiredString(row, "phase") as WorkflowAgentTelemetryRecord["phase"],
+    ...(optionalString(row, "agent_session_id") ? {
+      agentSessionId: optionalString(row, "agent_session_id")!,
+    } : {}),
+    ...(optionalString(row, "model")
+      ? { model: optionalString(row, "model")! }
+      : {}),
+    lastEventType: requiredString(row, "last_event_type"),
+    progress: jsonColumnRequired<JsonValue>(row, "progress_json") as unknown as AgentProgress,
+    activityCount: requiredNumber(row, "activity_count"),
+    omittedActivityCount: requiredNumber(row, "omitted_activity_count"),
+    createdAt: requiredString(row, "created_at"),
+    updatedAt: requiredString(row, "updated_at"),
+  };
+  assertAgentTelemetryRecord(result);
+  return result;
+}
+
+function agentActivityFromRow(row: SqlRow): WorkflowAgentActivityRecord {
+  const result: WorkflowAgentActivityRecord = {
+    attemptId: requiredString(row, "attempt_id"),
+    ordinal: requiredNumber(row, "ordinal"),
+    sourceSequence: requiredNumber(row, "source_sequence"),
+    type: requiredString(row, "type"),
+    payload: jsonColumnRequired<JsonObject>(row, "payload_json"),
+    payloadBytes: requiredNumber(row, "payload_bytes"),
+    at: requiredString(row, "at"),
+  };
+  assertAgentActivityRecord(result);
+  return result;
+}
+
+function coordinatorTelemetryFromRow(
+  row: SqlRow,
+): WorkflowCoordinatorTelemetryRecord {
+  const result: WorkflowCoordinatorTelemetryRecord = {
+    runId: requiredString(row, "run_id"),
+    state: requiredString(row, "state") as WorkflowCoordinatorTelemetryRecord["state"],
+    unit: requiredString(row, "unit"),
+    pid: requiredNumber(row, "pid"),
+    startedAt: requiredString(row, "started_at"),
+    heartbeatAt: requiredString(row, "heartbeat_at"),
+    ...(optionalString(row, "ended_at")
+      ? { endedAt: optionalString(row, "ended_at")! }
+      : {}),
+  };
+  assertCoordinatorTelemetryRecord(result);
+  return result;
+}
+
 function workspaceCheckpointFromRow(row: SqlRow): WorkflowWorkspaceCheckpointRecord {
   return {
     checkpointId: requiredString(row, "checkpoint_id"),
@@ -4259,6 +4669,171 @@ function assertAttemptRecord(attempt: WorkflowAttemptRecord): void {
   if (["running", "waiting"].includes(attempt.status) === Boolean(attempt.endedAt)) {
     throw new TypeError("Workflow attempt terminal fields are inconsistent");
   }
+}
+
+function assertAgentTelemetryRecord(value: WorkflowAgentTelemetryRecord): void {
+  assertIdentifier(value.attemptId, "workflow agent telemetry attempt id");
+  assertIdentifier(value.runId, "workflow agent telemetry run id");
+  assertIdentifier(value.operationId, "workflow agent telemetry operation id");
+  assertIdentifier(value.executionId, "workflow agent telemetry execution id");
+  if (!new Set([
+    "starting", "idle", "model", "tool", "retrying", "yielded",
+    "stopping", "finished", "failed", "stopped",
+  ]).has(value.phase)) {
+    throw new TypeError("Invalid workflow agent telemetry phase");
+  }
+  if (value.agentSessionId) {
+    assertIdentifier(value.agentSessionId, "workflow agent session id");
+  }
+  if (value.model) assertText(value.model, "workflow agent telemetry model", 512);
+  assertText(value.lastEventType, "workflow agent telemetry event type", 64);
+  assertAgentProgress(value.progress);
+  assertNonNegativeInteger(
+    value.activityCount,
+    "workflow agent telemetry activity count",
+  );
+  assertNonNegativeInteger(
+    value.omittedActivityCount,
+    "workflow agent omitted activity count",
+  );
+  if (value.omittedActivityCount > value.activityCount) {
+    throw new TypeError("Workflow agent omitted activity count exceeds its total");
+  }
+  assertIsoDate(value.createdAt, "workflow agent telemetry creation time");
+  assertIsoDate(value.updatedAt, "workflow agent telemetry update time");
+}
+
+function assertAgentActivityRecord(value: WorkflowAgentActivityRecord): void {
+  assertIdentifier(value.attemptId, "workflow agent activity attempt id");
+  assertPositiveInteger(value.ordinal, "workflow agent activity ordinal");
+  assertPositiveInteger(value.sourceSequence, "workflow agent activity source sequence");
+  assertText(value.type, "workflow agent activity type", 64);
+  canonicalJsonValue(value.payload, jsonLimits());
+  assertPositiveInteger(value.payloadBytes, "workflow agent activity payload bytes");
+  if (value.payloadBytes !== Buffer.byteLength(json(value.payload), "utf8")) {
+    throw new TypeError("Workflow agent activity payload byte count differs");
+  }
+  if (value.payloadBytes > AGENT_TELEMETRY_LIMITS.activityPayloadBytes) {
+    throw new TypeError("Workflow agent activity payload exceeds its hard bound");
+  }
+  assertIsoDate(value.at, "workflow agent activity time");
+}
+
+function assertAgentProgress(value: AgentProgress): void {
+  if (!value || typeof value !== "object") {
+    throw new TypeError("Invalid workflow agent progress");
+  }
+  if (value.message !== undefined) {
+    assertText(
+      value.message,
+      "workflow agent progress message",
+      AGENT_PROGRESS_LIMITS.messageScalars,
+    );
+  }
+  if (value.current !== undefined) {
+    assertNonNegativeInteger(value.current, "workflow agent progress current");
+  }
+  if (value.total !== undefined) {
+    assertNonNegativeInteger(value.total, "workflow agent progress total");
+  }
+  if (!Array.isArray(value.metrics)
+    || value.metrics.length > AGENT_PROGRESS_LIMITS.metrics) {
+    throw new TypeError("Invalid workflow agent progress metrics");
+  }
+  for (const metric of value.metrics) {
+    assertText(
+      metric.name,
+      "workflow agent progress metric name",
+      AGENT_PROGRESS_LIMITS.metricNameScalars,
+    );
+    if (!Number.isFinite(metric.value)
+      || Math.abs(metric.value) > AGENT_PROGRESS_LIMITS.metricAbsoluteValue) {
+      throw new TypeError("Invalid workflow agent progress metric value");
+    }
+    if (metric.unit !== undefined) {
+      assertText(
+        metric.unit,
+        "workflow agent progress metric unit",
+        AGENT_PROGRESS_LIMITS.metricUnitScalars,
+      );
+    }
+  }
+  assertUsageMeasurement(value.usage);
+  assertNonNegativeInteger(value.modelTurn, "workflow agent model turn");
+  if (value.currentTool !== undefined) {
+    assertText(value.currentTool, "workflow agent current tool", 256);
+  }
+  assertNonNegativeInteger(value.toolCount, "workflow agent tool count");
+  assertNonNegativeInteger(value.retries, "workflow agent retry count");
+  assertNonNegativeInteger(
+    value.workspaceChangeCount,
+    "workflow agent workspace change count",
+  );
+  if (!Array.isArray(value.recentWorkspaceChanges)
+    || value.recentWorkspaceChanges.length
+      > AGENT_PROGRESS_LIMITS.recentWorkspacePaths) {
+    throw new TypeError("Invalid workflow agent workspace change list");
+  }
+  for (const pathValue of value.recentWorkspaceChanges) {
+    assertText(
+      pathValue,
+      "workflow agent workspace path",
+      AGENT_PROGRESS_LIMITS.workspacePathScalars,
+    );
+  }
+  if (value.resources) {
+    canonicalJsonValue(value.resources as unknown as JsonValue, jsonLimits());
+  }
+  assertIsoDate(value.updatedAt, "workflow agent progress update time");
+}
+
+function assertUsageMeasurement(value: UsageMeasurement): void {
+  for (const field of [
+    "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens",
+    "providerRequests", "elapsedMs",
+  ] as const) {
+    assertNonNegativeInteger(value[field], `workflow agent usage ${field}`);
+  }
+  if (!Number.isFinite(value.cost) || value.cost < 0) {
+    throw new TypeError("Invalid workflow agent usage cost");
+  }
+  if (typeof value.complete !== "boolean") {
+    throw new TypeError("Invalid workflow agent usage completeness");
+  }
+}
+
+function assertCoordinatorTelemetryRecord(
+  value: WorkflowCoordinatorTelemetryRecord,
+): void {
+  assertIdentifier(value.runId, "workflow coordinator telemetry run id");
+  if (!new Set(["active", "settled", "exited"]).has(value.state)) {
+    throw new TypeError("Invalid workflow coordinator telemetry state");
+  }
+  assertText(value.unit, "workflow coordinator telemetry unit", 512);
+  assertPositiveInteger(value.pid, "workflow coordinator telemetry pid");
+  assertIsoDate(value.startedAt, "workflow coordinator telemetry start time");
+  assertIsoDate(
+    value.heartbeatAt,
+    "workflow coordinator telemetry heartbeat time",
+  );
+  if (value.endedAt) {
+    assertIsoDate(value.endedAt, "workflow coordinator telemetry end time");
+  }
+  if ((value.state === "active") === Boolean(value.endedAt)) {
+    throw new TypeError("Workflow coordinator telemetry terminal fields are inconsistent");
+  }
+}
+
+function loweredObservabilityLimit(
+  value: number | undefined,
+  hardMaximum: number,
+  label: string,
+): number {
+  const result = value ?? hardMaximum;
+  if (!Number.isSafeInteger(result) || result < 1 || result > hardMaximum) {
+    throw new TypeError(`${label} must be 1–${hardMaximum}`);
+  }
+  return result;
 }
 
 function assertControlRequestRecord(request: WorkflowControlRequestRecord): void {

@@ -51,6 +51,24 @@ describe("workflow console shell", () => {
     expect(text.split("\n").some(line => line.includes("│") && line.indexOf("│") !== line.lastIndexOf("│"))).toBe(true);
   });
 
+  it("renders live agent activity and coordinator freshness", () => {
+    const component = new WorkflowConsoleComponent({
+      snapshot: workflowConsoleFixture(),
+      theme,
+      viewportRows: 36,
+    });
+    component.handleInput("1");
+    component.handleInput("\r");
+
+    const text = component.render(120).join("\n");
+
+    expect(text).toContain("coordinator healthy");
+    expect(text).toContain("LIVE AGENTS");
+    expect(text).toContain("Checking runtime ownership · 2/3");
+    expect(text).toContain("26.1k tok · 3 requests · $0.041");
+    expect(text).toContain("read started");
+  });
+
   it("uses list then detail navigation below the wide breakpoint", () => {
     const changed = vi.fn();
     const closed = vi.fn();

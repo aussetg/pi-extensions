@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   SessionManager,
   type CreateAgentSessionOptions,
@@ -12,7 +12,10 @@ import type {
 } from "../src/agents/executor.js";
 import type { AgentWorkerProtocol } from "../src/agents/sdk-protocol.js";
 import { runSdkAgentWorker } from "../src/agents/sdk-worker.js";
-import { FileAgentSupervisionStore } from "../src/agents/supervisor.js";
+import {
+  AgentSessionSupervisor,
+  FileAgentSupervisionStore,
+} from "../src/agents/supervisor.js";
 import type { JsonValue } from "../src/types.js";
 import { sha256, stableHash } from "../src/utils/hashes.js";
 
@@ -86,6 +89,146 @@ describe("SDK agent worker", () => {
       receiptlessStrikes: 1,
       status: "running",
     });
+  });
+
+  it("emits concise semantic progress without assistant or tool-update deltas", async () => {
+    const parent = await fs.promises.mkdtemp(path.join(os.tmpdir(), "workflow-sdk-events-"));
+    roots.push(parent);
+    const runDir = path.join(parent, "run-worker");
+    const agentDir = path.join(parent, "agent");
+    await Promise.all([
+      fs.promises.mkdir(runDir, { mode: 0o700 }),
+      fs.promises.mkdir(agentDir, { mode: 0o700 }),
+    ]);
+    const request = workerRequest(runDir);
+    const protocol = new FakeProtocol();
+    let observer: ((event: any) => void) | undefined;
+
+    await runSdkAgentWorker({ runDir, agentDir, request }, {
+      protocol,
+      resolveModel: () => ({ provider: "test", id: "model" }) as NonNullable<CreateAgentSessionOptions["model"]>,
+      openSessionManager: () => SessionManager.inMemory(runDir),
+      createSession: async options => ({
+        extensionsResult: { extensions: [], errors: [] },
+        session: {
+          subscribe: callback => { observer = callback; return () => {}; },
+          prompt: async () => {
+            observer?.({ type: "turn_start" });
+            observer?.({
+              type: "message_update",
+              assistantMessageEvent: { type: "text_delta", delta: "private streaming prose" },
+            });
+            observer?.({
+              type: "tool_execution_start",
+              toolCallId: "tool-progress",
+              toolName: "report_progress",
+              args: { message: "Inspecting runtime", current: 2, total: 3 },
+            });
+            observer?.({
+              type: "tool_execution_update",
+              toolCallId: "tool-progress",
+              toolName: "report_progress",
+              partialResult: { huge: "not retained" },
+            });
+            observer?.({
+              type: "tool_execution_end",
+              toolCallId: "tool-progress",
+              toolName: "report_progress",
+              result: { content: [], details: {} },
+              isError: false,
+            });
+          },
+          dispose: () => {},
+          getActiveToolNames: () => options.tools!,
+          getAllTools: () => [
+            { name: "read", parameters: { type: "object", additionalProperties: false } },
+            ...["finish_work", "report_progress", "log_result", "publish_artifact"]
+              .map(name => ({ name, parameters: {} })),
+          ],
+          model: { provider: "test", id: "model" },
+          thinkingLevel: "off",
+          messages: [],
+          agent: { continue: async () => {} },
+        },
+      }),
+    });
+
+    expect(protocol.events.some(event => event.type === "progress"
+      && event.progress.message === "Inspecting runtime"
+      && event.progress.current === 2
+      && event.progress.total === 3)).toBe(true);
+    expect(protocol.events.some(event => event.type === "assistant-text")).toBe(false);
+    expect(protocol.events.some(event => event.type === "tool-update")).toBe(false);
+  });
+
+  it("reports infrastructure recovery and aggregates usage and cgroup resources", async () => {
+    const parent = await fs.promises.mkdtemp(path.join(os.tmpdir(), "workflow-sdk-recovery-"));
+    roots.push(parent);
+    const runDir = path.join(parent, "run-worker");
+    await fs.promises.mkdir(runDir, { mode: 0o700 });
+    const request = workerRequest(runDir);
+    const sink = new FakeProtocol();
+    let cycle = 0;
+    const supervisor = new AgentSessionSupervisor({
+      request,
+      sink,
+      maximumInfrastructureFailures: 2,
+      backoffMs: [0],
+      sleep: async () => {},
+      sessionExists: async () => false,
+      store: {
+        read: async () => ({ receiptlessStrikes: 0, status: "running" }),
+        settleYield: vi.fn(),
+        recordInfrastructureRetry: vi.fn(),
+        pauseInfrastructure: vi.fn(),
+      },
+      cycleExecutor: {
+        start: async () => ({
+          wait: async () => ++cycle === 1
+            ? {
+                outcome: "failed",
+                reason: {
+                  category: "infrastructure",
+                  code: "fixture-retry",
+                  summary: "Transient worker failure",
+                  retryable: true,
+                },
+                usage: usage(10),
+                resources: { cpuUsec: 5, memoryPeakBytes: 100 },
+                transcriptComplete: true,
+              }
+            : {
+                outcome: "finished",
+                finish: {
+                  toolCallId: "finish-recovery",
+                  schemaHash: sha256("finish-schema"),
+                  value: { result: "done" },
+                  artifacts: [],
+                  committedAt: "2026-07-18T00:00:01.000Z",
+                },
+                usage: usage(20),
+                resources: { cpuUsec: 7, memoryPeakBytes: 80 },
+                transcriptComplete: true,
+              },
+          cancel: async () => {},
+        }),
+      },
+    });
+
+    const result = await supervisor.wait();
+
+    expect(result).toMatchObject({
+      outcome: "finished",
+      usage: { inputTokens: 30, providerRequests: 2 },
+      resources: { cpuUsec: 12, memoryPeakBytes: 100 },
+    });
+    expect(sink.events).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        type: "infrastructure-retry",
+        failure: 1,
+        delayMs: 0,
+      }),
+    ]));
   });
 });
 
@@ -161,5 +304,18 @@ function workerRequest(runDir: string): AgentExecutionRequest {
       piSessionPath: "sessions/execution-worker/session.jsonl",
       resume: false,
     },
+  };
+}
+
+function usage(inputTokens: number) {
+  return {
+    inputTokens,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    providerRequests: 1,
+    cost: 0,
+    elapsedMs: 1,
+    complete: true,
   };
 }

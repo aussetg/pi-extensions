@@ -1,7 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import { stableJson } from "../utils/stable-json.js";
-import { zeroUsage, type AgentSessionRecord, type StructuredReason, type UsageMeasurement } from "../runtime/durable-types.js";
+import {
+  zeroUsage,
+  type AgentSessionRecord,
+  type ResourceMeasurement,
+  type StructuredReason,
+  type UsageMeasurement,
+} from "../runtime/durable-types.js";
 import {
   MISSING_RECEIPT_REMINDER,
   type AgentCancellationReason,
@@ -104,11 +110,12 @@ export class AgentSessionSupervisor implements AgentExecutionHandle {
     let infrastructureFailures = 0;
     let progressSinceYield = false;
     let usage = zeroUsage();
+    let resources: ResourceMeasurement | undefined;
     let transcriptComplete = true;
     let strikes = initial.receiptlessStrikes;
 
     for (;;) {
-      if (this.abort.signal.aborted) return stopped(usage, transcriptComplete, request.operationId);
+      if (this.abort.signal.aborted) return stopped(usage, transcriptComplete, request.operationId, resources);
       let cycle: AgentExecutionResult;
       try {
         this.current = await this.options.cycleExecutor.start(instructionRequest, this.options.sink);
@@ -124,15 +131,22 @@ export class AgentSessionSupervisor implements AgentExecutionHandle {
       }
 
       usage = addUsage(usage, cycle.usage);
+      resources = mergeAgentResourceMeasurements(resources, cycle.resources);
       transcriptComplete &&= cycle.transcriptComplete;
       if (this.abort.signal.aborted || cycle.outcome === "stopped") {
-        return stopped(usage, transcriptComplete, request.operationId, cycle.outcome === "stopped" ? cycle.reason : undefined);
+        return stopped(
+          usage,
+          transcriptComplete,
+          request.operationId,
+          resources,
+          cycle.outcome === "stopped" ? cycle.reason : undefined,
+        );
       }
       if (cycle.outcome === "finished") {
-        return { ...cycle, usage, transcriptComplete };
+        return { ...cycle, usage, transcriptComplete, ...(resources ? { resources } : {}) };
       }
       if (cycle.outcome === "paused") {
-        return { ...cycle, usage, transcriptComplete };
+        return { ...cycle, usage, transcriptComplete, ...(resources ? { resources } : {}) };
       }
       if (cycle.outcome === "yielded") {
         progressSinceYield ||= cycle.meaningfulProgress;
@@ -145,6 +159,7 @@ export class AgentSessionSupervisor implements AgentExecutionHandle {
             receiptlessStrikes: strikes,
             usage,
             transcriptComplete,
+            ...(resources ? { resources } : {}),
           };
         }
         progressSinceYield = false;
@@ -156,10 +171,17 @@ export class AgentSessionSupervisor implements AgentExecutionHandle {
       progressSinceYield ||= cycle.meaningfulProgress === true;
       if (!cycle.reason.retryable
         || (cycle.reason.category !== "provider" && cycle.reason.category !== "infrastructure")) {
-        return { ...cycle, meaningfulProgress: progressSinceYield, usage, transcriptComplete };
+        return {
+          ...cycle,
+          meaningfulProgress: progressSinceYield,
+          usage,
+          transcriptComplete,
+          ...(resources ? { resources } : {}),
+        };
       }
       infrastructureFailures += 1;
-      await store.recordInfrastructureRetry(cycle.reason, progressSinceYield, timestamp(now));
+      const retryAt = timestamp(now);
+      await store.recordInfrastructureRetry(cycle.reason, progressSinceYield, retryAt);
       if (infrastructureFailures >= maximumFailures) {
         const reason = infrastructurePauseReason(request.operationId, cycle.reason, infrastructureFailures);
         await store.pauseInfrastructure(reason, timestamp(now));
@@ -169,11 +191,25 @@ export class AgentSessionSupervisor implements AgentExecutionHandle {
           receiptlessStrikes: strikes,
           usage,
           transcriptComplete,
+          ...(resources ? { resources } : {}),
         };
       }
       const delay = backoff[Math.min(infrastructureFailures - 1, backoff.length - 1)]!;
+      await this.options.sink.emit({
+        executionId: request.executionId,
+        operationId: request.operationId,
+        attemptId: request.attemptId,
+        sequence: infrastructureFailures,
+        at: retryAt,
+        type: "infrastructure-retry",
+        failure: infrastructureFailures,
+        delayMs: delay,
+        reason: cycle.reason,
+      });
       await sleep(delay, this.abort.signal);
-      if (this.abort.signal.aborted) return stopped(usage, transcriptComplete, request.operationId);
+      if (this.abort.signal.aborted) {
+        return stopped(usage, transcriptComplete, request.operationId, resources);
+      }
       instructionRequest = await sessionExists() ? resumeRequest(request) : request;
     }
   }
@@ -326,6 +362,7 @@ function stopped(
   usage: UsageMeasurement,
   transcriptComplete: boolean,
   operationId: string,
+  resources?: ResourceMeasurement,
   reason?: StructuredReason,
 ): AgentExecutionResult {
   return {
@@ -339,6 +376,7 @@ function stopped(
     },
     usage,
     transcriptComplete,
+    ...(resources ? { resources } : {}),
   };
 }
 
@@ -353,6 +391,51 @@ function addUsage(left: UsageMeasurement, right: UsageMeasurement): UsageMeasure
     elapsedMs: left.elapsedMs + right.elapsedMs,
     complete: left.complete && right.complete,
   };
+}
+
+function mergeAgentResourceMeasurements(
+  left: ResourceMeasurement | undefined,
+  right: ResourceMeasurement | undefined,
+): ResourceMeasurement | undefined {
+  if (!left) return right ? structuredClone(right) : undefined;
+  if (!right) return structuredClone(left);
+  return {
+    ...maximumResourceFields(left, right, [
+      "memoryCurrentBytes", "memoryPeakBytes", "tasksCurrent", "tasksPeak",
+      "cpuPressure", "ioPressure", "memoryPressure",
+    ]),
+    ...sumResourceFields(left, right, ["cpuUsec", "ioReadBytes", "ioWriteBytes"]),
+  };
+}
+
+function sumResourceFields(
+  left: ResourceMeasurement,
+  right: ResourceMeasurement,
+  fields: readonly (keyof ResourceMeasurement)[],
+): ResourceMeasurement {
+  const result: ResourceMeasurement = {};
+  for (const field of fields) {
+    const values = [left[field], right[field]]
+      .filter((value): value is number => value !== undefined);
+    if (values.length) {
+      result[field] = values.reduce((total, value) => total + value, 0);
+    }
+  }
+  return result;
+}
+
+function maximumResourceFields(
+  left: ResourceMeasurement,
+  right: ResourceMeasurement,
+  fields: readonly (keyof ResourceMeasurement)[],
+): ResourceMeasurement {
+  const result: ResourceMeasurement = {};
+  for (const field of fields) {
+    const values = [left[field], right[field]]
+      .filter((value): value is number => value !== undefined);
+    if (values.length) result[field] = Math.max(...values);
+  }
+  return result;
 }
 
 function timestamp(now: () => Date): string {

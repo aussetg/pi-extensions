@@ -37,6 +37,16 @@ export function renderWorkflowRunProjection(projection: WorkflowRunProjection): 
     if (projection.operationOmittedCount) lines.push(`  … ${projection.operationOmittedCount} operations omitted`);
   }
 
+  const liveAgents = projection.observability.attempts.filter(attempt =>
+    attempt.agent && ["running", "waiting"].includes(attempt.status));
+  for (const attempt of liveAgents) {
+    const agent = attempt.agent!;
+    const progress = agent.progress.message
+      ?? agent.progress.currentTool
+      ?? agent.lastEventType.replaceAll("-", " ");
+    lines.push(`agent · ${agent.phase} · ${safe(progress)} · ${agent.progress.toolCount} tools · ${agent.progress.retries} retries`);
+  }
+
   for (const metricSet of projection.metricSets) {
     lines.push("metrics");
     for (const metric of metricSet.metrics) {

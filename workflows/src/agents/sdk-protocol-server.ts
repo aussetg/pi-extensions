@@ -207,7 +207,14 @@ export class AgentProtocolServer implements AsyncDisposable {
         if (message.type === "authenticate") { socket.destroy(); return; }
         if (message.type === "agent-event") {
           try {
-            await this.options.eventSink?.emit(message.event as unknown as AgentEvent);
+            const event = message.event as unknown as AgentEvent;
+            if (!event || typeof event !== "object"
+              || event.executionId !== state.binding.binding.executionId
+              || event.operationId !== state.binding.binding.operationId
+              || event.attemptId !== state.binding.binding.attemptId) {
+              throw protocolFailure("authority", "Agent event differs from its authenticated execution");
+            }
+            await this.options.eventSink?.emit(event);
             this.send(socket, { type: "response", requestId: message.requestId, ok: true, result: null });
           } catch (error) { this.responseFailure(socket, message.requestId, error); }
           return;

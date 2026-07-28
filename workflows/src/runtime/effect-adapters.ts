@@ -279,6 +279,17 @@ export interface WorkflowAgentEffectExecutor {
   execute(request: WorkflowAgentExecutionRequest): Promise<WorkflowAgentExecutionResult>;
 }
 
+export class WorkflowAgentEffectExecutionError extends Error {
+  constructor(
+    message: string,
+    readonly usage?: JsonObject,
+    readonly resources?: JsonObject,
+  ) {
+    super(message);
+    this.name = "WorkflowAgentEffectExecutionError";
+  }
+}
+
 export interface WorkflowCommandExecutionRequest {
   run: WorkflowRunRecord;
   operation: WorkflowOperationRecord;
@@ -416,6 +427,8 @@ export class WorkflowAgentEffectAdapter implements WorkflowSemanticEffectAdapter
   async execute(context: WorkflowEffectAdapterContext & { operation: WorkflowOperationRecord }): Promise<JsonValue> {
     const resolved = this.resolved.get(context.operation.operationId) ?? this.resolve(context.input);
     const attempt = await admitAttempt(this.options.database, context.operation, "agent", this.now);
+    let observedUsage: JsonObject | undefined;
+    let observedResources: JsonObject | undefined;
     try {
       const workspace = resolved.workspace
         ? await this.options.candidates.workspaceHandle(resolved.workspace)
@@ -437,6 +450,8 @@ export class WorkflowAgentEffectAdapter implements WorkflowSemanticEffectAdapter
         ...(workspace ? { workspace } : {}),
         signal: context.signal,
       });
+      observedUsage = executed.usage;
+      observedResources = executed.resources;
       if (executed.finish?.outputSchemaHash !== stableHash(resolved.descriptor.output)) {
         throw new Error("Workflow agent completion lacks its exact finish receipt");
       }
@@ -478,7 +493,13 @@ export class WorkflowAgentEffectAdapter implements WorkflowSemanticEffectAdapter
       return result as unknown as JsonValue;
     } catch (error) {
       if (error instanceof WorkflowHumanSuspension) throw error;
-      await finishAttempt(this.options.database, attempt, "failed", undefined, undefined, this.now).catch(() => undefined);
+      const usage = error instanceof WorkflowAgentEffectExecutionError
+        ? error.usage
+        : observedUsage;
+      const resources = error instanceof WorkflowAgentEffectExecutionError
+        ? error.resources
+        : observedResources;
+      await finishAttempt(this.options.database, attempt, "failed", usage, resources, this.now).catch(() => undefined);
       throw error;
     }
   }

@@ -414,6 +414,8 @@ export class WorkflowConsoleComponent implements Component {
 
   private renderRunDetail(run: WorkflowRunProjection, width: number): string[] {
     const current = currentOperation(run);
+    const observedUsage = aggregateUsage(run);
+    const observedResources = aggregateResources(run);
     const lines = [
       columns(
         `${statusGlyph(run.status, this.theme)} ${this.theme.bold(this.theme.fg("text", runTitle(run)))}`,
@@ -427,6 +429,9 @@ export class WorkflowConsoleComponent implements Component {
         `concurrency ${run.safety.concurrency} · max ${run.safety.maximumAgentLaunches} agents · ${sumOperations(run)} admitted`,
         this.theme,
       ),
+      ...coordinatorHealthLines(run, this.snapshot.observedAt, this.theme),
+      ...(observedUsage ? [field("usage", usageSummary(observedUsage), this.theme)] : []),
+      ...(observedResources ? [field("resources", observedResources, this.theme)] : []),
       ...(current ? [field("current", operationLabel(current), this.theme)] : []),
       "",
       sectionHeading("Execution", this.theme),
@@ -435,6 +440,49 @@ export class WorkflowConsoleComponent implements Component {
         ? [this.theme.fg("dim", `  … ${run.operationOmittedCount} operations omitted`)]
         : []),
     ];
+
+    const liveAgents = run.observability.attempts.filter(attempt =>
+      attempt.agent && ["running", "waiting"].includes(attempt.status));
+    if (liveAgents.length) {
+      lines.push("", sectionHeading("Live agents", this.theme));
+      for (const attempt of liveAgents) {
+        const agent = attempt.agent!;
+        const operation = run.operations.find(value =>
+          value.operationId === attempt.operationId);
+        lines.push(columns(
+          `${statusGlyph("running", this.theme)} ${this.theme.fg("text", operation ? operationLabel(operation) : "Agent")}`,
+          this.theme.fg("dim", agent.phase),
+          width,
+        ));
+        if (agent.model) lines.push(field(
+          "model",
+          `${agent.model} · turn ${agent.progress.modelTurn}`,
+          this.theme,
+        ));
+        if (agent.progress.currentTool) {
+          lines.push(field("tool", agent.progress.currentTool, this.theme));
+        }
+        if (agent.progress.message) {
+          const counter = agent.progress.current !== undefined
+            && agent.progress.total !== undefined
+            ? ` · ${agent.progress.current}/${agent.progress.total}`
+            : "";
+          lines.push(field("progress", `${agent.progress.message}${counter}`, this.theme));
+        }
+        lines.push(field(
+          "activity",
+          `${agent.progress.toolCount} tools · ${agent.progress.retries} retries · updated ${formatAge(agent.updatedAt, this.snapshot.observedAt)}`,
+          this.theme,
+        ));
+        lines.push(field("usage", usageSummary(agent.progress.usage), this.theme));
+        for (const activity of agent.recentActivity.slice(-4)) {
+          lines.push(`  ${this.theme.fg("dim", formatAge(activity.at, this.snapshot.observedAt))}  ${this.theme.fg("muted", clean(activity.summary, 512))}`);
+        }
+        if (agent.activityOmittedCount) {
+          lines.push(this.theme.fg("dim", `  … ${agent.activityOmittedCount} earlier activities omitted`));
+        }
+      }
+    }
 
     for (const candidate of run.candidates) {
       lines.push(
@@ -887,6 +935,14 @@ function runSummary(run: WorkflowRunProjection): string {
   if (attention) return clean(attention, 512);
   const current = currentOperation(run);
   if (current) {
+    const attempt = run.observability.attempts.find(value =>
+      value.operationId === current.operationId && value.agent
+      && ["running", "waiting"].includes(value.status));
+    if (attempt?.agent) {
+      const activity = attempt.agent.progress.message
+        ?? attempt.agent.progress.currentTool;
+      if (activity) return `${operationLabel(current)} · ${clean(activity, 256)}`;
+    }
     const structural = run.structures.find(structure => structure.operationId === current.operationId);
     if (structural?.lanes.length) {
       const settled = structural.lanes.filter(lane => lane.outcome !== "active").length;
@@ -898,6 +954,112 @@ function runSummary(run: WorkflowRunProjection): string {
   if (run.status === "failed") return "Failed";
   if (run.status === "stopped") return "Stopped";
   return humanize(run.status);
+}
+
+function coordinatorHealthLines(
+  run: WorkflowRunProjection,
+  observedAt: string,
+  theme: WorkflowConsoleTheme,
+): string[] {
+  const coordinator = run.observability.coordinator;
+  if (!coordinator) return [field("health", "unobserved", theme, "muted")];
+  if (coordinator.state === "active") {
+    const age = Math.max(0, Date.parse(observedAt) - Date.parse(coordinator.heartbeatAt));
+    return age <= 3_000
+      ? [field("health", `coordinator healthy · heartbeat ${formatAge(coordinator.heartbeatAt, observedAt)}`, theme, "success")]
+      : [field("health", `coordinator stale · last heartbeat ${formatAge(coordinator.heartbeatAt, observedAt)}`, theme, "warning")];
+  }
+  return [field(
+    "health",
+    coordinator.state === "settled" ? "coordinator settled" : "coordinator exited before settlement",
+    theme,
+    coordinator.state === "settled" ? "muted" : "error",
+  )];
+}
+
+function usageSummary(value: {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  providerRequests: number;
+  cost: number;
+}): string {
+  const tokens = value.inputTokens + value.outputTokens;
+  const tokenText = tokens >= 1_000 ? `${(tokens / 1_000).toFixed(1)}k tok` : `${tokens} tok`;
+  const cost = value.cost > 0 ? ` · $${value.cost.toFixed(4).replace(/0+$/u, "").replace(/\.$/u, "")}` : "";
+  return `${tokenText} · ${value.providerRequests} requests${cost}`;
+}
+
+function aggregateUsage(run: WorkflowRunProjection): {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  providerRequests: number;
+  cost: number;
+} | undefined {
+  const total = {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    providerRequests: 0,
+    cost: 0,
+  };
+  for (const attempt of run.observability.attempts) {
+    const source = attempt.agent && ["running", "waiting"].includes(attempt.status)
+      ? attempt.agent.progress.usage as unknown as Record<string, unknown>
+      : attempt.usage;
+    for (const field of [
+      "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens",
+      "providerRequests", "cost",
+    ] as const) {
+      const value = source[field];
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+        total[field] += value;
+      }
+    }
+  }
+  return total.inputTokens || total.outputTokens || total.providerRequests || total.cost
+    ? total
+    : undefined;
+}
+
+function aggregateResources(run: WorkflowRunProjection): string | undefined {
+  let cpuUsec = 0;
+  let ioBytes = 0;
+  let memoryPeak = 0;
+  for (const attempt of run.observability.attempts) {
+    const resources = attempt.resources;
+    if (!resources) continue;
+    cpuUsec += numeric(resources.cpuUsec);
+    ioBytes += numeric(resources.ioReadBytes) + numeric(resources.ioWriteBytes);
+    memoryPeak = Math.max(memoryPeak, numeric(resources.memoryPeakBytes));
+  }
+  const parts = [
+    ...(cpuUsec ? [`cpu ${formatDurationMs(cpuUsec / 1_000)}`] : []),
+    ...(memoryPeak ? [`peak ${formatBytes(memoryPeak)}`] : []),
+    ...(ioBytes ? [`io ${formatBytes(ioBytes)}`] : []),
+  ];
+  return parts.length ? parts.join(" · ") : undefined;
+}
+
+function numeric(value: JsonValue | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : 0;
+}
+
+function formatDurationMs(value: number): string {
+  if (value < 1_000) return `${Math.round(value)}ms`;
+  return `${(value / 1_000).toFixed(1).replace(/\.0$/u, "")}s`;
+}
+
+function formatBytes(value: number): string {
+  if (value < 1_024) return `${Math.round(value)} B`;
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1).replace(/\.0$/u, "")} KiB`;
+  return `${(value / (1024 * 1024)).toFixed(1).replace(/\.0$/u, "")} MiB`;
 }
 
 function currentOperation(run: WorkflowRunProjection): WorkflowOperationProjection | undefined {

@@ -12,7 +12,12 @@ import {
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import type { JsonValue } from "../types.js";
-import { zeroUsage, type AgentFinishRecord, type UsageMeasurement } from "../runtime/durable-types.js";
+import {
+  zeroUsage,
+  type AgentFinishRecord,
+  type ArtifactRef,
+  type UsageMeasurement,
+} from "../runtime/durable-types.js";
 import { diffCandidateTrees, scanCandidateTree, type CandidateTreeManifest } from "../candidates/tree.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
@@ -309,6 +314,12 @@ class WorkerEventStream {
   private turn = 0;
   private chain: Promise<void> = Promise.resolve();
   private failure?: unknown;
+  private readonly activeTools = new Map<string, string>();
+  private readonly toolInputs = new Map<string, JsonValue>();
+  private toolCount = 0;
+  private retries = 0;
+  private workspaceChangeCount = 0;
+  private recentWorkspaceChanges: string[] = [];
   meaningfulProgress = false;
   private readonly request: AgentExecutionRequest;
   private readonly protocol: AgentWorkerProtocol;
@@ -346,26 +357,33 @@ class WorkerEventStream {
         });
         break;
       case "message_update":
-        if (event.assistantMessageEvent.type === "text_delta") {
-          for (const text of chunks(event.assistantMessageEvent.delta, 8_000)) this.enqueue({ type: "assistant-text", text });
-        }
+        // Full assistant text remains in the isolated Pi transcript. Sending
+        // each delta over the authority socket would turn observability into
+        // execution backpressure.
         break;
       case "tool_execution_start":
-        this.enqueue({ type: "tool-start", toolCallId: event.toolCallId, toolName: event.toolName, input: safeJson(event.args) });
+        this.activeTools.set(event.toolCallId, event.toolName);
+        if (event.toolName === "report_progress" || event.toolName === "log_result") {
+          this.toolInputs.set(event.toolCallId, safeJson(event.args));
+        }
+        this.toolCount++;
+        this.enqueue({ type: "tool-start", toolCallId: event.toolCallId, toolName: event.toolName });
         if (event.toolName === "finish_work") this.enqueue({ type: "finish-requested", toolCallId: event.toolCallId });
         break;
       case "tool_execution_update":
-        this.enqueue({
-          type: "tool-update",
-          toolCallId: event.toolCallId,
-          text: bounded(stableJson(safeJson(event.partialResult)), 16_000),
-        });
+        // Partial tool output remains in the transcript. The concise stream
+        // records only starts, settlements, and explicit semantic progress.
         break;
-      case "tool_execution_end":
+      case "tool_execution_end": {
         this.enqueue({ type: "tool-end", toolCallId: event.toolCallId, toolName: event.toolName, isError: event.isError });
+        const input = this.toolInputs.get(event.toolCallId);
+        this.toolInputs.delete(event.toolCallId);
+        this.activeTools.delete(event.toolCallId);
+        if (!event.isError) this.semanticToolEvent(event.toolName, input, event.result);
         this.meaningfulProgress ||= !event.isError && event.toolName !== "finish_work" && event.toolName !== "report_progress";
         if (event.toolName === "finish_work" && finish) this.enqueue({ type: "finish-committed", finish });
         break;
+      }
       case "compaction_start":
         this.enqueue({ type: "compaction-start" });
         break;
@@ -373,6 +391,7 @@ class WorkerEventStream {
         this.enqueue({ type: "compaction-end", summaryBytes: Buffer.byteLength(JSON.stringify(event.result ?? "")) });
         break;
       case "auto_retry_start":
+        this.retries++;
         this.enqueue({ type: "provider-retry", delayMs: event.delayMs, message: bounded(event.errorMessage, 2_000) });
         break;
       default:
@@ -387,6 +406,11 @@ class WorkerEventStream {
 
   async workspaceChange(treeHash: string, changedPaths: string[]): Promise<void> {
     this.meaningfulProgress = true;
+    this.workspaceChangeCount++;
+    this.recentWorkspaceChanges = [...new Set([
+      ...this.recentWorkspaceChanges,
+      ...changedPaths,
+    ])].slice(-12);
     await this.emit({ type: "workspace-change", treeHash, changedPaths });
   }
 
@@ -409,11 +433,96 @@ class WorkerEventStream {
     });
   }
 
+  private semanticToolEvent(toolName: string, input: JsonValue | undefined, result: unknown): void {
+    if (toolName === "report_progress") {
+      const value = plainObject(input);
+      if (!value || typeof value.message !== "string") return;
+      const metrics = Array.isArray(value.metrics)
+        ? value.metrics.flatMap(metric => {
+            const item = plainObject(metric);
+            return item && typeof item.name === "string" && typeof item.value === "number"
+              ? [{
+                  name: item.name,
+                  value: item.value,
+                  ...(typeof item.unit === "string" ? { unit: item.unit } : {}),
+                }]
+              : [];
+          })
+        : [];
+      this.enqueue({
+        type: "progress",
+        progress: {
+          message: value.message,
+          ...(Number.isSafeInteger(value.current) && (value.current as number) >= 0
+            ? { current: value.current as number }
+            : {}),
+          ...(Number.isSafeInteger(value.total) && (value.total as number) >= 0
+            ? { total: value.total as number }
+            : {}),
+          metrics,
+          usage: structuredClone(this.usage),
+          modelTurn: this.turn,
+          ...(this.currentTool() ? { currentTool: this.currentTool() } : {}),
+          toolCount: this.toolCount,
+          retries: this.retries,
+          workspaceChanged: this.workspaceChangeCount > 0,
+          workspaceChangeCount: this.workspaceChangeCount,
+          recentWorkspaceChanges: [...this.recentWorkspaceChanges],
+          updatedAt: this.timestamp(),
+        },
+      });
+      return;
+    }
+    if (toolName === "log_result") {
+      const value = plainObject(input);
+      if (value && typeof value.message === "string") {
+        this.enqueue({ type: "result-log", message: value.message });
+      }
+      return;
+    }
+    if (toolName === "publish_artifact") {
+      const artifact = publishedArtifact(result);
+      if (artifact) this.enqueue({
+        type: "artifact-published",
+        artifact,
+        ...(artifact.name ? { name: artifact.name } : {}),
+      });
+    }
+  }
+
+  private currentTool(): string | undefined {
+    return [...this.activeTools.values()].at(-1);
+  }
+
   private timestamp(): string {
     const value = this.now();
     if (!(value instanceof Date) || !Number.isFinite(value.getTime())) throw new Error("SDK worker clock returned an invalid date");
     return value.toISOString();
   }
+}
+
+function publishedArtifact(value: unknown): (ArtifactRef & { name?: string }) | undefined {
+  const result = plainObject(value);
+  const details = plainObject(result?.details);
+  const artifact = plainObject(details?.artifact);
+  if (!artifact
+    || typeof artifact.digest !== "string"
+    || typeof artifact.kind !== "string"
+    || typeof artifact.mediaType !== "string"
+    || typeof artifact.bytes !== "number") return undefined;
+  return {
+    digest: artifact.digest,
+    kind: artifact.kind,
+    mediaType: artifact.mediaType as ArtifactRef["mediaType"],
+    bytes: artifact.bytes,
+    ...(typeof artifact.name === "string" ? { name: artifact.name } : {}),
+  };
+}
+
+function plainObject(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
 }
 
 type EventPayload = AgentEvent extends infer Event
@@ -613,13 +722,6 @@ function lastAssistantFailure(messages: unknown[]): string | undefined {
 function safeJson(value: unknown): JsonValue {
   try { return JSON.parse(JSON.stringify(value ?? null)) as JsonValue; }
   catch { return null; }
-}
-
-function chunks(value: string, maximum: number): string[] {
-  const scalars = Array.from(value);
-  const result: string[] = [];
-  for (let index = 0; index < scalars.length; index += maximum) result.push(scalars.slice(index, index + maximum).join(""));
-  return result;
 }
 
 function bounded(value: string, maximum: number): string {
