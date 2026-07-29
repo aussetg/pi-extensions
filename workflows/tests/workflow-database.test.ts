@@ -1195,6 +1195,106 @@ describe("workflow run database", () => {
     )).toBe(true);
     database.validateIntegrity();
   });
+
+  it("coalesces transient model and tool telemetry without losing reduced state", async () => {
+    const fixture = createRunningDatabase();
+    const database = fixture.database;
+    const operation = database.claimOperation({
+      expectedRevision: database.readRun().revision,
+      scopeId: database.readRun().rootScopeId,
+      cursor: 0,
+      kind: "agent",
+      sourceSite: "site-agent-coalescing",
+      semanticInputHash: hash("agent-coalescing-input"),
+      at: later(database.readRun().revision + 1),
+    }).operation;
+    const attempt = database.insertAttempt(database.readRun().revision, {
+      attemptId: "attempt_agent_coalescing",
+      runId: database.readRun().runId,
+      operationId: operation.operationId,
+      number: 1,
+      effect: "agent",
+      executionId: "execution_agent_coalescing",
+      status: "running",
+      usage: {},
+      createdAt: later(database.readRun().revision + 1),
+      updatedAt: later(database.readRun().revision + 1),
+    });
+    const sink = new WorkflowAgentTelemetrySink(database);
+    const base = {
+      executionId: attempt.executionId!,
+      operationId: operation.operationId,
+      attemptId: attempt.attemptId,
+    };
+    const start = database.readRun().revision + 2;
+    await sink.emit({ ...base, sequence: 1, at: later(start), type: "execution-start" });
+    await sink.emit({
+      ...base,
+      sequence: 2,
+      at: later(start + 1),
+      type: "model-start",
+      model: "test/model",
+      turn: 1,
+    });
+    await sink.emit({
+      ...base,
+      sequence: 3,
+      at: later(start + 2),
+      type: "tool-start",
+      toolCallId: "tool_coalesced",
+      toolName: "read",
+    });
+    await sink.emit({
+      ...base,
+      sequence: 4,
+      at: later(start + 3),
+      type: "tool-end",
+      toolCallId: "tool_coalesced",
+      toolName: "read",
+      isError: false,
+    });
+    await sink.emit({
+      ...base,
+      sequence: 5,
+      at: later(start + 4),
+      type: "model-end",
+      turn: 1,
+      usage: {
+        inputTokens: 50,
+        outputTokens: 10,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        providerRequests: 1,
+        cost: 0,
+        elapsedMs: 10,
+        complete: true,
+      },
+    });
+    await sink.emit({
+      ...base,
+      sequence: 6,
+      at: later(start + 4),
+      type: "termination",
+      outcome: "finished",
+    });
+
+    expect(database.readAgentTelemetry(attempt.attemptId)).toMatchObject({
+      phase: "finished",
+      activityCount: 3,
+      progress: {
+        modelTurn: 1,
+        toolCount: 1,
+        usage: { inputTokens: 50, outputTokens: 10, providerRequests: 1 },
+      },
+    });
+    expect(database.listRecentAgentActivities(attempt.attemptId, 64)
+      .map(activity => activity.type)).toEqual([
+        "execution-start",
+        "model-end",
+        "termination",
+      ]);
+    database.validateIntegrity();
+  });
 });
 
 function createDatabase() {

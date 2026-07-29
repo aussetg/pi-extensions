@@ -6,6 +6,15 @@ import type { AgentEvent } from "./executor.js";
 import { stableJson, toStableJsonValue } from "../utils/stable-json.js";
 
 export const AGENT_SDK_PROTOCOL_MAX_LINE_BYTES = 1024 * 1024;
+export const AGENT_PROTOCOL_TOOL_NAMES: readonly string[] = [
+  "finish_work",
+  "report_progress",
+  "log_result",
+  "publish_artifact",
+  "web_search",
+  "web_fetch",
+  "workspace_command",
+] satisfies readonly AgentProtocolToolName[];
 
 export interface AgentProtocolErrorBody {
   code: string;
@@ -77,10 +86,7 @@ export function parseAgentProtocolClientMessage(value: unknown): AgentProtocolCl
   if (message.type === "tool-request") {
     exactKeys(message, ["type", "requestId", "toolCallId", "toolName", "payload"]);
     const toolName = message.toolName;
-    if (![
-      "finish_work", "report_progress", "log_result", "publish_artifact",
-      "web_search", "web_fetch", "workspace_command",
-    ].includes(String(toolName))) {
+    if (!AGENT_PROTOCOL_TOOL_NAMES.includes(String(toolName))) {
       throw protocolFailure("unknown-tool", `Unknown agent terminal tool ${String(toolName)}`);
     }
     return {

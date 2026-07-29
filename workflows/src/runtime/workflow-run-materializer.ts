@@ -45,7 +45,7 @@ export interface MaterializeWorkflowRunOptions {
 export const DEFAULT_WORKFLOW_SAFETY_CONFIGURATION: Readonly<SafetyConfiguration> =
   Object.freeze({
     concurrency: 4,
-    maximumAgentLaunches: 1_000,
+    maximumAgentLaunches: 128,
     memoryBytes: 2 * 1024 * 1024 * 1024,
     tasks: 256,
     cpuQuotaPercent: 400,

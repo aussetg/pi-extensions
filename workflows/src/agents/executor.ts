@@ -1,4 +1,4 @@
-import type { JsonSchema, JsonValue } from "../types.js";
+import type { JsonSchema } from "../types.js";
 import type {
   AgentFinishRecord,
   AgentProgress,
@@ -162,11 +162,15 @@ export type AgentEvent = AgentEventBase &
     | { type: "session-open"; agentSessionId: string; resumed: boolean }
     | { type: "model-start"; model: string; turn: number }
     | { type: "model-end"; turn: number; usage?: UsageMeasurement; stopReason?: string }
-    | { type: "assistant-text"; text: string }
-    | { type: "tool-start"; toolCallId: string; toolName: string; input?: JsonValue }
-    | { type: "tool-update"; toolCallId: string; text: string }
+    | { type: "tool-start"; toolCallId: string; toolName: string }
     | { type: "tool-end"; toolCallId: string; toolName: string; isError: boolean }
-    | { type: "progress"; progress: AgentProgress }
+    | {
+        type: "progress";
+        progress: Pick<
+          AgentProgress,
+          "message" | "current" | "total" | "metrics" | "resources"
+        >;
+      }
     | { type: "result-log"; message: string; artifact?: ArtifactRef }
     | { type: "artifact-published"; artifact: ArtifactRef; name?: string }
     | { type: "workspace-change"; treeHash: string; changedPaths: string[] }

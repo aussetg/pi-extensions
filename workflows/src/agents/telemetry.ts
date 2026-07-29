@@ -19,6 +19,22 @@ import type { JsonObject, JsonValue } from "../types.js";
 import { stableJson } from "../utils/stable-json.js";
 import type { AgentEvent, AgentEventSink } from "./executor.js";
 
+const IMMEDIATE_AGENT_EVENTS = new Set<AgentEvent["type"]>([
+  "execution-start",
+  "session-open",
+  "model-end",
+  "progress",
+  "result-log",
+  "artifact-published",
+  "workspace-change",
+  "compaction-end",
+  "provider-retry",
+  "infrastructure-retry",
+  "finish-committed",
+  "cancel-requested",
+  "termination",
+]);
+
 export interface WorkflowAgentTelemetrySinkOptions {
   /** Focused tests may lower, but never raise, the durable activity bounds. */
   limits?: {
@@ -28,13 +44,12 @@ export interface WorkflowAgentTelemetrySinkOptions {
   };
 }
 
-/**
- * Reduces the worker event stream to one concise state row and a bounded
- * semantic activity window. Assistant deltas and tool updates are never kept.
- */
+/** Reduces worker events to one state row and a bounded activity window. */
 export class WorkflowAgentTelemetrySink implements AgentEventSink {
   private tail: Promise<void> = Promise.resolve();
   private readonly limits: NonNullable<WorkflowAgentTelemetrySinkOptions["limits"]>;
+  private readonly states = new Map<string, WorkflowAgentTelemetryRecord>();
+  private readonly persistedAt = new Map<string, string>();
 
   constructor(
     private readonly database: WorkflowRunDatabase,
@@ -74,32 +89,26 @@ export class WorkflowAgentTelemetrySink implements AgentEventSink {
       || attempt.executionId !== event.executionId) {
       throw new Error("Agent event differs from its exact workflow attempt");
     }
-    const previous = this.database.readAgentTelemetry(event.attemptId);
-    const current = previous ?? initialState(event, attempt.runId);
+    let current = this.states.get(event.attemptId);
+    if (!current) {
+      const previous = this.database.readAgentTelemetry(event.attemptId);
+      current = previous ?? initialState(event, attempt.runId);
+      if (previous) {
+        this.persistedAt.set(event.attemptId, previous.updatedAt);
+      }
+    }
     const recordedEvent = Date.parse(event.at) < Date.parse(current.updatedAt)
       ? { ...event, at: current.updatedAt } as AgentEvent
       : event;
 
-    if (recordedEvent.type === "assistant-text" || recordedEvent.type === "tool-update") {
-      boundedText(
-        recordedEvent.text,
-        recordedEvent.type,
-        recordedEvent.type === "assistant-text" ? 8_000 : 16_000,
-      );
-      if (Date.parse(recordedEvent.at) - Date.parse(current.updatedAt)
-        < AGENT_TELEMETRY_LIMITS.freshnessTouchMs) return;
-      this.database.writeAgentTelemetry({
-        state: {
-          ...current,
-          progress: { ...current.progress, updatedAt: recordedEvent.at },
-          updatedAt: recordedEvent.at,
-        },
-        limits: this.limits,
-      });
+    const reduced = reduce(current, recordedEvent);
+    if (!shouldPersist(
+      recordedEvent,
+      this.persistedAt.get(event.attemptId),
+    )) {
+      this.states.set(event.attemptId, reduced);
       return;
     }
-
-    const reduced = reduce(current, recordedEvent);
     const payload = activityPayload(recordedEvent);
     const payloadBytes = Buffer.byteLength(stableJson(payload), "utf8");
     if (payloadBytes > this.limits.activityPayloadBytes!) {
@@ -114,7 +123,7 @@ export class WorkflowAgentTelemetrySink implements AgentEventSink {
       payloadBytes,
       at: recordedEvent.at,
     };
-    this.database.writeAgentTelemetry({
+    const stored = this.database.writeAgentTelemetry({
       state: {
         ...reduced,
         activityCount: activity.ordinal,
@@ -123,7 +132,27 @@ export class WorkflowAgentTelemetrySink implements AgentEventSink {
       activity,
       limits: this.limits,
     });
+    // Legacy readers may deliberately omit the observability tables. Keep
+    // reducing/coalescing in memory rather than turning advisory telemetry
+    // into an authoritative workflow failure.
+    this.states.set(event.attemptId, stored ?? reduced);
+    this.persistedAt.set(event.attemptId, stored?.updatedAt ?? recordedEvent.at);
   }
+}
+
+/**
+ * Explicit progress/evidence and lifecycle boundaries are durable immediately.
+ * Model/tool chatter is still reduced into the current state, but can cause at
+ * most one SQLite transaction per interval.
+ */
+function shouldPersist(
+  event: AgentEvent,
+  lastPersistedAt: string | undefined,
+): boolean {
+  if (IMMEDIATE_AGENT_EVENTS.has(event.type)) return true;
+  if (!lastPersistedAt) return true;
+  return Date.parse(event.at) - Date.parse(lastPersistedAt)
+    >= AGENT_TELEMETRY_LIMITS.persistenceIntervalMs;
 }
 
 function initialState(event: AgentEvent, runId: string): WorkflowAgentTelemetryRecord {
@@ -155,7 +184,7 @@ function initialState(event: AgentEvent, runId: string): WorkflowAgentTelemetryR
 
 function reduce(
   state: WorkflowAgentTelemetryRecord,
-  event: Exclude<AgentEvent, { type: "assistant-text" | "tool-update" }>,
+  event: AgentEvent,
 ): WorkflowAgentTelemetryRecord {
   const progress: AgentProgress = {
     ...state.progress,
@@ -292,7 +321,7 @@ function reduce(
 }
 
 function activityPayload(
-  event: Exclude<AgentEvent, { type: "assistant-text" | "tool-update" }>,
+  event: AgentEvent,
 ): JsonObject {
   switch (event.type) {
     case "execution-start":
@@ -368,7 +397,9 @@ function activityPayload(
   }
 }
 
-function reportedProgress(value: AgentProgress): Pick<
+function reportedProgress(
+  value: Extract<AgentEvent, { type: "progress" }>["progress"],
+): Pick<
   AgentProgress,
   "message" | "current" | "total" | "metrics" | "resources"
 > {

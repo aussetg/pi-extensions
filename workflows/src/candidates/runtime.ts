@@ -551,14 +551,14 @@ export class WorkflowFilesystemCandidateDriver implements WorkflowCandidateWorks
     });
     const manifest = await this.store.putJson({
       kind: "candidate-manifest",
-      value: {
+      value: workflowCandidateManifestEvidence({
         operationId: input.operation.operationId,
         workspaceId: input.workspace.workspaceId,
-        tree: current as unknown as JsonValue,
+        tree: current,
         lineageHash,
         writeScopeHash: input.workspace.writeScopeHash,
         changedPaths,
-      },
+      }),
     });
     const diff = await this.store.putJson({
       kind: "candidate-diff",
@@ -613,6 +613,33 @@ export class WorkflowFilesystemCandidateDriver implements WorkflowCandidateWorks
     this.launch = { manifest, tree: projectTreeManifest(manifest) };
     return this.launch;
   }
+}
+
+/**
+ * Candidate evidence records the immutable tree identity and delta, never a
+ * fresh copy of every unchanged project entry for every candidate.
+ */
+export function workflowCandidateManifestEvidence(input: {
+  operationId: string;
+  workspaceId: string;
+  tree: CandidateTreeManifest;
+  lineageHash: string;
+  writeScopeHash: string;
+  changedPaths: readonly string[];
+}): JsonValue {
+  return {
+    operationId: input.operationId,
+    workspaceId: input.workspaceId,
+    tree: {
+      rootMode: input.tree.rootMode,
+      fileCount: input.tree.fileCount,
+      totalBytes: input.tree.totalBytes,
+      treeHash: input.tree.treeHash,
+    },
+    lineageHash: input.lineageHash,
+    writeScopeHash: input.writeScopeHash,
+    changedPaths: [...input.changedPaths],
+  };
 }
 
 export class WorkflowCandidateAuthorityError extends Error {

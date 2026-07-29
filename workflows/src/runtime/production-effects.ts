@@ -6,6 +6,7 @@ import type {
   AgentExecutionResult,
   AgentExecutionRequest,
   AgentExecutor,
+  AgentProtocolHandle,
   AgentProfileSnapshot,
   AgentRouteSnapshot,
   AgentToolDescriptor,
@@ -24,6 +25,7 @@ import type { WorkflowInvocationSnapshot } from "../persistence/workflow-invocat
 import type { JsonObject, JsonSchema, JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
+import { cloneStorageFile } from "../utils/storage-clone.js";
 import type { VerificationProfileSnapshot, VerificationCommandGate } from "../verification/profiles.js";
 import { verificationCommandProfile } from "../verification/environment.js";
 import {
@@ -84,18 +86,24 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
           },
         };
     let observed: AgentExecutionResult | undefined;
-    const protocol = await this.protocol.authorize({
-      executionId,
-      operationId: request.operation.operationId,
-      attemptId: request.attempt.attemptId,
-      outputSchema: request.descriptor.output,
-      workspace: { mode: workspace.mode === "candidate" ? "candidate" : "read-only", root: workspace.root, cwd: workspace.cwd },
-      network: request.descriptor.network,
-      signal: request.signal,
-    });
+    let protocolHandle: AgentProtocolHandle | undefined;
     try {
-      const settled = await this.protocol.finish(executionId);
-      if (!settled) {
+      let finish = await this.protocol.finish(executionId);
+      if (!finish) {
+        protocolHandle = await this.protocol.authorize({
+          executionId,
+          operationId: request.operation.operationId,
+          attemptId: request.attempt.attemptId,
+          outputSchema: request.descriptor.output,
+          workspace: { mode: workspace.mode === "candidate" ? "candidate" : "read-only", root: workspace.root, cwd: workspace.cwd },
+          network: request.descriptor.network,
+          signal: request.signal,
+        });
+        // Authorization and receipt inspection are separate awaits. Recheck
+        // before launch so a recovered terminal receipt always wins.
+        finish = await this.protocol.finish(executionId);
+      }
+      if (!finish) {
         const context: AgentContextBundle = { entries: [], hash: stableHash([]) };
         const prompt = [
           request.descriptor.instructions,
@@ -116,7 +124,7 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
           workspace,
           inputs: request.inputs,
           context,
-          protocol,
+          protocol: protocolHandle!,
           semanticCallKey: request.binding.hash,
           safety: request.run.safety,
           instruction: { kind: "initial-task", task: prompt },
@@ -127,8 +135,12 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
           },
         };
         const handle = await this.executor.start(executionRequest, this.eventSink);
-        const outcome = await handle.wait();
-        await handle.dispose?.();
+        let outcome: AgentExecutionResult;
+        try {
+          outcome = await handle.wait();
+        } finally {
+          await handle.dispose?.().catch(() => undefined);
+        }
         if (outcome.outcome !== "finished") {
           throw new WorkflowAgentEffectExecutionError(
             `Workflow agent ended ${outcome.outcome}${"reason" in outcome && outcome.reason ? `: ${outcome.reason.summary}` : ""}`,
@@ -139,8 +151,8 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
           );
         }
         observed = outcome;
+        finish = await this.protocol.finish(executionId);
       }
-      const finish = await this.protocol.finish(executionId);
       if (!finish || finish.value === undefined || typeof finish.value !== "object" || Array.isArray(finish.value)) {
         throw new Error("Workflow agent completed without its exact finish_work receipt");
       }
@@ -162,7 +174,12 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
         } : {}),
       };
     } finally {
-      this.protocol.revoke(executionId);
+      if (protocolHandle) this.protocol.revoke(executionId);
+      await removeWorkflowAgentTransientStaging({
+        runDir: this.protocol.runDir,
+        executionId,
+        inputRoot: request.inputs.root,
+      }).catch(() => undefined);
     }
   }
 }
@@ -666,7 +683,7 @@ export async function applyWorkflowCandidateTree(options: {
       try {
         if (entry.type === "symlink") await fs.promises.symlink(entry.target, temporary);
         else {
-          await fs.promises.copyFile(source, temporary, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
+          await cloneStorageFile(source, temporary);
           await fs.promises.chmod(temporary, entry.mode);
           await syncFile(temporary);
         }
@@ -778,6 +795,69 @@ function containedRunPath(runDirInput: string, relative: string): string {
     throw new Error("Workflow candidate workspace path escapes its run");
   }
   return target;
+}
+
+function isAgentInputStaging(runDirInput: string, targetInput: string): boolean {
+  const sessions = path.join(path.resolve(runDirInput), "sessions");
+  const target = path.resolve(targetInput);
+  const relative = path.relative(sessions, target);
+  return ["inputs", "review-inputs"].includes(path.basename(target))
+    && relative !== ""
+    && relative !== ".."
+    && !relative.startsWith(`..${path.sep}`)
+    && !path.isAbsolute(relative);
+}
+
+/**
+ * Remove launch-only trees after process settlement. Input bundles and private
+ * home directories may be read-only, so make directories removable without
+ * ever following a symlink before deleting them.
+ */
+export async function removeWorkflowAgentTransientStaging(options: {
+  runDir: string;
+  executionId: string;
+  inputRoot: string;
+}): Promise<void> {
+  const runDir = path.resolve(options.runDir);
+  const sessionRoot = containedRunPath(
+    runDir,
+    `sessions/${options.executionId}`,
+  );
+  const transient = [
+    containedRunPath(runDir, `outputs/${options.executionId}`),
+    path.join(sessionRoot, "worker-config.json"),
+    path.join(sessionRoot, "worker-result.json"),
+    path.join(sessionRoot, "home"),
+  ];
+  if (isAgentInputStaging(runDir, options.inputRoot)) {
+    transient.push(path.resolve(options.inputRoot));
+  }
+  const settled = await Promise.allSettled(transient.map(removeTransientTree));
+  const failures = settled.flatMap(result =>
+    result.status === "rejected" ? [result.reason] : []);
+  if (failures.length) {
+    throw new AggregateError(failures, "Could not remove all agent staging");
+  }
+}
+
+async function removeTransientTree(target: string): Promise<void> {
+  await makeTransientTreeRemovable(target);
+  await fs.promises.rm(target, { recursive: true, force: true });
+}
+
+async function makeTransientTreeRemovable(target: string): Promise<void> {
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.lstat(target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) return;
+  await fs.promises.chmod(target, 0o700);
+  for (const name of await fs.promises.readdir(target)) {
+    await makeTransientTreeRemovable(path.join(target, name));
+  }
 }
 
 function record(value: unknown, label: string): Record<string, any> {

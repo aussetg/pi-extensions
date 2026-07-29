@@ -12,6 +12,7 @@ import {
 } from "../persistence/run-database.js";
 import { sha256 } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
+import { cloneStorageFile } from "../utils/storage-clone.js";
 
 const METADATA_BYTES = 64 * 1024;
 const JSON_LIMITS = {
@@ -184,11 +185,12 @@ async function installImmutableBody(
   }
   const temporary = `${target}.${crypto.randomUUID()}.tmp`;
   try {
-    // A reflink/copy gives the target run an independent immutable inode; a hardlink would let later
+    // A reflink gives the target run an independent immutable inode; a hardlink would let later
     // source-run tampering change evidence already admitted by the target.
-    await fs.promises.copyFile(source, temporary, fs.constants.COPYFILE_FICLONE);
+    await cloneStorageFile(source, temporary);
     await validateBody(temporary, digest, bytes);
     await fs.promises.chmod(temporary, 0o400);
+    await syncFile(temporary);
     try { await fs.promises.rename(temporary, target); }
     catch (error: unknown) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
@@ -286,5 +288,10 @@ async function ensureRealDirectory(directory: string): Promise<void> {
 
 async function syncDirectory(directory: string): Promise<void> {
   const handle = await fs.promises.open(directory, "r");
+  try { await handle.sync(); } finally { await handle.close(); }
+}
+
+async function syncFile(file: string): Promise<void> {
+  const handle = await fs.promises.open(file, "r");
   try { await handle.sync(); } finally { await handle.close(); }
 }

@@ -854,6 +854,23 @@ SQLite uses WAL, foreign keys, full synchronization, short `BEGIN IMMEDIATE` tra
 revision compare-and-swap. The database is the mutable authority; filesystem bodies are admitted by
 exact records and digests.
 
+Storage is intentionally incremental:
+
+- every agent operation starts one parentless Pi session; process recovery appends to that same
+  file and never forks or reserializes another session's history;
+- each session has a hard 32 MiB append ceiling, checked before Pi writes the next entry;
+- launch snapshots, candidate workspaces, checkpoints, replay imports, agent input bundles, file
+  artifacts, and apply use mandatory Btrfs reflinks rather than byte-for-byte copies;
+- candidate evidence stores the tree identity plus its delta, not a repeated full file manifest;
+- content-addressed artifacts deduplicate before writing known bodies, and agent input/output/home
+  staging is removed after settlement instead of retaining duplicate data; and
+- transient model/tool telemetry is coalesced to at most one SQLite write per five seconds.
+  Coordinator health writes once per minute rather than once per second.
+
+`du` reports reflinked logical bytes more than once. Use `btrfs filesystem du` when investigating
+physical allocation. Terminal evidence still remains until `/flow delete RUN`; this is deliberate,
+so delete runs whose evidence is no longer useful.
+
 Terminal run evidence is retained until explicitly deleted:
 
 ```text
@@ -870,10 +887,12 @@ Important hard bounds include:
 
 - 512 KiB workflow source and 128 definitions per namespace;
 - 256 parallel branches or map items, maximum authored concurrency 64;
-- 10,000 semantic operations and 1,000 agent launches per run;
+- 10,000 semantic operations and 128 agent launches per ordinary run;
 - 50,000 project files, 512 MiB per file, and 4 GiB total semantic project bytes;
 - 10,000 changed candidate paths;
 - 64 artifact leaves per operation input bundle;
+- 64 published artifacts at 2 MiB each / 64 MiB aggregate, and 256 nonterminal
+  protocol receipts per agent execution;
 - default run-wide physical effect concurrency 4;
 - at most four machine-global nonterminal scheduled runs, 15-minute schedule spacing, 10,000
   launches per schedule lease, and 256 immutable definition revisions per schedule;

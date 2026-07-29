@@ -12,6 +12,10 @@ import {
   WorkflowArtifactStore,
   WorkflowArtifactStoreError,
 } from "../src/artifacts/store.js";
+import { workflowCandidateManifestEvidence } from "../src/candidates/runtime.js";
+import { AgentProtocolServer } from "../src/agents/sdk-protocol-server.js";
+import { AgentProtocolClient } from "../src/agents/sdk-protocol.js";
+import { DEFINITION_LIMITS } from "../src/definition/limits.js";
 import { parseWorkflow } from "../src/definition/workflow-frontend.js";
 import type { WorkflowProductIdentity } from "../src/definition/workflow-language.js";
 import { createWorkflowInvocationSnapshot } from "../src/persistence/workflow-invocation.js";
@@ -79,20 +83,25 @@ describe("workflow artifacts and products", () => {
     fixture.database.validateIntegrity();
   });
 
-  it("stores candidate manifests above the generic 100,000-node boundary", async () => {
+  it("keeps candidate manifest evidence independent of unchanged tree entries", async () => {
     const fixture = createFixture();
     const entries = Array.from({ length: 15_000 }, (_, index) => ({
       path: `src/file-${String(index).padStart(5, "0")}.ts`,
-      type: "file",
+      type: "file" as const,
       mode: 0o644,
-      nodeHash: sha256(`node-${index}`),
       bytes: index,
       digest: sha256(`file-${index}`),
+      nodeHash: stableHash({
+        type: "file",
+        mode: 0o644,
+        bytes: index,
+        digest: sha256(`file-${index}`),
+      }),
     }));
 
     const stored = await fixture.store.putJson({
       kind: "candidate-manifest",
-      value: {
+      value: workflowCandidateManifestEvidence({
         operationId: "operation_large_manifest",
         workspaceId: "workspace_large_manifest",
         tree: {
@@ -105,10 +114,12 @@ describe("workflow artifacts and products", () => {
         lineageHash: sha256("large-lineage"),
         writeScopeHash: sha256("large-write-scope"),
         changedPaths: ["src/file-00000.ts"],
-      },
+      }),
     });
 
-    expect(stored.record.bytes).toBeGreaterThan(1_000_000);
+    expect(stored.record.bytes).toBeLessThan(1_024);
+    expect(JSON.parse(fs.readFileSync(stored.bodyPath, "utf8")))
+      .not.toHaveProperty("tree.entries");
     expect(await fixture.store.read(stored.record)).toEqual(stored);
     fixture.database.validateIntegrity();
   });
@@ -149,6 +160,118 @@ describe("workflow artifacts and products", () => {
     fs.symlinkSync(source, link);
     await expect(fixture.store.putFile({ kind: "file-evidence", filePath: link }))
       .rejects.toThrow("source is unsafe");
+  });
+
+  it("deduplicates known in-memory artifact bodies before another write", async () => {
+    const fixture = createFixture();
+    const first = await fixture.store.putText({ kind: "report", text: "same body" });
+    let stagedWrites = 0;
+    const restored = new WorkflowArtifactStore(fixture.root, fixture.database, {
+      faultInjector: point => {
+        if (point === "after-body-sync") stagedWrites++;
+      },
+    });
+
+    expect(await restored.putText({ kind: "report", text: "same body" }))
+      .toEqual(first);
+    expect(stagedWrites).toBe(0);
+  });
+
+  it("bounds agent publications and receipts while reserving finish_work", async () => {
+    const fixture = createFixture();
+    fixture.database.transitionRun(fixture.database.readRun().revision, {
+      status: "running",
+      at: new Date(BASE_TIME + 1_000).toISOString(),
+    });
+    const operation = fixture.database.claimOperation({
+      expectedRevision: fixture.database.readRun().revision,
+      scopeId: fixture.database.readRun().rootScopeId,
+      cursor: 0,
+      kind: "agent",
+      sourceSite: "agent-protocol-bounds",
+      semanticInputHash: sha256("agent-protocol-bounds"),
+      at: new Date(BASE_TIME + 2_000).toISOString(),
+    }).operation;
+    const executionId = "agent_protocol_bounds";
+    const attempt = fixture.database.insertAttempt(
+      fixture.database.readRun().revision,
+      {
+        attemptId: "attempt_agent_protocol_bounds",
+        runId: fixture.database.readRun().runId,
+        operationId: operation.operationId,
+        number: 1,
+        effect: "agent",
+        executionId,
+        status: "running",
+        usage: {},
+        createdAt: new Date(BASE_TIME + 3_000).toISOString(),
+        updatedAt: new Date(BASE_TIME + 3_000).toISOString(),
+      },
+    );
+    const server = new AgentProtocolServer(
+      fixture.root,
+      fixture.database,
+      fixture.store,
+    );
+    await server.start();
+    let client: AgentProtocolClient | undefined;
+    try {
+      const handle = await server.authorize({
+        executionId,
+        operationId: operation.operationId,
+        attemptId: attempt.attemptId,
+        outputSchema: {
+          type: "object",
+          properties: {},
+          additionalProperties: false,
+        },
+        workspace: {
+          mode: "read-only",
+          root: fixture.root,
+          cwd: fixture.root,
+        },
+        network: "none",
+      });
+      client = await AgentProtocolClient.connect({
+        socketPath: handle.socketPath,
+        executionId,
+        executionToken: handle.executionToken,
+      });
+      const output = path.join(fixture.root, "outputs", executionId, "large.bin");
+      await fs.promises.writeFile(
+        output,
+        Buffer.alloc(DEFINITION_LIMITS.agentArtifactBytes + 1),
+      );
+      await expect(client.request(
+        "publish_artifact",
+        "publish_too_large",
+        { path: "large.bin" },
+      )).rejects.toMatchObject({
+        code: "artifact-limit",
+        retryable: false,
+      });
+
+      for (let index = 0; index < DEFINITION_LIMITS.agentProtocolReceipts; index++) {
+        await client.request("report_progress", `progress_${index}`, {});
+      }
+      await expect(client.request(
+        "report_progress",
+        "progress_over_limit",
+        {},
+      )).rejects.toMatchObject({
+        code: "receipt-limit",
+        retryable: false,
+      });
+      await expect(client.request("finish_work", "finish_reserved", {}))
+        .resolves.toHaveProperty("finish.toolCallId", "finish_reserved");
+      expect(await server.finish(executionId)).toMatchObject({
+        toolCallId: "finish_reserved",
+        value: {},
+      });
+    } finally {
+      await client?.close();
+      await server.close();
+    }
   });
 
   it("mints frozen canonical agent products and idempotently restores their authority", async () => {

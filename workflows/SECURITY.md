@@ -76,6 +76,10 @@ output staging, persistent run-owned session, protocol socket, and selected Pi a
 Snapshot workspaces are read-only; candidate workspaces are writable only for agents granted
 candidate authority.
 
+Each execution may retain at most 256 nonterminal protocol receipts and publish at most 64
+artifacts totaling 64 MiB. Each published body is capped at 2 MiB. `finish_work` remains available
+after the nonterminal receipt budget is exhausted.
+
 The agent sandbox intentionally retains network access for provider transport. The model receives no
 arbitrary network or shell tool: `web_search` and `web_fetch` are coordinator-mediated Kagi calls,
 and `workspace_command` starts a separate networkless service. This is capability containment, not a
@@ -97,9 +101,11 @@ Agent completion, progress, and evidence use bounded host tools:
 - an effect intent without a receipt after a crash is quarantined and pauses the hierarchy instead
   of blindly repeating an operation with unknown outcome.
 
-Provider retries, compaction, worker crashes, and service failures reopen the same persistent Pi
-session. Three consecutive clean yields without a finish receipt or meaningful progress pause the
-operation while preserving its session and workspace.
+Provider retries, compaction, worker crashes, and service failures reopen and append to the same
+persistent Pi session. Workflow sessions are parentless: the worker rejects legacy or forked
+headers rather than copying inherited history. A 32 MiB pre-append ceiling stops a session before
+its transcript can grow without bound. Three consecutive clean yields without a finish receipt or
+meaningful progress pause the operation while preserving its session and workspace.
 
 ## Filesystem isolation
 
@@ -109,13 +115,17 @@ workflow state directories are excluded and recorded. Escaping symlinks, special
 mutation during capture, excessive trees, or missing reflink support abort launch. Agents never
 receive the live project as their initial workspace.
 
+Replay imports, agent input bundles, file artifacts, and apply also require reflinks on durable
+storage. Agent input/output/home staging is removed after settlement; immutable artifacts,
+receipts, and the bounded transcript remain as evidence.
+
 Candidate mutation happens only inside a candidate body scope. Candidate creation clones an exact
 base tree. Freeze then:
 
 - scans without following symlinks;
 - checks path, type, mode, file-size, tree-size, and write-scope limits;
 - computes the exact changed path set and diff;
-- writes immutable manifest/diff artifacts; and
+- writes immutable tree-identity/delta artifacts without serializing every unchanged entry; and
 - pairs successful mutable work with a restorable Btrfs checkpoint.
 
 Recovery verifies the current candidate or restores the exact checkpoint before reusing a settled

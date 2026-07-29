@@ -11,7 +11,11 @@ import type {
   AgentExecutionRequest,
 } from "../src/agents/executor.js";
 import type { AgentWorkerProtocol } from "../src/agents/sdk-protocol.js";
-import { runSdkAgentWorker } from "../src/agents/sdk-worker.js";
+import {
+  AgentTranscriptStorageLimitError,
+  openPinnedAgentSession,
+  runSdkAgentWorker,
+} from "../src/agents/sdk-worker.js";
 import {
   AgentSessionSupervisor,
   FileAgentSupervisionStore,
@@ -91,6 +95,193 @@ describe("SDK agent worker", () => {
     });
   });
 
+  it("keeps workflow sessions parentless and stops before transcript amplification", async () => {
+    const parent = await fs.promises.mkdtemp(path.join(os.tmpdir(), "workflow-sdk-session-bound-"));
+    roots.push(parent);
+    const runDir = path.join(parent, "run-worker");
+    await fs.promises.mkdir(runDir, { mode: 0o700 });
+    const request = workerRequest(runDir);
+    const target = path.join(runDir, request.session.piSessionPath);
+    const manager = await openPinnedAgentSession(runDir, request, 1_024);
+    const initialBytes = (await fs.promises.stat(target)).size;
+
+    expect(manager.getHeader()).toMatchObject({
+      type: "session",
+      version: 3,
+      cwd: request.workspace.cwd,
+    });
+    expect(manager.getHeader()).not.toHaveProperty("parentSession");
+    expect(() => manager.appendMessage({
+      role: "user",
+      content: "x".repeat(2_000),
+      timestamp: Date.now(),
+    })).toThrow(AgentTranscriptStorageLimitError);
+    expect((await fs.promises.stat(target)).size).toBe(initialBytes);
+    expect(manager.getEntries()).toEqual([]);
+    expect(() => manager.appendMessage({
+      role: "user",
+      content: "small",
+      timestamp: Date.now(),
+    })).toThrow(AgentTranscriptStorageLimitError);
+    expect(manager.getEntries()).toEqual([]);
+
+    const forkedRequest = {
+      ...request,
+      executionId: "execution-forked",
+      session: {
+        ...request.session,
+        agentSessionId: "session_forked",
+        piSessionPath: "sessions/execution-forked/session.jsonl",
+        resume: true,
+      },
+    } as AgentExecutionRequest;
+    const forkedPath = path.join(runDir, forkedRequest.session.piSessionPath);
+    await fs.promises.mkdir(path.dirname(forkedPath), { recursive: true });
+    await fs.promises.writeFile(forkedPath, `${JSON.stringify({
+      type: "session",
+      version: 3,
+      id: "session_forked",
+      timestamp: new Date().toISOString(),
+      cwd: request.workspace.cwd,
+      parentSession: target,
+    })}\n`);
+    await expect(openPinnedAgentSession(runDir, forkedRequest, 1_024))
+      .rejects.toThrow(/parentless/u);
+
+    const mismatchedRequest = {
+      ...forkedRequest,
+      executionId: "execution-mismatched",
+      session: {
+        ...forkedRequest.session,
+        piSessionPath: "sessions/execution-mismatched/session.jsonl",
+      },
+    } as AgentExecutionRequest;
+    const mismatchedPath = path.join(runDir, mismatchedRequest.session.piSessionPath);
+    await fs.promises.mkdir(path.dirname(mismatchedPath), { recursive: true });
+    await fs.promises.writeFile(mismatchedPath, `${JSON.stringify({
+      type: "session",
+      version: 3,
+      id: "session_other",
+      timestamp: new Date().toISOString(),
+      cwd: request.workspace.cwd,
+    })}\n`);
+    await expect(openPinnedAgentSession(runDir, mismatchedRequest, 1_024))
+      .rejects.toThrow(/current, local, and parentless/u);
+  });
+
+  it("repairs only a torn final session line before recovery appends", async () => {
+    const parent = await fs.promises.mkdtemp(path.join(os.tmpdir(), "workflow-sdk-session-tail-"));
+    roots.push(parent);
+    const runDir = path.join(parent, "run-worker");
+    await fs.promises.mkdir(runDir, { mode: 0o700 });
+    const initialRequest = workerRequest(runDir);
+    const target = path.join(runDir, initialRequest.session.piSessionPath);
+    const manager = await openPinnedAgentSession(runDir, initialRequest, 2_048);
+    manager.appendMessage({
+      role: "user",
+      content: "retained",
+      timestamp: Date.now(),
+    });
+    const durableBytes = (await fs.promises.stat(target)).size;
+    await fs.promises.appendFile(target, "{\"type\":\"message\",\"id\":\"torn");
+
+    const resumed = await openPinnedAgentSession(runDir, {
+      ...initialRequest,
+      session: { ...initialRequest.session, resume: true },
+    } as AgentExecutionRequest, 2_048);
+
+    expect((await fs.promises.stat(target)).size).toBe(durableBytes);
+    expect(resumed.getEntries()).toHaveLength(1);
+    resumed.appendMessage({
+      role: "user",
+      content: "continued",
+      timestamp: Date.now(),
+    });
+    const lines = (await fs.promises.readFile(target, "utf8")).trim().split("\n");
+    expect(lines).toHaveLength(3);
+    expect(lines.map(line => JSON.parse(line))).toEqual([
+      expect.objectContaining({ type: "session" }),
+      expect.objectContaining({ type: "message", message: expect.objectContaining({ content: "retained" }) }),
+      expect.objectContaining({ type: "message", message: expect.objectContaining({ content: "continued" }) }),
+    ]);
+  });
+
+  it("settles a sticky transcript ceiling as a non-retryable safety failure", async () => {
+    const parent = await fs.promises.mkdtemp(path.join(os.tmpdir(), "workflow-sdk-session-safety-"));
+    roots.push(parent);
+    const runDir = path.join(parent, "run-worker");
+    const agentDir = path.join(parent, "agent");
+    await Promise.all([
+      fs.promises.mkdir(runDir, { mode: 0o700 }),
+      fs.promises.mkdir(agentDir, { mode: 0o700 }),
+    ]);
+    const request = workerRequest(runDir);
+    const manager = await openPinnedAgentSession(runDir, request, 1_024);
+    const protocol = new FakeProtocol();
+    const result = await runSdkAgentWorker({ runDir, agentDir, request }, {
+      protocol,
+      openSessionManager: () => manager,
+      resolveModel: () => ({ provider: "test", id: "model" }) as NonNullable<CreateAgentSessionOptions["model"]>,
+      createSession: async options => ({
+        extensionsResult: { extensions: [], errors: [] },
+        session: {
+          subscribe: () => () => {},
+          prompt: async () => {
+            try {
+              options.sessionManager!.appendMessage({
+                role: "user",
+                content: "x".repeat(2_000),
+                timestamp: Date.now(),
+              });
+            } catch {
+              // Pi converts a failed persistence listener into an assistant
+              // failure message. The ceiling must remain sticky for that write.
+            }
+            options.sessionManager!.appendMessage({
+              role: "assistant",
+              content: [],
+              provider: "test",
+              model: "model",
+              stopReason: "error",
+              errorMessage: "persistence failed",
+              usage: {
+                input: 0,
+                output: 0,
+                cacheRead: 0,
+                cacheWrite: 0,
+                totalTokens: 0,
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+              },
+              api: "test",
+              timestamp: Date.now(),
+            });
+          },
+          dispose: () => {},
+          getActiveToolNames: () => options.tools!,
+          getAllTools: () => [
+            { name: "read", parameters: { type: "object", additionalProperties: false } },
+            ...["finish_work", "report_progress", "log_result", "publish_artifact"]
+              .map(name => ({ name, parameters: {} })),
+          ],
+          model: { provider: "test", id: "model" },
+          thinkingLevel: "off",
+          messages: [],
+          agent: { continue: async () => {} },
+        },
+      }),
+    });
+
+    expect(result).toMatchObject({
+      outcome: "failed",
+      reason: {
+        category: "safety",
+        code: "agent-transcript-limit",
+        retryable: false,
+      },
+    });
+    expect(manager.getEntries()).toEqual([]);
+  });
+
   it("emits concise semantic progress without assistant or tool-update deltas", async () => {
     const parent = await fs.promises.mkdtemp(path.join(os.tmpdir(), "workflow-sdk-events-"));
     roots.push(parent);
@@ -157,8 +348,8 @@ describe("SDK agent worker", () => {
       && event.progress.message === "Inspecting runtime"
       && event.progress.current === 2
       && event.progress.total === 3)).toBe(true);
-    expect(protocol.events.some(event => event.type === "assistant-text")).toBe(false);
-    expect(protocol.events.some(event => event.type === "tool-update")).toBe(false);
+    expect(protocol.events.map(event => event.type)).not.toContain("assistant-text");
+    expect(protocol.events.map(event => event.type)).not.toContain("tool-update");
   });
 
   it("reports infrastructure recovery and aggregates usage and cgroup resources", async () => {

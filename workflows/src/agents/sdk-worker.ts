@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
+  CURRENT_SESSION_VERSION,
   createAgentSession,
   createExtensionRuntime,
   ModelRuntime,
@@ -9,8 +10,10 @@ import {
   type AgentSessionEvent,
   type CreateAgentSessionOptions,
   type ResourceLoader,
+  type SessionEntry,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { DEFINITION_LIMITS } from "../definition/limits.js";
 import type { JsonValue } from "../types.js";
 import {
   zeroUsage,
@@ -33,6 +36,8 @@ import { createAgentTerminalTools } from "./sdk-tools.js";
 
 const SDK_BUILTIN_TOOLS = new Set(["read", "grep", "find", "ls", "edit", "write"]);
 const TERMINAL_TOOL_NAMES = ["finish_work", "report_progress", "log_result", "publish_artifact"] as const;
+const SESSION_HEADER_BYTES = 16 * 1024;
+const transcriptFailures = new WeakMap<SessionManager, AgentTranscriptStorageLimitError>();
 
 type SdkModel = NonNullable<CreateAgentSessionOptions["model"]>;
 
@@ -162,6 +167,8 @@ export async function runSdkAgentWorker(
     await events.emit({ type: "session-open", agentSessionId: request.session.agentSessionId, resumed: request.session.resume });
 
     await dispatchInstruction(session, request);
+    const transcriptFailure = transcriptFailures.get(sessionManager);
+    if (transcriptFailure) throw transcriptFailure;
     await observeWorkspaceChange(request, workspaceBefore, events);
     workspaceObserved = true;
     await events.drain();
@@ -222,11 +229,12 @@ export async function runSdkAgentWorker(
       workspaceObserved = true;
     }
     await events.drain().catch(() => undefined);
+    const transcriptLimited = error instanceof AgentTranscriptStorageLimitError;
     const reason = {
-      category: "infrastructure" as const,
-      code: "sdk-worker-failed",
+      category: transcriptLimited ? "safety" as const : "infrastructure" as const,
+      code: transcriptLimited ? "agent-transcript-limit" : "sdk-worker-failed",
       summary: bounded(error instanceof Error ? error.message : String(error), 2_000),
-      retryable: true,
+      retryable: !transcriptLimited,
       operationId: request.operationId,
     };
     await events.emit({ type: "termination", outcome: "failed", reason }).catch(() => undefined);
@@ -260,7 +268,22 @@ export async function agentWorkerMain(args: readonly string[]): Promise<number> 
   return result.outcome === "failed" ? 1 : 0;
 }
 
-export async function openPinnedAgentSession(runDirInput: string, request: AgentExecutionRequest): Promise<SessionManager> {
+export class AgentTranscriptStorageLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AgentTranscriptStorageLimitError";
+  }
+}
+
+export async function openPinnedAgentSession(
+  runDirInput: string,
+  request: AgentExecutionRequest,
+  maximumBytes = DEFINITION_LIMITS.agentTranscriptBytes,
+): Promise<SessionManager> {
+  if (!Number.isSafeInteger(maximumBytes) || maximumBytes < 1
+    || maximumBytes > DEFINITION_LIMITS.agentTranscriptBytes) {
+    throw new TypeError("Agent transcript byte limit is invalid");
+  }
   const runDir = path.resolve(runDirInput);
   const expectedRelative = `sessions/${request.executionId}/session.jsonl`;
   if (request.session.piSessionPath !== expectedRelative) {
@@ -273,18 +296,38 @@ export async function openPinnedAgentSession(runDirInput: string, request: Agent
   if (request.session.resume) {
     const stat = await fs.promises.lstat(target);
     if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("Persisted Pi session is unsafe");
-    return SessionManager.open(target, directory, request.workspace.cwd);
+    if (stat.size > maximumBytes) throw transcriptLimit(maximumBytes);
+    const persistedBytes = await recoverSessionTail(target, stat, maximumBytes);
+    await assertPinnedSessionHeader(
+      target,
+      request.session.agentSessionId,
+      request.workspace.cwd,
+    );
+    return boundSessionPersistence(
+      SessionManager.open(target, directory, request.workspace.cwd),
+      persistedBytes,
+      maximumBytes,
+    );
   }
   try { await fs.promises.lstat(target); throw new Error("New Pi session path already exists"); }
   catch (error: any) { if (error?.code !== "ENOENT") throw error; }
-  const created = SessionManager.create(request.workspace.cwd, directory);
+  const created = SessionManager.create(request.workspace.cwd, directory, {
+    id: request.session.agentSessionId,
+  });
   const generated = created.getSessionFile();
   if (!generated || path.dirname(generated) !== directory) throw new Error("Pi SDK created its session outside the execution directory");
   const header = created.getHeader();
   if (!header) throw new Error("Pi SDK did not create a session header");
+  if (header.version !== CURRENT_SESSION_VERSION || header.parentSession !== undefined) {
+    throw new Error("Pi SDK created a forked or legacy workflow session");
+  }
+  const serializedHeader = `${JSON.stringify(header)}\n`;
+  if (Buffer.byteLength(serializedHeader, "utf8") > maximumBytes) {
+    throw transcriptLimit(maximumBytes);
+  }
   const handle = await fs.promises.open(target, "wx", 0o600);
   try {
-    await handle.writeFile(`${JSON.stringify(header)}\n`, "utf8");
+    await handle.writeFile(serializedHeader, "utf8");
     await handle.sync();
   } finally {
     await handle.close();
@@ -292,7 +335,170 @@ export async function openPinnedAgentSession(runDirInput: string, request: Agent
   await fs.promises.rm(generated, { force: true });
   const directoryHandle = await fs.promises.open(directory, "r");
   try { await directoryHandle.sync(); } finally { await directoryHandle.close(); }
-  return SessionManager.open(target, directory, request.workspace.cwd);
+  return boundSessionPersistence(
+    SessionManager.open(target, directory, request.workspace.cwd),
+    Buffer.byteLength(serializedHeader, "utf8"),
+    maximumBytes,
+  );
+}
+
+/**
+ * Pi writes one JSON value and its newline in a synchronous append. A killed
+ * worker or full filesystem can still leave only the last line torn. Preserve
+ * a complete final value by adding its newline; otherwise discard only that
+ * invalid tail before reopening the append-only log.
+ */
+async function recoverSessionTail(
+  filePath: string,
+  expected: fs.Stats,
+  maximumBytes: number,
+): Promise<number> {
+  const handle = await fs.promises.open(
+    filePath,
+    fs.constants.O_RDWR | fs.constants.O_NOFOLLOW,
+  );
+  try {
+    const opened = await handle.stat();
+    if (!opened.isFile()
+      || opened.dev !== expected.dev
+      || opened.ino !== expected.ino
+      || opened.size !== expected.size) {
+      throw new Error("Persisted Pi session changed while opening");
+    }
+    if (opened.size === 0) throw new Error("Persisted Pi session is empty");
+    const finalByte = Buffer.allocUnsafe(1);
+    if ((await handle.read(finalByte, 0, 1, opened.size - 1)).bytesRead !== 1) {
+      throw new Error("Persisted Pi session tail could not be read");
+    }
+    if (finalByte[0] === 0x0a) return opened.size;
+
+    const newline = await findPreviousNewline(handle, opened.size);
+    const tailStart = newline + 1;
+    const tail = Buffer.allocUnsafe(opened.size - tailStart);
+    await readExact(handle, tail, tailStart);
+    let parsed: unknown;
+    try {
+      const text = tail.toString("utf8");
+      if (!Buffer.from(text, "utf8").equals(tail)) throw new Error("invalid UTF-8");
+      parsed = JSON.parse(text);
+    } catch {
+      if (newline < 0) throw new Error("Workflow Pi session header is incomplete");
+      await handle.truncate(tailStart);
+      await handle.sync();
+      return tailStart;
+    }
+    const entry = plainObject(parsed);
+    if (!entry || typeof entry.type !== "string"
+      || (tailStart > 0 && (entry.type === "session" || typeof entry.id !== "string"))) {
+      throw new Error("Workflow Pi session tail is not a valid entry");
+    }
+    if (opened.size + 1 > maximumBytes) throw transcriptLimit(maximumBytes);
+    await handle.write(Buffer.from("\n"), 0, 1, opened.size);
+    await handle.sync();
+    return opened.size + 1;
+  } finally {
+    await handle.close();
+  }
+}
+
+async function findPreviousNewline(
+  handle: fs.promises.FileHandle,
+  size: number,
+): Promise<number> {
+  const buffer = Buffer.allocUnsafe(Math.min(64 * 1024, size));
+  let end = size;
+  while (end > 0) {
+    const start = Math.max(0, end - buffer.length);
+    const length = end - start;
+    const { bytesRead } = await handle.read(buffer, 0, length, start);
+    if (bytesRead !== length) throw new Error("Persisted Pi session tail changed while read");
+    const index = buffer.subarray(0, length).lastIndexOf(0x0a);
+    if (index >= 0) return start + index;
+    end = start;
+  }
+  return -1;
+}
+
+async function readExact(
+  handle: fs.promises.FileHandle,
+  buffer: Buffer,
+  position: number,
+): Promise<void> {
+  let offset = 0;
+  while (offset < buffer.length) {
+    const { bytesRead } = await handle.read(
+      buffer,
+      offset,
+      buffer.length - offset,
+      position + offset,
+    );
+    if (bytesRead === 0) throw new Error("Persisted Pi session tail changed while read");
+    offset += bytesRead;
+  }
+}
+
+async function assertPinnedSessionHeader(
+  filePath: string,
+  expectedId: string,
+  expectedCwd: string,
+): Promise<void> {
+  const handle = await fs.promises.open(
+    filePath,
+    fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
+  );
+  try {
+    const buffer = Buffer.allocUnsafe(SESSION_HEADER_BYTES);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    const newline = buffer.subarray(0, bytesRead).indexOf(0x0a);
+    if (newline < 1) throw new Error("Workflow Pi session header is missing or too large");
+    let header: unknown;
+    try { header = JSON.parse(buffer.subarray(0, newline).toString("utf8")); }
+    catch { throw new Error("Workflow Pi session header is invalid JSON"); }
+    const value = plainObject(header);
+    if (value?.type !== "session"
+      || value.version !== CURRENT_SESSION_VERSION
+      || value.id !== expectedId
+      || value.cwd !== expectedCwd
+      || value.parentSession !== undefined) {
+      throw new Error("Workflow Pi sessions must be current, local, and parentless");
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
+function boundSessionPersistence(
+  sessionManager: SessionManager,
+  initialBytes: number,
+  maximumBytes: number,
+): SessionManager {
+  let persistedBytes = initialBytes;
+  const internal = sessionManager as unknown as {
+    _appendEntry(entry: SessionEntry): void;
+  };
+  if (typeof internal._appendEntry !== "function") {
+    throw new Error("Pi SDK session append boundary is unavailable");
+  }
+  const append = internal._appendEntry.bind(sessionManager);
+  internal._appendEntry = entry => {
+    const priorFailure = transcriptFailures.get(sessionManager);
+    if (priorFailure) throw priorFailure;
+    const entryBytes = Buffer.byteLength(`${JSON.stringify(entry)}\n`, "utf8");
+    if (persistedBytes + entryBytes > maximumBytes) {
+      const failure = transcriptLimit(maximumBytes);
+      transcriptFailures.set(sessionManager, failure);
+      throw failure;
+    }
+    append(entry);
+    persistedBytes += entryBytes;
+  };
+  return sessionManager;
+}
+
+function transcriptLimit(maximumBytes: number): AgentTranscriptStorageLimitError {
+  return new AgentTranscriptStorageLimitError(
+    `Agent transcript reached its hard ${maximumBytes}-byte append limit`,
+  );
 }
 
 /** Keep failed or interrupted assistant output as evidence while retrying from its exact parent context. */
@@ -314,12 +520,7 @@ class WorkerEventStream {
   private turn = 0;
   private chain: Promise<void> = Promise.resolve();
   private failure?: unknown;
-  private readonly activeTools = new Map<string, string>();
   private readonly toolInputs = new Map<string, JsonValue>();
-  private toolCount = 0;
-  private retries = 0;
-  private workspaceChangeCount = 0;
-  private recentWorkspaceChanges: string[] = [];
   meaningfulProgress = false;
   private readonly request: AgentExecutionRequest;
   private readonly protocol: AgentWorkerProtocol;
@@ -357,28 +558,19 @@ class WorkerEventStream {
         });
         break;
       case "message_update":
-        // Full assistant text remains in the isolated Pi transcript. Sending
-        // each delta over the authority socket would turn observability into
-        // execution backpressure.
+      case "tool_execution_update":
         break;
       case "tool_execution_start":
-        this.activeTools.set(event.toolCallId, event.toolName);
         if (event.toolName === "report_progress" || event.toolName === "log_result") {
           this.toolInputs.set(event.toolCallId, safeJson(event.args));
         }
-        this.toolCount++;
         this.enqueue({ type: "tool-start", toolCallId: event.toolCallId, toolName: event.toolName });
         if (event.toolName === "finish_work") this.enqueue({ type: "finish-requested", toolCallId: event.toolCallId });
-        break;
-      case "tool_execution_update":
-        // Partial tool output remains in the transcript. The concise stream
-        // records only starts, settlements, and explicit semantic progress.
         break;
       case "tool_execution_end": {
         this.enqueue({ type: "tool-end", toolCallId: event.toolCallId, toolName: event.toolName, isError: event.isError });
         const input = this.toolInputs.get(event.toolCallId);
         this.toolInputs.delete(event.toolCallId);
-        this.activeTools.delete(event.toolCallId);
         if (!event.isError) this.semanticToolEvent(event.toolName, input, event.result);
         this.meaningfulProgress ||= !event.isError && event.toolName !== "finish_work" && event.toolName !== "report_progress";
         if (event.toolName === "finish_work" && finish) this.enqueue({ type: "finish-committed", finish });
@@ -391,7 +583,6 @@ class WorkerEventStream {
         this.enqueue({ type: "compaction-end", summaryBytes: Buffer.byteLength(JSON.stringify(event.result ?? "")) });
         break;
       case "auto_retry_start":
-        this.retries++;
         this.enqueue({ type: "provider-retry", delayMs: event.delayMs, message: bounded(event.errorMessage, 2_000) });
         break;
       default:
@@ -406,11 +597,6 @@ class WorkerEventStream {
 
   async workspaceChange(treeHash: string, changedPaths: string[]): Promise<void> {
     this.meaningfulProgress = true;
-    this.workspaceChangeCount++;
-    this.recentWorkspaceChanges = [...new Set([
-      ...this.recentWorkspaceChanges,
-      ...changedPaths,
-    ])].slice(-12);
     await this.emit({ type: "workspace-change", treeHash, changedPaths });
   }
 
@@ -460,15 +646,6 @@ class WorkerEventStream {
             ? { total: value.total as number }
             : {}),
           metrics,
-          usage: structuredClone(this.usage),
-          modelTurn: this.turn,
-          ...(this.currentTool() ? { currentTool: this.currentTool() } : {}),
-          toolCount: this.toolCount,
-          retries: this.retries,
-          workspaceChanged: this.workspaceChangeCount > 0,
-          workspaceChangeCount: this.workspaceChangeCount,
-          recentWorkspaceChanges: [...this.recentWorkspaceChanges],
-          updatedAt: this.timestamp(),
         },
       });
       return;
@@ -488,10 +665,6 @@ class WorkerEventStream {
         ...(artifact.name ? { name: artifact.name } : {}),
       });
     }
-  }
-
-  private currentTool(): string | undefined {
-    return [...this.activeTools.values()].at(-1);
   }
 
   private timestamp(): string {

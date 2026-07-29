@@ -5,6 +5,7 @@ import type {
   WorkflowOperationProjection,
   WorkflowRunProjection,
 } from "../projection/types.js";
+import { COORDINATOR_TELEMETRY_LIMITS } from "../runtime/agent-progress-limits.js";
 import type { JsonObject, JsonValue } from "../types.js";
 import {
   clamp,
@@ -980,7 +981,7 @@ function coordinatorHealthLines(
   if (!coordinator) return [field("health", "unobserved", theme, "muted")];
   if (coordinator.state === "active") {
     const age = Math.max(0, Date.parse(observedAt) - Date.parse(coordinator.heartbeatAt));
-    return age <= 3_000
+    return age <= COORDINATOR_TELEMETRY_LIMITS.staleMs
       ? [field("health", `coordinator healthy · heartbeat ${formatAge(coordinator.heartbeatAt, observedAt)}`, theme, "success")]
       : [field("health", `coordinator stale · last heartbeat ${formatAge(coordinator.heartbeatAt, observedAt)}`, theme, "warning")];
   }

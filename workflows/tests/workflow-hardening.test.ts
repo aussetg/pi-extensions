@@ -6,6 +6,8 @@ import { scanCandidateTree } from "../src/candidates/tree.js";
 import { WorkflowRunCatalog } from "../src/persistence/run-catalog.js";
 import {
   applyWorkflowCandidateTree,
+  removeWorkflowAgentTransientStaging,
+  WorkflowProductionAgentExecutor,
 } from "../src/runtime/production-effects.js";
 import {
   generateCandidateReviewDiff,
@@ -22,6 +24,139 @@ afterEach(async () => {
 });
 
 describe("workflow production hardening", () => {
+  it("recovers a terminal receipt without reopening bounded agent authority", async () => {
+    const root = await temporary("workflow-agent-terminal-recovery-");
+    const executionId = "agent_terminal_recovery";
+    let authorizeCalls = 0;
+    let startCalls = 0;
+    let revokeCalls = 0;
+    const protocol = {
+      runDir: root,
+      database: { readAgentTelemetry: () => undefined },
+      authorize: async () => {
+        authorizeCalls++;
+        throw new Error("settled execution must not be reauthorized");
+      },
+      finish: async () => ({
+        toolCallId: "finish_terminal",
+        schemaHash: "sha256:finish-schema",
+        value: { answer: "retained" },
+        artifacts: [],
+        committedAt: new Date().toISOString(),
+      }),
+      published: async () => [],
+      revoke: () => { revokeCalls++; },
+    };
+    const executor = new WorkflowProductionAgentExecutor(
+      {
+        describe: () => ({ kind: "test" }),
+        start: async () => {
+          startCalls++;
+          throw new Error("settled execution must not launch");
+        },
+      } as any,
+      protocol as any,
+      { root, cwd: root, treeHash: "sha256:launch" },
+    );
+
+    await expect(executor.execute({
+      run: {
+        runId: "flow_terminal_recovery",
+        safety: {},
+      },
+      operation: {
+        operationId: "operation_terminal_recovery",
+        path: "run/agent",
+      },
+      attempt: {
+        attemptId: "attempt_terminal_recovery",
+        executionId,
+      },
+      descriptor: {
+        instructions: "finish",
+        output: { type: "object" },
+        network: "none",
+      },
+      binding: {
+        authority: {
+          profileHash: "profile-hash",
+          routeHash: "route-hash",
+          profile: { hash: "profile-hash" },
+          route: { hash: "route-hash" },
+          tools: [],
+        },
+      },
+      prompt: "ignored",
+      inputs: {
+        root: path.join(root, "sessions", "operation_terminal_recovery", "inputs"),
+        entries: [],
+        hash: "sha256:inputs",
+      },
+      signal: new AbortController().signal,
+    } as any)).resolves.toMatchObject({
+      finish: {
+        receiptId: `${executionId}-finish_terminal`,
+        output: { answer: "retained" },
+      },
+      published: [],
+    });
+    expect({ authorizeCalls, startCalls, revokeCalls }).toEqual({
+      authorizeCalls: 0,
+      startCalls: 0,
+      revokeCalls: 0,
+    });
+  });
+
+  it("removes read-only agent staging while retaining transcript evidence", async () => {
+    const root = await temporary("workflow-agent-staging-");
+    const executionId = "agent_storage_cleanup";
+    const inputRoot = path.join(root, "sessions", "operation_storage", "inputs");
+    const sessionRoot = path.join(root, "sessions", executionId);
+    const outputRoot = path.join(root, "outputs", executionId);
+    await Promise.all([
+      fs.promises.mkdir(path.join(inputRoot, "nested"), { recursive: true }),
+      fs.promises.mkdir(path.join(sessionRoot, "home", "cache"), { recursive: true }),
+      fs.promises.mkdir(path.join(sessionRoot, "protocol", "receipts"), { recursive: true }),
+      fs.promises.mkdir(outputRoot, { recursive: true }),
+    ]);
+    await Promise.all([
+      fs.promises.writeFile(path.join(inputRoot, "nested", "evidence.txt"), "input"),
+      fs.promises.writeFile(path.join(sessionRoot, "home", "cache", "state"), "cache"),
+      fs.promises.writeFile(path.join(sessionRoot, "worker-config.json"), "{}"),
+      fs.promises.writeFile(path.join(sessionRoot, "worker-result.json"), "{}"),
+      fs.promises.writeFile(path.join(sessionRoot, "session.jsonl"), "transcript\n"),
+      fs.promises.writeFile(path.join(sessionRoot, "protocol", "receipts", "finish.json"), "{}"),
+      fs.promises.writeFile(path.join(outputRoot, "published.bin"), "output"),
+    ]);
+    await fs.promises.chmod(path.join(inputRoot, "nested", "evidence.txt"), 0o400);
+    await fs.promises.chmod(path.join(inputRoot, "nested"), 0o500);
+    await fs.promises.chmod(inputRoot, 0o500);
+    await fs.promises.chmod(path.join(sessionRoot, "home", "cache"), 0o500);
+    await fs.promises.chmod(path.join(sessionRoot, "home"), 0o500);
+
+    await removeWorkflowAgentTransientStaging({
+      runDir: root,
+      executionId,
+      inputRoot,
+    });
+
+    for (const removed of [
+      inputRoot,
+      outputRoot,
+      path.join(sessionRoot, "home"),
+      path.join(sessionRoot, "worker-config.json"),
+      path.join(sessionRoot, "worker-result.json"),
+    ]) {
+      expect(fs.existsSync(removed)).toBe(false);
+    }
+    expect(await fs.promises.readFile(path.join(sessionRoot, "session.jsonl"), "utf8"))
+      .toBe("transcript\n");
+    expect(await fs.promises.readFile(
+      path.join(sessionRoot, "protocol", "receipts", "finish.json"),
+      "utf8",
+    )).toBe("{}");
+  });
+
   it("generates a complete candidate review patch with deleted content", async () => {
     const root = await temporary("workflow-review-diff-");
     const baseline = path.join(root, "baseline-tree");

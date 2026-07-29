@@ -17,6 +17,7 @@ import {
 import type { JsonObject, JsonValue } from "../types.js";
 import { sha256 } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
+import { cloneStorageFile } from "../utils/storage-clone.js";
 
 const MAX_REVISION_RETRIES = 16;
 const DEFAULT_MAXIMUM_BYTES = 64 * 1024 * 1024;
@@ -25,9 +26,8 @@ const DIGEST = /^sha256:([a-f0-9]{64})$/u;
 
 const BODY_LIMITS = {
   maxDepth: 64,
-  // Candidate manifests contain one object plus up to six scalar fields for
-  // every admitted tree entry. Keep the artifact bound aligned with the tree
-  // scanner instead of failing well below its reviewed entry limit.
+  // Measurement diagnostics and other bounded artifacts can still contain
+  // many small nodes even though candidate evidence is now compact.
   maxNodes: DEFINITION_LIMITS.candidateScanEntries * 8 + 64,
   maxStringScalars: 4_000_000,
 } as const;
@@ -158,6 +158,21 @@ export class WorkflowArtifactStore {
       throw new WorkflowArtifactStoreError(`Workflow artifact exceeds ${common.maximumBytes} bytes`);
     }
     await this.ensureRoot();
+    const digest = sha256(body);
+    const existing = this.database.readArtifact(digest);
+    if (existing) {
+      assertSameArtifact(existing, {
+        digest,
+        runId: this.runId,
+        kind: common.kind,
+        mediaType,
+        bytes: body.length,
+        bodyPath: relativeBodyPath(digest),
+        metadata: common.metadata,
+        createdAt: common.createdAt,
+      }, false);
+      return await this.validate(existing);
+    }
     const temporary = path.join(this.root, `.body-${crypto.randomUUID()}.tmp`);
     const handle = await fs.promises.open(temporary, "wx", 0o600);
     try {
@@ -167,7 +182,7 @@ export class WorkflowArtifactStore {
       await handle.close();
     }
     await this.fault("after-body-sync");
-    try { return await this.commit({ path: temporary, digest: sha256(body), bytes: body.length }, mediaType, common); }
+    try { return await this.commit({ path: temporary, digest, bytes: body.length }, mediaType, common); }
     finally { await fs.promises.rm(temporary, { force: true }).catch(() => undefined); }
   }
 
@@ -181,32 +196,48 @@ export class WorkflowArtifactStore {
       fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
     );
     const temporary = path.join(this.root, `.body-${crypto.randomUUID()}.tmp`);
-    let output: fs.promises.FileHandle | undefined;
+    let copied: fs.promises.FileHandle | undefined;
     try {
       const opened = await source.stat();
-      output = await fs.promises.open(temporary, "wx", 0o600);
+      if (!opened.isFile() || opened.size > maximumBytes
+        || before.dev !== opened.dev || before.ino !== opened.ino) {
+        throw new WorkflowArtifactStoreError("Workflow artifact source changed before it was cloned");
+      }
+      // File artifacts originate on the run's mandatory Btrfs filesystem.
+      // Clone first, then hash the independent inode: publishing a large file
+      // must not write its bytes a second time.
+      await cloneStorageFile(
+        `/proc/self/fd/${source.fd}`,
+        temporary,
+      );
+      copied = await fs.promises.open(
+        temporary,
+        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
+      );
       const hash = crypto.createHash("sha256");
       const buffer = Buffer.allocUnsafe(64 * 1024);
       let bytes = 0;
       while (true) {
-        const chunk = await source.read(buffer, 0, buffer.length, null);
+        const chunk = await copied.read(buffer, 0, buffer.length, null);
         if (chunk.bytesRead === 0) break;
         bytes += chunk.bytesRead;
         if (bytes > maximumBytes) throw new WorkflowArtifactStoreError("Workflow artifact source is too large");
         hash.update(buffer.subarray(0, chunk.bytesRead));
-        await output.write(buffer.subarray(0, chunk.bytesRead));
       }
       const after = await source.stat();
-      if (opened.size !== after.size || opened.mtimeMs !== after.mtimeMs || bytes !== opened.size) {
-        throw new WorkflowArtifactStoreError("Workflow artifact source changed while copied");
+      if (opened.size !== after.size
+        || opened.mtimeMs !== after.mtimeMs
+        || opened.ctimeMs !== after.ctimeMs
+        || bytes !== opened.size) {
+        throw new WorkflowArtifactStoreError("Workflow artifact source changed while cloned");
       }
-      await output.sync();
-      await output.close();
-      output = undefined;
+      await copied.sync();
+      await copied.close();
+      copied = undefined;
       await this.fault("after-body-sync");
       return { path: temporary, digest: `sha256:${hash.digest("hex")}`, bytes };
     } catch (error) {
-      await output?.close().catch(() => undefined);
+      await copied?.close().catch(() => undefined);
       await fs.promises.rm(temporary, { force: true }).catch(() => undefined);
       throw error;
     } finally {

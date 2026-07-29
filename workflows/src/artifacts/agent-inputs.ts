@@ -8,6 +8,7 @@ import type { WorkflowArtifactRecord } from "../persistence/run-database-types.j
 import type { ArtifactRef } from "../runtime/durable-types.js";
 import { sha256 } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
+import { cloneStorageFile } from "../utils/storage-clone.js";
 import {
   workflowArtifactManifestHash,
   WORKFLOW_ARTIFACT_SEGMENT_PATTERN,
@@ -73,7 +74,7 @@ export async function materializeWorkflowAgentInputs(options: {
     for (const entry of resolved) {
       const destination = path.join(temporary, ...entry.file.split("/"));
       await ensureSafeDirectoryPath(temporary, path.dirname(destination));
-      await fs.promises.copyFile(entry.sourcePath, destination, fs.constants.COPYFILE_FICLONE);
+      await cloneStorageFile(entry.sourcePath, destination);
       const body = await fs.promises.readFile(destination);
       if (body.length !== entry.record.bytes || sha256(body) !== entry.record.digest) {
         throw new WorkflowAgentInputError(`Workflow agent input ${entry.id} changed during copy`);

@@ -6,6 +6,7 @@ import { Ajv, type ValidateFunction } from "ajv";
 import type { WorkflowArtifactStore } from "../artifacts/store.js";
 import type { WorkflowArtifactRecord } from "../persistence/run-database-types.js";
 import type { WorkflowRunDatabase } from "../persistence/run-database.js";
+import { DEFINITION_LIMITS } from "../definition/limits.js";
 import type { JsonObject, JsonSchema, JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
@@ -13,6 +14,7 @@ import type { AgentEvent, AgentEventSink, AgentProtocolHandle } from "./executor
 import type { AgentMediatedToolExecutor, AgentProtocolWorkspaceAuthority } from "./mediation.js";
 import { assertMediatedWorkspace, validateMediatedPayload } from "./mediation.js";
 import {
+  AGENT_PROTOCOL_TOOL_NAMES,
   AGENT_SDK_PROTOCOL_MAX_LINE_BYTES,
   agentProtocolSocketPath,
   executionIdentifier,
@@ -23,7 +25,10 @@ import {
   type AgentProtocolServerMessage,
 } from "./sdk-protocol.js";
 import { buildFinishWorkContract } from "./sdk-tools.js";
-import type { AgentFinishRecord, AgentMediatedToolName } from "../runtime/durable-types.js";
+import type {
+  AgentFinishRecord,
+  AgentMediatedToolName,
+} from "../runtime/durable-types.js";
 
 export interface AgentProtocolBinding {
   executionId: string;
@@ -43,6 +48,11 @@ interface AuthorizedExecution {
   finishSchemaHash: string;
   queue: Promise<void>;
   abort: AbortController;
+  nonterminalReceipts: number;
+  finishCommitted: boolean;
+  publishedArtifacts: number;
+  publishedArtifactBytes: number;
+  maximumPublishedArtifactBytes: number;
   detach?: () => void;
 }
 
@@ -110,6 +120,27 @@ export class AgentProtocolServer implements AsyncDisposable {
     const contract = buildFinishWorkContract(binding.outputSchema);
     const ajv = new Ajv({ strict: false, allErrors: true, validateFormats: false });
     const state = await this.bindingState(binding.executionId);
+    const receipts = await this.receipts(binding.executionId);
+    const published = this.publishedFromReceipts(receipts);
+    const nonterminalReceipts = receipts.filter(receipt =>
+      receipt.toolName !== "finish_work").length;
+    const finishReceipts = receipts.length - nonterminalReceipts;
+    if (nonterminalReceipts > DEFINITION_LIMITS.agentProtocolReceipts
+      || finishReceipts > 1
+      || published.length > DEFINITION_LIMITS.agentPublishedArtifacts) {
+      throw new Error("Persisted agent protocol receipts exceed their hard bound");
+    }
+    const publishedArtifactBytes = published.reduce(
+      (total, artifact) => total + artifact.bytes,
+      0,
+    );
+    const maximumPublishedArtifactBytes = Math.min(
+      DEFINITION_LIMITS.agentArtifactTotalBytes,
+      this.database.readRun().safety.outputBytes,
+    );
+    if (publishedArtifactBytes > maximumPublishedArtifactBytes) {
+      throw new Error("Persisted agent artifacts exceed their aggregate byte bound");
+    }
     const abort = new AbortController();
     let detach: (() => void) | undefined;
     if (binding.signal) {
@@ -128,6 +159,11 @@ export class AgentProtocolServer implements AsyncDisposable {
       finishSchemaHash: contract.schemaHash,
       queue: Promise.resolve(),
       abort,
+      nonterminalReceipts,
+      finishCommitted: finishReceipts === 1,
+      publishedArtifacts: published.length,
+      publishedArtifactBytes,
+      maximumPublishedArtifactBytes,
       ...(detach ? { detach } : {}),
     });
     return { socketPath: this.socketPath, executionToken: state.executionToken };
@@ -149,8 +185,14 @@ export class AgentProtocolServer implements AsyncDisposable {
   }
 
   async published(executionId: string): Promise<WorkflowArtifactRecord[]> {
+    return this.publishedFromReceipts(await this.receipts(executionId));
+  }
+
+  private publishedFromReceipts(
+    receipts: readonly DurableToolReceipt[],
+  ): WorkflowArtifactRecord[] {
     const result: WorkflowArtifactRecord[] = [];
-    for (const receipt of await this.receipts(executionId)) {
+    for (const receipt of receipts) {
       if (receipt.toolName !== "publish_artifact") continue;
       const response = record(receipt.response, "published artifact receipt");
       const ref = record(response.artifact, "published artifact");
@@ -246,6 +288,22 @@ export class AgentProtocolServer implements AsyncDisposable {
       }
       return structuredClone(existing.response);
     }
+    if (message.toolName === "finish_work") {
+      if (authorized.finishCommitted) {
+        throw protocolFailure("receipt-limit", "Agent finish_work is already committed");
+      }
+    } else if (authorized.nonterminalReceipts
+      >= DEFINITION_LIMITS.agentProtocolReceipts) {
+      throw protocolFailure(
+        "receipt-limit",
+        "Agent protocol receipt limit reached; finish the operation",
+      );
+    }
+    if (message.toolName === "publish_artifact"
+      && authorized.publishedArtifacts
+        >= DEFINITION_LIMITS.agentPublishedArtifacts) {
+      throw protocolFailure("artifact-limit", "Agent published artifact count limit reached");
+    }
     authorized.abort.signal.throwIfAborted();
     let response: JsonValue;
     if (message.toolName === "finish_work") {
@@ -275,7 +333,28 @@ export class AgentProtocolServer implements AsyncDisposable {
       response,
       committedAt: this.timestamp(),
     };
+    if (message.toolName === "publish_artifact") {
+      const published = record(response, "published artifact response");
+      const artifact = record(published.artifact, "published artifact");
+      const bytes = artifact.bytes;
+      if (!Number.isSafeInteger(bytes) || (bytes as number) < 0
+        || authorized.publishedArtifactBytes + (bytes as number)
+          > authorized.maximumPublishedArtifactBytes) {
+        throw protocolFailure("artifact-limit", "Agent published artifacts exceed their aggregate byte limit");
+      }
+    }
     await this.writeReceipt(receipt);
+    if (message.toolName === "finish_work") {
+      authorized.finishCommitted = true;
+    } else {
+      authorized.nonterminalReceipts++;
+    }
+    if (message.toolName === "publish_artifact") {
+      const published = record(response, "published artifact response");
+      const artifact = record(published.artifact, "published artifact");
+      authorized.publishedArtifacts++;
+      authorized.publishedArtifactBytes += artifact.bytes as number;
+    }
     return structuredClone(response);
   }
 
@@ -285,19 +364,32 @@ export class AgentProtocolServer implements AsyncDisposable {
     const hasContent = typeof payload.content === "string";
     if (hasPath === hasContent) throw new TypeError("publish_artifact requires exactly one of path or content");
     const format = payload.format === undefined ? (hasPath ? "file" : "text") : payload.format;
+    const source = hasPath
+      ? contained(authorized.outputRoot, payload.path as string)
+      : undefined;
+    const proposedBytes = source
+      ? (await fs.promises.lstat(source)).size
+      : Buffer.byteLength(payload.content as string, "utf8");
+    if (proposedBytes > DEFINITION_LIMITS.agentArtifactBytes
+      || authorized.publishedArtifactBytes + proposedBytes
+        > authorized.maximumPublishedArtifactBytes) {
+      throw protocolFailure("artifact-limit", "Agent published artifact exceeds its byte limit");
+    }
     let stored: Awaited<ReturnType<WorkflowArtifactStore["putText"]>>;
-    if (hasPath) {
-      const source = contained(authorized.outputRoot, payload.path as string);
+    if (source) {
       stored = await this.artifacts.putFile({ kind: "agent-published", filePath: source,
+        maximumBytes: DEFINITION_LIMITS.agentArtifactBytes,
         metadata: typeof payload.name === "string" ? { name: payload.name } : {} });
     } else if (format === "json") {
       let parsed: JsonValue;
       try { parsed = JSON.parse(payload.content as string) as JsonValue; }
       catch { throw new TypeError("Published JSON content is invalid"); }
       stored = await this.artifacts.putJson({ kind: "agent-published", value: parsed,
+        maximumBytes: DEFINITION_LIMITS.agentArtifactBytes,
         metadata: typeof payload.name === "string" ? { name: payload.name } : {} });
     } else {
       stored = await this.artifacts.putText({ kind: "agent-published", text: payload.content as string,
+        maximumBytes: DEFINITION_LIMITS.agentArtifactBytes,
         metadata: typeof payload.name === "string" ? { name: payload.name } : {} });
     }
     return { artifact: artifactRef(stored.record) as unknown as JsonValue };
@@ -358,12 +450,8 @@ export class AgentProtocolServer implements AsyncDisposable {
     const file = this.receiptPath(executionId, toolCallId);
     try {
       const source = await fs.promises.readFile(file, "utf8");
-      const value = JSON.parse(source) as DurableToolReceipt;
-      if (source !== `${stableJson(value)}\n`
-        || Object.keys(value).sort().join(",") !== "committedAt,executionId,requestHash,response,toolCallId,toolName"
-        || value.executionId !== executionId || value.toolCallId !== toolCallId) {
-        throw new Error("Agent tool receipt is corrupt");
-      }
+      const value = parseReceipt(source, executionId);
+      if (value.toolCallId !== toolCallId) throw new Error("Agent tool receipt is corrupt");
       return value;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
@@ -379,8 +467,10 @@ export class AgentProtocolServer implements AsyncDisposable {
     const result: DurableToolReceipt[] = [];
     for (const name of names) {
       const source = await fs.promises.readFile(path.join(directory, name), "utf8");
-      const value = JSON.parse(source) as DurableToolReceipt;
-      if (source !== `${stableJson(value)}\n` || value.executionId !== executionId) throw new Error("Agent tool receipt set is corrupt");
+      const value = parseReceipt(source, executionId);
+      if (name !== `${stableHash(value.toolCallId).slice(7)}.json`) {
+        throw new Error("Agent tool receipt filename is corrupt");
+      }
       result.push(value);
     }
     return result;
@@ -448,10 +538,45 @@ function record(value: unknown, label: string): Record<string, any> {
   return value as Record<string, any>;
 }
 
+function parseReceipt(source: string, executionId: string): DurableToolReceipt {
+  let value: DurableToolReceipt;
+  try {
+    value = JSON.parse(source) as DurableToolReceipt;
+  } catch {
+    throw new Error("Agent tool receipt is invalid JSON");
+  }
+  if (source !== `${stableJson(value)}\n`
+    || Object.keys(value).sort().join(",")
+      !== "committedAt,executionId,requestHash,response,toolCallId,toolName"
+    || value.executionId !== executionId
+    || typeof value.toolCallId !== "string"
+    || !AGENT_PROTOCOL_TOOL_NAMES.includes(value.toolName)
+    || typeof value.requestHash !== "string"
+    || !/^sha256:[a-f0-9]{64}$/u.test(value.requestHash)
+    || typeof value.committedAt !== "string"
+    || !Number.isFinite(Date.parse(value.committedAt))
+    || new Date(value.committedAt).toISOString() !== value.committedAt) {
+    throw new Error("Agent tool receipt is corrupt");
+  }
+  return value;
+}
+
 async function writeCanonicalExclusive(file: string, value: unknown): Promise<void> {
-  const handle = await fs.promises.open(file, "wx", 0o600);
+  const directory = path.dirname(file);
+  const temporary = path.join(
+    directory,
+    `.${path.basename(file)}.${crypto.randomUUID()}.tmp`,
+  );
+  const handle = await fs.promises.open(temporary, "wx", 0o600);
   try { await handle.writeFile(`${stableJson(value)}\n`, "utf8"); await handle.sync(); }
   finally { await handle.close(); }
+  try {
+    await fs.promises.link(temporary, file);
+  } finally {
+    await fs.promises.rm(temporary, { force: true });
+  }
+  const directoryHandle = await fs.promises.open(directory, "r");
+  try { await directoryHandle.sync(); } finally { await directoryHandle.close(); }
 }
 
 function sameSecret(left: string, right: string): boolean {

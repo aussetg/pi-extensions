@@ -12,6 +12,7 @@ import {
   assertCurrentCoordinatorProcessIdentity,
   coordinatorUnitName,
 } from "./coordinator-identity.js";
+import { COORDINATOR_TELEMETRY_LIMITS } from "./agent-progress-limits.js";
 import { executePreparedWorkflowRun } from "./prepared-workflow-run.js";
 
 const SETTLED = new Set(["waiting", "paused", "completed", "failed", "stopped"]);
@@ -89,7 +90,9 @@ export class WorkflowRunCoordinator {
         while (pumping && !execution.signal.aborted) {
           await delay(this.pollIntervalMs, execution.signal);
           if (!pumping || execution.signal.aborted) break;
-          if (observation && Date.now() - lastHeartbeat >= 1_000) {
+          if (observation
+            && Date.now() - lastHeartbeat
+              >= COORDINATOR_TELEMETRY_LIMITS.heartbeatMs) {
             try {
               database.heartbeatCoordinatorTelemetry({
                 ...observation,
