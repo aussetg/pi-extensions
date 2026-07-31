@@ -1,5 +1,4 @@
 import path from "node:path";
-import { readBoundedTextFile } from "../persistence/safe-paths.js";
 import {
   workflowScheduleInboxRoot,
 } from "../persistence/paths.js";
@@ -28,10 +27,6 @@ import type {
 } from "../schedules/types.js";
 import type { JsonObject } from "../types.js";
 import { stableJson } from "../utils/stable-json.js";
-import {
-  assertProjectSnapshotManifest,
-  type ProjectSnapshotManifest,
-} from "../workspaces/project-snapshot.js";
 import {
   WorkflowScheduleInboxDatabase,
   type WorkflowScheduleInboxCounts,
@@ -467,26 +462,14 @@ function runBinding(
 async function readRunProjectRoot(
   entry: WorkflowRunCatalogEntry,
 ): Promise<string> {
-  const source = await readBoundedTextFile(
-    entry.paths.projectManifest,
-    2 * 1024 * 1024,
-  );
-  let value: unknown;
+  const reader = WorkflowRunDatabaseReader.open(entry.paths.database);
   try {
-    value = JSON.parse(source);
-  } catch {
-    throw new Error("Scheduled workflow project manifest is not JSON");
+    const binding = reader.readProjectBinding();
+    if (!binding) throw new Error("Scheduled workflow project binding is missing");
+    return canonicalProjectRoot(binding.canonicalRoot);
+  } finally {
+    reader.close();
   }
-  if (source !== `${stableJson(value)}\n`) {
-    throw new Error(
-      "Scheduled workflow project manifest is not canonical",
-    );
-  }
-  const manifest = value as ProjectSnapshotManifest;
-  assertProjectSnapshotManifest(manifest);
-  return canonicalProjectRoot(
-    manifest.sourceRoot,
-  );
 }
 
 function runEntry(

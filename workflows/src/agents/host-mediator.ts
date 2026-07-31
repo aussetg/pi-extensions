@@ -1,5 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
+import {
+  createFindTool,
+  createGrepTool,
+  createLsTool,
+  createReadTool,
+} from "@earendil-works/pi-coding-agent";
 import { resolveCommandExecutionLimits } from "../commands/run-safety.js";
 import {
   SystemdUserUnitLauncher,
@@ -14,6 +20,8 @@ import type {
   AgentMediatedToolExecutor,
   AgentMediatedToolRequest,
 } from "./mediation.js";
+import type { WorkflowWorkspaceMutationStore } from "../workspaces/mutations.js";
+import { toStableJsonValue } from "../utils/stable-json.js";
 
 export interface AgentWebMediator {
   search(input: { query: string; maxResults: number }, signal: AbortSignal): Promise<JsonValue>;
@@ -25,6 +33,7 @@ export interface HostAgentMediatedToolExecutorOptions {
   launcher?: SystemdUserUnitLauncher;
   bwrapPath?: string;
   maximumCommandOutputBytes?: number;
+  mutations?: WorkflowWorkspaceMutationStore;
 }
 
 /** Coordinator-side implementation. Raw argv runs in its own networkless unit. */
@@ -33,12 +42,14 @@ export class HostAgentMediatedToolExecutor implements AgentMediatedToolExecutor 
   private readonly launcher: SystemdUserUnitLauncher;
   private readonly bwrapPath: string;
   private readonly maximumCommandOutputBytes: number;
+  private readonly mutations?: WorkflowWorkspaceMutationStore;
 
   constructor(options: HostAgentMediatedToolExecutorOptions = {}) {
     this.web = options.web;
     this.launcher = options.launcher ?? new SystemdUserUnitLauncher();
     this.bwrapPath = path.resolve(options.bwrapPath ?? "/usr/bin/bwrap");
     this.maximumCommandOutputBytes = options.maximumCommandOutputBytes ?? 1024 * 1024;
+    this.mutations = options.mutations;
     if (!Number.isSafeInteger(this.maximumCommandOutputBytes)
       || this.maximumCommandOutputBytes < 1_024
       || this.maximumCommandOutputBytes > 8 * 1024 * 1024) {
@@ -48,7 +59,45 @@ export class HostAgentMediatedToolExecutor implements AgentMediatedToolExecutor 
 
   async execute(request: AgentMediatedToolRequest): Promise<JsonValue> {
     request.signal.throwIfAborted();
+    if ([
+      "workspace_command",
+      "read",
+      "grep",
+      "find",
+      "ls",
+      "edit",
+      "write",
+      "delete_file",
+    ].includes(request.toolName)) {
+      if (!this.mutations) {
+        throw new Error(
+          `${request.toolName} requires mediated workspace authority`,
+        );
+      }
+      await this.mutations.validateAuthority(
+        request.workspace,
+        request.signal,
+      );
+    }
     if (request.toolName === "workspace_command") return await this.workspaceCommand(request);
+    if (["edit", "write", "delete_file"].includes(request.toolName)) {
+      if (request.workspace.mode !== "candidate" || !this.mutations) {
+        throw new Error(`${request.toolName} requires durable candidate mutation authority`);
+      }
+      return await this.mutations.execute({
+        workspaceId: request.workspace.workspaceId,
+        executionId: request.executionId,
+        attemptId: request.attemptId,
+        toolCallId: request.toolCallId,
+        toolName: request.toolName as "edit" | "write" | "delete_file",
+        payload: request.payload,
+        cwd: request.workspace.cwd,
+        signal: request.signal,
+      });
+    }
+    if (["read", "grep", "find", "ls"].includes(request.toolName)) {
+      return await this.filesystemRead(request);
+    }
     if (!this.web) throw new Error(`${request.toolName} has no configured host mediator`);
     const payload = request.payload as JsonObject;
     if (request.toolName === "web_search") {
@@ -61,6 +110,50 @@ export class HostAgentMediatedToolExecutor implements AgentMediatedToolExecutor 
       url: String(payload.url),
       maxBytes: typeof payload.maxBytes === "number" ? payload.maxBytes : 512 * 1024,
     }, request.signal);
+  }
+
+  private async filesystemRead(
+    request: AgentMediatedToolRequest,
+  ): Promise<JsonValue> {
+    const payload = request.payload as Record<string, unknown>;
+    const requestedPath = payload.path === undefined ? "." : payload.path;
+    if (typeof requestedPath !== "string") {
+      throw new TypeError(`${request.toolName} path must be a string`);
+    }
+    const safePath = await resolveMediatedWorkspacePath(
+      request.workspace.root,
+      request.workspace.cwd,
+      requestedPath,
+    );
+    const tool = request.toolName === "read"
+      ? createReadTool(request.workspace.cwd)
+      : request.toolName === "grep"
+        ? createGrepTool(request.workspace.cwd)
+        : request.toolName === "find"
+          ? createFindTool(request.workspace.cwd)
+          : createLsTool(request.workspace.cwd, {
+              operations: {
+                exists: async target => {
+                  try {
+                    await fs.promises.access(target);
+                    return true;
+                  } catch {
+                    return false;
+                  }
+                },
+                stat: async target => await fs.promises.stat(target),
+                readdir: async target =>
+                  (await fs.promises.readdir(target))
+                    .filter(entry => entry !== ".git"),
+              },
+            });
+    const result = await tool.execute(
+      request.toolCallId,
+      { ...payload, path: safePath } as any,
+      request.signal,
+      undefined,
+    );
+    return toStableJsonValue(result);
   }
 
   async cancel(request: AgentMediatedToolCancellation): Promise<void> {
@@ -86,6 +179,9 @@ export class HostAgentMediatedToolExecutor implements AgentMediatedToolExecutor 
     const relativeCwd = path.relative(request.workspace.root, request.workspace.cwd);
     const cwd = relativeCwd && relativeCwd !== "." ? `/workspace/${relativeCwd.split(path.sep).join("/")}` : "/workspace";
     const id = workspaceCommandId(request);
+    const gitMask = fs.existsSync(path.join(request.workspace.root, ".git"))
+      ? ["--ro-bind", "/dev/null", "/workspace/.git"]
+      : [];
     const bwrap = [
       this.bwrapPath,
       "--new-session",
@@ -100,7 +196,9 @@ export class HostAgentMediatedToolExecutor implements AgentMediatedToolExecutor 
       "--ro-bind", "/lib", "/lib",
       "--ro-bind", "/lib64", "/lib64",
       "--ro-bind", "/etc", "/etc",
-      "--bind", request.workspace.root, "/workspace",
+      "--overlay-src", request.workspace.root,
+      "--tmp-overlay", "/workspace",
+      ...gitMask,
       "--proc", "/proc",
       "--dev", "/dev",
       "--tmpfs", "/tmp",
@@ -177,6 +275,62 @@ export class HostAgentMediatedToolExecutor implements AgentMediatedToolExecutor 
       unitCleaned: cleanup.collected,
     } as unknown as JsonValue;
   }
+}
+
+export async function assertMediatedWorkspacePath(
+  rootInput: string,
+  cwdInput: string,
+  requested: string,
+): Promise<void> {
+  await resolveMediatedWorkspacePath(rootInput, cwdInput, requested);
+}
+
+async function resolveMediatedWorkspacePath(
+  rootInput: string,
+  cwdInput: string,
+  requested: string,
+): Promise<string> {
+  if (!requested || Buffer.byteLength(requested, "utf8") > 4_096
+    || requested.includes("\0")) {
+    throw new TypeError("Mediated workspace path is invalid");
+  }
+  const root = path.resolve(rootInput);
+  const cwd = path.resolve(cwdInput);
+  const sandboxRelative = requested === "/workspace"
+    ? ""
+    : requested.startsWith("/workspace/")
+      ? requested.slice("/workspace/".length)
+      : undefined;
+  const target = sandboxRelative !== undefined
+    ? path.resolve(root, sandboxRelative)
+    : path.isAbsolute(requested)
+      ? path.resolve(requested)
+      : path.resolve(cwd, requested);
+  const relative = path.relative(root, target);
+  if (relative === ".." || relative.startsWith(`..${path.sep}`)
+    || path.isAbsolute(relative)) {
+    throw new TypeError("Mediated workspace path escapes its authority");
+  }
+  const semantic = relative.split(path.sep).join("/");
+  if (semantic.split("/").includes(".git")) {
+    throw new TypeError("Mediated workspace Git authority is protected");
+  }
+  let current = root;
+  for (const segment of relative.split(path.sep).filter(Boolean)) {
+    current = path.join(current, segment);
+    try {
+      const status = await fs.promises.lstat(current);
+      if (status.isSymbolicLink()) {
+        throw new TypeError(
+          "Mediated workspace paths may not traverse symbolic links",
+        );
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return target;
+      throw error;
+    }
+  }
+  return target;
 }
 
 function workspaceCommandId(request: Pick<AgentMediatedToolRequest, "executionId" | "toolCallId">): string {

@@ -318,7 +318,8 @@ function candidateDelta(
     environmentHash: `sha256:${"2".repeat(64)}`,
     candidate: {
       candidateId: `candidate_${candidateSuffix.repeat(32)}`,
-      treeHash: `sha256:${"3".repeat(64)}`,
+      objectId: `obj_${"3".repeat(32)}`,
+      mutationHead: `sha256:${"5".repeat(64)}`,
       lineageHash: `sha256:${"4".repeat(64)}`,
     },
     mappings: mappings.map((mapping) => ({ ...mapping, samples: [mapping.value] })),

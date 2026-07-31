@@ -13,15 +13,15 @@ export class WorkflowCandidateReviewDiffError extends Error {
 }
 
 /**
- * Produce a complete, deterministic Git binary patch between two admitted
- * candidate trees. The temporary symlinks give the patch stable
- * baseline/ and candidate/ path names without copying either tree.
+ * Produce a deterministic Git binary patch for exactly the paths admitted by
+ * the durable mutation ledger. No whole-tree traversal is performed.
  */
 export async function generateCandidateReviewDiff(options: {
   baselineRoot: string;
   candidateRoot: string;
   temporaryRoot: string;
   maximumBytes: number;
+  changedPaths: readonly string[];
   signal: AbortSignal;
 }): Promise<string> {
   options.signal.throwIfAborted();
@@ -37,6 +37,16 @@ export async function generateCandidateReviewDiff(options: {
   if (baselineRoot === candidateRoot) {
     throw new Error("Candidate diff roots must be distinct");
   }
+  const changedPaths = [...options.changedPaths];
+  if (changedPaths.length > 10_000
+    || changedPaths.some((entry, index) =>
+      !isRelativePath(entry)
+        || (index > 0 && Buffer.compare(
+          Buffer.from(changedPaths[index - 1]!, "utf8"),
+          Buffer.from(entry, "utf8"),
+        ) >= 0))) {
+    throw new Error("Candidate diff paths must be unique, sorted, and relative");
+  }
 
   const temporaryRoot = path.resolve(options.temporaryRoot);
   await fs.promises.mkdir(temporaryRoot, { recursive: true, mode: 0o700 });
@@ -48,7 +58,28 @@ export async function generateCandidateReviewDiff(options: {
       fs.promises.symlink(baselineRoot, path.join(scratch, "baseline")),
       fs.promises.symlink(candidateRoot, path.join(scratch, "candidate")),
     ]);
-    const body = await gitDiff(scratch, options.maximumBytes, options.signal);
+    const chunks: Buffer[] = [];
+    let remaining = options.maximumBytes;
+    for (const changedPath of changedPaths) {
+      options.signal.throwIfAborted();
+      const baseline = path.join(scratch, "baseline", changedPath);
+      const candidate = path.join(scratch, "candidate", changedPath);
+      const [before, after] = await Promise.all([
+        lstatOptional(baseline),
+        lstatOptional(candidate),
+      ]);
+      if (before?.isDirectory() || after?.isDirectory()) continue;
+      const body = await gitDiff(
+        scratch,
+        before ? path.posix.join("baseline", changedPath) : "/dev/null",
+        after ? path.posix.join("candidate", changedPath) : "/dev/null",
+        remaining,
+        options.signal,
+      );
+      chunks.push(body);
+      remaining -= body.byteLength;
+    }
+    const body = Buffer.concat(chunks);
     try {
       return new TextDecoder("utf-8", { fatal: true }).decode(body);
     } catch {
@@ -74,6 +105,8 @@ async function canonicalDirectory(input: string, label: string): Promise<string>
 
 async function gitDiff(
   cwd: string,
+  before: string,
+  after: string,
   maximumBytes: number,
   signal: AbortSignal,
 ): Promise<Buffer> {
@@ -89,8 +122,8 @@ async function gitDiff(
       "--no-textconv",
       "--no-color",
       "--",
-      "baseline/",
-      "candidate/",
+      before,
+      after,
     ], {
       cwd,
       env: {
@@ -163,4 +196,24 @@ async function gitDiff(
       finish(undefined, Buffer.concat(stdout));
     });
   });
+}
+
+async function lstatOptional(target: string): Promise<fs.Stats | undefined> {
+  try {
+    return await fs.promises.lstat(target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+function isRelativePath(value: string): boolean {
+  return value.length > 0
+    && value.length <= 4_096
+    && value !== "."
+    && !value.includes("\\")
+    && !value.includes("\0")
+    && !value.startsWith("/")
+    && !value.split("/").some(segment =>
+      !segment || segment === "." || segment === "..");
 }

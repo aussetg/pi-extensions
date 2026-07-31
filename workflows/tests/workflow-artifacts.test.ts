@@ -12,7 +12,6 @@ import {
   WorkflowArtifactStore,
   WorkflowArtifactStoreError,
 } from "../src/artifacts/store.js";
-import { workflowCandidateManifestEvidence } from "../src/candidates/runtime.js";
 import { AgentProtocolServer } from "../src/agents/sdk-protocol-server.js";
 import { AgentProtocolClient } from "../src/agents/sdk-protocol.js";
 import { DEFINITION_LIMITS } from "../src/definition/limits.js";
@@ -20,6 +19,7 @@ import { parseWorkflow } from "../src/definition/workflow-frontend.js";
 import type { WorkflowProductIdentity } from "../src/definition/workflow-language.js";
 import { createWorkflowInvocationSnapshot } from "../src/persistence/workflow-invocation.js";
 import { WorkflowRunDatabase } from "../src/persistence/run-database.js";
+import { workflowTestProjectBinding } from "./workflow-btrfs-fixture.js";
 import { defaultWorkflowRegistryPolicy } from "../src/registry/workflow-policy.js";
 import {
   workflowDefinitionHash,
@@ -83,43 +83,24 @@ describe("workflow artifacts and products", () => {
     fixture.database.validateIntegrity();
   });
 
-  it("keeps candidate manifest evidence independent of unchanged tree entries", async () => {
+  it("stores candidate evidence from the bounded mutation ledger", async () => {
     const fixture = createFixture();
-    const entries = Array.from({ length: 15_000 }, (_, index) => ({
-      path: `src/file-${String(index).padStart(5, "0")}.ts`,
-      type: "file" as const,
-      mode: 0o644,
-      bytes: index,
-      digest: sha256(`file-${index}`),
-      nodeHash: stableHash({
-        type: "file",
-        mode: 0o644,
-        bytes: index,
-        digest: sha256(`file-${index}`),
-      }),
-    }));
-
     const stored = await fixture.store.putJson({
-      kind: "candidate-manifest",
-      value: workflowCandidateManifestEvidence({
-        operationId: "operation_large_manifest",
-        workspaceId: "workspace_large_manifest",
-        tree: {
-          rootMode: 0o755,
-          entries,
-          fileCount: entries.length,
-          totalBytes: entries.reduce((sum, entry) => sum + entry.bytes, 0),
-          treeHash: sha256("large-tree"),
-        },
-        lineageHash: sha256("large-lineage"),
-        writeScopeHash: sha256("large-write-scope"),
-        changedPaths: ["src/file-00000.ts"],
-      }),
+      kind: "candidate-changes",
+      value: {
+        format: "pi-workflow-candidate-changes-v1",
+        mutationHead: sha256("mutation-head"),
+        paths: [{
+          path: "src/file-00000.ts",
+          launchFingerprintHash: sha256("before"),
+          finalFingerprintHash: sha256("after"),
+        }],
+      },
     });
 
     expect(stored.record.bytes).toBeLessThan(1_024);
     expect(JSON.parse(fs.readFileSync(stored.bodyPath, "utf8")))
-      .not.toHaveProperty("tree.entries");
+      .not.toHaveProperty("tree");
     expect(await fixture.store.read(stored.record)).toEqual(stored);
     fixture.database.validateIntegrity();
   });
@@ -229,6 +210,10 @@ describe("workflow artifacts and products", () => {
           mode: "read-only",
           root: fixture.root,
           cwd: fixture.root,
+          workspaceId: "snapshot_artifacts",
+          objectId: `obj_${"1".repeat(32)}`,
+          authorityHash: sha256("artifact-workspace"),
+          mutationHead: sha256("artifact-mutations"),
         },
         network: "none",
       });
@@ -252,7 +237,11 @@ describe("workflow artifacts and products", () => {
       });
 
       for (let index = 0; index < DEFINITION_LIMITS.agentProtocolReceipts; index++) {
-        await client.request("report_progress", `progress_${index}`, {});
+        await client.request(
+          "report_progress",
+          index === 0 ? "call_progress|ctc_progress" : `progress_${index}`,
+          {},
+        );
       }
       await expect(client.request(
         "report_progress",
@@ -262,10 +251,13 @@ describe("workflow artifacts and products", () => {
         code: "receipt-limit",
         retryable: false,
       });
-      await expect(client.request("finish_work", "finish_reserved", {}))
-        .resolves.toHaveProperty("finish.toolCallId", "finish_reserved");
+      await expect(client.request(
+        "finish_work",
+        "call_finish|fc_finish",
+        {},
+      )).resolves.toHaveProperty("finish.toolCallId", "call_finish|fc_finish");
       expect(await server.finish(executionId)).toMatchObject({
-        toolCallId: "finish_reserved",
+        toolCallId: "call_finish|fc_finish",
         value: {},
       });
     } finally {
@@ -589,7 +581,10 @@ function createFixture() {
   const database = track(WorkflowRunDatabase.create(path.join(root, "run.sqlite"), {
     runId: "flow_test_artifacts",
     snapshot,
-    projectSnapshotHash: sha256("project"),
+    projectBinding: workflowTestProjectBinding(
+      "flow_test_artifacts",
+      "2026-01-01T00:00:00.000Z",
+    ),
     routeSnapshotHash: sha256("routes"),
     staticResourcesHash: sha256("static-resources"),
     contextIdentityHash: sha256("context"),

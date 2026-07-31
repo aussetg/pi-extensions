@@ -7,6 +7,10 @@ export interface AgentProtocolWorkspaceAuthority {
   mode: "read-only" | "candidate";
   root: string;
   cwd: string;
+  workspaceId: string;
+  objectId: string;
+  authorityHash: string;
+  mutationHead: string;
 }
 
 export interface AgentMediatedToolRequest {
@@ -41,6 +45,12 @@ export interface AgentMediatedToolExecutor {
 export async function assertMediatedWorkspace(workspace: AgentProtocolWorkspaceAuthority): Promise<void> {
   if (workspace.mode !== "read-only" && workspace.mode !== "candidate") throw new TypeError("Invalid mediated workspace mode");
   if (!path.isAbsolute(workspace.root) || !path.isAbsolute(workspace.cwd)) throw new TypeError("Mediated workspace paths must be absolute");
+  if (!/^(?:workspace|snapshot)_[a-z0-9_]+$/u.test(workspace.workspaceId)
+    || !/^obj_[a-f0-9]{32}$/u.test(workspace.objectId)
+    || !/^sha256:[a-f0-9]{64}$/u.test(workspace.authorityHash)
+    || !/^sha256:[a-f0-9]{64}$/u.test(workspace.mutationHead)) {
+    throw new TypeError("Invalid mediated workspace authority");
+  }
   const [root, cwd] = await Promise.all([
     fs.promises.realpath(workspace.root),
     fs.promises.realpath(workspace.cwd),
@@ -53,6 +63,63 @@ export async function assertMediatedWorkspace(workspace: AgentProtocolWorkspaceA
 }
 
 export function validateMediatedPayload(toolName: AgentMediatedToolName, value: JsonValue): void {
+  if (toolName === "read") {
+    const payload = exactObject(value, ["path", "offset", "limit"], toolName, true);
+    workspacePath(payload.path, toolName);
+    optionalPositive(payload.offset, `${toolName} offset`, 10_000_000);
+    optionalPositive(payload.limit, `${toolName} limit`, 100_000);
+    return;
+  }
+  if (toolName === "grep") {
+    const payload = exactObject(
+      value,
+      ["pattern", "path", "glob", "ignoreCase", "literal", "context", "limit"],
+      toolName,
+      true,
+    );
+    boundedText(payload.pattern, "grep pattern", 16_384);
+    if (payload.path !== undefined) workspacePath(payload.path, toolName);
+    if (payload.glob !== undefined) boundedText(payload.glob, "grep glob", 4_096);
+    for (const key of ["ignoreCase", "literal"]) {
+      if (payload[key] !== undefined && typeof payload[key] !== "boolean") {
+        throw new TypeError(`grep ${key} is invalid`);
+      }
+    }
+    optionalNonnegative(payload.context, "grep context", 1_000);
+    optionalPositive(payload.limit, "grep limit", 10_000);
+    return;
+  }
+  if (toolName === "find") {
+    const payload = exactObject(value, ["pattern", "path", "limit"], toolName, true);
+    boundedText(payload.pattern, "find pattern", 4_096);
+    if (payload.path !== undefined) workspacePath(payload.path, toolName);
+    optionalPositive(payload.limit, "find limit", 10_000);
+    return;
+  }
+  if (toolName === "ls") {
+    const payload = exactObject(value, ["path", "limit"], toolName, true);
+    if (payload.path !== undefined) workspacePath(payload.path, toolName);
+    optionalPositive(payload.limit, "ls limit", 10_000);
+    return;
+  }
+  if (toolName === "edit") {
+    const payload = exactObject(value, ["path", "oldText", "newText"], toolName);
+    workspacePath(payload.path, toolName);
+    boundedMutationText(payload.oldText, "edit oldText", true);
+    boundedMutationText(payload.newText, "edit newText", false);
+    return;
+  }
+  if (toolName === "write") {
+    const payload = exactObject(value, ["path", "content"], toolName);
+    workspacePath(payload.path, toolName);
+    boundedMutationText(payload.content, "write content", false);
+    return;
+  }
+  if (toolName === "delete_file") {
+    const payload = exactObject(value, ["path"], toolName);
+    workspacePath(payload.path, toolName);
+    return;
+  }
   if (toolName === "workspace_command") {
     const payload = exactObject(value, ["argv", "timeoutMs"], toolName, true);
     if (!Array.isArray(payload.argv) || payload.argv.length < 1 || payload.argv.length > 256) {
@@ -86,6 +153,52 @@ export function validateMediatedPayload(toolName: AgentMediatedToolName, value: 
   if (payload.maxBytes !== undefined
     && (!Number.isSafeInteger(payload.maxBytes) || (payload.maxBytes as number) < 1_024 || (payload.maxBytes as number) > 2 * 1024 * 1024)) {
     throw new TypeError("web_fetch maxBytes is invalid");
+  }
+}
+
+function workspacePath(value: unknown, label: string): string {
+  const result = boundedText(value, `${label} path`, 4_096);
+  if (path.isAbsolute(result) || result.includes("\\")
+    || result.split("/").some(part => part === "..")
+    || result === ".git" || result.startsWith(".git/")) {
+    throw new TypeError(`${label} path is outside workspace authority`);
+  }
+  return result;
+}
+
+function boundedMutationText(
+  value: unknown,
+  label: string,
+  nonempty: boolean,
+): string {
+  if (typeof value !== "string" || (nonempty && !value)
+    || Buffer.byteLength(value, "utf8") > 16 * 1024 * 1024) {
+    throw new TypeError(`${label} is invalid`);
+  }
+  return value;
+}
+
+function optionalPositive(
+  value: unknown,
+  label: string,
+  maximum: number,
+): void {
+  if (value !== undefined
+    && (!Number.isSafeInteger(value) || (value as number) < 1
+      || (value as number) > maximum)) {
+    throw new TypeError(`${label} is invalid`);
+  }
+}
+
+function optionalNonnegative(
+  value: unknown,
+  label: string,
+  maximum: number,
+): void {
+  if (value !== undefined
+    && (!Number.isSafeInteger(value) || (value as number) < 0
+      || (value as number) > maximum)) {
+    throw new TypeError(`${label} is invalid`);
   }
 }
 

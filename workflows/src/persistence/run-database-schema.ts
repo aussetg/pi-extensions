@@ -13,7 +13,7 @@ CREATE TABLE runs (
   runtime_api_hash TEXT NOT NULL,
   invocation_hash TEXT NOT NULL,
   resources_hash TEXT NOT NULL,
-  project_snapshot_hash TEXT NOT NULL,
+  project_binding_hash TEXT NOT NULL,
   route_snapshot_hash TEXT NOT NULL,
   static_resources_hash TEXT NOT NULL,
   context_identity_hash TEXT NOT NULL,
@@ -90,6 +90,47 @@ CREATE TABLE run_capabilities (
   PRIMARY KEY (run_id, ordinal),
   UNIQUE (run_id, capability)
 ) STRICT;
+
+CREATE TABLE presentation_groups (
+  group_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  source_site TEXT NOT NULL,
+  occurrence INTEGER NOT NULL CHECK (occurrence >= 0),
+  manifest_hash TEXT NOT NULL,
+  title TEXT,
+  status TEXT NOT NULL CHECK (status IN ('active', 'completed', 'failed')),
+  item_count INTEGER NOT NULL CHECK (item_count >= 0),
+  settled_count INTEGER NOT NULL CHECK (settled_count >= 0 AND settled_count <= item_count),
+  active_ordinal INTEGER CHECK (active_ordinal IS NULL OR (active_ordinal >= 0 AND active_ordinal < item_count)),
+  next_ordinal INTEGER CHECK (next_ordinal IS NULL OR (next_ordinal >= 0 AND next_ordinal < item_count)),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  ended_at TEXT,
+  UNIQUE (run_id, source_site, occurrence),
+  UNIQUE (run_id, group_id),
+  CHECK ((status = 'active') = (ended_at IS NULL)),
+  CHECK (status = 'active' OR active_ordinal IS NULL),
+  CHECK (status = 'active' OR next_ordinal IS NULL)
+) STRICT;
+CREATE INDEX presentation_groups_run_status
+  ON presentation_groups(run_id, status, created_at, group_id);
+CREATE UNIQUE INDEX presentation_groups_one_active
+  ON presentation_groups(run_id) WHERE status = 'active';
+
+CREATE TABLE presentation_items (
+  group_id TEXT NOT NULL REFERENCES presentation_groups(group_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+  item_key TEXT NOT NULL,
+  label TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'active', 'completed', 'failed', 'skipped')),
+  updated_at TEXT NOT NULL,
+  ended_at TEXT,
+  PRIMARY KEY (group_id, ordinal),
+  UNIQUE (group_id, item_key),
+  CHECK ((status IN ('pending', 'active')) = (ended_at IS NULL))
+) STRICT;
+CREATE INDEX presentation_items_group_status
+  ON presentation_items(group_id, status, ordinal);
 
 CREATE TABLE invocation_resources (
   resource_id TEXT PRIMARY KEY,
@@ -328,18 +369,162 @@ CREATE TABLE coordinator_telemetry (
   CHECK ((state = 'active') = (ended_at IS NULL))
 ) STRICT;
 
+CREATE TABLE subvolume_actions (
+  action_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  object_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('snapshot', 'delete')),
+  state TEXT NOT NULL CHECK (state IN ('pending', 'committed', 'quarantined')),
+  source_object_id TEXT REFERENCES subvolume_objects(object_id) DEFERRABLE INITIALLY DEFERRED,
+  source_filesystem_uuid TEXT NOT NULL,
+  source_metadata_uuid TEXT NOT NULL,
+  source_subvolume_uuid TEXT NOT NULL,
+  source_parent_uuid TEXT NOT NULL,
+  source_received_uuid TEXT NOT NULL,
+  source_read_only INTEGER NOT NULL CHECK (source_read_only IN (0, 1)),
+  source_authority_hash TEXT NOT NULL,
+  target_role TEXT NOT NULL CHECK (target_role IN (
+    'launch', 'workspace', 'checkpoint', 'candidate', 'pre-apply', 'replay'
+  )),
+  target_lifecycle TEXT NOT NULL CHECK (target_lifecycle IN ('active', 'retained')),
+  target_name TEXT NOT NULL,
+  requested_read_only INTEGER NOT NULL CHECK (requested_read_only IN (0, 1)),
+  owner_kind TEXT NOT NULL CHECK (owner_kind IN (
+    'launch', 'operation', 'workspace-epoch', 'checkpoint', 'candidate', 'apply', 'run-deletion'
+  )),
+  owner_id TEXT NOT NULL,
+  syscall_errno INTEGER CHECK (syscall_errno IS NULL OR (syscall_errno >= 0 AND syscall_errno <= 4096)),
+  failure_json TEXT CHECK (failure_json IS NULL OR json_valid(failure_json)),
+  intent_at TEXT NOT NULL,
+  committed_at TEXT,
+  quarantined_at TEXT,
+  UNIQUE (run_id, action_id),
+  CHECK (target_name = object_id),
+  CHECK (
+    (state = 'pending' AND syscall_errno IS NULL AND failure_json IS NULL
+      AND committed_at IS NULL AND quarantined_at IS NULL)
+    OR
+    (state = 'committed' AND syscall_errno IS NOT NULL AND failure_json IS NULL
+      AND committed_at IS NOT NULL AND quarantined_at IS NULL)
+    OR
+    (state = 'quarantined' AND failure_json IS NOT NULL
+      AND committed_at IS NULL AND quarantined_at IS NOT NULL)
+  )
+) STRICT;
+CREATE UNIQUE INDEX subvolume_actions_snapshot_object
+  ON subvolume_actions(run_id, object_id) WHERE kind = 'snapshot';
+CREATE UNIQUE INDEX subvolume_actions_one_launch
+  ON subvolume_actions(run_id) WHERE kind = 'snapshot' AND target_role = 'launch';
+CREATE UNIQUE INDEX subvolume_actions_pending_delete
+  ON subvolume_actions(run_id, object_id) WHERE kind = 'delete' AND state = 'pending';
+CREATE INDEX subvolume_actions_run_state
+  ON subvolume_actions(run_id, state, intent_at, action_id);
+
+CREATE TABLE subvolume_objects (
+  object_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  role TEXT NOT NULL CHECK (role IN (
+    'launch', 'workspace', 'checkpoint', 'candidate', 'pre-apply', 'replay'
+  )),
+  lifecycle TEXT NOT NULL CHECK (lifecycle IN (
+    'active', 'retained', 'delete-pending', 'deleted', 'quarantined'
+  )),
+  creation_action_id TEXT NOT NULL UNIQUE
+    REFERENCES subvolume_actions(action_id) DEFERRABLE INITIALLY DEFERRED,
+  source_object_id TEXT REFERENCES subvolume_objects(object_id) DEFERRABLE INITIALLY DEFERRED,
+  filesystem_uuid TEXT NOT NULL,
+  metadata_uuid TEXT NOT NULL,
+  subvolume_uuid TEXT NOT NULL,
+  parent_uuid TEXT NOT NULL,
+  received_uuid TEXT NOT NULL,
+  read_only INTEGER NOT NULL CHECK (read_only IN (0, 1)),
+  authority_hash TEXT NOT NULL,
+  binding_hash TEXT NOT NULL,
+  storage_name TEXT NOT NULL,
+  subvolume_id TEXT NOT NULL,
+  generation TEXT NOT NULL,
+  change_transaction TEXT NOT NULL,
+  creation_transaction TEXT NOT NULL,
+  root_item_flags TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  delete_action_id TEXT UNIQUE
+    REFERENCES subvolume_actions(action_id) DEFERRABLE INITIALLY DEFERRED,
+  deleted_at TEXT,
+  UNIQUE (run_id, object_id),
+  UNIQUE (run_id, storage_name),
+  UNIQUE (run_id, authority_hash),
+  CHECK (storage_name = object_id),
+  CHECK (
+    (lifecycle IN ('active', 'retained', 'quarantined')
+      AND delete_action_id IS NULL AND deleted_at IS NULL)
+    OR
+    (lifecycle = 'delete-pending' AND delete_action_id IS NOT NULL AND deleted_at IS NULL)
+    OR
+    (lifecycle = 'deleted' AND delete_action_id IS NOT NULL AND deleted_at IS NOT NULL)
+  )
+) STRICT;
+CREATE INDEX subvolume_objects_run_lifecycle
+  ON subvolume_objects(run_id, lifecycle, created_at, object_id);
+
+CREATE TABLE project_bindings (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  run_id TEXT NOT NULL UNIQUE REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  project_id TEXT NOT NULL,
+  canonical_root TEXT NOT NULL,
+  cwd_relative TEXT NOT NULL,
+  live_filesystem_uuid TEXT NOT NULL,
+  live_metadata_uuid TEXT NOT NULL,
+  live_subvolume_uuid TEXT NOT NULL,
+  live_parent_uuid TEXT NOT NULL,
+  live_received_uuid TEXT NOT NULL,
+  live_read_only INTEGER NOT NULL CHECK (live_read_only = 0),
+  live_authority_hash TEXT NOT NULL,
+  git_pointer_base64 TEXT,
+  git_pointer_hash TEXT,
+  git_dir TEXT,
+  storage_filesystem_uuid TEXT NOT NULL,
+  storage_metadata_uuid TEXT NOT NULL,
+  bootstrap_version TEXT NOT NULL,
+  launch_action_id TEXT NOT NULL UNIQUE,
+  launch_object_id TEXT NOT NULL UNIQUE,
+  binding_hash TEXT NOT NULL,
+  admitted_at TEXT NOT NULL,
+  CHECK (
+    (git_pointer_base64 IS NULL AND git_pointer_hash IS NULL AND git_dir IS NULL)
+    OR
+    (git_pointer_base64 IS NOT NULL AND git_pointer_hash IS NOT NULL AND git_dir IS NOT NULL)
+  ),
+  CHECK (storage_filesystem_uuid = live_filesystem_uuid),
+  CHECK (storage_metadata_uuid = live_metadata_uuid)
+) STRICT;
+
 CREATE TABLE workspace_checkpoints (
   checkpoint_id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   operation_id TEXT NOT NULL REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   workspace_id TEXT NOT NULL,
-  tree_hash TEXT NOT NULL,
+  source_epoch INTEGER NOT NULL CHECK (source_epoch >= 1),
+  source_object_id TEXT NOT NULL REFERENCES subvolume_objects(object_id) DEFERRABLE INITIALLY DEFERRED,
+  mutation_head TEXT NOT NULL,
+  checkpoint_object_id TEXT NOT NULL UNIQUE REFERENCES subvolume_objects(object_id) DEFERRABLE INITIALLY DEFERRED,
   lineage_hash TEXT,
   write_scope_hash TEXT,
-  storage_path TEXT NOT NULL,
   created_at TEXT NOT NULL
 ) STRICT;
 CREATE INDEX workspace_checkpoints_operation_created ON workspace_checkpoints(operation_id, created_at);
+
+CREATE TABLE workspace_checkpoint_path_states (
+  checkpoint_id TEXT NOT NULL REFERENCES workspace_checkpoints(checkpoint_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+  path TEXT NOT NULL,
+  launch_fingerprint_json TEXT NOT NULL CHECK (json_valid(launch_fingerprint_json)),
+  launch_fingerprint_hash TEXT NOT NULL,
+  final_fingerprint_json TEXT NOT NULL CHECK (json_valid(final_fingerprint_json)),
+  final_fingerprint_hash TEXT NOT NULL,
+  last_mutation_id TEXT NOT NULL,
+  PRIMARY KEY (checkpoint_id, ordinal),
+  UNIQUE (checkpoint_id, path)
+) STRICT;
 
 CREATE TABLE scope_calls (
   operation_id TEXT PRIMARY KEY REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
@@ -402,18 +587,92 @@ CREATE TABLE candidate_workspaces (
   candidate_operation_id TEXT NOT NULL UNIQUE REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   body_scope_id TEXT NOT NULL UNIQUE REFERENCES scopes(scope_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   parent_candidate_id TEXT REFERENCES candidates(candidate_id) DEFERRABLE INITIALLY DEFERRED,
-  state TEXT NOT NULL CHECK (state IN ('mutable', 'frozen', 'abandoned')),
-  initial_tree_hash TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('planned', 'mutable', 'frozen', 'abandoned')),
+  base_object_id TEXT NOT NULL REFERENCES subvolume_objects(object_id) DEFERRABLE INITIALLY DEFERRED,
   base_lineage_hash TEXT NOT NULL,
+  inherited_mutation_head TEXT NOT NULL,
   write_scope_json TEXT NOT NULL CHECK (json_valid(write_scope_json)),
   write_scope_hash TEXT NOT NULL,
-  root_path TEXT NOT NULL,
+  initial_action_id TEXT NOT NULL UNIQUE,
+  initial_object_id TEXT NOT NULL UNIQUE,
   failure_json TEXT CHECK (failure_json IS NULL OR json_valid(failure_json)),
   created_at TEXT NOT NULL,
   ended_at TEXT,
-  UNIQUE (run_id, root_path),
-  CHECK ((state = 'mutable') = (ended_at IS NULL)),
+  CHECK ((state IN ('planned', 'mutable')) = (ended_at IS NULL)),
   CHECK ((state = 'abandoned') = (failure_json IS NOT NULL))
+) STRICT;
+
+CREATE TABLE workspace_epochs (
+  workspace_id TEXT NOT NULL REFERENCES candidate_workspaces(workspace_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  epoch INTEGER NOT NULL CHECK (epoch >= 1),
+  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  object_id TEXT NOT NULL UNIQUE REFERENCES subvolume_objects(object_id) DEFERRABLE INITIALLY DEFERRED,
+  base_object_id TEXT NOT NULL REFERENCES subvolume_objects(object_id) DEFERRABLE INITIALLY DEFERRED,
+  inherited_mutation_head TEXT NOT NULL,
+  current_mutation_head TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('active', 'retired', 'frozen', 'abandoned')),
+  failure_json TEXT CHECK (failure_json IS NULL OR json_valid(failure_json)),
+  created_at TEXT NOT NULL,
+  ended_at TEXT,
+  PRIMARY KEY (workspace_id, epoch),
+  UNIQUE (run_id, object_id),
+  CHECK ((state = 'active') = (ended_at IS NULL)),
+  CHECK ((state = 'abandoned') = (failure_json IS NOT NULL))
+) STRICT;
+CREATE UNIQUE INDEX workspace_epochs_one_active
+  ON workspace_epochs(workspace_id) WHERE state = 'active';
+
+CREATE TABLE workspace_mutations (
+  mutation_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  workspace_id TEXT NOT NULL REFERENCES candidate_workspaces(workspace_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  epoch INTEGER NOT NULL CHECK (epoch >= 1),
+  execution_id TEXT NOT NULL,
+  attempt_id TEXT NOT NULL REFERENCES attempts(attempt_id) DEFERRABLE INITIALLY DEFERRED,
+  tool_call_id TEXT NOT NULL,
+  tool_name TEXT NOT NULL CHECK (tool_name IN ('edit', 'write', 'delete_file')),
+  request_hash TEXT NOT NULL,
+  parent_head TEXT NOT NULL,
+  result_head TEXT NOT NULL,
+  path TEXT NOT NULL,
+  steps_json TEXT NOT NULL CHECK (json_valid(steps_json)),
+  before_fingerprint_json TEXT NOT NULL CHECK (json_valid(before_fingerprint_json)),
+  before_fingerprint_hash TEXT NOT NULL,
+  after_fingerprint_json TEXT NOT NULL CHECK (json_valid(after_fingerprint_json)),
+  after_fingerprint_hash TEXT NOT NULL,
+  postimage_path TEXT,
+  response_json TEXT NOT NULL CHECK (json_valid(response_json)),
+  response_hash TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('pending', 'committed', 'quarantined')),
+  failure_json TEXT CHECK (failure_json IS NULL OR json_valid(failure_json)),
+  intent_at TEXT NOT NULL,
+  committed_at TEXT,
+  quarantined_at TEXT,
+  UNIQUE (run_id, execution_id, tool_call_id),
+  UNIQUE (workspace_id, result_head),
+  FOREIGN KEY (workspace_id, epoch)
+    REFERENCES workspace_epochs(workspace_id, epoch)
+    DEFERRABLE INITIALLY DEFERRED,
+  CHECK (
+    (state = 'pending' AND failure_json IS NULL AND committed_at IS NULL AND quarantined_at IS NULL)
+    OR
+    (state = 'committed' AND failure_json IS NULL AND committed_at IS NOT NULL AND quarantined_at IS NULL)
+    OR
+    (state = 'quarantined' AND failure_json IS NOT NULL AND committed_at IS NULL AND quarantined_at IS NOT NULL)
+  )
+) STRICT;
+CREATE INDEX workspace_mutations_workspace_state
+  ON workspace_mutations(workspace_id, state, intent_at, mutation_id);
+
+CREATE TABLE workspace_path_states (
+  workspace_id TEXT NOT NULL REFERENCES candidate_workspaces(workspace_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  path TEXT NOT NULL,
+  launch_fingerprint_json TEXT NOT NULL CHECK (json_valid(launch_fingerprint_json)),
+  launch_fingerprint_hash TEXT NOT NULL,
+  final_fingerprint_json TEXT NOT NULL CHECK (json_valid(final_fingerprint_json)),
+  final_fingerprint_hash TEXT NOT NULL,
+  last_mutation_id TEXT NOT NULL,
+  PRIMARY KEY (workspace_id, path)
 ) STRICT;
 
 CREATE TABLE candidate_workspace_lanes (
@@ -431,21 +690,27 @@ CREATE TABLE candidates (
   workspace_id TEXT NOT NULL UNIQUE REFERENCES candidate_workspaces(workspace_id) DEFERRABLE INITIALLY DEFERRED,
   body_scope_id TEXT NOT NULL UNIQUE REFERENCES scopes(scope_id) DEFERRABLE INITIALLY DEFERRED,
   parent_candidate_id TEXT REFERENCES candidates(candidate_id) DEFERRABLE INITIALLY DEFERRED,
-  tree_hash TEXT NOT NULL,
+  final_object_id TEXT NOT NULL UNIQUE REFERENCES subvolume_objects(object_id) DEFERRABLE INITIALLY DEFERRED,
+  mutation_head TEXT NOT NULL,
   lineage_hash TEXT NOT NULL,
   write_scope_hash TEXT NOT NULL,
   output_json TEXT NOT NULL CHECK (json_valid(output_json)),
   output_hash TEXT NOT NULL,
-  manifest_artifact_digest TEXT NOT NULL REFERENCES artifacts(digest) DEFERRABLE INITIALLY DEFERRED,
-  diff_artifact_digest TEXT NOT NULL REFERENCES artifacts(digest) DEFERRABLE INITIALLY DEFERRED,
+  authority_artifact_digest TEXT NOT NULL REFERENCES artifacts(digest) DEFERRABLE INITIALLY DEFERRED,
+  changes_artifact_digest TEXT NOT NULL REFERENCES artifacts(digest) DEFERRABLE INITIALLY DEFERRED,
   frozen_at TEXT NOT NULL
 ) STRICT;
 CREATE INDEX candidates_run_frozen ON candidates(run_id, frozen_at, candidate_id);
 
-CREATE TABLE candidate_changed_paths (
+CREATE TABLE candidate_path_states (
   candidate_id TEXT NOT NULL REFERENCES candidates(candidate_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
   path TEXT NOT NULL,
+  launch_fingerprint_json TEXT NOT NULL CHECK (json_valid(launch_fingerprint_json)),
+  launch_fingerprint_hash TEXT NOT NULL,
+  final_fingerprint_json TEXT NOT NULL CHECK (json_valid(final_fingerprint_json)),
+  final_fingerprint_hash TEXT NOT NULL,
+  last_mutation_id TEXT NOT NULL,
   PRIMARY KEY (candidate_id, ordinal),
   UNIQUE (candidate_id, path)
 ) STRICT;
@@ -479,7 +744,8 @@ CREATE TABLE workflow_measurements (
   command_hash TEXT NOT NULL,
   environment_json TEXT NOT NULL CHECK (json_valid(environment_json)),
   environment_hash TEXT NOT NULL,
-  workspace_tree_hash TEXT NOT NULL,
+  workspace_object_id TEXT NOT NULL REFERENCES subvolume_objects(object_id) DEFERRABLE INITIALLY DEFERRED,
+  workspace_authority_hash TEXT NOT NULL,
   candidate_id TEXT REFERENCES candidates(candidate_id) DEFERRABLE INITIALLY DEFERRED,
   binding_hash TEXT NOT NULL,
   delta_json TEXT NOT NULL CHECK (json_valid(delta_json)),
@@ -552,6 +818,7 @@ CREATE TABLE candidate_applies (
   candidate_id TEXT NOT NULL UNIQUE REFERENCES candidate_dispositions(candidate_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   operation_id TEXT NOT NULL UNIQUE REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   approval_id TEXT NOT NULL,
+  pre_apply_object_id TEXT NOT NULL REFERENCES subvolume_objects(object_id) DEFERRABLE INITIALLY DEFERRED,
   verification_binding_hash TEXT NOT NULL,
   authority_hash TEXT NOT NULL,
   applied_at TEXT NOT NULL

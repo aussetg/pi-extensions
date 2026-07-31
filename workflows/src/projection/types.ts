@@ -28,6 +28,8 @@ export const WORKFLOW_PROJECTION_LIMITS = Object.freeze({
   overviewCheckpoints: 32,
   overviewAttempts: 64,
   overviewAgentActivities: 8,
+  overviewPresentationGroups: 8,
+  overviewPresentationItems: 6,
   changedPathPreview: 16,
   pageEntries: 64,
   pageBytes: 256 * 1024,
@@ -78,7 +80,8 @@ export interface WorkflowOperationProjection {
   checkpoint?: {
     checkpointId: string;
     workspaceId: string;
-    treeHash: string;
+    checkpointObjectId: string;
+    mutationHead: string;
   };
   failure?: JsonObject;
   createdAt: string;
@@ -103,19 +106,44 @@ export interface WorkflowStructureProjection {
   }>;
 }
 
+export interface WorkflowPresentationGroupProjection {
+  groupId: string;
+  sourceSite: string;
+  occurrence: number;
+  title?: string;
+  status: "active" | "completed" | "failed";
+  settledCount: number;
+  totalCount: number;
+  activeOrdinal?: number;
+  omittedBefore: number;
+  omittedAfter: number;
+  items: Array<{
+    ordinal: number;
+    key: string;
+    label: string;
+    status: "pending" | "active" | "completed" | "failed" | "skipped";
+    updatedAt: string;
+    endedAt?: string;
+  }>;
+  createdAt: string;
+  updatedAt: string;
+  endedAt?: string;
+}
+
 export interface WorkflowCandidateProjection {
   candidateId: string;
   parentCandidateId?: string;
   operationId: string;
   state: WorkflowCandidateState;
-  treeHash: string;
+  finalObjectId: string;
+  mutationHead: string;
   lineageHash: string;
   writeScopeHash: string;
   changedPathCount: number;
   changedPathPreview: string[];
   output: JsonValue;
-  manifest: WorkflowArtifactProjection;
-  diff: WorkflowArtifactProjection;
+  authority: WorkflowArtifactProjection;
+  changes: WorkflowArtifactProjection;
   verification: Array<{
     verificationId: string;
     operationId: string;
@@ -171,7 +199,8 @@ export interface WorkflowMeasurementProjection {
   profileId: string;
   profileHash: string;
   candidateId?: string;
-  workspaceTreeHash: string;
+  workspaceObjectId: string;
+  workspaceAuthorityHash: string;
   observations: JsonObject;
   sampleCount: number;
   artifact: WorkflowArtifactProjection;
@@ -278,6 +307,7 @@ export interface WorkflowRunProjection {
   operations: WorkflowOperationProjection[];
   operationOmittedCount: number;
   structures: WorkflowStructureProjection[];
+  presentations: WorkflowPresentationGroupProjection[];
   candidates: WorkflowCandidateProjection[];
   metricSets: WorkflowMetricSetProjection[];
   measurements: WorkflowMeasurementProjection[];
@@ -346,6 +376,7 @@ export interface WorkflowDefinitionReviewProjection {
 
 export type WorkflowInspectorPageKind =
   | "operations"
+  | "presentations"
   | "attempts"
   | "artifacts"
   | "measurements"

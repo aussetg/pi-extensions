@@ -21,7 +21,6 @@ import {
   type ArtifactRef,
   type UsageMeasurement,
 } from "../runtime/durable-types.js";
-import { diffCandidateTrees, scanCandidateTree, type CandidateTreeManifest } from "../candidates/tree.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
 import {
@@ -34,7 +33,6 @@ import { AgentProtocolClient, type AgentWorkerProtocol } from "./sdk-protocol.js
 import { createSdkSemanticTools } from "./sdk-semantic-tools.js";
 import { createAgentTerminalTools } from "./sdk-tools.js";
 
-const SDK_BUILTIN_TOOLS = new Set(["read", "grep", "find", "ls", "edit", "write"]);
 const TERMINAL_TOOL_NAMES = ["finish_work", "report_progress", "log_result", "publish_artifact"] as const;
 const SESSION_HEADER_BYTES = 16 * 1024;
 const transcriptFailures = new WeakMap<SessionManager, AgentTranscriptStorageLimitError>();
@@ -111,13 +109,7 @@ export async function runSdkAgentWorker(
   let unsubscribe: (() => void) | undefined;
   const usage = zeroUsage();
   const events = new WorkerEventStream(request, protocol, now, usage);
-  let workspaceBefore: CandidateTreeManifest | undefined;
-  let workspaceObserved = false;
-
   try {
-    workspaceBefore = request.workspace.mode === "candidate"
-      ? await scanCandidateTree(request.workspace.root)
-      : undefined;
     const semanticTools = exactSemanticTools(
       request,
       dependencies.semanticTools ?? createSdkSemanticTools(protocol, request),
@@ -171,8 +163,6 @@ export async function runSdkAgentWorker(
     await dispatchInstruction(session, request);
     const transcriptFailure = transcriptFailures.get(sessionManager);
     if (transcriptFailure) throw transcriptFailure;
-    await observeWorkspaceChange(request, workspaceBefore, events);
-    workspaceObserved = true;
     await events.drain();
 
     const finish = terminal.committedFinish();
@@ -226,10 +216,6 @@ export async function runSdkAgentWorker(
   } catch (error) {
     usage.elapsedMs = elapsedSince(startedAt);
     usage.complete = false;
-    if (!workspaceObserved) {
-      await observeWorkspaceChange(request, workspaceBefore, events).catch(() => undefined);
-      workspaceObserved = true;
-    }
     await events.drain().catch(() => undefined);
     const transcriptLimited = error instanceof AgentTranscriptStorageLimitError;
     const reason = {
@@ -597,9 +583,9 @@ class WorkerEventStream {
     await this.drain();
   }
 
-  async workspaceChange(treeHash: string, changedPaths: string[]): Promise<void> {
+  async workspaceChange(mutationHead: string, changedPaths: string[]): Promise<void> {
     this.meaningfulProgress = true;
-    await this.emit({ type: "workspace-change", treeHash, changedPaths });
+    await this.emit({ type: "workspace-change", mutationHead, changedPaths });
   }
 
   async drain(): Promise<void> {
@@ -712,7 +698,6 @@ function exactSemanticTools(request: AgentExecutionRequest, supplied: ToolDefini
     if (TERMINAL_TOOL_NAMES.includes(descriptor.name as typeof TERMINAL_TOOL_NAMES[number]) || descriptor.name === "workflow") {
       throw new Error(`Semantic authority may not override reserved tool ${descriptor.name}`);
     }
-    if (SDK_BUILTIN_TOOLS.has(descriptor.name)) continue;
     const custom = suppliedByName.get(descriptor.name);
     if (!custom) throw new Error(`SDK worker has no exact implementation for semantic tool ${descriptor.name}`);
     selected.push(custom);
@@ -720,20 +705,6 @@ function exactSemanticTools(request: AgentExecutionRequest, supplied: ToolDefini
   const unexpected = selected.filter((tool) => !request.tools.some((descriptor) => descriptor.name === tool.name));
   if (unexpected.length) throw new Error(`SDK worker received unrequested semantic tools: ${unexpected.map((tool) => tool.name).join(", ")}`);
   return selected;
-}
-
-async function observeWorkspaceChange(
-  request: AgentExecutionRequest,
-  before: CandidateTreeManifest | undefined,
-  events: WorkerEventStream,
-): Promise<void> {
-  if (!before || request.workspace.mode !== "candidate") return;
-  const after = await scanCandidateTree(request.workspace.root);
-  if (after.treeHash === before.treeHash) return;
-  const changedPaths = [...new Set(diffCandidateTrees(before, after).map((change) => change.path))]
-    .sort((left, right) => Buffer.compare(Buffer.from(left), Buffer.from(right)))
-    .slice(0, 256);
-  await events.workspaceChange(after.treeHash, changedPaths);
 }
 
 function assertExactActiveTools(session: WorkerSession, expected: string[], request: AgentExecutionRequest): void {
@@ -812,7 +783,10 @@ async function validateWorkerRequest(config: SdkAgentWorkerConfig): Promise<stri
   if (!stat.isDirectory() || stat.isSymbolicLink() || real !== runDir) throw new Error("Unsafe SDK worker run directory");
   if (config.request.runId !== path.basename(runDir)) throw new Error("SDK worker run directory and request identity differ");
   if (config.request.route.profileId !== config.request.profile.id) throw new Error("SDK worker route and profile identities differ");
-  if (config.request.workspace.preTreeHash !== config.request.workspace.workspace.treeHash) throw new Error("SDK worker workspace pre-state is inconsistent");
+  if (config.request.workspace.authorityHash
+    !== config.request.workspace.workspace.authorityHash) {
+    throw new Error("SDK worker workspace authority is inconsistent");
+  }
   return runDir;
 }
 

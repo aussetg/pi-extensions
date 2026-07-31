@@ -29,6 +29,57 @@ export function readWorkflowInspectorPage(
           }));
         return page(run.runId, run.revision, kind, rows, limit, entry => (entry as any).ordinal);
       }
+      case "presentations": {
+        const after = presentationCursor(cursor);
+        const rows: Array<ReturnType<typeof boundedEntry>> = [];
+        let afterReached = after === undefined;
+        for (const group of database.listPresentationGroups()) {
+          const items = database.listPresentationItems(group.groupId);
+          const entries = items.length
+            ? items
+            : [{
+                groupId: group.groupId,
+                ordinal: -1,
+                key: "",
+                label: "",
+                status: "skipped" as const,
+                updatedAt: group.updatedAt,
+              }];
+          for (const item of entries) {
+            if (!afterReached) {
+              if (group.groupId === after!.groupId
+                && item.ordinal === after!.ordinal) {
+                afterReached = true;
+              }
+              continue;
+            }
+            rows.push(boundedEntry({
+              groupId: group.groupId,
+              sourceSite: group.sourceSite,
+              occurrence: group.occurrence,
+              title: group.title ?? null,
+              groupStatus: group.status,
+              settledCount: group.settledCount,
+              itemCount: group.itemCount,
+              ordinal: item.ordinal,
+              key: item.key,
+              label: item.label,
+              status: item.status,
+              updatedAt: item.updatedAt,
+              endedAt: item.endedAt ?? null,
+            }));
+            if (rows.length >= limit + 1) break;
+          }
+          if (rows.length >= limit + 1) break;
+        }
+        if (!afterReached) {
+          throw new TypeError("Workflow presentation cursor is stale");
+        }
+        return page(run.runId, run.revision, kind, rows, limit, entry => ({
+          groupId: (entry as any).groupId,
+          ordinal: (entry as any).ordinal,
+        }));
+      }
       case "events": {
         const rows = database.listEvents({ afterSequence: integerCursor(cursor, 0), limit: limit + 1 })
           .map(boundedEntry);
@@ -67,7 +118,8 @@ export function readWorkflowInspectorPage(
             profileId: measurement.profile.id,
             profileHash: measurement.profileHash,
             candidateId: measurement.candidateId ?? null,
-            workspaceTreeHash: measurement.workspaceTreeHash,
+            workspaceObjectId: measurement.workspaceObjectId,
+            workspaceAuthorityHash: measurement.workspaceAuthorityHash,
             observations: measurement.observations,
             sampleCount: measurement.samples.length,
             artifactDigest: measurement.artifactDigest,
@@ -147,7 +199,8 @@ function boundedEntry<T>(entry: T): T | JsonObject {
   if (Buffer.byteLength(JSON.stringify(entry), "utf8") <= LIMITS.pageBytes / 2) return entry;
   const value = entry as Record<string, unknown>;
   return Object.fromEntries([
-    "sequence", "revision", "type", "operationId", "attemptId", "candidateId", "measurementId",
+    "sequence", "revision", "type", "operationId", "groupId", "ordinal",
+    "attemptId", "candidateId", "measurementId",
     "experimentId", "resourceId", "digest", "kind", "status", "createdAt", "frozenAt", "at",
   ].flatMap(key => value[key] === undefined ? [] : [[key, value[key]]]).concat([["detailOmitted", true]])) as JsonObject;
 }
@@ -190,6 +243,21 @@ function pairCursor<A extends string, B extends string>(
     throw new TypeError("Invalid workflow pair cursor");
   }
   return { [first]: value[first], [second]: value[second] } as Record<A | B, string>;
+}
+
+function presentationCursor(
+  value: unknown,
+): { groupId: string; ordinal: number } | undefined {
+  if (value === undefined) return undefined;
+  if (!plainRecord(value) || typeof value.groupId !== "string"
+    || !Number.isSafeInteger(value.ordinal)
+    || (value.ordinal as number) < -1) {
+    throw new TypeError("Invalid workflow presentation cursor");
+  }
+  return {
+    groupId: value.groupId,
+    ordinal: value.ordinal as number,
+  };
 }
 
 function pageLimit(value: number | undefined): number {

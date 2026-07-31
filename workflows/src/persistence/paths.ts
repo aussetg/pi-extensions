@@ -54,7 +54,7 @@ export function projectRoot(cwd: string, configDirName = PROJECT_CONFIG_DIR_NAME
   let current = requested;
   while (true) {
     const projectConfig = current !== home && existsDir(path.join(current, configDirName));
-    if (existsDir(path.join(current, ".git")) || projectConfig) return current;
+    if (existsPath(path.join(current, ".git")) || projectConfig) return current;
     const parent = path.dirname(current);
     if (parent === current) return requested;
     current = parent;
@@ -72,6 +72,15 @@ export function projectCommandProfileDir(cwd: string, configDirName = PROJECT_CO
 function existsDir(p: string): boolean {
   try {
     return fs.statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function existsPath(p: string): boolean {
+  try {
+    fs.lstatSync(p);
+    return true;
   } catch {
     return false;
   }

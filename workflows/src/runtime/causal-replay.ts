@@ -79,6 +79,7 @@ export interface WorkflowReplayCallRequest {
   replayPolicy: WorkflowScopeCallRecord["replayPolicy"];
   workspace?: WorkflowReplayWorkspaceTarget;
   at: string;
+  signal?: AbortSignal;
 }
 
 export interface WorkflowStructuralJoinCompletion
@@ -168,6 +169,7 @@ export class WorkflowCausalReplay implements Disposable {
   [Symbol.dispose](): void { this.close(); }
 
   async tryReplayCall(request: WorkflowReplayCallRequest): Promise<WorkflowReplayDecision> {
+    request.signal?.throwIfAborted();
     this.assertOpen();
     this.assertSourceUnchanged();
     const operation = this.target.readOperation(request.operationId);
@@ -210,6 +212,7 @@ export class WorkflowCausalReplay implements Disposable {
         targetOperationId: operation.operationId,
         target: request.workspace!,
         createdAt: request.at,
+        ...(request.signal ? { signal: request.signal } : {}),
       });
       checkpoint = imported.record;
       workspaceRestored = imported.restored;
@@ -223,6 +226,7 @@ export class WorkflowCausalReplay implements Disposable {
       sourceCursor: match.sourceOperation.cursor,
       sourceCallKey: match.sourceCall.callKey,
     };
+    request.signal?.throwIfAborted();
     this.assertSourceUnchanged();
     let completed: WorkflowOperationRecord | undefined;
     for (let retry = 0; retry < MAX_REVISION_RETRIES; retry++) {

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { readBoundedTextFile } from "../persistence/safe-paths.js";
 import { WorkflowScheduleInboxService } from "../inbox/service.js";
 import {
   WorkflowRunCatalog,
@@ -21,14 +22,9 @@ import {
 import {
   materializeWorkflowRun,
 } from "../runtime/workflow-run-materializer.js";
-import { readBoundedTextFile } from "../persistence/safe-paths.js";
 import type { JsonObject } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
-import {
-  assertProjectSnapshotManifest,
-  type ProjectSnapshotManifest,
-} from "../workspaces/project-snapshot.js";
 import {
   assertWorkflowScheduleId,
   newWorkflowScheduleOccurrenceId,
@@ -893,20 +889,22 @@ async function restorePublishedRun(
   if (!stat.isDirectory() || stat.isSymbolicLink()) {
     throw new Error("Unsafe published workflow schedule run directory");
   }
-  const [snapshot, staticResources, manifest] = await Promise.all([
+  const [snapshot, staticResources] = await Promise.all([
     readWorkflowInvocationSnapshot(paths.root),
     readCanonical<JsonObject>(paths.staticResources),
-    readCanonical<ProjectSnapshotManifest>(paths.projectManifest),
   ]);
-  assertProjectSnapshotManifest(manifest);
   const reader = WorkflowRunDatabaseReader.open(paths.database);
   try {
     reader.validateIntegrity();
     const run = reader.readRun();
+    const project = reader.readProjectBinding();
+    if (!project) {
+      throw new Error("Published workflow schedule project binding is missing");
+    }
     const expectedOrigin = scheduleOrigin(stored, occurrence);
     const expectedContextIdentity = stableHash({
       prepared: stored.template.contextIdentityHash,
-      project: manifest.manifestHash,
+      projectId: project.projectId,
     });
     if (run.runId !== occurrence.runId
       || stableJson(run.origin) !== stableJson(expectedOrigin)
@@ -919,9 +917,9 @@ async function restorePublishedRun(
       || stableJson(snapshot) !== stableJson(stored.template.invocation)
       || stableJson(staticResources)
         !== stableJson(stored.template.staticResources)
-      || manifest.sourceRoot !== stored.definition.project.root
-      || manifest.cwd !== stored.definition.project.cwd
-      || run.projectSnapshotHash !== manifest.treeHash) {
+      || project.canonicalRoot !== stored.definition.project.root
+      || project.cwdRelative !== stored.definition.project.cwd
+      || run.projectBindingHash !== project.bindingHash) {
       throw new Error("Published workflow schedule run differs from its occurrence authority");
     }
     const entry: WorkflowRunCatalogEntry & { run: WorkflowRunRecord } = {

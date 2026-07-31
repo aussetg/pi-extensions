@@ -1,11 +1,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SdkAgentWorkerExecutor } from "../src/agents/sdk-executor.js";
 import { SandboxedCommandExecutor } from "../src/commands/executor.js";
 import { HostMeasurementEnvironmentProvider } from "../src/measurements/environment.js";
-import { createWorkflowInvocationSnapshot, writeWorkflowInvocationSnapshot } from "../src/persistence/workflow-invocation.js";
+import { createWorkflowInvocationSnapshot } from "../src/persistence/workflow-invocation.js";
 import { WorkflowRunDatabase } from "../src/persistence/run-database.js";
 import { WorkflowRunCatalog } from "../src/persistence/run-catalog.js";
 import { WorkflowRegistry } from "../src/registry/structured-workflows.js";
@@ -18,14 +19,22 @@ import { coordinatorUnitName } from "../src/runtime/coordinator-identity.js";
 import { WorkflowNamedService } from "../src/runtime/named-workflow-service.js";
 import { WorkflowRunCoordinator } from "../src/runtime/run-coordinator.js";
 import { WorkflowControlClient } from "../src/runtime/workflow-control-client.js";
-import { captureProjectSnapshot } from "../src/workspaces/project-snapshot.js";
 import { stableHash } from "../src/utils/hashes.js";
-import { stableJson } from "../src/utils/stable-json.js";
+import {
+  createWorkflowTestSubvolume,
+  removeWorkflowTestTree,
+} from "./workflow-btrfs-fixture.js";
 import { WorkflowScheduleInboxService } from "../src/inbox/service.js";
 import { WorkflowScheduleInboxDatabase } from "../src/inbox/database.js";
+import {
+  DEFAULT_WORKFLOW_SAFETY_CONFIGURATION,
+  materializeWorkflowRun,
+} from "../src/runtime/workflow-run-materializer.js";
 
 const roots: string[] = [];
-afterEach(async () => { await Promise.all(roots.splice(0).map(root => fs.promises.rm(root, { recursive: true, force: true }))); });
+afterEach(async () => {
+  await Promise.all(roots.splice(0).map(removeWorkflowTestTree));
+});
 
 describe("production workflow coordinator", () => {
   it("executes its exact snapshotted TypeScript and persists the workflow result", async () => {
@@ -183,14 +192,31 @@ describe("production workflow coordinator", () => {
         async run(_flow, args) { return { value: args.value }; },
       });
     `, { value: "never" });
-    await fs.promises.writeFile(path.join(fixture.runDir, "context", "project", "README.md"), "tampered\n");
+    const authority = WorkflowRunDatabase.open(fixture.databasePath);
+    const binding = authority.readProjectBinding()!;
+    const launch = authority.readSubvolumeObject(binding.launchObjectId)!;
+    authority.close();
+    const launchRoot = path.join(
+      fixture.runDir,
+      "trees",
+      launch.storageName,
+    );
+    execFileSync(
+      "/usr/bin/btrfs",
+      ["property", "set", "-ts", launchRoot, "ro", "false"],
+      { stdio: "ignore" },
+    );
+    await fs.promises.writeFile(
+      path.join(launchRoot, "README.md"),
+      "tampered\n",
+    );
     const outcome = await new WorkflowRunCoordinator(fixture.runDir, { processIdentityCheck: false }).run();
     expect(outcome.status).toBe("failed");
     const database = WorkflowRunDatabase.open(fixture.databasePath);
     try {
       expect(database.readRun().reason).toMatchObject({
         code: "coordinator-setup-failed",
-        summary: "Prepared workflow project snapshot tree is corrupt",
+        summary: expect.stringMatching(/Btrfs.*(?:authority|read-only)/iu),
       });
       expect(database.listOperations()).toHaveLength(0);
     } finally { database.close(); }
@@ -439,7 +465,8 @@ async function createPreparedRun(
   roots.push(root);
   const registryRoot = path.join(root, "registry");
   const project = path.join(root, "project");
-  await Promise.all([fs.promises.mkdir(registryRoot), fs.promises.mkdir(project)]);
+  await fs.promises.mkdir(registryRoot);
+  createWorkflowTestSubvolume(project);
   await fs.promises.writeFile(path.join(registryRoot, "fixture.flow.ts"), source, "utf8");
   await fs.promises.writeFile(path.join(project, "README.md"), "production fixture\n", "utf8");
   const registry = new WorkflowRegistry();
@@ -462,22 +489,17 @@ async function createPreparedRun(
     measurementProfiles: prepared.measurementProfiles,
   });
   const runId = `flow_${stableHash(root).slice(7, 39)}`;
-  const runDir = path.join(root, runId);
-  await writeWorkflowInvocationSnapshot(runDir, snapshot);
-  for (const directory of ["sessions", "workspaces/candidates", "workspaces/checkpoints", "artifacts", "outputs", "context"]) {
-    await fs.promises.mkdir(path.join(runDir, directory), { recursive: true, mode: 0o700 });
-  }
-  const projectSnapshot = await captureProjectSnapshot(project, project, path.join(runDir, "context", "project"));
-  await writeCanonical(path.join(runDir, "context", "project-manifest.json"), projectSnapshot);
-  await writeCanonical(path.join(runDir, "context", "static-resources.json"), prepared.static);
-  const databasePath = path.join(runDir, "run.sqlite");
-  const database = WorkflowRunDatabase.create(databasePath, {
+  const createdAt = new Date().toISOString();
+  const materialized = await materializeWorkflowRun({
+    catalog: new WorkflowRunCatalog(root),
+    template: {
+      invocation: snapshot,
+      staticResources: prepared.static,
+      routeSnapshotHash: prepared.routeSnapshotHash,
+      contextIdentityHash: prepared.contextIdentityHash,
+    },
+    cwd: project,
     runId,
-    snapshot,
-    projectSnapshotHash: projectSnapshot.treeHash,
-    routeSnapshotHash: prepared.routeSnapshotHash,
-    staticResourcesHash: prepared.static.hash,
-    contextIdentityHash: stableHash({ prepared: prepared.contextIdentityHash, project: projectSnapshot.manifestHash }),
     origin: options.scheduled
       ? {
           kind: "schedule",
@@ -494,18 +516,27 @@ async function createPreparedRun(
           authority: "user",
           mode: options.launch?.mode ?? "await",
           sessionId: options.launch?.sessionId ?? "coordinator-test",
-          projectRoot: project,
         },
     safety: {
-      concurrency: 2, maximumAgentLaunches: 16, memoryBytes: 1024 * 1024 * 1024, tasks: 128,
-      cpuQuotaPercent: 200, cpuWeight: 100, outputBytes: 8 * 1024 * 1024, commandTimeoutMs: 60_000,
+      ...DEFAULT_WORKFLOW_SAFETY_CONFIGURATION,
+      concurrency: 2,
+      maximumAgentLaunches: 16,
+      memoryBytes: 1024 * 1024 * 1024,
+      tasks: 128,
+      cpuQuotaPercent: 200,
+      outputBytes: 8 * 1024 * 1024,
+      commandTimeoutMs: 60_000,
     },
-    createdAt: new Date().toISOString(),
+    createdAt,
   });
-  database.close();
-  return { root, project, runId, runDir, databasePath };
+  return {
+    root,
+    project,
+    runId,
+    runDir: materialized.paths.root,
+    databasePath: materialized.paths.database,
+  };
 }
-
 function extensionContext(id: string, cwd: string, mode: "tui" | "json") {
   return {
     cwd,
@@ -523,7 +554,6 @@ function extensionContext(id: string, cwd: string, mode: "tui" | "json") {
     ui: { notify: vi.fn(), setStatus: vi.fn(), setWidget: vi.fn() },
   };
 }
-
 function fakePi() {
   return {
     getThinkingLevel: () => "off",
@@ -538,10 +568,4 @@ async function waitUntil(predicate: () => boolean): Promise<void> {
     if (Date.now() >= deadline) throw new Error("Timed out waiting for workflow presentation");
     await new Promise(resolve => setTimeout(resolve, 20));
   }
-}
-
-async function writeCanonical(file: string, value: unknown): Promise<void> {
-  const handle = await fs.promises.open(file, "wx", 0o600);
-  try { await handle.writeFile(`${stableJson(value)}\n`, "utf8"); await handle.sync(); }
-  finally { await handle.close(); }
 }

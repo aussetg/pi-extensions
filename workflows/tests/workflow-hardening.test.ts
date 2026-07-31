@@ -2,10 +2,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { scanCandidateTree } from "../src/candidates/tree.js";
 import { WorkflowRunCatalog } from "../src/persistence/run-catalog.js";
 import {
-  applyWorkflowCandidateTree,
+  applyWorkflowCandidatePaths,
+  DEFAULT_WORKFLOW_APPROVAL_MODE,
   removeWorkflowAgentTransientStaging,
   WorkflowProductionAgentExecutor,
 } from "../src/runtime/production-effects.js";
@@ -14,16 +14,80 @@ import {
   WorkflowCandidateReviewDiffError,
 } from "../src/candidates/review-diff.js";
 import { withWorkflowApplyLock } from "../src/workspaces/apply-lock.js";
-import { scanProjectSource } from "../src/workspaces/project-snapshot.js";
 import { stableHash } from "../src/utils/hashes.js";
+import {
+  BtrfsNativeHelperError,
+  type BtrfsNativeHelper,
+  type BtrfsPhysicalAuthorityV1,
+} from "../src/workspaces/btrfs-native.js";
+import {
+  fingerprintWorkflowPath,
+} from "../src/workspaces/mutations.js";
+import { assertMediatedWorkspacePath } from "../src/agents/host-mediator.js";
 
 const roots: string[] = [];
+const TEST_SOURCE_AUTHORITY: BtrfsPhysicalAuthorityV1 = {
+  format: "pi-workflow-btrfs-physical-authority-v1",
+  filesystemUuid: "11111111-1111-4111-8111-111111111111",
+  metadataUuid: "22222222-2222-4222-8222-222222222222",
+  subvolumeUuid: "33333333-3333-4333-8333-333333333333",
+  parentUuid: "00000000-0000-0000-0000-000000000000",
+  receivedUuid: "00000000-0000-0000-0000-000000000000",
+  readOnly: false,
+};
 
 afterEach(async () => {
   await Promise.all(roots.splice(0).map(root => fs.promises.rm(root, { recursive: true, force: true })));
 });
 
 describe("workflow production hardening", () => {
+  it("confines mediated reads and protects Git and symlink authority", async () => {
+    const root = await temporary("workflow-mediated-path-");
+    const workspace = path.join(root, "workspace");
+    const outside = path.join(root, "outside.txt");
+    await fs.promises.mkdir(workspace);
+    await Promise.all([
+      fs.promises.writeFile(path.join(workspace, "inside.txt"), "inside\n"),
+      fs.promises.writeFile(path.join(workspace, ".git"), "gitdir: /secret\n"),
+      fs.promises.writeFile(outside, "outside\n"),
+      fs.promises.symlink(outside, path.join(workspace, "escape")),
+    ]);
+    await expect(assertMediatedWorkspacePath(
+      workspace,
+      workspace,
+      "inside.txt",
+    )).resolves.toBeUndefined();
+    await expect(assertMediatedWorkspacePath(
+      workspace,
+      workspace,
+      "/workspace/inside.txt",
+    )).resolves.toBeUndefined();
+    await expect(assertMediatedWorkspacePath(
+      workspace,
+      workspace,
+      outside,
+    )).rejects.toThrow("escapes");
+    await expect(assertMediatedWorkspacePath(
+      workspace,
+      workspace,
+      ".git",
+    )).rejects.toThrow("Git authority");
+    await expect(assertMediatedWorkspacePath(
+      workspace,
+      workspace,
+      "nested/.git/config",
+    )).rejects.toThrow("Git authority");
+    await expect(assertMediatedWorkspacePath(
+      workspace,
+      workspace,
+      "escape",
+    )).rejects.toThrow("symbolic links");
+  });
+
+  it("defaults workflow apply to auto-approval", () => {
+    expect(DEFAULT_WORKFLOW_APPROVAL_MODE).toBe("auto-approve");
+  });
+
   it("recovers a terminal receipt without reopening bounded agent authority", async () => {
     const root = await temporary("workflow-agent-terminal-recovery-");
     const executionId = "agent_terminal_recovery";
@@ -56,7 +120,13 @@ describe("workflow production hardening", () => {
         },
       } as any,
       protocol as any,
-      { root, cwd: root, treeHash: "sha256:launch" },
+      {
+        root,
+        cwd: root,
+        objectId: `obj_${"1".repeat(32)}`,
+        authorityHash: stableHash("launch-authority"),
+        mutationHead: stableHash("launch-mutations"),
+      },
     );
 
     await expect(executor.execute({
@@ -198,6 +268,12 @@ describe("workflow production hardening", () => {
       candidateRoot: candidate,
       temporaryRoot: scratch,
       maximumBytes: 1024 * 1024,
+      changedPaths: [
+        "src/asset.bin",
+        "src/created.ts",
+        "src/deleted.ts",
+        "src/index.ts",
+      ],
       signal: new AbortController().signal,
     });
 
@@ -228,6 +304,7 @@ describe("workflow production hardening", () => {
       candidateRoot: candidate,
       temporaryRoot: path.join(root, "scratch"),
       maximumBytes: 64,
+      changedPaths: ["large.txt"],
       signal: new AbortController().signal,
     })).rejects.toBeInstanceOf(WorkflowCandidateReviewDiffError);
   });
@@ -247,33 +324,32 @@ describe("workflow production hardening", () => {
       fs.promises.writeFile(path.join(live, "changed.txt"), "after\n"),
       fs.promises.writeFile(path.join(live, "kept.txt"), "same\n"),
     ]);
-    const [before, after] = await Promise.all([scanCandidateTree(launch), scanCandidateTree(candidate)]);
-    const orphanSuffix = stableHash({
-      candidateTreeHash: after.treeHash,
-      entryPath: "added.txt",
-    }).slice(7, 23);
-    await fs.promises.writeFile(
-      path.join(live, `.added.txt.pi-workflow-${orphanSuffix}.tmp`),
-      "interrupted copy",
-    );
     await fs.promises.mkdir(path.join(live, ".git"));
     await fs.promises.writeFile(path.join(live, ".git", "HEAD"), "ref: refs/heads/main\n");
-    const apply = async () => await applyWorkflowCandidateTree({
+    const pathStates = await applyPathStates(
+      launch,
+      candidate,
+      ["added.txt", "changed.txt"],
+    );
+    const apply = async () => await applyWorkflowCandidatePaths({
       sourceRoot: live,
-      launchRoot: launch,
+      sourceAuthority: TEST_SOURCE_AUTHORITY,
       candidateRoot: candidate,
-      expectedLaunchTreeHash: before.treeHash,
-      expectedCandidateTreeHash: after.treeHash,
-      changedPaths: ["added.txt", "changed.txt"],
+      candidateAuthorityHash: stableHash("candidate-authority"),
+      pathStates,
+      helper: noSyncHelper(),
       signal: new AbortController().signal,
     });
     await apply();
-    expect((await scanProjectSource(live)).treeHash).toBe(after.treeHash);
+    await expect(fs.promises.readFile(path.join(live, "changed.txt"), "utf8"))
+      .resolves.toBe("after\n");
+    await expect(fs.promises.readFile(path.join(live, "added.txt"), "utf8"))
+      .resolves.toBe("added\n");
     expect(await fs.promises.readFile(path.join(live, ".git", "HEAD"), "utf8")).toContain("refs/heads/main");
     await expect(apply()).resolves.toBeUndefined();
   });
 
-  it("rejects live drift outside scope and conflicting drift inside scope", async () => {
+  it("preserves unrelated live drift and rejects overlap conflicts", async () => {
     const root = await temporary("workflow-apply-drift-");
     const launch = path.join(root, "launch");
     const candidate = path.join(root, "candidate");
@@ -283,23 +359,139 @@ describe("workflow production hardening", () => {
       await fs.promises.writeFile(path.join(directory, "changed.txt"), directory === candidate ? "after\n" : "before\n");
       await fs.promises.writeFile(path.join(directory, "kept.txt"), "same\n");
     }
-    const [before, after] = await Promise.all([scanCandidateTree(launch), scanCandidateTree(candidate)]);
+    const pathStates = await applyPathStates(
+      launch,
+      candidate,
+      ["changed.txt"],
+    );
     const options = {
       sourceRoot: live,
-      launchRoot: launch,
+      sourceAuthority: TEST_SOURCE_AUTHORITY,
       candidateRoot: candidate,
-      expectedLaunchTreeHash: before.treeHash,
-      expectedCandidateTreeHash: after.treeHash,
-      changedPaths: ["changed.txt"],
+      candidateAuthorityHash: stableHash("candidate-authority"),
+      pathStates,
+      helper: noSyncHelper(),
       signal: new AbortController().signal,
     };
     await fs.promises.writeFile(path.join(live, "kept.txt"), "external\n");
-    await expect(applyWorkflowCandidateTree(options)).rejects.toThrow("drifted outside apply scope");
-    await fs.promises.rm(path.join(live, "kept.txt"));
-    await expect(applyWorkflowCandidateTree(options)).rejects.toThrow("drifted outside apply scope");
-    await fs.promises.writeFile(path.join(live, "kept.txt"), "same\n");
+    await expect(applyWorkflowCandidatePaths(options)).resolves.toBeUndefined();
+    await expect(fs.promises.readFile(path.join(live, "kept.txt"), "utf8"))
+      .resolves.toBe("external\n");
+    await fs.promises.writeFile(path.join(live, "changed.txt"), "before\n");
     await fs.promises.writeFile(path.join(live, "changed.txt"), "third value\n");
-    await expect(applyWorkflowCandidateTree(options)).rejects.toThrow("conflicts with apply");
+    await expect(applyWorkflowCandidatePaths(options))
+      .rejects.toThrow("conflicts with apply");
+  });
+
+  it("preserves a third state introduced immediately before publication", async () => {
+    const root = await temporary("workflow-apply-race-");
+    const launch = path.join(root, "launch");
+    const candidate = path.join(root, "candidate");
+    const live = path.join(root, "live");
+    for (const directory of [launch, candidate, live]) {
+      await fs.promises.mkdir(directory);
+    }
+    await Promise.all([
+      fs.promises.writeFile(path.join(launch, "changed.txt"), "before\n"),
+      fs.promises.writeFile(path.join(candidate, "changed.txt"), "after\n"),
+      fs.promises.writeFile(path.join(live, "changed.txt"), "before\n"),
+    ]);
+    const pathStates = await applyPathStates(
+      launch,
+      candidate,
+      ["changed.txt"],
+    );
+    const helper = noSyncHelper(async (options, call) => {
+      if (call !== 0 || options.mode !== "exchange") return;
+      const parent = options.parentRelative === "."
+        ? options.rootPath
+        : path.join(options.rootPath, options.parentRelative);
+      await fs.promises.writeFile(
+        path.join(parent, options.toName),
+        "third state\n",
+      );
+    });
+
+    await expect(applyWorkflowCandidatePaths({
+      sourceRoot: live,
+      sourceAuthority: TEST_SOURCE_AUTHORITY,
+      candidateRoot: candidate,
+      candidateAuthorityHash: stableHash("candidate-authority"),
+      pathStates,
+      helper,
+      signal: new AbortController().signal,
+    })).rejects.toThrow("conflicts with apply");
+    await expect(fs.promises.readFile(
+      path.join(live, "changed.txt"),
+      "utf8",
+    )).resolves.toBe("third state\n");
+    expect((await fs.promises.readdir(live)).filter(entry =>
+      entry.startsWith(".pi-workflow-apply-"))).toEqual([]);
+  });
+
+  it("recovers replacement and deletion publication after the atomic rename", async () => {
+    for (const kind of ["replace", "delete"] as const) {
+      const root = await temporary(`workflow-apply-${kind}-crash-`);
+      const launch = path.join(root, "launch");
+      const candidate = path.join(root, "candidate");
+      const live = path.join(root, "live");
+      for (const directory of [launch, candidate, live]) {
+        await fs.promises.mkdir(directory);
+      }
+      await Promise.all([
+        fs.promises.writeFile(path.join(launch, "changed.txt"), "before\n"),
+        fs.promises.writeFile(path.join(live, "changed.txt"), "before\n"),
+      ]);
+      if (kind === "replace") {
+        await fs.promises.writeFile(
+          path.join(candidate, "changed.txt"),
+          "after\n",
+        );
+      }
+      const pathStates = await applyPathStates(
+        launch,
+        candidate,
+        ["changed.txt"],
+      );
+      const base = noSyncHelper();
+      let injected = false;
+      const crashing = {
+        sync: async () => {},
+        renameWithinSubvolume: async (
+          options: Parameters<
+            BtrfsNativeHelper["renameWithinSubvolume"]
+          >[0],
+        ) => {
+          await base.renameWithinSubvolume(options);
+          if (!injected && options.mode === "exchange") {
+            injected = true;
+            throw new Error("injected post-rename crash");
+          }
+        },
+      } as unknown as BtrfsNativeHelper;
+      const options = {
+        sourceRoot: live,
+        sourceAuthority: TEST_SOURCE_AUTHORITY,
+        candidateRoot: candidate,
+        candidateAuthorityHash: stableHash(`candidate-${kind}`),
+        pathStates,
+        signal: new AbortController().signal,
+      };
+
+      await expect(applyWorkflowCandidatePaths({
+        ...options,
+        helper: crashing,
+      })).rejects.toThrow("injected post-rename crash");
+      await expect(applyWorkflowCandidatePaths({
+        ...options,
+        helper: base,
+      })).resolves.toBeUndefined();
+      expect(await fingerprintWorkflowPath(
+        path.join(live, "changed.txt"),
+      )).toEqual(pathStates[0]!.finalFingerprint);
+      expect((await fs.promises.readdir(live)).filter(entry =>
+        entry.startsWith(".pi-workflow-apply-"))).toEqual([]);
+    }
   });
 
   it("rejects a symlink inserted into a changed path's live ancestor", async () => {
@@ -316,16 +508,20 @@ describe("workflow production hardening", () => {
       fs.promises.writeFile(path.join(live, "src", "index.ts"), "before\n"),
       fs.promises.writeFile(path.join(outside, "index.ts"), "outside\n"),
     ]);
-    const [before, after] = await Promise.all([scanCandidateTree(launch), scanCandidateTree(candidate)]);
+    const pathStates = await applyPathStates(
+      launch,
+      candidate,
+      ["src/index.ts"],
+    );
     await fs.promises.rm(path.join(live, "src"), { recursive: true });
     await fs.promises.symlink(outside, path.join(live, "src"));
-    await expect(applyWorkflowCandidateTree({
+    await expect(applyWorkflowCandidatePaths({
       sourceRoot: live,
-      launchRoot: launch,
+      sourceAuthority: TEST_SOURCE_AUTHORITY,
       candidateRoot: candidate,
-      expectedLaunchTreeHash: before.treeHash,
-      expectedCandidateTreeHash: after.treeHash,
-      changedPaths: ["src/index.ts"],
+      candidateAuthorityHash: stableHash("candidate-authority"),
+      pathStates,
+      helper: noSyncHelper(),
       signal: new AbortController().signal,
     })).rejects.toThrow("Workflow apply ancestor is unsafe");
     expect(await fs.promises.readFile(path.join(outside, "index.ts"), "utf8")).toBe("outside\n");
@@ -428,6 +624,86 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 2_000): Promise<v
     await delay(10);
   }
   throw new Error("Timed out waiting for workflow hardening fixture");
+}
+
+async function applyPathStates(
+  launchRoot: string,
+  candidateRoot: string,
+  paths: string[],
+) {
+  return await Promise.all([...paths].sort().map(async (entryPath, ordinal) => {
+    const launchFingerprint = await fingerprintWorkflowPath(
+      path.join(launchRoot, entryPath),
+    );
+    const finalFingerprint = await fingerprintWorkflowPath(
+      path.join(candidateRoot, entryPath),
+    );
+    return {
+      ordinal,
+      path: entryPath,
+      launchFingerprint,
+      launchFingerprintHash: stableHash(launchFingerprint),
+      finalFingerprint,
+      finalFingerprintHash: stableHash(finalFingerprint),
+      lastMutationId: `mutation_${stableHash(entryPath).slice(7, 39)}`,
+    };
+  }));
+}
+
+function noSyncHelper(
+  beforeRename?: (
+    options: Parameters<BtrfsNativeHelper["renameWithinSubvolume"]>[0],
+    call: number,
+  ) => Promise<void>,
+): BtrfsNativeHelper {
+  let call = 0;
+  return {
+    sync: async () => {},
+    renameWithinSubvolume: async (
+      options: Parameters<BtrfsNativeHelper["renameWithinSubvolume"]>[0],
+    ) => {
+      await beforeRename?.(options, call++);
+      const parent = options.parentRelative === "."
+        ? options.rootPath
+        : path.join(options.rootPath, options.parentRelative);
+      const from = path.join(parent, options.fromName);
+      const to = path.join(parent, options.toName);
+      try {
+        if (options.mode === "noreplace") {
+          try {
+            await fs.promises.lstat(to);
+            throw new BtrfsNativeHelperError(
+              "rename",
+              "test target exists",
+              17,
+            );
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          }
+          await fs.promises.rename(from, to);
+          return;
+        }
+        const scratch = path.join(
+          parent,
+          `.test-exchange-${stableHash({ from, to }).slice(7, 23)}`,
+        );
+        await fs.promises.rm(scratch, { force: true });
+        await fs.promises.rename(from, scratch);
+        await fs.promises.rename(to, from);
+        await fs.promises.rename(scratch, to);
+      } catch (error) {
+        if (error instanceof BtrfsNativeHelperError) throw error;
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT") {
+          throw new BtrfsNativeHelperError("rename", "test source missing", 2);
+        }
+        if (code === "EEXIST") {
+          throw new BtrfsNativeHelperError("rename", "test target exists", 17);
+        }
+        throw error;
+      }
+    },
+  } as unknown as BtrfsNativeHelper;
 }
 
 function delay(ms: number): Promise<void> {

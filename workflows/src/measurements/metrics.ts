@@ -47,7 +47,12 @@ export interface MetricCohortDelta {
   profileId: string;
   profileHash: string;
   environmentHash: string;
-  candidate?: { candidateId: string; treeHash: string; lineageHash: string };
+  candidate?: {
+    candidateId: string;
+    objectId: string;
+    mutationHead: string;
+    lineageHash: string;
+  };
   definitions: Array<{
     metricId: string;
     definition: NormalizedMetricDefinition;
@@ -223,7 +228,12 @@ export function buildMetricCohortDelta(options: {
   profileId: string;
   profileHash: string;
   environmentHash: string;
-  candidate?: { candidateId: string; treeHash: string; lineageHash: string };
+  candidate?: {
+    candidateId: string;
+    objectId: string;
+    mutationHead: string;
+    lineageHash: string;
+  };
   mappings: readonly { outputId: string; handle: unknown; value: number; samples: number[] }[];
 }): MetricCohortDelta {
   const metricIds = new Set<string>();
@@ -366,7 +376,8 @@ export function normalizeMetricCohortDelta(value: unknown): MetricCohortDelta {
   }
   if (canonical.candidate !== undefined && (
     !/^candidate_[a-f0-9]{32}$/.test(canonical.candidate.candidateId) ||
-    !/^sha256:[a-f0-9]{64}$/.test(canonical.candidate.treeHash) ||
+    !/^obj_[a-f0-9]{32}$/.test(canonical.candidate.objectId)
+    || !/^sha256:[a-f0-9]{64}$/.test(canonical.candidate.mutationHead) ||
     !/^sha256:[a-f0-9]{64}$/.test(canonical.candidate.lineageHash)
   )) throw new Error("Invalid candidate-bound measurement identity");
   if (

@@ -21,12 +21,16 @@ import {
 } from "../src/runtime/workflow-run-materializer.js";
 import { stableHash } from "../src/utils/hashes.js";
 import { stableJson } from "../src/utils/stable-json.js";
+import {
+  createWorkflowTestSubvolume,
+  removeWorkflowTestTree,
+} from "./workflow-btrfs-fixture.js";
 
 const roots: string[] = [];
 
 afterEach(async () => {
   await Promise.all(roots.splice(0).map(root =>
-    fs.promises.rm(root, { recursive: true, force: true })));
+    removeWorkflowTestTree(root)));
 });
 
 describe("workflow launch pipeline", () => {
@@ -82,7 +86,7 @@ describe("workflow launch pipeline", () => {
       runId: materialized.runId,
       status: "queued",
       createdAt,
-      projectSnapshotHash: expect.stringMatching(/^sha256:[a-f0-9]{64}$/u),
+      projectBindingHash: expect.stringMatching(/^sha256:[a-f0-9]{64}$/u),
       routeSnapshotHash: template.routeSnapshotHash,
       staticResourcesHash: template.staticResources.hash,
       origin: {
@@ -102,13 +106,14 @@ describe("workflow launch pipeline", () => {
     const replayPath = path.join(materialized.paths.context, "replay.json");
     const replaySource = await fs.promises.readFile(replayPath, "utf8");
     expect(replaySource).toBe(`${stableJson(JSON.parse(replaySource))}\n`);
-    expect(await fs.promises.readFile(
-      path.join(materialized.paths.projectSnapshot, "README.md"),
-      "utf8",
-    )).toBe("launch pipeline fixture\n");
-
     const reader = WorkflowRunDatabaseReader.open(materialized.paths.database);
     try {
+      const binding = reader.readProjectBinding()!;
+      const launch = reader.readSubvolumeObject(binding.launchObjectId)!;
+      expect(await fs.promises.readFile(
+        path.join(materialized.paths.trees, launch.storageName, "README.md"),
+        "utf8",
+      )).toBe("launch pipeline fixture\n");
       expect(reader.listEvents({ limit: 1 })[0]).toMatchObject({
         type: "run-created",
         payload: {
@@ -282,10 +287,8 @@ async function launchFixture() {
   roots.push(root);
   const project = path.join(root, "project");
   const registryRoot = path.join(root, "registry");
-  await Promise.all([
-    fs.promises.mkdir(project),
-    fs.promises.mkdir(registryRoot),
-  ]);
+  createWorkflowTestSubvolume(project);
+  await fs.promises.mkdir(registryRoot);
   await fs.promises.writeFile(
     path.join(project, "README.md"),
     "launch pipeline fixture\n",

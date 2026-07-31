@@ -25,6 +25,7 @@ import {
   type AgentProtocolServerMessage,
 } from "./sdk-protocol.js";
 import { buildFinishWorkContract } from "./sdk-tools.js";
+import { isAgentToolCallId } from "./tool-call-id.js";
 import type {
   AgentFinishRecord,
   AgentMediatedToolName,
@@ -405,8 +406,9 @@ export class AgentProtocolServer implements AsyncDisposable {
     if ((toolName === "web_search" || toolName === "web_fetch") && authorized.binding.network !== "research") {
       throw protocolFailure("authority", `${toolName} requires research authority`);
     }
-    if (toolName === "workspace_command" && authorized.binding.workspace.mode !== "candidate") {
-      throw protocolFailure("authority", "workspace_command requires candidate authority");
+    if (["edit", "write", "delete_file"].includes(toolName)
+      && authorized.binding.workspace.mode !== "candidate") {
+      throw protocolFailure("authority", `${toolName} requires candidate authority`);
     }
     validateMediatedPayload(toolName, payload);
     return await this.options.mediatedTools.execute({
@@ -506,7 +508,7 @@ export class AgentProtocolServer implements AsyncDisposable {
 
 function parseFinishResponse(value: JsonObject): AgentFinishRecord {
   const finish = record(value.finish, "finish receipt") as unknown as AgentFinishRecord;
-  if (typeof finish.toolCallId !== "string" || typeof finish.schemaHash !== "string"
+  if (!isAgentToolCallId(finish.toolCallId) || typeof finish.schemaHash !== "string"
     || typeof finish.committedAt !== "string" || !Array.isArray(finish.artifacts)) {
     throw new Error("Agent finish receipt is invalid");
   }
@@ -549,7 +551,7 @@ function parseReceipt(source: string, executionId: string): DurableToolReceipt {
     || Object.keys(value).sort().join(",")
       !== "committedAt,executionId,requestHash,response,toolCallId,toolName"
     || value.executionId !== executionId
-    || typeof value.toolCallId !== "string"
+    || !isAgentToolCallId(value.toolCallId)
     || !AGENT_PROTOCOL_TOOL_NAMES.includes(value.toolName)
     || typeof value.requestHash !== "string"
     || !/^sha256:[a-f0-9]{64}$/u.test(value.requestHash)

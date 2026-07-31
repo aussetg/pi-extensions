@@ -1,8 +1,7 @@
-import crypto from "node:crypto";
-import fs from "node:fs";
 import path from "node:path";
-import { cloneCandidateTree, scanCandidateTree } from "../candidates/tree.js";
 import type {
+  WorkflowBtrfsPhysicalAuthorityRecord,
+  WorkflowSubvolumeActionRecord,
   WorkflowWorkspaceCheckpointRecord,
 } from "../persistence/run-database-types.js";
 import {
@@ -10,11 +9,23 @@ import {
   WorkflowRunDatabaseReader,
 } from "../persistence/run-database.js";
 import { stableHash } from "../utils/hashes.js";
+import { stableJson } from "../utils/stable-json.js";
+import {
+  BtrfsNativeHelper,
+  btrfsPhysicalAuthority,
+  btrfsPhysicalAuthorityHash,
+} from "./btrfs-native.js";
+import {
+  WorkflowBtrfsObjectStore,
+  mintWorkflowSubvolumeActionId,
+  mintWorkflowSubvolumeObjectId,
+} from "./btrfs-object-store.js";
 
 export interface WorkflowReplayWorkspaceTarget {
   workspaceId: string;
   lineageHash: string;
-  expectedPreTreeHash?: string;
+  expectedObjectId: string;
+  expectedMutationHead: string;
 }
 
 export interface WorkflowImportedWorkspaceCheckpoint {
@@ -29,10 +40,12 @@ export class WorkflowReplayWorkspaceError extends Error {
   }
 }
 
-/** Imports and restores one exact source post-workspace tree before its replay call commits. */
+/** Restore a target workspace by native snapshots of one exact source checkpoint. */
 export class WorkflowReplayWorkspaceImporter {
   private readonly sourceRunDir: string;
   private readonly targetRunDir: string;
+  private readonly targetObjects: WorkflowBtrfsObjectStore;
+  private readonly helper = new BtrfsNativeHelper();
 
   constructor(
     sourceRunDir: string,
@@ -42,6 +55,12 @@ export class WorkflowReplayWorkspaceImporter {
   ) {
     this.sourceRunDir = path.resolve(sourceRunDir);
     this.targetRunDir = path.resolve(targetRunDir);
+    this.targetObjects = new WorkflowBtrfsObjectStore(
+      this.targetRunDir,
+      target.readRun().runId,
+      target,
+      this.helper,
+    );
   }
 
   async importAndRestore(input: {
@@ -49,175 +68,256 @@ export class WorkflowReplayWorkspaceImporter {
     targetOperationId: string;
     target: WorkflowReplayWorkspaceTarget;
     createdAt: string;
+    signal?: AbortSignal;
   }): Promise<WorkflowImportedWorkspaceCheckpoint> {
+    input.signal?.throwIfAborted();
     const sourceRun = this.source.readRun();
     const targetRun = this.target.readRun();
-    const workspace = this.target.readCandidateWorkspace(input.target.workspaceId);
+    const workspace = this.target.readCandidateWorkspace(
+      input.target.workspaceId,
+    );
+    const current = workspace
+      ? this.target.readActiveWorkspaceEpoch(workspace.workspaceId)
+      : undefined;
     const operation = this.target.readOperation(input.targetOperationId);
-    if (!workspace || workspace.runId !== targetRun.runId || workspace.state !== "mutable") {
-      throw new WorkflowReplayWorkspaceError("Replay requires one mutable target candidate workspace");
+    if (!workspace || workspace.runId !== targetRun.runId
+      || workspace.state !== "mutable" || !current) {
+      throw new WorkflowReplayWorkspaceError(
+        "Replay requires one mutable target workspace epoch",
+      );
     }
-    if (!operation || operation.runId !== targetRun.runId) {
-      throw new WorkflowReplayWorkspaceError("Replay target operation is unavailable");
+    if (current.objectId !== input.target.expectedObjectId
+      || current.currentMutationHead !== input.target.expectedMutationHead) {
+      throw new WorkflowReplayWorkspaceError(
+        "Target workspace changed before replay restoration",
+      );
     }
-    let operationScope = this.target.readScope(operation.scopeId);
-    let insideWorkspace = false;
-    while (operationScope) {
-      if (operationScope.scopeId === workspace.bodyScopeId) {
-        insideWorkspace = true;
-        break;
-      }
-      operationScope = operationScope.parentScopeId
-        ? this.target.readScope(operationScope.parentScopeId)
-        : undefined;
-    }
-    if (!insideWorkspace) {
-      throw new WorkflowReplayWorkspaceError("Replay operation is outside its target candidate workspace scope");
+    if (!operation || operation.runId !== targetRun.runId
+      || !insideWorkspace(this.target, operation.scopeId, workspace.bodyScopeId)) {
+      throw new WorkflowReplayWorkspaceError(
+        "Replay target operation is outside its candidate workspace",
+      );
     }
     if (input.source.runId !== sourceRun.runId
-      || input.source.storagePath !== `workspaces/checkpoints/${input.source.checkpointId}`) {
-      throw new WorkflowReplayWorkspaceError("Source replay checkpoint identity is invalid");
-    }
-    if (!input.source.writeScopeHash
+      || !input.source.writeScopeHash
       || input.source.writeScopeHash !== workspace.writeScopeHash) {
-      throw new WorkflowReplayWorkspaceError("Replay checkpoint write scope differs from the target workspace");
+      throw new WorkflowReplayWorkspaceError(
+        "Source replay checkpoint identity or write scope is invalid",
+      );
     }
     assertHash(input.target.lineageHash, "target replay workspace lineage");
-    if (input.target.expectedPreTreeHash) {
-      assertHash(input.target.expectedPreTreeHash, "target replay pre-tree");
+    const sourceObject = this.source.readSubvolumeObject(
+      input.source.checkpointObjectId,
+    );
+    if (!sourceObject
+      || !["checkpoint", "replay"].includes(sourceObject.role)
+      || sourceObject.lifecycle !== "retained"
+      || !sourceObject.authority.readOnly) {
+      throw new WorkflowReplayWorkspaceError(
+        "Source replay checkpoint object is unavailable",
+      );
     }
-
-    const sourceRoot = contained(this.sourceRunDir, input.source.storagePath);
-    const sourceTree = await scanCandidateTree(sourceRoot);
-    if (sourceTree.treeHash !== input.source.treeHash) {
-      throw new WorkflowReplayWorkspaceError("Source replay checkpoint tree is corrupt");
+    const sourcePath = path.join(
+      this.sourceRunDir,
+      "trees",
+      sourceObject.storageName,
+    );
+    const inspected = await this.helper.inspect(sourcePath, input.signal);
+    const authority = btrfsPhysicalAuthority(inspected);
+    if (btrfsPhysicalAuthorityHash(authority) !== sourceObject.authorityHash
+      || stableJson(authority) !== stableJson(sourceObject.authority)) {
+      throw new WorkflowReplayWorkspaceError(
+        "Source replay checkpoint changed physical authority",
+      );
     }
-    const targetRoot = contained(this.targetRunDir, workspace.rootPath);
-    const current = await scanCandidateTree(targetRoot);
-    if (input.target.expectedPreTreeHash
-      && current.treeHash !== input.target.expectedPreTreeHash
-      && current.treeHash !== sourceTree.treeHash) {
-      throw new WorkflowReplayWorkspaceError("Target candidate changed before replay restoration");
+    if ((await this.helper.children(sourcePath, input.signal)).hasChildren) {
+      throw new WorkflowReplayWorkspaceError(
+        "Source replay checkpoint contains nested subvolume authority",
+      );
     }
-
+    const pathStates = this.source.listWorkspaceCheckpointPathStates(
+      input.source.checkpointId,
+    );
+    const imported = await this.importObject(
+      sourcePath,
+      sourceObject.authority,
+      operation.operationId,
+      input.signal,
+    );
+    const alreadyRestored = current.baseObjectId === imported.objectId
+      && current.currentMutationHead === input.source.mutationHead
+      && stableJson(this.target.listWorkspacePathStates(workspace.workspaceId))
+        === stableJson(pathStates);
+    const nextEpochNumber = alreadyRestored
+      ? current.epoch
+      : current.epoch + 1;
+    const writable = alreadyRestored
+      ? this.target.readSubvolumeObject(current.objectId)!
+      : await this.workspaceObject(
+          workspace.workspaceId,
+          nextEpochNumber,
+          imported.objectId,
+          input.signal,
+        );
+    if (!alreadyRestored) {
+      this.target.advanceWorkspaceEpoch({
+        workspaceId: workspace.workspaceId,
+        expectedEpoch: current.epoch,
+        expectedObjectId: current.objectId,
+        expectedMutationHead: current.currentMutationHead,
+        epoch: nextEpochNumber,
+        objectId: writable.objectId,
+        baseObjectId: imported.objectId,
+        inheritedMutationHead: input.source.mutationHead,
+        currentMutationHead: input.source.mutationHead,
+        pathStates,
+        at: input.createdAt,
+      });
+    }
     const checkpointId = `checkpoint_${stableHash({
       runId: targetRun.runId,
       operationId: operation.operationId,
       workspaceId: workspace.workspaceId,
-      treeHash: sourceTree.treeHash,
+      sourceCheckpointId: input.source.checkpointId,
+      replayObjectId: imported.objectId,
+      mutationHead: input.source.mutationHead,
       lineageHash: input.target.lineageHash,
-      writeScopeHash: workspace.writeScopeHash,
-      sourceCallCheckpointId: input.source.checkpointId,
     }).slice(7, 39)}`;
-    const storagePath = `workspaces/checkpoints/${checkpointId}`;
-    const checkpointRoot = contained(this.targetRunDir, storagePath);
-    await this.publishCheckpoint(sourceRoot, checkpointRoot, sourceTree.treeHash);
-    const restored = current.treeHash !== sourceTree.treeHash;
-    if (restored) await replaceTree(checkpointRoot, targetRoot, sourceTree.treeHash);
-    if ((await scanCandidateTree(targetRoot)).treeHash !== sourceTree.treeHash) {
-      throw new WorkflowReplayWorkspaceError("Target replay workspace restoration failed verification");
-    }
+    const checkpoint = await this.checkpointObject(
+      checkpointId,
+      writable.objectId,
+      input.signal,
+    );
     return {
       record: {
         checkpointId,
         runId: targetRun.runId,
         operationId: operation.operationId,
         workspaceId: workspace.workspaceId,
-        treeHash: sourceTree.treeHash,
+        sourceEpoch: nextEpochNumber,
+        sourceObjectId: writable.objectId,
+        mutationHead: input.source.mutationHead,
+        checkpointObjectId: checkpoint.objectId,
         lineageHash: input.target.lineageHash,
         writeScopeHash: workspace.writeScopeHash,
-        storagePath,
         createdAt: input.createdAt,
       },
-      restored,
+      restored: !alreadyRestored,
     };
   }
 
-  private async publishCheckpoint(
-    sourceRoot: string,
-    finalRoot: string,
-    treeHash: string,
-  ): Promise<void> {
-    const parent = path.dirname(finalRoot);
-    await fs.promises.mkdir(parent, { recursive: true, mode: 0o700 });
-    const temporary = path.join(parent, `.checkpoint-${crypto.randomUUID()}.tmp`);
-    try {
-      const imported = await cloneCandidateTree(sourceRoot, temporary, { durable: true });
-      if (imported.treeHash !== treeHash) {
-        throw new WorkflowReplayWorkspaceError("Imported checkpoint differs from its source");
-      }
-      try {
-        await fs.promises.rename(temporary, finalRoot);
-        await syncDirectory(parent);
-      } catch (error: unknown) {
-        if (!new Set(["EEXIST", "ENOTEMPTY"]).has((error as NodeJS.ErrnoException).code ?? "")) {
-          throw error;
-        }
-        await removeTree(temporary);
-        if ((await scanCandidateTree(finalRoot)).treeHash !== treeHash) {
-          throw new WorkflowReplayWorkspaceError("Replay checkpoint path collided with another tree");
-        }
-      }
-    } catch (error) {
-      await removeTree(temporary).catch(() => undefined);
-      throw error;
-    }
+  private async importObject(
+    sourcePath: string,
+    sourceAuthority: WorkflowBtrfsPhysicalAuthorityRecord,
+    ownerId: string,
+    signal?: AbortSignal,
+  ) {
+    const prior = findAction(this.target, "replay", ownerId);
+    return prior
+      ? await this.targetObjects.recoverSnapshot(prior.actionId, {
+          liveSourcePath: sourcePath,
+          ...(signal ? { signal } : {}),
+        })
+      : await this.targetObjects.createSnapshot({
+          actionId: mintWorkflowSubvolumeActionId(),
+          objectId: mintWorkflowSubvolumeObjectId(),
+          source: {
+            kind: "live",
+            path: sourcePath,
+            authority: sourceAuthority,
+          },
+          role: "replay",
+          lifecycle: "retained",
+          readOnly: true,
+          ownerKind: "operation",
+          ownerId,
+          ...(signal ? { signal } : {}),
+        });
+  }
+
+  private async workspaceObject(
+    workspaceId: string,
+    epoch: number,
+    sourceObjectId: string,
+    signal?: AbortSignal,
+  ) {
+    const ownerId = `${workspaceId}_${epoch}`;
+    const prior = findAction(this.target, "workspace", ownerId);
+    return prior
+      ? await this.targetObjects.recoverSnapshot(prior.actionId, {
+          ...(signal ? { signal } : {}),
+        })
+      : await this.targetObjects.createSnapshot({
+          actionId: mintWorkflowSubvolumeActionId(),
+          objectId: mintWorkflowSubvolumeObjectId(),
+          source: { kind: "object", objectId: sourceObjectId },
+          role: "workspace",
+          lifecycle: "active",
+          readOnly: false,
+          ownerKind: "workspace-epoch",
+          ownerId,
+          ...(signal ? { signal } : {}),
+        });
+  }
+
+  private async checkpointObject(
+    checkpointId: string,
+    sourceObjectId: string,
+    signal?: AbortSignal,
+  ) {
+    const prior = findAction(this.target, "checkpoint", checkpointId);
+    return prior
+      ? await this.targetObjects.recoverSnapshot(prior.actionId, {
+          ...(signal ? { signal } : {}),
+        })
+      : await this.targetObjects.createSnapshot({
+          actionId: mintWorkflowSubvolumeActionId(),
+          objectId: mintWorkflowSubvolumeObjectId(),
+          source: { kind: "object", objectId: sourceObjectId },
+          role: "checkpoint",
+          lifecycle: "retained",
+          readOnly: true,
+          ownerKind: "checkpoint",
+          ownerId: checkpointId,
+          ...(signal ? { signal } : {}),
+        });
   }
 }
 
-async function replaceTree(source: string, target: string, treeHash: string): Promise<void> {
-  const parent = path.dirname(target);
-  const temporary = path.join(parent, `.replay-${crypto.randomUUID()}.tmp`);
-  const backup = path.join(parent, `.replay-${crypto.randomUUID()}.old`);
-  await cloneCandidateTree(source, temporary, { durable: true });
-  let moved = false;
-  try {
-    await fs.promises.rename(target, backup);
-    moved = true;
-    await fs.promises.rename(temporary, target);
-    await syncDirectory(parent);
-    await removeTree(backup);
-  } catch (error) {
-    await removeTree(temporary).catch(() => undefined);
-    if (moved) {
-      try {
-        await fs.promises.lstat(target);
-      } catch (targetError: unknown) {
-        if ((targetError as NodeJS.ErrnoException).code === "ENOENT") {
-          await fs.promises.rename(backup, target).catch(() => undefined);
-        }
-      }
-    }
-    throw error;
+function findAction(
+  database: WorkflowRunDatabase,
+  role: WorkflowSubvolumeActionRecord["targetRole"],
+  ownerId: string,
+): WorkflowSubvolumeActionRecord | undefined {
+  const actions = database.listSubvolumeActions().filter(action =>
+    action.kind === "snapshot"
+      && action.targetRole === role
+      && action.ownerId === ownerId);
+  if (actions.length > 1) {
+    throw new WorkflowReplayWorkspaceError(
+      `Replay ${role} owner has multiple snapshot actions`,
+    );
   }
-  if ((await scanCandidateTree(target)).treeHash !== treeHash) {
-    throw new WorkflowReplayWorkspaceError("Restored replay tree differs from its checkpoint");
-  }
+  return actions[0];
 }
 
-function contained(rootInput: string, relative: string): string {
-  if (path.isAbsolute(relative)) throw new WorkflowReplayWorkspaceError("Replay storage path must be relative");
-  const root = path.resolve(rootInput);
-  const target = path.resolve(root, relative);
-  const difference = path.relative(root, target);
-  if (!difference || difference === ".." || difference.startsWith(`..${path.sep}`)
-    || path.isAbsolute(difference)) {
-    throw new WorkflowReplayWorkspaceError("Replay storage path escapes its run");
+function insideWorkspace(
+  database: WorkflowRunDatabase,
+  scopeId: string,
+  bodyScopeId: string,
+): boolean {
+  let scope = database.readScope(scopeId);
+  while (scope) {
+    if (scope.scopeId === bodyScopeId) return true;
+    scope = scope.parentScopeId
+      ? database.readScope(scope.parentScopeId)
+      : undefined;
   }
-  return target;
+  return false;
 }
 
 function assertHash(value: string, label: string): void {
   if (!/^sha256:[a-f0-9]{64}$/u.test(value)) {
     throw new TypeError(`Invalid ${label} hash`);
   }
-}
-
-async function removeTree(target: string): Promise<void> {
-  await fs.promises.rm(target, { recursive: true, force: true, maxRetries: 3 });
-}
-
-async function syncDirectory(directory: string): Promise<void> {
-  const handle = await fs.promises.open(directory, "r");
-  try { await handle.sync(); } finally { await handle.close(); }
 }

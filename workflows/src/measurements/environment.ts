@@ -11,7 +11,7 @@ export interface MeasurementEnvironmentDescriptor {
 
 export interface MeasurementEnvironmentContext {
   profile: MeasurementProfileSnapshot;
-  workspaceTreeHash: string;
+  workspaceAuthorityHash: string;
   commandHash: string;
 }
 

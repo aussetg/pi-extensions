@@ -21,7 +21,12 @@ import { writeWorkflowInvocationSnapshot } from "../persistence/workflow-invocat
 import type { SafetyConfiguration } from "./durable-types.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
-import { captureProjectSnapshot } from "../workspaces/project-snapshot.js";
+import {
+  WorkflowBtrfsProjectStorage,
+  createWorkflowProjectBindingInput,
+  inspectWorkflowBtrfsProject,
+} from "../workspaces/btrfs-project-storage.js";
+import { workflowProjectBindingHash } from "../persistence/run-database.js";
 import type { WorkflowLaunchTemplate } from "./workflow-launch-template.js";
 
 export interface WorkflowReplayBinding {
@@ -55,7 +60,7 @@ export const DEFAULT_WORKFLOW_SAFETY_CONFIGURATION: Readonly<SafetyConfiguration
   });
 
 /**
- * Capture a fresh project and atomically publish one ordinary queued run.
+ * Snapshot one exact admitted project and atomically publish a queued run.
  * This function has no Pi session or UI dependency. Starting the coordinator
  * remains a separate admission step owned by the caller.
  */
@@ -63,10 +68,8 @@ export async function materializeWorkflowRun(
   options: MaterializeWorkflowRunOptions,
 ): Promise<WorkflowRunCatalogEntry & { run: WorkflowRunRecord }> {
   await options.catalog.ensureRoot();
-  const [sourceRoot, sourceCwd] = await Promise.all([
-    fs.promises.realpath(projectRoot(options.cwd)),
-    fs.promises.realpath(options.cwd),
-  ]);
+  const sourceRoot = await fs.promises.realpath(projectRoot(options.cwd));
+  const sourceCwd = await fs.promises.realpath(options.cwd);
   assertInside(sourceRoot, sourceCwd);
   const origin = bindWorkflowLaunchOrigin(options.origin, sourceRoot);
   if (origin.authority !== options.template.invocation.launch.authority) {
@@ -86,13 +89,14 @@ export async function materializeWorkflowRun(
   );
   let database: WorkflowRunDatabase | undefined;
   let published = false;
+  let nativeObjectPresent = false;
   try {
     await writeWorkflowInvocationSnapshot(temporary, options.template.invocation);
     const temporaryPaths = temporaryRunPaths(temporary);
     for (const directory of [
       "sessions",
-      "workspaces/candidates",
-      "workspaces/checkpoints",
+      "trees",
+      "mutation-blobs",
       "artifacts",
       "outputs",
     ]) {
@@ -101,13 +105,32 @@ export async function materializeWorkflowRun(
         mode: 0o700,
       });
     }
-    const project = await captureProjectSnapshot(
+    const createdAt = options.createdAt ?? new Date().toISOString();
+    const admission = await inspectWorkflowBtrfsProject(
       sourceRoot,
       sourceCwd,
-      temporaryPaths.projectSnapshot,
     );
+    const projectBinding = createWorkflowProjectBindingInput({
+      runId,
+      admission,
+      admittedAt: createdAt,
+    });
+    const projectBindingHash = workflowProjectBindingHash({
+      runId: projectBinding.runId,
+      projectId: projectBinding.projectId,
+      canonicalRoot: projectBinding.canonicalRoot,
+      cwdRelative: projectBinding.cwdRelative,
+      liveAuthorityHash: stableHash(projectBinding.liveAuthority),
+      ...(projectBinding.gitPointer
+        ? { gitPointer: projectBinding.gitPointer }
+        : {}),
+      storageFilesystemUuid: projectBinding.storageFilesystemUuid,
+      storageMetadataUuid: projectBinding.storageMetadataUuid,
+      bootstrapVersion: projectBinding.bootstrapVersion,
+      launchActionId: projectBinding.launchActionId,
+      launchObjectId: projectBinding.launchObjectId,
+    });
     await Promise.all([
-      writeCanonical(temporaryPaths.projectManifest, project),
       writeCanonical(temporaryPaths.staticResources, options.template.staticResources),
       ...(options.replay
         ? [writeCanonical(path.join(temporaryPaths.context, "replay.json"), options.replay)]
@@ -116,17 +139,33 @@ export async function materializeWorkflowRun(
     database = WorkflowRunDatabase.create(temporaryPaths.database, {
       runId,
       snapshot: options.template.invocation,
-      projectSnapshotHash: project.treeHash,
+      projectBinding,
       routeSnapshotHash: options.template.routeSnapshotHash,
       staticResourcesHash: options.template.staticResources.hash,
       contextIdentityHash: stableHash({
         prepared: options.template.contextIdentityHash,
-        project: project.manifestHash,
+        projectId: projectBinding.projectId,
       }),
       origin,
       safety: options.safety,
-      createdAt: options.createdAt ?? new Date().toISOString(),
+      createdAt,
     });
+    const launch = await new WorkflowBtrfsProjectStorage(
+      temporary,
+      runId,
+      database,
+    ).publishLaunch({
+      projectRoot: sourceRoot,
+      projectCwd: sourceCwd,
+      actionId: projectBinding.launchActionId,
+      objectId: projectBinding.launchObjectId,
+    });
+    nativeObjectPresent = true;
+    if (launch.binding.bindingHash !== projectBindingHash
+      || launch.launch.objectId !== projectBinding.launchObjectId) {
+      throw new Error("Workflow launch publication changed project authority");
+    }
+    database.validateIntegrity();
     database.close();
     database = undefined;
     await fs.promises.rename(temporary, paths.root);
@@ -146,9 +185,21 @@ export async function materializeWorkflowRun(
     }
   } catch (error) {
     database?.close();
-    await fs.promises.rm(temporary, { recursive: true, force: true }).catch(() => undefined);
-    if (published) {
-      await fs.promises.rm(paths.root, { recursive: true, force: true }).catch(() => undefined);
+    const cleanupRoot = published ? paths.root : temporary;
+    nativeObjectPresent ||= await fs.promises.readdir(
+      path.join(cleanupRoot, "trees"),
+    ).then(entries => entries.length > 0).catch(() => false);
+    if (!nativeObjectPresent) {
+      await fs.promises.rm(
+        cleanupRoot,
+        { recursive: true, force: true },
+      ).catch(() => undefined);
+    }
+    if (nativeObjectPresent) {
+      throw new Error(
+        `Workflow launch failed after publishing native storage; retained ${cleanupRoot} for reconciliation`,
+        { cause: error },
+      );
     }
     throw error;
   }
@@ -162,11 +213,10 @@ function temporaryRunPaths(root: string): WorkflowRunPaths {
     source: path.join(root, "source.flow.ts"),
     context,
     invocation: path.join(context, "invocation.json"),
-    projectSnapshot: path.join(context, "project"),
-    projectManifest: path.join(context, "project-manifest.json"),
     staticResources: path.join(context, "static-resources.json"),
     sessions: path.join(root, "sessions"),
-    workspaces: path.join(root, "workspaces"),
+    trees: path.join(root, "trees"),
+    mutationBlobs: path.join(root, "mutation-blobs"),
     artifacts: path.join(root, "artifacts"),
     outputs: path.join(root, "outputs"),
   };

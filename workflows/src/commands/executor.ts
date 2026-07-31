@@ -183,13 +183,14 @@ export class SandboxedCommandExecutor implements HostCommandExecutor {
 
     const stdoutCapture = new StreamCapture("stdout", outputRoot, request.runDir, inlineLimitBytes);
     const stderrCapture = new StreamCapture("stderr", outputRoot, request.runDir, inlineLimitBytes);
-    const projectView = request.effect === "candidate"
-      ? ["--bind", request.workspaceRoot, "/workspace"]
-      : bubblewrapProjectViewArgs(
-          request.workspaceRoot,
-          "/workspace",
-          request.effect === "read-only" ? "inspection" : "temporary",
-        );
+    const projectView = bubblewrapProjectViewArgs(
+      request.workspaceRoot,
+      "/workspace",
+      request.effect === "read-only" ? "inspection" : "temporary",
+    );
+    const gitMask = fs.existsSync(path.join(request.workspaceRoot, ".git"))
+      ? ["--ro-bind", "/dev/null", "/workspace/.git"]
+      : [];
     const bwrapArgs = [
       "--die-with-parent",
       "--new-session",
@@ -208,6 +209,7 @@ export class SandboxedCommandExecutor implements HostCommandExecutor {
       "--dir", "/home",
       "--dir", "/home/workflow",
       ...projectView,
+      ...gitMask,
       "--bind", home, "/home/workflow",
       "--bind", temporary, "/tmp",
       "--proc", "/proc",

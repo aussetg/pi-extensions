@@ -5,6 +5,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import { parseWorkflow } from "../src/definition/workflow-frontend.js";
 import { createWorkflowInvocationSnapshot } from "../src/persistence/workflow-invocation.js";
 import { WorkflowRunDatabase } from "../src/persistence/run-database.js";
+import {
+  publishWorkflowTestLaunch,
+  publishWorkflowTestPreApply,
+  workflowTestProjectBinding,
+} from "./workflow-btrfs-fixture.js";
 import { defaultWorkflowRegistryPolicy } from "../src/registry/workflow-policy.js";
 import {
   workflowDefinitionHash,
@@ -15,10 +20,8 @@ import { WorkflowEffectProductFactory } from "../src/artifacts/products.js";
 import { WorkflowControlAuthorityRegistry } from "../src/runtime/control-authority.js";
 import {
   WorkflowCandidateRuntime,
-  type WorkflowCandidateWorkspaceDriver,
-  type WorkflowFrozenCandidateWorkspace,
-  type WorkflowPreparedCandidateWorkspace,
 } from "../src/candidates/runtime.js";
+import { DeterministicCandidateDriver } from "./deterministic-candidate-driver.js";
 import {
   workflowStaticEffectResources,
   workflowVerificationRecord,
@@ -33,16 +36,7 @@ import {
   WorkflowSemanticEngineCrashError,
   type WorkflowSemanticEngineFaultPoint,
 } from "../src/runtime/semantic-engine.js";
-import type {
-  WorkflowCandidateRecord,
-  WorkflowCandidateWorkspaceRecord,
-  WorkflowOperationRecord,
-  WorkflowRunRecord,
-  WorkflowScopeRecord,
-  WorkflowWorkspaceCheckpointRecord,
-} from "../src/persistence/run-database-types.js";
-import type { CandidateWriteScope } from "../src/runtime/durable-types.js";
-import type { JsonObject, JsonValue } from "../src/types.js";
+import type { JsonObject } from "../src/types.js";
 import { sha256, stableHash } from "../src/utils/hashes.js";
 
 const roots: string[] = [];
@@ -157,7 +151,7 @@ describe("workflow effect APIs and candidate lifecycle", () => {
     });
     expect(fixture.database.readCandidateMeasurement(candidate.candidateId)).toBeUndefined();
     expect(fixture.database.listOperationArtifacts(candidate.operationId).map(link => link.artifact.kind).sort())
-      .toEqual(["candidate-diff", "candidate-manifest"]);
+      .toEqual(["candidate-authority", "candidate-changes"]);
     expect(fixture.database.listOperations().map(operation => operation.kind)).toEqual([
       "ask", "command", "candidate", "agent", "verify", "accept", "apply",
     ]);
@@ -318,6 +312,8 @@ describe("workflow effect APIs and candidate lifecycle", () => {
 
 function createFixture(source: string, name: string) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `workflow-${name}-`));
+  const project = path.join(root, "project");
+  fs.mkdirSync(project);
   roots.push(root);
   const parsed = parseWorkflow(source, { fileName: `${name}.flow.ts` });
   const policy = defaultWorkflowRegistryPolicy(root, "user");
@@ -358,10 +354,15 @@ function createFixture(source: string, name: string) {
     commands,
     verifications,
   });
+  const runId = `flow_test_${name.replace(/-/gu, "_")}`;
   const database = WorkflowRunDatabase.create(path.join(root, "run.sqlite"), {
-    runId: `flow_test_${name.replace(/-/gu, "_")}`,
+    runId,
     snapshot,
-    projectSnapshotHash: sha256(`project:${name}`),
+    projectBinding: workflowTestProjectBinding(
+      runId,
+      "2026-01-01T00:00:00.000Z",
+      project,
+    ),
     routeSnapshotHash: sha256(`routes:${name}`),
     staticResourcesHash: resources.hash,
     contextIdentityHash: sha256(`context:${name}`),
@@ -385,11 +386,17 @@ function createFixture(source: string, name: string) {
     createdAt: new Date(BASE_TIME).toISOString(),
   });
   databases.add(database);
+  publishWorkflowTestLaunch(database);
   const now = clock();
   const store = new WorkflowArtifactStore(root, database, { now });
   const authority = new WorkflowControlAuthorityRegistry(`run:${name}`);
   const products = new WorkflowEffectProductFactory(authority, store);
-  const driver = new FakeCandidateDriver(store, now);
+  const driver = new FakeCandidateDriver(
+    store,
+    database,
+    project,
+    now,
+  );
   const candidates = new WorkflowCandidateRuntime(database, authority, driver, now);
   expect(resources.definitionHash).toBe(snapshot.definitionHash);
   return { root, parsed, snapshot, database, store, authority, products, driver, candidates, resources, now };
@@ -474,16 +481,22 @@ function scriptedBackends(
       const verificationBindingHash = options.staleApply
         ? sha256("stale") : request.verification.bindingHash;
       const changedPaths = [...request.candidate.changedPaths];
+      const preApplyObjectId = publishWorkflowTestPreApply(
+        fixture.database,
+        request.operation.operationId,
+      ).objectId;
       return {
         receiptId,
         approvalId,
         candidateId: request.candidate.candidateId,
+        preApplyObjectId,
         verificationBindingHash,
         changedPaths,
         authorityHash: stableHash({
           candidateId: request.candidate.candidateId,
           approvalId,
           receiptId,
+          preApplyObjectId,
           verificationBindingHash,
           changedPaths,
         }),
@@ -493,91 +506,41 @@ function scriptedBackends(
   return { calls, ask, command, agent, verification, apply };
 }
 
-class FakeCandidateDriver implements WorkflowCandidateWorkspaceDriver {
+class FakeCandidateDriver extends DeterministicCandidateDriver {
   changed = false;
   tampered = false;
 
   constructor(
-    private readonly store: WorkflowArtifactStore,
-    private readonly now: () => Date,
-  ) {}
-
-  async prepare(input: {
-    run: WorkflowRunRecord;
-    operation: WorkflowOperationRecord;
-    bodyScope: WorkflowScopeRecord;
-    parent?: WorkflowCandidateRecord;
-    writeScope: CandidateWriteScope;
-  }): Promise<WorkflowPreparedCandidateWorkspace> {
-    const workspaceId = `workspace_${stableHash(input.operation.operationId).slice(7, 39)}`;
-    const prepared = {
-      workspaceId,
-      initialTreeHash: input.parent?.treeHash ?? input.run.projectSnapshotHash,
-      baseLineageHash: input.parent?.lineageHash ?? sha256("launch-lineage"),
-      writeScope: input.writeScope,
-      writeScopeHash: stableHash(input.writeScope),
-      rootPath: `workspaces/candidates/${workspaceId}/project`,
-    };
-    return prepared;
+    store: WorkflowArtifactStore,
+    database: WorkflowRunDatabase,
+    launchRoot: string,
+    _now: () => Date,
+  ) {
+    super(store.runDir, database, store, launchRoot);
   }
 
-  async describe(record: WorkflowCandidateWorkspaceRecord) {
-    return {
-      record,
-      root: path.join(this.store.runDir, record.rootPath),
-      cwd: path.join(this.store.runDir, record.rootPath),
-      currentTreeHash: this.tampered
-        ? sha256(`tampered:${record.workspaceId}`)
-        : this.changed ? sha256(`changed:${record.workspaceId}`) : record.initialTreeHash,
-    };
+  override async describeCandidate(
+    input: Parameters<DeterministicCandidateDriver["describeCandidate"]>[0],
+  ) {
+    const handle = await super.describeCandidate(input);
+    return this.tampered
+      ? { ...handle, authorityHash: sha256("tampered-candidate-authority") }
+      : handle;
   }
 
-  async freeze(input: {
-    run: WorkflowRunRecord;
-    operation: WorkflowOperationRecord;
-    workspace: WorkflowCandidateWorkspaceRecord;
-    output: JsonValue;
-  }): Promise<WorkflowFrozenCandidateWorkspace> {
-    const changedPaths = this.changed ? ["src/index.ts"] : [];
-    const treeHash = this.changed ? sha256(`changed:${input.workspace.workspaceId}`) : input.workspace.initialTreeHash;
-    const manifest = await this.store.putJson({
-      kind: "candidate-manifest",
-      value: { treeHash, changedPaths },
-    });
-    const diff = await this.store.putJson({
-      kind: "candidate-diff",
-      value: { changedPaths },
-    });
-    return {
-      treeHash,
-      lineageHash: sha256(`lineage:${input.workspace.workspaceId}:${treeHash}`),
-      changedPaths,
-      manifestArtifact: manifest.record,
-      diffArtifact: diff.record,
-    };
-  }
-
-  async checkpoint(input: {
-    run: WorkflowRunRecord;
-    operation: WorkflowOperationRecord;
-    workspace: WorkflowCandidateWorkspaceRecord;
-  }): Promise<WorkflowWorkspaceCheckpointRecord> {
-    return {
-      checkpointId: `checkpoint_${stableHash({
-        kind: "workflow-workspace-checkpoint",
-        runId: input.run.runId,
-        operationId: input.operation.operationId,
-        workspaceId: input.workspace.workspaceId,
-      }).slice(7, 39)}`,
-      runId: input.run.runId,
-      operationId: input.operation.operationId,
-      workspaceId: input.workspace.workspaceId,
-      treeHash: this.changed ? sha256(`changed:${input.workspace.workspaceId}`) : input.workspace.initialTreeHash,
-      lineageHash: input.workspace.baseLineageHash,
-      writeScopeHash: input.workspace.writeScopeHash,
-      storagePath: `workspaces/checkpoints/checkpoint_${input.operation.operationId.slice(-16)}`,
-      createdAt: this.now().toISOString(),
-    };
+  override async freeze(
+    input: Parameters<DeterministicCandidateDriver["freeze"]>[0],
+  ) {
+    if (this.changed) {
+      const workspace = await this.describe({
+        record: input.workspace,
+        signal: input.signal,
+      });
+      const target = path.join(workspace.root, "src/index.ts");
+      await fs.promises.mkdir(path.dirname(target), { recursive: true });
+      await fs.promises.writeFile(target, "changed\n");
+    }
+    return await super.freeze(input);
   }
 }
 

@@ -18,6 +18,7 @@ import {
 import type { JsonObject, JsonValue } from "../types.js";
 import { stableJson } from "../utils/stable-json.js";
 import type { AgentEvent, AgentEventSink } from "./executor.js";
+import { assertAgentToolCallId } from "./tool-call-id.js";
 
 const IMMEDIATE_AGENT_EVENTS = new Set<AgentEvent["type"]>([
   "execution-start",
@@ -223,13 +224,13 @@ function reduce(
       phase = "idle";
       break;
     case "tool-start":
-      identifier(event.toolCallId, "agent tool call id");
+      assertAgentToolCallId(event.toolCallId);
       progress.currentTool = boundedText(event.toolName, "agent tool name", 256);
       progress.toolCount++;
       phase = "tool";
       break;
     case "tool-end":
-      identifier(event.toolCallId, "agent tool call id");
+      assertAgentToolCallId(event.toolCallId);
       boundedText(event.toolName, "agent tool name", 256);
       if (typeof event.isError !== "boolean") throw new TypeError("Invalid agent tool result state");
       delete progress.currentTool;
@@ -256,7 +257,7 @@ function reduce(
       if (event.name !== undefined) boundedText(event.name, "agent artifact name", 128);
       break;
     case "workspace-change": {
-      hash(event.treeHash, "agent workspace tree hash");
+      hash(event.mutationHead, "agent workspace mutation head");
       const changed = paths(event.changedPaths);
       progress.workspaceChanged = true;
       progress.workspaceChangeCount++;
@@ -285,7 +286,7 @@ function reduce(
       phase = "retrying";
       break;
     case "finish-requested":
-      identifier(event.toolCallId, "agent finish tool call id");
+      assertAgentToolCallId(event.toolCallId, "agent finish tool call id");
       break;
     case "finish-committed":
       finishPayload(event.finish);
@@ -367,7 +368,10 @@ function activityPayload(
         ...(event.name ? { name: event.name } : {}),
       };
     case "workspace-change":
-      return { treeHash: event.treeHash, changedPaths: paths(event.changedPaths) };
+      return {
+        mutationHead: event.mutationHead,
+        changedPaths: paths(event.changedPaths),
+      };
     case "compaction-start":
       return {};
     case "compaction-end":
@@ -456,7 +460,7 @@ function addUsage(left: UsageMeasurement, right: UsageMeasurement): UsageMeasure
 }
 
 function finishPayload(value: AgentFinishRecord): JsonObject {
-  identifier(value.toolCallId, "agent finish tool call id");
+  assertAgentToolCallId(value.toolCallId, "agent finish tool call id");
   hash(value.schemaHash, "agent finish schema hash");
   isoDate(value.committedAt, "agent finish commit time");
   return {

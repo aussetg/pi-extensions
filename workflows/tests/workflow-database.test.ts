@@ -11,7 +11,16 @@ import {
   WorkflowRunDatabaseCorruptionError,
   WorkflowRunDatabaseReader,
   WorkflowRunDatabaseRevisionConflictError,
+  workflowHostProjectId,
+  workflowProjectBindingHash,
+  workflowSubvolumeObjectBindingHash,
 } from "../src/persistence/run-database.js";
+import {
+  publishWorkflowTestObject,
+  publishWorkflowTestPreApply,
+  workflowTestProjectBinding,
+  workflowTestWorkspacePlan,
+} from "./workflow-btrfs-fixture.js";
 import { WorkflowAgentTelemetrySink } from "../src/agents/telemetry.js";
 import {
   workflowDefinitionHash,
@@ -140,6 +149,427 @@ describe("workflow run database", () => {
     expect(() => contender.transitionRun(1, { status: "paused", at: later(2) }))
       .toThrow(WorkflowRunDatabaseRevisionConflictError);
     expect(contender.readRun()).toMatchObject({ revision: 2, status: "running" });
+  });
+
+  it("commits Btrfs snapshot intents and exact object receipts outside semantic revisions", () => {
+    const sourceAuthority = btrfsAuthority("11111111-1111-1111-1111-111111111111", false);
+    const fixture = createDatabase({
+      project: {
+        liveAuthority: sourceAuthority,
+        launchActionId:
+          "subvol_action_11111111111111111111111111111111",
+        launchObjectId: "obj_11111111111111111111111111111111",
+      },
+    });
+    const intent = {
+      actionId: "subvol_action_11111111111111111111111111111111",
+      runId: fixture.database.readRun().runId,
+      objectId: "obj_11111111111111111111111111111111",
+      sourceAuthority,
+      targetRole: "launch" as const,
+      targetLifecycle: "retained" as const,
+      targetName: "obj_11111111111111111111111111111111",
+      requestedReadOnly: true,
+      ownerKind: "launch" as const,
+      ownerId: fixture.database.readRun().runId,
+      intentAt: later(1),
+    };
+    const project = registerBtrfsProject(
+      fixture.database,
+      fixture.root,
+      sourceAuthority,
+      intent.actionId,
+      intent.objectId,
+    );
+    expect(project.bindingHash).toBe(workflowProjectBindingHash({
+      runId: project.runId,
+      projectId: project.projectId,
+      canonicalRoot: project.canonicalRoot,
+      cwdRelative: project.cwdRelative,
+      liveAuthorityHash: project.liveAuthorityHash,
+      storageFilesystemUuid: project.storageFilesystemUuid,
+      storageMetadataUuid: project.storageMetadataUuid,
+      bootstrapVersion: project.bootstrapVersion,
+      launchActionId: project.launchActionId,
+      launchObjectId: project.launchObjectId,
+    }));
+    expect(registerBtrfsProject(
+      fixture.database,
+      fixture.root,
+      sourceAuthority,
+      intent.actionId,
+      intent.objectId,
+    )).toEqual(project);
+    expect(() => fixture.database.registerProjectBinding({
+      runId: project.runId,
+      projectId: project.projectId,
+      canonicalRoot: project.canonicalRoot,
+      cwdRelative: "src",
+      liveAuthority: sourceAuthority,
+      storageFilesystemUuid: project.storageFilesystemUuid,
+      storageMetadataUuid: project.storageMetadataUuid,
+      bootstrapVersion: project.bootstrapVersion,
+      launchActionId: project.launchActionId,
+      launchObjectId: project.launchObjectId,
+      admittedAt: later(1),
+    })).toThrow(/changed identity/iu);
+
+    expect(fixture.database.beginSubvolumeSnapshotAction(intent)).toMatchObject({
+      kind: "snapshot",
+      state: "pending",
+      sourceAuthorityHash: stableHash(sourceAuthority),
+    });
+    expect(fixture.database.readRun().revision).toBe(1);
+    expect(fixture.database.beginSubvolumeSnapshotAction({
+      ...intent,
+      intentAt: later(2),
+    }).intentAt).toBe(later(1));
+
+    const inspection = btrfsInspection({
+      subvolumeUuid: "22222222-2222-2222-2222-222222222222",
+      parentUuid: sourceAuthority.subvolumeUuid,
+      readOnly: true,
+    });
+    const object = fixture.database.commitSubvolumeSnapshotAction({
+      actionId: intent.actionId,
+      inspection,
+      snapshotIoctlErrno: 0,
+      committedAt: later(3),
+    });
+    expect(object).toMatchObject({
+      objectId: intent.objectId,
+      role: "launch",
+      lifecycle: "retained",
+      authority: {
+        subvolumeUuid: inspection.subvolumeUuid,
+        parentUuid: sourceAuthority.subvolumeUuid,
+        readOnly: true,
+      },
+      inspection,
+    });
+    expect(object.bindingHash).toBe(workflowSubvolumeObjectBindingHash({
+      runId: intent.runId,
+      objectId: intent.objectId,
+      role: intent.targetRole,
+      creationActionId: intent.actionId,
+      authorityHash: object.authorityHash,
+      storageName: intent.targetName,
+    }));
+    expect(fixture.database.readSubvolumeAction(intent.actionId)).toMatchObject({
+      state: "committed",
+      syscallErrno: 0,
+      committedAt: later(3),
+    });
+    expect(fixture.database.listPendingSubvolumeActions()).toEqual([]);
+    expect(fixture.database.readRun().revision).toBe(1);
+
+    expect(fixture.database.commitSubvolumeSnapshotAction({
+      actionId: intent.actionId,
+      inspection,
+      snapshotIoctlErrno: 17,
+      committedAt: later(4),
+    })).toEqual(object);
+    expect(() => fixture.database.beginSubvolumeSnapshotAction({
+      ...intent,
+      actionId: "subvol_action_22222222222222222222222222222222",
+    })).toThrow(/changed identity|project binding|rejected state/iu);
+    fixture.database.validateIntegrity();
+  });
+
+  it("quarantines pending Btrfs actions without publishing object authority", () => {
+    const fixture = createDatabase();
+    const intent = {
+      actionId: "subvol_action_33333333333333333333333333333333",
+      runId: fixture.database.readRun().runId,
+      objectId: "obj_33333333333333333333333333333333",
+      sourceAuthority: btrfsAuthority("33333333-3333-3333-3333-333333333333", false),
+      targetRole: "checkpoint" as const,
+      targetLifecycle: "retained" as const,
+      targetName: "obj_33333333333333333333333333333333",
+      requestedReadOnly: true,
+      ownerKind: "checkpoint" as const,
+      ownerId: "checkpoint_test",
+      intentAt: later(1),
+    };
+    fixture.database.beginSubvolumeSnapshotAction(intent);
+    expect(fixture.database.quarantineSubvolumeAction({
+      actionId: intent.actionId,
+      failure: { category: "storage", code: "wrong-object" },
+      at: later(2),
+    })).toMatchObject({
+      state: "quarantined",
+      failure: { category: "storage", code: "wrong-object" },
+      quarantinedAt: later(2),
+    });
+    expect(fixture.database.readSubvolumeObject(intent.objectId)).toBeUndefined();
+    expect(() => fixture.database.commitSubvolumeSnapshotAction({
+      actionId: intent.actionId,
+      inspection: btrfsInspection({
+        subvolumeUuid: "44444444-4444-4444-4444-444444444444",
+        parentUuid: intent.sourceAuthority.subvolumeUuid,
+        readOnly: true,
+      }),
+      snapshotIoctlErrno: 0,
+      committedAt: later(3),
+    })).toThrow(/quarantined/iu);
+    fixture.database.validateIntegrity();
+  });
+
+  it("detects forged Btrfs object binding evidence", () => {
+    const sourceAuthority = btrfsAuthority("55555555-5555-5555-5555-555555555555", false);
+    const actionId = "subvol_action_55555555555555555555555555555555";
+    const objectId = "obj_55555555555555555555555555555555";
+    const fixture = createDatabase({
+      project: {
+        liveAuthority: sourceAuthority,
+        launchActionId: actionId,
+        launchObjectId: objectId,
+      },
+    });
+    registerBtrfsProject(
+      fixture.database,
+      fixture.root,
+      sourceAuthority,
+      actionId,
+      objectId,
+    );
+    fixture.database.beginSubvolumeSnapshotAction({
+      actionId,
+      runId: fixture.database.readRun().runId,
+      objectId,
+      sourceAuthority,
+      targetRole: "launch",
+      targetLifecycle: "retained",
+      targetName: objectId,
+      requestedReadOnly: true,
+      ownerKind: "launch",
+      ownerId: fixture.database.readRun().runId,
+      intentAt: later(1),
+    });
+    fixture.database.commitSubvolumeSnapshotAction({
+      actionId,
+      inspection: btrfsInspection({
+        subvolumeUuid: "66666666-6666-6666-6666-666666666666",
+        parentUuid: sourceAuthority.subvolumeUuid,
+        readOnly: true,
+      }),
+      snapshotIoctlErrno: 0,
+      committedAt: later(2),
+    });
+    fixture.database.close();
+    open.delete(fixture.database);
+
+    const raw = new NativeDatabaseSync(fixture.databasePath);
+    raw.prepare("UPDATE subvolume_objects SET binding_hash = ? WHERE object_id = ?")
+      .run(hash("forged-object-binding"), objectId);
+    raw.close();
+    const corrupted = track(WorkflowRunDatabase.open(fixture.databasePath));
+    expect(() => corrupted.validateIntegrity()).toThrow(
+      /Btrfs object .* corrupt|invalid Btrfs object binding/iu,
+    );
+  });
+
+  it("detects forged Btrfs project binding evidence", () => {
+    const sourceAuthority = btrfsAuthority(
+      "77777777-7777-7777-7777-777777777777",
+      false,
+    );
+    const fixture = createDatabase({
+      project: {
+        liveAuthority: sourceAuthority,
+        launchActionId:
+          "subvol_action_77777777777777777777777777777777",
+        launchObjectId: "obj_77777777777777777777777777777777",
+      },
+    });
+    registerBtrfsProject(
+      fixture.database,
+      fixture.root,
+      sourceAuthority,
+      "subvol_action_77777777777777777777777777777777",
+      "obj_77777777777777777777777777777777",
+    );
+    fixture.database.close();
+    open.delete(fixture.database);
+
+    const raw = new NativeDatabaseSync(fixture.databasePath);
+    raw.prepare("UPDATE project_bindings SET binding_hash = ?")
+      .run(hash("forged-project-binding"));
+    raw.close();
+    const corrupted = track(WorkflowRunDatabase.open(fixture.databasePath));
+    expect(() => corrupted.validateIntegrity()).toThrow(
+      /Btrfs project binding is corrupt/iu,
+    );
+  });
+
+  it("persists monotonic presentation groups outside the semantic cursor", () => {
+    const fixture = createRunningDatabase();
+    const registration = {
+      sourceSite: "site-plan",
+      occurrence: 0,
+      title: "Plan r1",
+      items: [
+        { key: "inspect", label: "Inspect the implementation" },
+        { key: "implement", label: "Implement the change" },
+        { key: "verify", label: "Run verification" },
+      ],
+      at: later(2),
+    } as const;
+    let state = fixture.database.registerPresentationGroup({
+      expectedRevision: 2,
+      ...registration,
+    });
+    expect(state).toMatchObject({
+      status: "active",
+      settledCount: 0,
+      nextOrdinal: 0,
+    });
+    expect(fixture.database.readRun().revision).toBe(3);
+
+    expect(fixture.database.registerPresentationGroup({
+      expectedRevision: 3,
+      ...registration,
+      at: later(3),
+    })).toEqual(state);
+    expect(fixture.database.readRun().revision).toBe(3);
+
+    state = fixture.database.startPresentationItem({
+      expectedRevision: 3,
+      groupId: state.groupId,
+      key: "inspect",
+      at: later(4),
+    });
+    expect(state).toMatchObject({ activeOrdinal: 0, nextOrdinal: 0 });
+    expect(fixture.database.startPresentationItem({
+      expectedRevision: 4,
+      groupId: state.groupId,
+      key: "inspect",
+      at: later(5),
+    })).toEqual(state);
+    expect(fixture.database.readRun().revision).toBe(4);
+
+    state = fixture.database.settlePresentationItem({
+      expectedRevision: 4,
+      groupId: state.groupId,
+      key: "inspect",
+      status: "completed",
+      at: later(6),
+    });
+    state = fixture.database.settlePresentationGroup({
+      expectedRevision: 5,
+      groupId: state.groupId,
+      status: "completed",
+      at: later(7),
+    });
+    expect(state.items.map(item => item.status)).toEqual([
+      "completed",
+      "skipped",
+      "skipped",
+    ]);
+    expect(fixture.database.countOperations()).toBe(0);
+    expect(fixture.database.listEvents().slice(-4).map(event => event.type))
+      .toEqual([
+        "presentation-group-registered",
+        "presentation-item-active",
+        "presentation-item-completed",
+        "presentation-group-completed",
+      ]);
+
+    const projection = readWorkflowRunProjection(
+      fixture.database,
+      fixture.snapshot,
+    );
+    expect(projection.presentations).toEqual([
+      expect.objectContaining({
+        groupId: state.groupId,
+        title: "Plan r1",
+        status: "completed",
+        settledCount: 3,
+        totalCount: 3,
+        items: [
+          expect.objectContaining({ key: "inspect", status: "completed" }),
+          expect.objectContaining({ key: "implement", status: "skipped" }),
+          expect.objectContaining({ key: "verify", status: "skipped" }),
+        ],
+      }),
+    ]);
+    fixture.database.validateIntegrity();
+  });
+
+  it("settles active presentation state when a run fails", () => {
+    const fixture = createRunningDatabase();
+    let state = fixture.database.registerPresentationGroup({
+      expectedRevision: 2,
+      sourceSite: "site-plan",
+      occurrence: 0,
+      items: [
+        { key: "inspect", label: "Inspect" },
+        { key: "verify", label: "Verify" },
+      ],
+      at: later(2),
+    });
+    state = fixture.database.startPresentationItem({
+      expectedRevision: 3,
+      groupId: state.groupId,
+      key: "inspect",
+      at: later(3),
+    });
+    fixture.database.transitionRun(4, {
+      status: "failed",
+      reason: {
+        category: "test",
+        code: "failed",
+        summary: "failed",
+        retryable: false,
+      },
+      at: later(4),
+    });
+
+    const settled = fixture.database.readPresentationState(state.groupId)!;
+    expect(settled.status).toBe("failed");
+    expect(settled.items.map(item => item.status)).toEqual([
+      "failed",
+      "skipped",
+    ]);
+    fixture.database.validateIntegrity();
+  });
+
+  it("bounds presentation admission and overview history", () => {
+    const fixture = createRunningDatabase();
+    let revision = 2;
+    for (let occurrence = 0; occurrence < 64; occurrence++) {
+      const state = fixture.database.registerPresentationGroup({
+        expectedRevision: revision++,
+        sourceSite: "site-plan",
+        occurrence,
+        title: `Plan r${occurrence + 1}`,
+        items: [],
+        at: later(2),
+      });
+      fixture.database.settlePresentationGroup({
+        expectedRevision: revision++,
+        groupId: state.groupId,
+        status: "completed",
+        at: later(2),
+      });
+    }
+    expect(() => fixture.database.registerPresentationGroup({
+      expectedRevision: revision,
+      sourceSite: "site-plan",
+      occurrence: 64,
+      items: [],
+      at: later(2),
+    })).toThrow(/group limit 64/);
+
+    const projection = readWorkflowRunProjection(
+      fixture.database,
+      fixture.snapshot,
+    );
+    expect(projection.presentations).toHaveLength(8);
+    expect(projection.presentations.map(value => value.occurrence)).toEqual([
+      56, 57, 58, 59, 60, 61, 62, 63,
+    ]);
+    fixture.database.validateIntegrity();
   });
 
   it("uses scope-local cursors and restores caught failures into the causal chain", () => {
@@ -486,7 +916,10 @@ describe("workflow run database", () => {
     const database = track(WorkflowRunDatabase.create(databasePath, {
       runId: "flow_test_resource",
       snapshot,
-      projectSnapshotHash: hash("resource-project"),
+      projectBinding: workflowTestProjectBinding(
+        "flow_test_resource",
+        "2026-01-01T00:00:00.000Z",
+      ),
       routeSnapshotHash: hash("resource-routes"),
       staticResourcesHash: hash("resource-static-resources"),
       contextIdentityHash: hash("resource-context"),
@@ -631,16 +1064,22 @@ describe("workflow run database", () => {
       "candidate-apply",
       { applied: true },
     );
+    const preApplyObjectId = publishWorkflowTestPreApply(
+      database,
+      appliedEffect.operation.operationId,
+    ).objectId;
     const applied = database.recordCandidateApply(database.readRun().revision, {
       receiptId: "apply_receipt_candidate",
       candidateId: candidate.candidateId,
       operationId: appliedEffect.operation.operationId,
       approvalId: "approval_candidate",
+      preApplyObjectId,
       verificationBindingHash: hash("verification-binding"),
       authorityHash: stableHash({
         candidateId: candidate.candidateId,
         approvalId: "approval_candidate",
         receiptId: "apply_receipt_candidate",
+        preApplyObjectId,
         verificationBindingHash: hash("verification-binding"),
         changedPaths: candidate.changedPaths,
       }),
@@ -822,16 +1261,34 @@ describe("workflow run database", () => {
       kind: "candidate-body",
       seedKey: causalLaneSeed(database, candidate, { childKind: "candidate-body" }),
     }], later(database.readRun().revision + 1)).scopes[0]!;
-    database.createCandidateWorkspace({
+    const laneWorkspace = database.createCandidateWorkspace({
       expectedRevision: database.readRun().revision,
       workspaceId: "candidate_workspace_mutable",
       candidateOperationId: candidate.operationId,
       bodyScopeId: body.scopeId,
-      initialTreeHash: hash("mutable-initial-tree"),
-      baseLineageHash: hash("mutable-base-lineage"),
+      ...workflowTestWorkspacePlan(database, "mutable"),
       writeScope: { allow: ["src"] },
       writeScopeHash: hash("mutable-write-scope"),
-      rootPath: "workspaces/candidate-workspace-mutable/project",
+      at: later(database.readRun().revision + 1),
+    });
+    const laneBase = database.readSubvolumeObject(
+      laneWorkspace.baseObjectId,
+    )!;
+    const laneObject = publishWorkflowTestObject(database, {
+      actionId: laneWorkspace.initialActionId,
+      objectId: laneWorkspace.initialObjectId,
+      sourceObjectId: laneBase.objectId,
+      sourceAuthority: laneBase.authority,
+      role: "workspace",
+      readOnly: false,
+      ownerKind: "workspace-epoch",
+      ownerId: `${laneWorkspace.workspaceId}_1`,
+      at: later(database.readRun().revision + 1),
+    });
+    database.activateWorkspaceEpoch({
+      workspaceId: laneWorkspace.workspaceId,
+      epoch: 1,
+      objectId: laneObject.objectId,
       at: later(database.readRun().revision + 1),
     });
     database.transitionRun(database.readRun().revision, {
@@ -884,16 +1341,34 @@ describe("workflow run database", () => {
       kind: "candidate-body",
       seedKey: causalLaneSeed(database, candidate, { childKind: "candidate-body" }),
     }], later(database.readRun().revision + 1)).scopes[0]!;
-    database.createCandidateWorkspace({
+    const laneWorkspace = database.createCandidateWorkspace({
       expectedRevision: database.readRun().revision,
       workspaceId: "candidate_workspace_lane",
       candidateOperationId: candidate.operationId,
       bodyScopeId: body.scopeId,
-      initialTreeHash: hash("lane-initial-tree"),
-      baseLineageHash: hash("lane-base-lineage"),
+      ...workflowTestWorkspacePlan(database, "lane"),
       writeScope: { allow: ["src"] },
       writeScopeHash: hash("lane-write-scope"),
-      rootPath: "workspaces/candidate-workspace-lane/project",
+      at: later(database.readRun().revision + 1),
+    });
+    const laneBase = database.readSubvolumeObject(
+      laneWorkspace.baseObjectId,
+    )!;
+    const laneObject = publishWorkflowTestObject(database, {
+      actionId: laneWorkspace.initialActionId,
+      objectId: laneWorkspace.initialObjectId,
+      sourceObjectId: laneBase.objectId,
+      sourceAuthority: laneBase.authority,
+      role: "workspace",
+      readOnly: false,
+      ownerKind: "workspace-epoch",
+      ownerId: `${laneWorkspace.workspaceId}_1`,
+      at: later(database.readRun().revision + 1),
+    });
+    database.activateWorkspaceEpoch({
+      workspaceId: laneWorkspace.workspaceId,
+      epoch: 1,
+      objectId: laneObject.objectId,
       at: later(database.readRun().revision + 1),
     });
     database.bindCandidateWorkspaceLane(database.readRun().revision, {
@@ -992,7 +1467,56 @@ describe("workflow run database", () => {
     database.validateIntegrity();
   });
 
-  it("persists attempt and exact workspace-checkpoint authority and settles live attempts on stop", () => {
+  it("records auto-approved apply authority atomically without waiting", () => {
+    const fixture = createRunningDatabase();
+    const database = fixture.database;
+    const operation = database.claimOperation({
+      expectedRevision: database.readRun().revision,
+      scopeId: database.readRun().rootScopeId,
+      cursor: 0,
+      kind: "apply",
+      sourceSite: "site-auto-approved-apply",
+      semanticInputHash: hash("auto-approved-apply-input"),
+      at: later(database.readRun().revision + 1),
+    }).operation;
+    const request = {
+      kind: "apply",
+      candidateId: "candidate_auto_approved",
+      approvalMode: "auto-approve",
+    } as const;
+    const revision = database.readRun().revision;
+    const at = later(revision + 1);
+    const interaction = database.autoApproveApplyInteraction({
+      expectedRevision: revision,
+      interactionId: "interaction_auto_approved_apply",
+      operationId: operation.operationId,
+      challengeHash: stableHash(request),
+      request,
+      at,
+    });
+
+    expect(interaction).toMatchObject({
+      status: "approved",
+      requestedAt: at,
+      resolvedAt: at,
+    });
+    expect(database.readRun()).toMatchObject({
+      status: "running",
+      revision: revision + 1,
+      currentOperationId: operation.operationId,
+    });
+    expect(database.readOperation(operation.operationId)?.status).toBe("running");
+    expect(database.listWaitingHumanInteractions()).toEqual([]);
+    expect(database.listEvents({ afterSequence: revision, limit: 1 })[0])
+      .toMatchObject({
+        type: "apply-auto-approved",
+        operationId: operation.operationId,
+        payload: { approvalMode: "auto-approve" },
+      });
+    database.validateIntegrity();
+  });
+
+  it("persists attempts and settles live attempts on stop", () => {
     const fixture = createRunningDatabase();
     const database = fixture.database;
     const rootScopeId = database.readRun().rootScopeId;
@@ -1017,18 +1541,6 @@ describe("workflow run database", () => {
       createdAt: later(database.readRun().revision + 1),
       updatedAt: later(database.readRun().revision + 1),
     });
-    const checkpoint = database.insertWorkspaceCheckpoint(database.readRun().revision, {
-      checkpointId: "checkpoint_command",
-      runId: database.readRun().runId,
-      operationId: operation.operationId,
-      workspaceId: "candidate_workspace_authority",
-      treeHash: hash("checkpoint-tree"),
-      lineageHash: hash("checkpoint-lineage"),
-      writeScopeHash: hash("checkpoint-write-scope"),
-      storagePath: "workspaces/checkpoints/checkpoint-command",
-      createdAt: later(database.readRun().revision + 1),
-    });
-    expect(checkpoint).toMatchObject({ checkpointId: "checkpoint_command", treeHash: hash("checkpoint-tree") });
     expect(database.completeAttempt({
       expectedRevision: database.readRun().revision,
       attemptId: "attempt_checkpoint",
@@ -1041,13 +1553,13 @@ describe("workflow run database", () => {
       usage: { elapsedMs: 12 },
       resources: { cpuUsec: 4 },
     });
-    const checkpointResult = { checkpointId: checkpoint.checkpointId };
+    const checkpointResult = { completed: true };
     const checkpointCallKey = causalCallKey(database, operation, {
       previousCallKey: WORKFLOW_ROOT_SCOPE_SEED,
       semanticKey: hash("checkpoint-semantic"),
       outcome: "success",
       completionAuthority: "host-effect",
-      replayPolicy: "workspace",
+      replayPolicy: "immutable",
       result: checkpointResult,
     });
     database.completeCall({
@@ -1058,9 +1570,8 @@ describe("workflow run database", () => {
       callKey: checkpointCallKey,
       outcome: "success",
       completionAuthority: "host-effect",
-      replayPolicy: "workspace",
+      replayPolicy: "immutable",
       result: checkpointResult,
-      postWorkspaceCheckpointId: checkpoint.checkpointId,
       at: later(database.readRun().revision + 1),
     });
     database.completeScope({
@@ -1241,7 +1752,7 @@ describe("workflow run database", () => {
       sequence: 3,
       at: later(start + 2),
       type: "tool-start",
-      toolCallId: "tool_coalesced",
+      toolCallId: "call_custom|ctc_coalesced",
       toolName: "read",
     });
     await sink.emit({
@@ -1249,7 +1760,7 @@ describe("workflow run database", () => {
       sequence: 4,
       at: later(start + 3),
       type: "tool-end",
-      toolCallId: "tool_coalesced",
+      toolCallId: "call_custom|ctc_coalesced",
       toolName: "read",
       isError: false,
     });
@@ -1273,31 +1784,61 @@ describe("workflow run database", () => {
     await sink.emit({
       ...base,
       sequence: 6,
-      at: later(start + 4),
+      at: later(start + 5),
+      type: "finish-requested",
+      toolCallId: "call_finish|fc_finish",
+    });
+    await sink.emit({
+      ...base,
+      sequence: 7,
+      at: later(start + 6),
+      type: "finish-committed",
+      finish: {
+        toolCallId: "call_finish|fc_finish",
+        schemaHash: sha256("finish-schema"),
+        value: { result: "done" },
+        artifacts: [],
+        committedAt: later(start + 6),
+      },
+    });
+    await sink.emit({
+      ...base,
+      sequence: 8,
+      at: later(start + 7),
       type: "termination",
       outcome: "finished",
     });
 
     expect(database.readAgentTelemetry(attempt.attemptId)).toMatchObject({
       phase: "finished",
-      activityCount: 3,
+      activityCount: 4,
       progress: {
         modelTurn: 1,
         toolCount: 1,
         usage: { inputTokens: 50, outputTokens: 10, providerRequests: 1 },
       },
     });
-    expect(database.listRecentAgentActivities(attempt.attemptId, 64)
-      .map(activity => activity.type)).toEqual([
-        "execution-start",
-        "model-end",
-        "termination",
-      ]);
+    const activities = database.listRecentAgentActivities(attempt.attemptId, 64);
+    expect(activities.map(activity => activity.type)).toEqual([
+      "execution-start",
+      "model-end",
+      "finish-committed",
+      "termination",
+    ]);
+    expect(activities[2]?.payload).toMatchObject({
+      toolCallId: "call_finish|fc_finish",
+    });
     database.validateIntegrity();
   });
 });
 
-function createDatabase() {
+function createDatabase(options: {
+  project?: {
+    liveAuthority: ReturnType<typeof btrfsAuthority>;
+    launchActionId: string;
+    launchObjectId: string;
+  };
+} = {}) {
   const root = temporaryRoot();
   const policy = defaultWorkflowRegistryPolicy(root, "user");
   const ref: WorkflowDefinitionRef = {
@@ -1323,7 +1864,28 @@ function createDatabase() {
   const database = track(WorkflowRunDatabase.create(databasePath, {
     runId: "flow_test_test",
     snapshot,
-    projectSnapshotHash: hash("project"),
+    projectBinding: options.project
+      ? {
+          runId: "flow_test_test",
+          projectId: workflowHostProjectId({
+            canonicalRoot: root,
+            liveAuthority: options.project.liveAuthority,
+          }),
+          canonicalRoot: root,
+          cwdRelative: ".",
+          liveAuthority: options.project.liveAuthority,
+          storageFilesystemUuid:
+            options.project.liveAuthority.filesystemUuid,
+          storageMetadataUuid: options.project.liveAuthority.metadataUuid,
+          bootstrapVersion: "pi-workflow-btrfs-project-v1",
+          launchActionId: options.project.launchActionId,
+          launchObjectId: options.project.launchObjectId,
+          admittedAt: "2026-01-01T00:00:00.000Z",
+        }
+      : workflowTestProjectBinding(
+          "flow_test_test",
+          "2026-01-01T00:00:00.000Z",
+        ),
     routeSnapshotHash: hash("routes"),
     staticResourcesHash: hash("static-resources"),
     contextIdentityHash: hash("context"),
@@ -1467,16 +2029,33 @@ function createFrozenCandidate(changedPaths: string[]) {
     kind: "candidate-body",
     seedKey: bodySeed,
   }], later(database.readRun().revision + 1)).scopes[0]!;
-  database.createCandidateWorkspace({
+  const workspacePlan = workflowTestWorkspacePlan(database, "frozen");
+  const workspace = database.createCandidateWorkspace({
     expectedRevision: database.readRun().revision,
     workspaceId: "candidate_workspace_test",
     candidateOperationId: operation.operationId,
     bodyScopeId: body.scopeId,
-    initialTreeHash: hash("candidate-initial-tree"),
-    baseLineageHash: hash("candidate-base-lineage"),
+    ...workspacePlan,
     writeScope: { allow: ["src"] },
     writeScopeHash: hash("candidate-write-scope"),
-    rootPath: "workspaces/candidate-workspace-test/project",
+    at: later(database.readRun().revision + 1),
+  });
+  const baseObject = database.readSubvolumeObject(workspace.baseObjectId)!;
+  const workspaceObject = publishWorkflowTestObject(database, {
+    actionId: workspace.initialActionId,
+    objectId: workspace.initialObjectId,
+    sourceObjectId: baseObject.objectId,
+    sourceAuthority: baseObject.authority,
+    role: "workspace",
+    readOnly: false,
+    ownerKind: "workspace-epoch",
+    ownerId: `${workspace.workspaceId}_1`,
+    at: later(database.readRun().revision + 1),
+  });
+  database.activateWorkspaceEpoch({
+    workspaceId: workspace.workspaceId,
+    epoch: 1,
+    objectId: workspaceObject.objectId,
     at: later(database.readRun().revision + 1),
   });
   database.completeScope({
@@ -1486,18 +2065,59 @@ function createFrozenCandidate(changedPaths: string[]) {
     terminalKey: bodySeed,
     at: later(database.readRun().revision + 1),
   });
-  const manifest = storeArtifact(database, "candidate-manifest");
-  const diff = storeArtifact(database, "candidate-diff");
+  const authority = storeArtifact(database, "candidate-authority");
+  const changes = storeArtifact(database, "candidate-changes");
+  const finalSuffix = stableHash({
+    workspaceId: workspace.workspaceId,
+    kind: "candidate-object",
+  }).slice(7, 39);
+  const finalObject = publishWorkflowTestObject(database, {
+    actionId: `subvol_action_${finalSuffix}`,
+    objectId: `obj_${finalSuffix}`,
+    sourceObjectId: workspaceObject.objectId,
+    sourceAuthority: workspaceObject.authority,
+    role: "candidate",
+    readOnly: true,
+    ownerKind: "candidate",
+    ownerId: operation.operationId,
+    at: later(database.readRun().revision + 1),
+  });
+  const pathStates = [...changedPaths].sort().map((entryPath, ordinal) => {
+    const launchFingerprint = {
+      format: "pi-workflow-path-v1",
+      kind: "absent",
+    };
+    const finalFingerprint = {
+      format: "pi-workflow-path-v1",
+      kind: "file",
+      mode: 0o644,
+      uid: 1000,
+      gid: 1000,
+      xattrs: [],
+      bytes: 1,
+      digest: hash(`candidate-path:${entryPath}`),
+    };
+    return {
+      ordinal,
+      path: entryPath,
+      launchFingerprint,
+      launchFingerprintHash: stableHash(launchFingerprint),
+      finalFingerprint,
+      finalFingerprintHash: stableHash(finalFingerprint),
+      lastMutationId: `mutation_${stableHash(entryPath).slice(7, 39)}`,
+    };
+  });
   const candidate = database.freezeCandidate({
     expectedRevision: database.readRun().revision,
     workspaceId: "candidate_workspace_test",
     bodyTerminalKey: bodySeed,
-    treeHash: hash(changedPaths.length > 0 ? "candidate-changed-tree" : "candidate-initial-tree"),
+    finalObjectId: finalObject.objectId,
+    mutationHead: workspace.inheritedMutationHead,
     lineageHash: hash("candidate-lineage"),
     output: { summary: "candidate output" },
-    changedPaths,
-    manifestArtifactDigest: manifest.digest,
-    diffArtifactDigest: diff.digest,
+    pathStates,
+    authorityArtifactDigest: authority.digest,
+    changesArtifactDigest: changes.digest,
     at: later(database.readRun().revision + 1),
   });
   const candidateLanes = [{
@@ -1579,6 +2199,57 @@ function track<T extends { close(): void }>(database: T): T {
 }
 
 function hash(value: string): string { return sha256(value); }
+
+function btrfsAuthority(subvolumeUuid: string, readOnly: boolean) {
+  return {
+    format: "pi-workflow-btrfs-physical-authority-v1" as const,
+    filesystemUuid: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+    metadataUuid: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+    subvolumeUuid,
+    parentUuid: "00000000-0000-0000-0000-000000000000",
+    receivedUuid: "00000000-0000-0000-0000-000000000000",
+    readOnly,
+  };
+}
+
+function btrfsInspection(input: {
+  subvolumeUuid: string;
+  parentUuid: string;
+  readOnly: boolean;
+}) {
+  return {
+    ...btrfsAuthority(input.subvolumeUuid, input.readOnly),
+    format: "pi-workflow-btrfs-inspection-v1" as const,
+    parentUuid: input.parentUuid,
+    subvolumeId: "256",
+    generation: "10",
+    changeTransaction: "10",
+    creationTransaction: "9",
+    rootItemFlags: input.readOnly ? "1" : "0",
+  };
+}
+
+function registerBtrfsProject(
+  database: WorkflowRunDatabase,
+  canonicalRoot: string,
+  liveAuthority: ReturnType<typeof btrfsAuthority>,
+  launchActionId: string,
+  launchObjectId: string,
+) {
+  return database.registerProjectBinding({
+    runId: database.readRun().runId,
+    projectId: workflowHostProjectId({ canonicalRoot, liveAuthority }),
+    canonicalRoot,
+    cwdRelative: ".",
+    liveAuthority,
+    storageFilesystemUuid: liveAuthority.filesystemUuid,
+    storageMetadataUuid: liveAuthority.metadataUuid,
+    bootstrapVersion: "pi-workflow-btrfs-project-v1",
+    launchActionId,
+    launchObjectId,
+    admittedAt: later(0),
+  });
+}
 
 function later(seconds: number): string {
   return new Date(Date.parse(NOW) + seconds * 1_000).toISOString();

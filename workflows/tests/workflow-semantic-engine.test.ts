@@ -8,6 +8,7 @@ import {
   WorkflowRunDatabase,
   type WorkflowOperationRecord,
 } from "../src/persistence/run-database.js";
+import { workflowTestProjectBinding } from "./workflow-btrfs-fixture.js";
 import { defaultWorkflowRegistryPolicy } from "../src/registry/workflow-policy.js";
 import {
   workflowDefinitionHash,
@@ -440,7 +441,10 @@ function createFixture(runId: string, maximumAgentLaunches = 100) {
   const database = track(WorkflowRunDatabase.create(path.join(root, "run.sqlite"), {
     runId,
     snapshot,
-    projectSnapshotHash: sha256("project"),
+    projectBinding: workflowTestProjectBinding(
+      runId,
+      "2026-01-01T00:00:00.000Z",
+    ),
     routeSnapshotHash: sha256("routes"),
     staticResourcesHash: sha256("static-resources"),
     contextIdentityHash: sha256("context"),

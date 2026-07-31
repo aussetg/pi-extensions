@@ -455,6 +455,7 @@ export class WorkflowSemanticEngine {
         replayPolicy: identity.replayPolicy,
         ...(identity.workspace ? { workspace: identity.workspace } : {}),
         at: this.timestamp(),
+        signal: scope.signal,
       });
       if (decision.kind === "hit") {
         const current = this.database.readOperation(operation.operationId)!;

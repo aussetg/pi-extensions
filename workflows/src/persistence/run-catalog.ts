@@ -13,11 +13,10 @@ export interface WorkflowRunPaths {
   source: string;
   context: string;
   invocation: string;
-  projectSnapshot: string;
-  projectManifest: string;
   staticResources: string;
   sessions: string;
-  workspaces: string;
+  trees: string;
+  mutationBlobs: string;
   artifacts: string;
   outputs: string;
 }
@@ -83,6 +82,19 @@ export class WorkflowRunCatalog {
   async delete(runId: string): Promise<void> {
     if (!RUN_ID.test(runId)) throw new TypeError("Invalid workflow run id");
     const target = workflowRunPaths(this.root, runId).root;
+    const reader = WorkflowRunDatabaseReader.open(
+      workflowRunPaths(this.root, runId).database,
+    );
+    try {
+      if (reader.listSubvolumeObjects().some(object =>
+        object.lifecycle !== "deleted")) {
+        throw new Error(
+          "Native Btrfs workflow deletion requires the subvolume deletion broker",
+        );
+      }
+    } finally {
+      reader.close();
+    }
     const quarantine = path.join(this.root, `.deleting-${runId}-${crypto.randomUUID()}`);
     await fs.promises.rename(target, quarantine);
     await makeRemovable(quarantine);
@@ -100,11 +112,10 @@ export function workflowRunPaths(rootInput: string, runId: string): WorkflowRunP
     source: path.join(root, "source.flow.ts"),
     context,
     invocation: path.join(context, "invocation.json"),
-    projectSnapshot: path.join(context, "project"),
-    projectManifest: path.join(context, "project-manifest.json"),
     staticResources: path.join(context, "static-resources.json"),
     sessions: path.join(root, "sessions"),
-    workspaces: path.join(root, "workspaces"),
+    trees: path.join(root, "trees"),
+    mutationBlobs: path.join(root, "mutation-blobs"),
     artifacts: path.join(root, "artifacts"),
     outputs: path.join(root, "outputs"),
   };

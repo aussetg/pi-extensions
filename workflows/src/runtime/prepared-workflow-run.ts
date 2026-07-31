@@ -7,16 +7,20 @@ import { HostAgentMediatedToolExecutor } from "../agents/host-mediator.js";
 import { KagiWebMediator } from "../agents/kagi-mediator.js";
 import { WorkflowArtifactStore } from "../artifacts/store.js";
 import { WorkflowEffectProductFactory } from "../artifacts/products.js";
-import { WorkflowCandidateRuntime, WorkflowFilesystemCandidateDriver } from "../candidates/runtime.js";
-import { scanCandidateTree } from "../candidates/tree.js";
+import {
+  EMPTY_WORKSPACE_MUTATION_HEAD,
+  WorkflowBtrfsCandidateDriver,
+  WorkflowCandidateRuntime,
+} from "../candidates/runtime.js";
 import { SandboxedCommandExecutor } from "../commands/executor.js";
 import { parseWorkflow } from "../definition/workflow-frontend.js";
 import { HostMeasurementEnvironmentProvider } from "../measurements/environment.js";
 import { WorkflowMetricSetRuntime } from "../measurements/metric-set.js";
 import { WorkflowRunDatabase } from "../persistence/run-database.js";
 import { readWorkflowInvocationSnapshot } from "../persistence/workflow-invocation.js";
-import { assertProjectSnapshotManifest, type ProjectSnapshotManifest } from "../workspaces/project-snapshot.js";
 import { stableJson } from "../utils/stable-json.js";
+import { WorkflowBtrfsProjectStorage } from "../workspaces/btrfs-project-storage.js";
+import { WorkflowWorkspaceMutationStore } from "../workspaces/mutations.js";
 import { WorkflowCausalReplay } from "./causal-replay.js";
 import { WorkflowControlAuthorityRegistry } from "./control-authority.js";
 import { assertWorkflowStaticEffectResources, type WorkflowStaticEffectResources } from "./effect-adapters.js";
@@ -45,36 +49,45 @@ export async function executePreparedWorkflowRun(
   if (path.resolve(database.databasePath) !== path.join(runDir, "run.sqlite")) {
     throw new Error("Prepared workflow runtime and database directories differ");
   }
-  const [snapshot, resources, manifest, replayBinding] = await Promise.all([
+  const [snapshot, resources, replayBinding] = await Promise.all([
     readWorkflowInvocationSnapshot(runDir),
     readCanonical<WorkflowStaticEffectResources>(path.join(runDir, "context", "static-resources.json")),
-    readCanonical<ProjectSnapshotManifest>(path.join(runDir, "context", "project-manifest.json")),
     readOptional<WorkflowReplayBinding>(path.join(runDir, "context", "replay.json")),
   ]);
-  assertProjectSnapshotManifest(manifest);
   if (replayBinding && Object.keys(replayBinding).sort().join(",") !== "fresh,sourceRunDir,sourceRunId") {
     throw new Error("Prepared workflow replay binding has unexpected fields");
   }
   const workflow = parseWorkflow(snapshot.source, { fileName: `${snapshot.name}.flow.ts` });
   assertWorkflowStaticEffectResources(workflow, resources);
   const run = database.readRun();
+  const projectStorage = new WorkflowBtrfsProjectStorage(
+    runDir,
+    run.runId,
+    database,
+  );
+  const launch = await projectStorage.reconcile(signal);
   if (run.workflow.snapshotHash !== snapshot.snapshotHash || run.staticResourcesHash !== resources.hash
-    || run.projectSnapshotHash !== manifest.treeHash || run.workflow.definitionHash !== snapshot.definitionHash) {
+    || run.projectBindingHash !== launch.binding.bindingHash
+    || run.workflow.definitionHash !== snapshot.definitionHash) {
     throw new Error("Prepared workflow authority differs from its run database");
   }
-  const projectRoot = path.join(runDir, "context", "project");
-  const projectCwd = path.resolve(projectRoot, manifest.cwd === "." ? "" : manifest.cwd);
-  if ((await scanCandidateTree(projectRoot)).treeHash !== manifest.treeHash) {
-    throw new Error("Prepared workflow project snapshot tree is corrupt");
-  }
+  const projectRoot = launch.root;
+  const projectCwd = launch.cwd;
   const authority = new WorkflowControlAuthorityRegistry(`${run.runId}:${snapshot.definitionHash}`);
   const artifacts = new WorkflowArtifactStore(runDir, database);
   const products = new WorkflowEffectProductFactory(authority, artifacts);
-  const candidateDriver = new WorkflowFilesystemCandidateDriver(
+  const mutations = new WorkflowWorkspaceMutationStore(
+    runDir,
+    database,
+    projectStorage.objects,
+  );
+  await mutations.reconcile(signal);
+  const candidateDriver = new WorkflowBtrfsCandidateDriver(
     runDir,
     database,
     artifacts,
-    manifest,
+    mutations,
+    projectStorage.objects,
   );
   const candidates = new WorkflowCandidateRuntime(database, authority, candidateDriver);
   const commandExecutor = new SandboxedCommandExecutor();
@@ -86,6 +99,7 @@ export async function executePreparedWorkflowRun(
   const mediated = new HostAgentMediatedToolExecutor({
     ...(webKey ? { web: new KagiWebMediator({ apiKey: webKey }) } : {}),
     maximumCommandOutputBytes: 8 * 1024 * 1024,
+    mutations,
   });
   const telemetry = new WorkflowAgentTelemetrySink(database);
   const protocol = new AgentProtocolServer(runDir, database, artifacts, {
@@ -96,7 +110,13 @@ export async function executePreparedWorkflowRun(
   const agent = new WorkflowProductionAgentExecutor(
     new SdkAgentWorkerExecutor(),
     protocol,
-    { root: projectRoot, cwd: projectCwd, treeHash: manifest.treeHash },
+    {
+      root: projectRoot,
+      cwd: projectCwd,
+      objectId: launch.launch.objectId,
+      authorityHash: launch.launch.bindingHash,
+      mutationHead: EMPTY_WORKSPACE_MUTATION_HEAD,
+    },
     telemetry,
   );
   const command = new WorkflowProductionCommandExecutor(
@@ -114,9 +134,8 @@ export async function executePreparedWorkflowRun(
   const ask = new WorkflowProductionAskExecutor(database);
   const apply = new WorkflowProductionApplyExecutor(
     database,
-    manifest.sourceRoot,
-    projectRoot,
-    manifest.treeHash,
+    runDir,
+    launch.binding.canonicalRoot,
   );
   let replay: WorkflowCausalReplay | undefined;
   try {
@@ -148,7 +167,12 @@ export async function executePreparedWorkflowRun(
         measurement: {
           executor: commandExecutor,
           environment,
-          launchWorkspace: { root: projectRoot, cwd: projectCwd, treeHash: manifest.treeHash },
+          launchWorkspace: {
+            root: projectRoot,
+            cwd: projectCwd,
+            objectId: launch.launch.objectId,
+            authorityHash: launch.launch.bindingHash,
+          },
         },
       } : {}),
       ...(replay ? { replay } : {}),

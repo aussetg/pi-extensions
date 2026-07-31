@@ -37,6 +37,28 @@ export function renderWorkflowRunProjection(projection: WorkflowRunProjection): 
     if (projection.operationOmittedCount) lines.push(`  … ${projection.operationOmittedCount} operations omitted`);
   }
 
+  if (projection.presentations.length) {
+    lines.push("plans");
+    for (const presentation of projection.presentations) {
+      lines.push(
+        `  ${safe(presentation.title ?? "Plan")} · ${
+          presentation.status
+        } · ${presentation.settledCount}/${presentation.totalCount}`,
+      );
+      if (presentation.omittedBefore) {
+        lines.push(`    … ${presentation.omittedBefore} earlier items omitted`);
+      }
+      for (const item of presentation.items) {
+        lines.push(
+          `    ${safe(item.key)} · ${safe(item.label)} · ${item.status}`,
+        );
+      }
+      if (presentation.omittedAfter) {
+        lines.push(`    … ${presentation.omittedAfter} later items omitted`);
+      }
+    }
+  }
+
   const liveAgents = projection.observability.attempts.filter(attempt =>
     attempt.agent && ["running", "waiting"].includes(attempt.status));
   for (const attempt of liveAgents) {

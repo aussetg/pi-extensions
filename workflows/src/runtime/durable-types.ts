@@ -92,7 +92,9 @@ export interface ArtifactRef {
 export interface WorkspaceRef {
   kind: "snapshot" | "candidate";
   workspaceId: string;
-  treeHash: string;
+  objectId: string;
+  authorityHash: string;
+  mutationHead: string;
   lineageHash?: string;
   writeScopeHash?: string;
 }
@@ -139,7 +141,17 @@ export type AgentTerminalToolName =
   | "log_result"
   | "publish_artifact";
 
-export type AgentMediatedToolName = "web_search" | "web_fetch" | "workspace_command";
+export type AgentMediatedToolName =
+  | "read"
+  | "grep"
+  | "find"
+  | "ls"
+  | "edit"
+  | "write"
+  | "delete_file"
+  | "web_search"
+  | "web_fetch"
+  | "workspace_command";
 export type AgentProtocolToolName = AgentTerminalToolName | AgentMediatedToolName;
 
 /** Minimal durable agent-session shape used by the restart supervisor. */

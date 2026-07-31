@@ -4,6 +4,7 @@ import type { JsonValue } from "../types.js";
 import type { AgentProtocolToolName } from "../runtime/durable-types.js";
 import type { AgentEvent } from "./executor.js";
 import { stableJson, toStableJsonValue } from "../utils/stable-json.js";
+import { isAgentToolCallId } from "./tool-call-id.js";
 
 export const AGENT_SDK_PROTOCOL_MAX_LINE_BYTES = 1024 * 1024;
 export const AGENT_PROTOCOL_TOOL_NAMES: readonly string[] = [
@@ -11,6 +12,13 @@ export const AGENT_PROTOCOL_TOOL_NAMES: readonly string[] = [
   "report_progress",
   "log_result",
   "publish_artifact",
+  "read",
+  "grep",
+  "find",
+  "ls",
+  "edit",
+  "write",
+  "delete_file",
   "web_search",
   "web_fetch",
   "workspace_command",
@@ -92,7 +100,7 @@ export function parseAgentProtocolClientMessage(value: unknown): AgentProtocolCl
     return {
       type: "tool-request",
       requestId: wireIdentifier(message.requestId, "request"),
-      toolCallId: wireIdentifier(message.toolCallId, "tool call", 256),
+      toolCallId: protocolToolCallId(message.toolCallId),
       toolName: toolName as AgentProtocolToolName,
       payload: jsonValue(message.payload),
     };
@@ -181,7 +189,7 @@ export class AgentProtocolClient implements AgentWorkerProtocol {
   private authenticationReject?: (error: unknown) => void;
 
   async request(toolName: AgentProtocolToolName, toolCallId: string, payload: JsonValue): Promise<JsonValue> {
-    wireIdentifier(toolCallId, "tool call", 256);
+    protocolToolCallId(toolCallId);
     return await this.roundTrip({
       type: "tool-request",
       requestId: this.nextRequestId(),
@@ -311,6 +319,13 @@ export function executionIdentifier(value: unknown): string {
 function wireIdentifier(value: unknown, label: string, maximum = 128): string {
   if (typeof value !== "string" || value.length < 1 || value.length > maximum || /[\u0000-\u001f\u007f]/.test(value)) {
     throw protocolFailure("invalid-identity", `Invalid agent ${label} id`);
+  }
+  return value;
+}
+
+function protocolToolCallId(value: unknown): string {
+  if (!isAgentToolCallId(value)) {
+    throw protocolFailure("invalid-identity", "Invalid agent tool call id");
   }
   return value;
 }

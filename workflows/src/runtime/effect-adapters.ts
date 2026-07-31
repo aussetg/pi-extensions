@@ -357,6 +357,7 @@ export interface WorkflowApplyExecutor {
     receiptId: string;
     approvalId: string;
     candidateId: string;
+    preApplyObjectId: string;
     verificationBindingHash: string;
     authorityHash: string;
     changedPaths: string[];
@@ -412,13 +413,17 @@ export class WorkflowAgentEffectAdapter implements WorkflowSemanticEffectAdapter
     const resolved = this.resolve(context.input);
     this.resolved.set(context.operation.operationId, resolved);
     if (!resolved.workspace) return identity("agent", resolved.semanticInput, context.run, "finish-work", "immutable");
-    const workspace = await this.options.candidates.workspaceHandle(resolved.workspace);
+    const workspace = await this.options.candidates.workspaceHandle(
+      resolved.workspace,
+      context.signal,
+    );
     return {
       ...identity("agent", resolved.semanticInput, context.run, "finish-work", "workspace"),
       workspace: {
         workspaceId: workspace.record.workspaceId,
         lineageHash: workspace.record.baseLineageHash,
-        expectedPreTreeHash: workspace.currentTreeHash,
+        expectedObjectId: workspace.object.objectId,
+        expectedMutationHead: workspace.mutationHead,
       },
       postWorkspaceCheckpointId: this.options.candidates.checkpointId(resolved.workspace, context.operation),
     };
@@ -431,7 +436,10 @@ export class WorkflowAgentEffectAdapter implements WorkflowSemanticEffectAdapter
     let observedResources: JsonObject | undefined;
     try {
       const workspace = resolved.workspace
-        ? await this.options.candidates.workspaceHandle(resolved.workspace)
+        ? await this.options.candidates.workspaceHandle(
+            resolved.workspace,
+            context.signal,
+          )
         : undefined;
       const inputs = await materializeWorkflowAgentInputs({
         store: this.options.products.store,
@@ -460,13 +468,18 @@ export class WorkflowAgentEffectAdapter implements WorkflowSemanticEffectAdapter
       const published = (executed.published ?? []).map(record => this.options.products.artifact(record));
       let checkpointArtifact: object | undefined;
       if (resolved.workspace) {
-        const checkpoint = await this.options.candidates.checkpoint(resolved.workspace, context.operation);
+        const checkpoint = await this.options.candidates.checkpoint(
+          resolved.workspace,
+          context.operation,
+          context.signal,
+        );
         checkpointArtifact = this.options.products.artifact((await this.options.products.store.putJson({
           kind: "workspace-checkpoint",
           value: {
             checkpointId: checkpoint.checkpointId,
             workspaceId: checkpoint.workspaceId,
-            treeHash: checkpoint.treeHash,
+            checkpointObjectId: checkpoint.checkpointObjectId,
+            mutationHead: checkpoint.mutationHead,
             lineageHash: checkpoint.lineageHash ?? null,
             writeScopeHash: checkpoint.writeScopeHash ?? null,
           },
@@ -564,7 +577,8 @@ export class WorkflowAgentEffectAdapter implements WorkflowSemanticEffectAdapter
         bindingHash: binding.hash,
         prompt,
         artifactManifestHash: input.artifacts.hash,
-        ...(workspaceSemantic ? { workspace: workspaceSemantic } : {}),
+        workspace: workspaceSemantic
+          ?? this.options.candidates.launchAuthority(),
       }, limits()),
     };
   }
@@ -604,13 +618,17 @@ export class WorkflowCommandEffectAdapter implements WorkflowSemanticEffectAdapt
     const resolved = this.resolve(context.input);
     this.resolved.set(context.operation.operationId, resolved);
     if (!resolved.workspace) return identity("command", resolved.semanticInput, context.run, "host-effect", "immutable");
-    const workspace = await this.options.candidates.workspaceHandle(resolved.workspace);
+    const workspace = await this.options.candidates.workspaceHandle(
+      resolved.workspace,
+      context.signal,
+    );
     return {
       ...identity("command", resolved.semanticInput, context.run, "host-effect", "workspace"),
       workspace: {
         workspaceId: workspace.record.workspaceId,
         lineageHash: workspace.record.baseLineageHash,
-        expectedPreTreeHash: workspace.currentTreeHash,
+        expectedObjectId: workspace.object.objectId,
+        expectedMutationHead: workspace.mutationHead,
       },
       postWorkspaceCheckpointId: this.options.candidates.checkpointId(resolved.workspace, context.operation),
     };
@@ -621,7 +639,10 @@ export class WorkflowCommandEffectAdapter implements WorkflowSemanticEffectAdapt
     const attempt = await admitAttempt(this.options.database, context.operation, "command", this.now);
     try {
       const workspace = resolved.workspace
-        ? await this.options.candidates.workspaceHandle(resolved.workspace)
+        ? await this.options.candidates.workspaceHandle(
+            resolved.workspace,
+            context.signal,
+          )
         : undefined;
       const executed = await this.options.executor.execute({
         run: context.run, operation: context.operation, attempt,
@@ -634,7 +655,9 @@ export class WorkflowCommandEffectAdapter implements WorkflowSemanticEffectAdapt
       const output = commandOutput(resolved.descriptor, executed);
       let checkpointId: string | undefined;
       if (resolved.workspace) checkpointId = (await this.options.candidates.checkpoint(
-        resolved.workspace, context.operation,
+        resolved.workspace,
+        context.operation,
+        context.signal,
       )).checkpointId;
       const authorityId = `command-${context.operation.operationId.slice(-40).replace(/[^a-z0-9-]/gu, "-")}`;
       const product = await this.options.products.commandResult({ authorityId, ...executed, output }) as { artifact: object };
@@ -686,7 +709,8 @@ export class WorkflowCommandEffectAdapter implements WorkflowSemanticEffectAdapt
         descriptorHash: descriptor.identity.definitionHash,
         bindingHash: binding.hash,
         args,
-        ...(workspaceSemantic ? { workspace: workspaceSemantic } : {}),
+        workspace: workspaceSemantic
+          ?? this.options.candidates.launchAuthority(),
       }, limits()),
     };
   }
@@ -760,7 +784,10 @@ export class WorkflowVerificationEffectAdapter implements WorkflowSemanticEffect
       const executed = await this.options.executor.verify({
         run: context.run, operation: context.operation, attempt,
         candidate: resolved.candidate,
-        workspace: await this.options.candidates.candidateWorkspaceHandle(resolved.candidate),
+        workspace: await this.options.candidates.candidateWorkspaceHandle(
+          resolved.candidate,
+          context.signal,
+        ),
         binding: resolved.binding,
         signal: context.signal,
       });
@@ -773,7 +800,8 @@ export class WorkflowVerificationEffectAdapter implements WorkflowSemanticEffect
       const evidenceHash = stableHash(executed.evidence);
       const bindingHash = stableHash({
         candidateId: resolved.candidate.candidateId,
-        treeHash: resolved.candidate.treeHash,
+        finalObjectId: resolved.candidate.finalObjectId,
+        mutationHead: resolved.candidate.mutationHead,
         lineageHash: resolved.candidate.lineageHash,
         writeScopeHash: resolved.candidate.writeScopeHash,
         profileBindingHash: resolved.binding.hash,
@@ -980,6 +1008,7 @@ interface StoredApply {
   receiptId: string;
   approvalId: string;
   candidateId: string;
+  preApplyObjectId: string;
   verificationBindingHash: string;
   authorityHash: string;
   changedPaths: string[];
@@ -1004,7 +1033,10 @@ export class WorkflowApplyEffectAdapter implements WorkflowSemanticEffectAdapter
       const applied = await this.options.executor.apply({
         run: context.run, operation: context.operation, attempt,
         candidate: resolved.candidate,
-        workspace: await this.options.candidates.candidateWorkspaceHandle(resolved.candidate),
+        workspace: await this.options.candidates.candidateWorkspaceHandle(
+          resolved.candidate,
+          context.signal,
+        ),
         verification: resolved.verification,
         signal: context.signal,
       });
@@ -1017,6 +1049,7 @@ export class WorkflowApplyEffectAdapter implements WorkflowSemanticEffectAdapter
           candidateId: applied.candidateId,
           approvalId: applied.approvalId,
           receiptId: applied.receiptId,
+          preApplyObjectId: applied.preApplyObjectId,
           verificationBindingHash: applied.verificationBindingHash,
           changedPaths: applied.changedPaths,
         })) {
@@ -1040,6 +1073,7 @@ export class WorkflowApplyEffectAdapter implements WorkflowSemanticEffectAdapter
         candidateId: candidate.candidateId,
         operationId: context.operation.operationId,
         approvalId: applied.approvalId,
+        preApplyObjectId: applied.preApplyObjectId,
         verificationBindingHash: applied.verificationBindingHash,
         authorityHash: applied.authorityHash,
         appliedAt: context.operation.endedAt ?? context.operation.updatedAt,
@@ -1146,7 +1180,8 @@ function requireDescriptor<K extends WorkflowDescriptor["kind"]>(
 function candidateAuthority(candidate: WorkflowCandidateRecord): JsonObject {
   return {
     candidateId: candidate.candidateId,
-    treeHash: candidate.treeHash,
+    finalObjectId: candidate.finalObjectId,
+    mutationHead: candidate.mutationHead,
     lineageHash: candidate.lineageHash,
     writeScopeHash: candidate.writeScopeHash,
     outputHash: candidate.outputHash,
@@ -1158,7 +1193,8 @@ function workspaceAuthority(candidates: WorkflowCandidateRuntime, value: unknown
   const workspace = candidates.workspace(value);
   return {
     workspaceId: workspace.workspaceId,
-    initialTreeHash: workspace.initialTreeHash,
+    baseObjectId: workspace.baseObjectId,
+    inheritedMutationHead: workspace.inheritedMutationHead,
     baseLineageHash: workspace.baseLineageHash,
     writeScopeHash: workspace.writeScopeHash,
   };
@@ -1345,9 +1381,14 @@ function storedVerification(value: JsonValue): StoredVerification {
 
 function storedApply(value: JsonValue): StoredApply {
   const result = plainRecord(value, "workflow stored apply") as unknown as StoredApply;
-  exactKeys(result, ["receiptId", "approvalId", "candidateId", "verificationBindingHash", "authorityHash", "changedPaths"],
+  exactKeys(result, [
+    "receiptId", "approvalId", "candidateId", "preApplyObjectId",
+    "verificationBindingHash", "authorityHash", "changedPaths",
+  ],
     "workflow stored apply");
-  if (typeof result.receiptId !== "string" || !Array.isArray(result.changedPaths)) {
+  if (typeof result.receiptId !== "string"
+    || typeof result.preApplyObjectId !== "string"
+    || !Array.isArray(result.changedPaths)) {
     throw new Error("Workflow stored apply result is invalid");
   }
   return result;

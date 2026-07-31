@@ -29,6 +29,10 @@ import type {
   WorkflowScheduleDefinition,
 } from "../src/schedules/types.js";
 import { stableHash } from "../src/utils/hashes.js";
+import {
+  createWorkflowTestSubvolume,
+  removeWorkflowTestTree,
+} from "./workflow-btrfs-fixture.js";
 
 const roots: string[] = [];
 const CREATED = "2026-09-01T08:00:00.000Z";
@@ -37,7 +41,7 @@ const API = path.resolve("workflow-api.d.ts");
 
 afterEach(async () => {
   await Promise.all(roots.splice(0).map(root =>
-    fs.promises.rm(root, { recursive: true, force: true })));
+    removeWorkflowTestTree(root)));
 });
 
 describe("workflow schedule preparation service", () => {
@@ -717,10 +721,12 @@ async function serviceFixture(options: {
   const project = path.join(root, "project");
   const registryRoot = path.join(root, "registry");
   const scheduleRoot = path.join(root, "schedules");
-  await Promise.all([
-    fs.promises.mkdir(project),
-    fs.promises.mkdir(registryRoot),
-  ]);
+  createWorkflowTestSubvolume(project);
+  await fs.promises.mkdir(registryRoot);
+  await fs.promises.writeFile(
+    path.join(project, "package.json"),
+    "{\"private\":true}\n",
+  );
   await fs.promises.writeFile(
     path.join(registryRoot, "fixture.flow.ts"),
     workflowSource("Prepare one reviewed schedule."),

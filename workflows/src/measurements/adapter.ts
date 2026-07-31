@@ -47,7 +47,8 @@ const MAX_REVISION_RETRIES = 16;
 export interface WorkflowMeasurementLaunchWorkspace {
   root: string;
   cwd: string;
-  treeHash: string;
+  objectId: string;
+  authorityHash: string;
 }
 
 interface ResolvedMeasurement {
@@ -61,7 +62,8 @@ interface ResolvedMeasurement {
   commandProfile: CommandProfileSnapshot;
   workspaceRoot: string;
   cwd: string;
-  workspaceTreeHash: string;
+  workspaceObjectId: string;
+  workspaceAuthorityHash: string;
   candidate?: WorkflowCandidateRecord;
   environment?: MeasurementEnvironmentFingerprint;
   bindingHash?: string;
@@ -83,7 +85,8 @@ interface StoredMeasurementResult {
   commandHash: string;
   environment: JsonObject;
   environmentHash: string;
-  workspaceTreeHash: string;
+  workspaceObjectId: string;
+  workspaceAuthorityHash: string;
   candidateId?: string;
   bindingHash: string;
   delta: MetricCohortDelta;
@@ -128,8 +131,13 @@ export class WorkflowMeasurementEffectAdapter implements WorkflowSemanticEffectA
     const root = path.resolve(options.launchWorkspace.root);
     const cwd = path.resolve(options.launchWorkspace.cwd);
     assertContained(root, cwd, true);
-    if (!/^sha256:[a-f0-9]{64}$/u.test(options.launchWorkspace.treeHash)) {
-      throw new TypeError("Workflow launch measurement workspace tree is invalid");
+    if (!/^obj_[a-f0-9]{32}$/u.test(options.launchWorkspace.objectId)
+      || !/^sha256:[a-f0-9]{64}$/u.test(
+        options.launchWorkspace.authorityHash,
+      )) {
+      throw new TypeError(
+        "Workflow launch measurement workspace authority is invalid",
+      );
     }
   }
 
@@ -143,7 +151,8 @@ export class WorkflowMeasurementEffectAdapter implements WorkflowSemanticEffectA
       profileHash: resolved.profile.hash,
       resourceHash: resolved.resourceHash,
       commandHash: resolved.commandHash,
-      workspaceTreeHash: resolved.workspaceTreeHash,
+      workspaceObjectId: resolved.workspaceObjectId,
+      workspaceAuthorityHash: resolved.workspaceAuthorityHash,
       ...(resolved.candidate ? { candidate: candidateAuthority(resolved.candidate) } : {}),
       measurementRuntimeHash: this.options.resources.measurementRuntime!.hash,
     }, limits());
@@ -155,7 +164,7 @@ export class WorkflowMeasurementEffectAdapter implements WorkflowSemanticEffectA
     const resolved = this.resolve(context.input);
     const fingerprint = normalizeMeasurementEnvironmentFingerprint(await this.options.environment.capture({
       profile: resolved.profile,
-      workspaceTreeHash: resolved.workspaceTreeHash,
+      workspaceAuthorityHash: resolved.workspaceAuthorityHash,
       commandHash: resolved.commandHash,
     }));
     assertComparableBaseline(resolved.metricSet.states, resolved.profile.hash, fingerprint.hash);
@@ -164,7 +173,8 @@ export class WorkflowMeasurementEffectAdapter implements WorkflowSemanticEffectA
       samplingHash: resolved.metricSet.samplingHash,
       profileHash: resolved.profile.hash,
       commandHash: resolved.commandHash,
-      workspaceTreeHash: resolved.workspaceTreeHash,
+      workspaceObjectId: resolved.workspaceObjectId,
+      workspaceAuthorityHash: resolved.workspaceAuthorityHash,
       candidateId: resolved.candidate?.candidateId ?? null,
       cpuAffinity: resolved.profile.cpuAffinity ?? null,
       environmentHash: fingerprint.hash,
@@ -299,7 +309,8 @@ export class WorkflowMeasurementEffectAdapter implements WorkflowSemanticEffectA
           commandHash: resolved.commandHash,
           environment: resolved.environment!.data,
           environmentHash: resolved.environment!.hash,
-          workspaceTreeHash: resolved.workspaceTreeHash,
+          workspaceObjectId: resolved.workspaceObjectId,
+          workspaceAuthorityHash: resolved.workspaceAuthorityHash,
           ...(resolved.candidate ? { candidateId: resolved.candidate.candidateId } : {}),
           bindingHash: resolved.bindingHash!,
           delta,
@@ -377,7 +388,9 @@ export class WorkflowMeasurementEffectAdapter implements WorkflowSemanticEffectA
     if (result.policyHash !== resolved.metricSet.policyHash
       || result.samplingHash !== resolved.metricSet.samplingHash
       || result.profile.id !== resolved.profile.id || result.profile.hash !== resolved.profile.hash
-      || result.commandHash !== resolved.commandHash || result.workspaceTreeHash !== resolved.workspaceTreeHash
+      || result.commandHash !== resolved.commandHash
+      || result.workspaceObjectId !== resolved.workspaceObjectId
+      || result.workspaceAuthorityHash !== resolved.workspaceAuthorityHash
       || result.candidateId !== resolved.candidate?.candidateId
       || result.environmentHash !== resolved.environment?.hash
       || result.bindingHash !== resolved.bindingHash) {
@@ -394,7 +407,8 @@ export class WorkflowMeasurementEffectAdapter implements WorkflowSemanticEffectA
         commandHash: result.commandHash,
         environment: result.environment,
         environmentHash: result.environmentHash,
-        workspaceTreeHash: result.workspaceTreeHash,
+        workspaceObjectId: result.workspaceObjectId,
+        workspaceAuthorityHash: result.workspaceAuthorityHash,
         ...(result.candidateId ? { candidateId: result.candidateId } : {}),
         bindingHash: result.bindingHash,
         delta: result.delta,
@@ -444,15 +458,30 @@ export class WorkflowMeasurementEffectAdapter implements WorkflowSemanticEffectA
     let candidate: WorkflowCandidateRecord | undefined;
     let workspaceRoot = path.resolve(this.options.launchWorkspace.root);
     let cwd = path.resolve(this.options.launchWorkspace.cwd);
-    let workspaceTreeHash = this.options.launchWorkspace.treeHash;
+    let workspaceObjectId = this.options.launchWorkspace.objectId;
+    let workspaceAuthorityHash = this.options.launchWorkspace.authorityHash;
     if (input.candidate !== undefined) {
       candidate = this.options.candidates.candidate(input.candidate);
-      const record = this.options.database.readCandidateWorkspace(candidate.workspaceId);
-      if (!record) throw new Error(`Candidate ${candidate.candidateId} has no workspace`);
-      workspaceRoot = path.join(this.options.products.store.runDir, record.rootPath);
-      cwd = workspaceRoot;
+      const object = this.options.database.readSubvolumeObject(
+        candidate.finalObjectId,
+      );
+      const project = this.options.database.readProjectBinding();
+      if (!object || !project || object.role !== "candidate"
+        || !object.authority.readOnly) {
+        throw new Error(`Candidate ${candidate.candidateId} has no immutable object`);
+      }
+      workspaceRoot = path.join(
+        this.options.products.store.runDir,
+        "trees",
+        object.storageName,
+      );
+      cwd = path.join(
+        workspaceRoot,
+        project.cwdRelative === "." ? "" : project.cwdRelative,
+      );
       assertContained(this.options.products.store.runDir, workspaceRoot);
-      workspaceTreeHash = candidate.treeHash;
+      workspaceObjectId = object.objectId;
+      workspaceAuthorityHash = object.bindingHash;
     }
     return {
       operationSite: input.operationSite,
@@ -465,7 +494,8 @@ export class WorkflowMeasurementEffectAdapter implements WorkflowSemanticEffectA
       commandProfile,
       workspaceRoot,
       cwd,
-      workspaceTreeHash,
+      workspaceObjectId,
+      workspaceAuthorityHash,
       ...(candidate ? { candidate } : {}),
     };
   }
@@ -655,7 +685,8 @@ function buildDelta(
     ...(resolved.candidate ? {
       candidate: {
         candidateId: resolved.candidate.candidateId,
-        treeHash: resolved.candidate.treeHash,
+        objectId: resolved.candidate.finalObjectId,
+        mutationHead: resolved.candidate.mutationHead,
         lineageHash: resolved.candidate.lineageHash,
       },
     } : {}),
@@ -704,7 +735,8 @@ function storedMeasurement(
     commandHash: record.commandHash,
     environment: structuredClone(record.environment),
     environmentHash: record.environmentHash,
-    workspaceTreeHash: record.workspaceTreeHash,
+    workspaceObjectId: record.workspaceObjectId,
+    workspaceAuthorityHash: record.workspaceAuthorityHash,
     ...(record.candidateId ? { candidateId: record.candidateId } : {}),
     bindingHash: record.bindingHash,
     delta: structuredClone(record.delta),
@@ -719,7 +751,8 @@ function parseStoredMeasurement(value: unknown): StoredMeasurementResult {
   const result = plainRecord(value, "workflow stored measurement") as unknown as StoredMeasurementResult;
   exactKeys(result, [
     "authorityId", "measurementId", "policyHash", "samplingHash", "profile", "commandHash", "environment",
-    "environmentHash", "workspaceTreeHash", "candidateId", "bindingHash", "delta", "observations", "artifactDigest",
+    "environmentHash", "workspaceObjectId", "workspaceAuthorityHash",
+    "candidateId", "bindingHash", "delta", "observations", "artifactDigest",
     "diagnosticsArtifactDigest", "samples",
   ], "workflow stored measurement", true);
   if (typeof result.authorityId !== "string"
@@ -801,7 +834,8 @@ function assertComparableBaseline(
 function candidateAuthority(candidate: WorkflowCandidateRecord): JsonObject {
   return {
     candidateId: candidate.candidateId,
-    treeHash: candidate.treeHash,
+    finalObjectId: candidate.finalObjectId,
+    mutationHead: candidate.mutationHead,
     lineageHash: candidate.lineageHash,
     writeScopeHash: candidate.writeScopeHash,
     outputHash: candidate.outputHash,

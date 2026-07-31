@@ -16,8 +16,6 @@ import type { WorkflowInspectorPageKind, WorkflowRunProjection } from "../projec
 import { projectRoot } from "../persistence/paths.js";
 import { WorkflowRegistry } from "../registry/structured-workflows.js";
 import type { JsonObject, JsonValue } from "../types.js";
-import { stableJson } from "../utils/stable-json.js";
-import type { ProjectSnapshotManifest } from "../workspaces/project-snapshot.js";
 import { coordinatorUnitName } from "./coordinator-identity.js";
 import { WorkflowCoordinatorAlreadyRunningError, WorkflowCoordinatorService } from "./coordinator-service.js";
 import type { WorkflowNamedClient, WorkflowNamedResult, WorkflowRunSummary } from "./named-workflow-types.js";
@@ -116,7 +114,7 @@ export class WorkflowNamedService implements WorkflowNamedClient {
     const source = await this.catalog.resolve(input.sourceRunRef);
     if (!source.run) throw new Error(source.error ?? "Replay source is unavailable");
     const sourceSnapshot = await readWorkflowInvocationSnapshot(source.paths.root);
-    await assertReplayProject(source.paths.projectManifest, ctx.cwd);
+    await assertReplayProject(source.paths.database, ctx.cwd);
     await this.refreshDefinitions(ctx);
     const ref = this.registry.resolve(sourceSnapshot.workflowId);
     const launched = await this.launch(
@@ -189,7 +187,7 @@ export class WorkflowNamedService implements WorkflowNamedClient {
         : "";
       if (!binding || binding.sessionId !== owner
         || boundProject !== currentProject) continue;
-      try { await assertReplayProject(entry.paths.projectManifest, ctx.cwd); } catch { continue; }
+      try { await assertReplayProject(entry.paths.database, ctx.cwd); } catch { continue; }
       const value = { entry, run: entry.run, binding };
       if (!TERMINAL.has(entry.run.status)) this.watch(value, binding);
       else if (binding.mode === "async") {
@@ -477,21 +475,21 @@ function readLaunchBinding(entry: WorkflowRunCatalogEntry): WorkflowLaunchBindin
   return origin?.kind === "interactive" ? origin : undefined;
 }
 
-async function assertReplayProject(manifestPath: string, cwd: string): Promise<void> {
-  const { assertProjectSnapshotManifest } = await import("../workspaces/project-snapshot.js");
-  const stat = await fs.promises.lstat(manifestPath);
-  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 64 * 1024 * 1024) {
-    throw new Error("Replay source project manifest is unsafe");
+async function assertReplayProject(databasePath: string, cwd: string): Promise<void> {
+  const reader = WorkflowRunDatabaseReader.open(databasePath);
+  try {
+    const binding = reader.readProjectBinding();
+    if (!binding) throw new Error("Replay source project binding is missing");
+    const [sourceProject, currentProject] = await Promise.all([
+      fs.promises.realpath(binding.canonicalRoot),
+      fs.promises.realpath(projectRoot(cwd)),
+    ]);
+    if (sourceProject !== currentProject) {
+      throw new Error("Replay source belongs to another project");
+    }
+  } finally {
+    reader.close();
   }
-  const source = await fs.promises.readFile(manifestPath, "utf8");
-  const manifest = JSON.parse(source) as ProjectSnapshotManifest;
-  if (source !== `${stableJson(manifest)}\n`) throw new Error("Replay source project manifest is noncanonical");
-  assertProjectSnapshotManifest(manifest);
-  const [sourceProject, currentProject] = await Promise.all([
-    fs.promises.realpath(manifest.sourceRoot),
-    fs.promises.realpath(projectRoot(cwd)),
-  ]);
-  if (sourceProject !== currentProject) throw new Error("Replay source belongs to another project");
 }
 async function delay(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return;

@@ -5,6 +5,7 @@ import type { JsonObject, JsonSchema, JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 import type { AgentWorkerProtocol } from "./sdk-protocol.js";
 import { AGENT_PROGRESS_LIMITS } from "../runtime/agent-progress-limits.js";
+import { isAgentToolCallId } from "./tool-call-id.js";
 
 export const SCHEMALESS_FINISH_RESULT_SCALARS = 32_000;
 
@@ -147,7 +148,7 @@ function finishFromResponse(value: JsonValue): AgentFinishRecord {
   const response = object(value, "finish_work response");
   const finish = object(response.finish, "finish_work receipt");
   if (
-    typeof finish.toolCallId !== "string"
+    !isAgentToolCallId(finish.toolCallId)
     || typeof finish.schemaHash !== "string"
     || !/^sha256:[a-f0-9]{64}$/.test(finish.schemaHash)
     || typeof finish.committedAt !== "string"

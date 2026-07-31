@@ -26,10 +26,12 @@ import {
   type WorkflowMeasurementProjection,
   type WorkflowMetricSetProjection,
   type WorkflowOperationProjection,
+  type WorkflowPresentationGroupProjection,
   type WorkflowResourceProjection,
   type WorkflowRunProjection,
   type WorkflowStructureProjection,
 } from "./types.js";
+import { selectWorkflowPresentationWindow } from "../runtime/presentation-contract.js";
 
 /** One coherent, detached projection. */
 export function readWorkflowRunProjection(
@@ -76,6 +78,45 @@ export function readWorkflowRunProjection(
     const structures = projectedOperations
       .filter(operation => operation.kind === "parallel" || operation.kind === "map" || operation.kind === "candidate")
       .map(operation => projectStructure(database, operation, projectedOperations));
+    const presentations = selectPresentationGroups(
+      database.listPresentationGroups(),
+    ).map(group => {
+      const state = database.readPresentationState(group.groupId);
+      if (!state) {
+        throw new Error(
+          `Workflow projection is missing presentation group ${group.groupId}`,
+        );
+      }
+      const window = selectWorkflowPresentationWindow(
+        state,
+        LIMITS.overviewPresentationItems,
+      );
+      return {
+        groupId: state.groupId,
+        sourceSite: state.sourceSite,
+        occurrence: state.occurrence,
+        ...(state.title ? { title: bounded(state.title, 192) } : {}),
+        status: state.status,
+        settledCount: state.settledCount,
+        totalCount: state.items.length,
+        ...(state.activeOrdinal !== undefined
+          ? { activeOrdinal: state.activeOrdinal }
+          : {}),
+        omittedBefore: window.omittedBefore,
+        omittedAfter: window.omittedAfter,
+        items: window.items.map(item => ({
+          ordinal: item.ordinal,
+          key: bounded(item.key, 64),
+          label: bounded(item.label, 2_000),
+          status: item.status,
+          updatedAt: item.updatedAt,
+          ...(item.endedAt ? { endedAt: item.endedAt } : {}),
+        })),
+        createdAt: state.createdAt,
+        updatedAt: state.updatedAt,
+        ...(state.endedAt ? { endedAt: state.endedAt } : {}),
+      } satisfies WorkflowPresentationGroupProjection;
+    });
     const humanInteractions = projectHumanInteractions(database, projectedOperations, candidates);
     const attemptRecords = database.listOverviewAttempts(LIMITS.overviewAttempts);
     const attempts = attemptRecords.map(attempt => projectAttempt(database, attempt));
@@ -101,6 +142,7 @@ export function readWorkflowRunProjection(
       operations: projectedOperations,
       operationOmittedCount: Math.max(0, database.countOperations() - projectedOperations.length),
       structures,
+      presentations,
       candidates,
       metricSets,
       measurements,
@@ -317,7 +359,8 @@ function projectOperation(
     ...(checkpoint ? { checkpoint: {
       checkpointId: checkpoint.checkpointId,
       workspaceId: checkpoint.workspaceId,
-      treeHash: checkpoint.treeHash,
+      checkpointObjectId: checkpoint.checkpointObjectId,
+      mutationHead: checkpoint.mutationHead,
     } } : {}),
     ...(operation.failure ? { failure: structuredClone(operation.failure) } : {}),
     createdAt: operation.createdAt,
@@ -357,8 +400,8 @@ function projectCandidate(
   database: WorkflowRunDatabaseReader,
   candidate: ReturnType<WorkflowRunDatabaseReader["listCandidates"]>[number],
 ): WorkflowCandidateProjection {
-  const manifest = requireArtifact(database, candidate.manifestArtifactDigest);
-  const diff = requireArtifact(database, candidate.diffArtifactDigest);
+  const authority = requireArtifact(database, candidate.authorityArtifactDigest);
+  const changes = requireArtifact(database, candidate.changesArtifactDigest);
   const verifications = database.listCandidateVerifications(candidate.candidateId).map(verification => ({
     verificationId: verification.verificationId,
     operationId: verification.operationId,
@@ -372,14 +415,15 @@ function projectCandidate(
     ...(candidate.parentCandidateId ? { parentCandidateId: candidate.parentCandidateId } : {}),
     operationId: candidate.operationId,
     state: candidate.state,
-    treeHash: candidate.treeHash,
+    finalObjectId: candidate.finalObjectId,
+    mutationHead: candidate.mutationHead,
     lineageHash: candidate.lineageHash,
     writeScopeHash: candidate.writeScopeHash,
     changedPathCount: candidate.changedPaths.length,
     changedPathPreview: candidate.changedPaths.slice(0, LIMITS.changedPathPreview),
     output: boundedJson(candidate.output),
-    manifest: projectArtifact(manifest),
-    diff: projectArtifact(diff),
+    authority: projectArtifact(authority),
+    changes: projectArtifact(changes),
     verification: verifications,
     ...(measurement ? { measurement: {
       measurementId: measurement.measurementId,
@@ -415,7 +459,8 @@ function projectMeasurement(
     profileId: measurement.profile.id,
     profileHash: measurement.profileHash,
     ...(measurement.candidateId ? { candidateId: measurement.candidateId } : {}),
-    workspaceTreeHash: measurement.workspaceTreeHash,
+    workspaceObjectId: measurement.workspaceObjectId,
+    workspaceAuthorityHash: measurement.workspaceAuthorityHash,
     observations: structuredClone(measurement.observations),
     sampleCount: measurement.samples.length,
     artifact: projectArtifact(requireArtifact(database, measurement.artifactDigest)),
@@ -630,8 +675,28 @@ function boundProjection(projection: WorkflowRunProjection): void {
   while (bytes(projection) > LIMITS.projectionBytes && projection.experiments.length > 0) projection.experiments.shift();
   while (bytes(projection) > LIMITS.projectionBytes && projection.candidates.length > 1) projection.candidates.shift();
   while (bytes(projection) > LIMITS.projectionBytes && projection.structures.length > 0) projection.structures.pop();
+  while (bytes(projection) > LIMITS.projectionBytes
+    && projection.presentations.length > 1) {
+    const terminal = projection.presentations.findIndex(value =>
+      value.status !== "active");
+    if (terminal < 0) break;
+    projection.presentations.splice(terminal, 1);
+  }
   while (bytes(projection) > LIMITS.projectionBytes && projection.metricSets.length > 0) projection.metricSets.pop();
   while (bytes(projection) > LIMITS.projectionBytes && projection.resources.length > 0) projection.resources.pop();
+  while (bytes(projection) > LIMITS.projectionBytes) {
+    const presentation = projection.presentations.find(value =>
+      value.items.length > 1);
+    if (!presentation) break;
+    presentation.items.pop();
+    presentation.omittedAfter++;
+  }
+  while (bytes(projection) > LIMITS.projectionBytes) {
+    const terminal = projection.presentations.findIndex(value =>
+      value.status !== "active");
+    if (terminal < 0) break;
+    projection.presentations.splice(terminal, 1);
+  }
   if (bytes(projection) > LIMITS.projectionBytes) {
     throw new Error(`Workflow projection exceeds ${LIMITS.projectionBytes} bytes after bounded reduction`);
   }
@@ -645,6 +710,23 @@ function boundedJson(value: JsonValue, maximumBytes = 16 * 1024): JsonValue {
   return size <= maximumBytes ? copy : { detailOmitted: true, bytes: size };
 }
 function shortRunId(runId: string): string { return runId.replace(/^flow_test_/u, "").slice(0, 12); }
+
+function selectPresentationGroups(
+  groups: ReturnType<WorkflowRunDatabaseReader["listPresentationGroups"]>,
+): ReturnType<WorkflowRunDatabaseReader["listPresentationGroups"]> {
+  if (groups.length <= LIMITS.overviewPresentationGroups) return groups;
+  const selected = new Set<string>();
+  for (const group of groups) {
+    if (group.status === "active") selected.add(group.groupId);
+  }
+  for (let index = groups.length - 1;
+    index >= 0 && selected.size < LIMITS.overviewPresentationGroups;
+    index--) {
+    selected.add(groups[index]!.groupId);
+  }
+  return groups.filter(group => selected.has(group.groupId));
+}
+
 function plainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }

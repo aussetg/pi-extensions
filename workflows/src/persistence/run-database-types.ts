@@ -10,6 +10,10 @@ import type {
   WorkflowLaunchAuthority,
   WorkflowLaunchOrigin,
 } from "./workflow-launch-origin.js";
+import type {
+  WorkflowPresentationGroupStatus,
+  WorkflowPresentationItemStatus,
+} from "../runtime/presentation-contract.js";
 
 export type WorkflowRunStatus =
   | "queued"
@@ -58,7 +62,7 @@ export interface WorkflowRunRecord {
   };
   invocationHash: string;
   resourcesHash: string;
-  projectSnapshotHash: string;
+  projectBindingHash: string;
   routeSnapshotHash: string;
   staticResourcesHash: string;
   contextIdentityHash: string;
@@ -93,6 +97,33 @@ export interface WorkflowRunEvent {
   candidateId?: string;
   payload: JsonObject;
   at: string;
+}
+
+export interface WorkflowPresentationItemRecord {
+  groupId: string;
+  ordinal: number;
+  key: string;
+  label: string;
+  status: WorkflowPresentationItemStatus;
+  updatedAt: string;
+  endedAt?: string;
+}
+
+export interface WorkflowPresentationGroupRecord {
+  groupId: string;
+  runId: string;
+  sourceSite: string;
+  occurrence: number;
+  manifestHash: string;
+  title?: string;
+  status: WorkflowPresentationGroupStatus;
+  itemCount: number;
+  settledCount: number;
+  activeOrdinal?: number;
+  nextOrdinal?: number;
+  createdAt: string;
+  updatedAt: string;
+  endedAt?: string;
 }
 
 export interface WorkflowHumanInteractionRecord {
@@ -319,15 +350,131 @@ export interface WorkflowCoordinatorTelemetryRecord {
   endedAt?: string;
 }
 
+export interface WorkflowBtrfsPhysicalAuthorityRecord {
+  format: "pi-workflow-btrfs-physical-authority-v1";
+  filesystemUuid: string;
+  metadataUuid: string;
+  subvolumeUuid: string;
+  parentUuid: string;
+  receivedUuid: string;
+  readOnly: boolean;
+}
+
+export type WorkflowBtrfsSubvolumeInspectionRecord = Omit<
+  WorkflowBtrfsPhysicalAuthorityRecord,
+  "format"
+> & {
+  format: "pi-workflow-btrfs-inspection-v1";
+  subvolumeId: string;
+  generation: string;
+  changeTransaction: string;
+  creationTransaction: string;
+  rootItemFlags: string;
+};
+
+export type WorkflowSubvolumeObjectRole =
+  | "launch"
+  | "workspace"
+  | "checkpoint"
+  | "candidate"
+  | "pre-apply"
+  | "replay";
+
+export type WorkflowSubvolumeObjectLifecycle =
+  | "active"
+  | "retained"
+  | "delete-pending"
+  | "deleted"
+  | "quarantined";
+
+export type WorkflowSubvolumeActionOwnerKind =
+  | "launch"
+  | "operation"
+  | "workspace-epoch"
+  | "checkpoint"
+  | "candidate"
+  | "apply"
+  | "run-deletion";
+
+/** Durable intent/receipt around one Btrfs namespace operation. */
+export interface WorkflowSubvolumeActionRecord {
+  actionId: string;
+  runId: string;
+  objectId: string;
+  kind: "snapshot" | "delete";
+  state: "pending" | "committed" | "quarantined";
+  sourceObjectId?: string;
+  sourceAuthority: WorkflowBtrfsPhysicalAuthorityRecord;
+  sourceAuthorityHash: string;
+  targetRole: WorkflowSubvolumeObjectRole;
+  targetLifecycle: Extract<WorkflowSubvolumeObjectLifecycle, "active" | "retained">;
+  targetName: string;
+  requestedReadOnly: boolean;
+  ownerKind: WorkflowSubvolumeActionOwnerKind;
+  ownerId: string;
+  syscallErrno?: number;
+  failure?: JsonObject;
+  intentAt: string;
+  committedAt?: string;
+  quarantinedAt?: string;
+}
+
+/** Receipted exact Btrfs object; storage name is only its locator. */
+export interface WorkflowSubvolumeObjectRecord {
+  objectId: string;
+  runId: string;
+  role: WorkflowSubvolumeObjectRole;
+  lifecycle: WorkflowSubvolumeObjectLifecycle;
+  creationActionId: string;
+  sourceObjectId?: string;
+  authority: WorkflowBtrfsPhysicalAuthorityRecord;
+  authorityHash: string;
+  bindingHash: string;
+  storageName: string;
+  inspection: WorkflowBtrfsSubvolumeInspectionRecord;
+  createdAt: string;
+  deleteActionId?: string;
+  deletedAt?: string;
+}
+
+export interface WorkflowProjectGitPointerRecord {
+  bytesBase64: string;
+  hash: string;
+  gitDir: string;
+}
+
+/**
+ * One exact admitted live project and the IDs reserved for its immutable
+ * launch snapshot. The live path is a locator; liveAuthority is its identity.
+ */
+export interface WorkflowProjectBindingRecord {
+  runId: string;
+  projectId: string;
+  canonicalRoot: string;
+  cwdRelative: string;
+  liveAuthority: WorkflowBtrfsPhysicalAuthorityRecord;
+  liveAuthorityHash: string;
+  gitPointer?: WorkflowProjectGitPointerRecord;
+  storageFilesystemUuid: string;
+  storageMetadataUuid: string;
+  bootstrapVersion: "pi-workflow-btrfs-project-v1";
+  launchActionId: string;
+  launchObjectId: string;
+  bindingHash: string;
+  admittedAt: string;
+}
+
 export interface WorkflowWorkspaceCheckpointRecord {
   checkpointId: string;
   runId: string;
   operationId: string;
   workspaceId: string;
-  treeHash: string;
+  sourceEpoch: number;
+  sourceObjectId: string;
+  mutationHead: string;
+  checkpointObjectId: string;
   lineageHash?: string;
   writeScopeHash?: string;
-  storagePath: string;
   createdAt: string;
 }
 
@@ -337,15 +484,69 @@ export interface WorkflowCandidateWorkspaceRecord {
   candidateOperationId: string;
   bodyScopeId: string;
   parentCandidateId?: string;
-  state: "mutable" | "frozen" | "abandoned";
-  initialTreeHash: string;
+  state: "planned" | "mutable" | "frozen" | "abandoned";
+  baseObjectId: string;
   baseLineageHash: string;
+  inheritedMutationHead: string;
   writeScope: JsonValue;
   writeScopeHash: string;
-  rootPath: string;
+  initialActionId: string;
+  initialObjectId: string;
   failure?: JsonObject;
   createdAt: string;
   endedAt?: string;
+}
+
+export interface WorkflowWorkspaceEpochRecord {
+  workspaceId: string;
+  epoch: number;
+  runId: string;
+  objectId: string;
+  baseObjectId: string;
+  inheritedMutationHead: string;
+  currentMutationHead: string;
+  state: "active" | "retired" | "frozen" | "abandoned";
+  failure?: JsonObject;
+  createdAt: string;
+  endedAt?: string;
+}
+
+export interface WorkflowWorkspaceMutationRecord {
+  mutationId: string;
+  runId: string;
+  workspaceId: string;
+  epoch: number;
+  executionId: string;
+  attemptId: string;
+  toolCallId: string;
+  toolName: "edit" | "write" | "delete_file";
+  requestHash: string;
+  parentHead: string;
+  resultHead: string;
+  path: string;
+  steps: JsonValue;
+  beforeFingerprint: JsonObject;
+  beforeFingerprintHash: string;
+  afterFingerprint: JsonObject;
+  afterFingerprintHash: string;
+  postimagePath?: string;
+  response: JsonValue;
+  responseHash: string;
+  state: "pending" | "committed" | "quarantined";
+  failure?: JsonObject;
+  intentAt: string;
+  committedAt?: string;
+  quarantinedAt?: string;
+}
+
+export interface WorkflowCandidatePathStateRecord {
+  ordinal: number;
+  path: string;
+  launchFingerprint: JsonObject;
+  launchFingerprintHash: string;
+  finalFingerprint: JsonObject;
+  finalFingerprintHash: string;
+  lastMutationId: string;
 }
 
 export type WorkflowCandidateState =
@@ -363,14 +564,16 @@ export interface WorkflowCandidateRecord {
   workspaceId: string;
   bodyScopeId: string;
   parentCandidateId?: string;
-  treeHash: string;
+  finalObjectId: string;
+  mutationHead: string;
   lineageHash: string;
   writeScopeHash: string;
   output: JsonValue;
   outputHash: string;
   changedPaths: string[];
-  manifestArtifactDigest: string;
-  diffArtifactDigest: string;
+  pathStates: WorkflowCandidatePathStateRecord[];
+  authorityArtifactDigest: string;
+  changesArtifactDigest: string;
   state: WorkflowCandidateState;
   disposition?: WorkflowCandidateDispositionRecord;
   appliedReceiptId?: string;
@@ -442,7 +645,8 @@ export interface WorkflowMeasurementRecord {
   commandHash: string;
   environment: JsonObject;
   environmentHash: string;
-  workspaceTreeHash: string;
+  workspaceObjectId: string;
+  workspaceAuthorityHash: string;
   candidateId?: string;
   bindingHash: string;
   delta: MetricCohortDelta;
@@ -484,6 +688,7 @@ export interface WorkflowCandidateApplyRecord {
   candidateId: string;
   operationId: string;
   approvalId: string;
+  preApplyObjectId: string;
   verificationBindingHash: string;
   authorityHash: string;
   appliedAt: string;

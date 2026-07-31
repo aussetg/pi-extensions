@@ -2,7 +2,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync as NativeDatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
-import { cloneCandidateTree, scanCandidateTree } from "../src/candidates/tree.js";
 import { parseWorkflow } from "../src/definition/workflow-frontend.js";
 import {
   WorkflowRunDatabase,
@@ -10,6 +9,7 @@ import {
   type WorkflowScopeRecord,
 } from "../src/persistence/run-database.js";
 import { createWorkflowInvocationSnapshot } from "../src/persistence/workflow-invocation.js";
+import { workflowTestProjectBinding } from "./workflow-btrfs-fixture.js";
 import { defaultWorkflowRegistryPolicy } from "../src/registry/workflow-policy.js";
 import {
   workflowDefinitionHash,
@@ -439,39 +439,6 @@ describe("workflow causal replay", () => {
     pair.target.database.validateIntegrity();
   });
 
-  it("restores an exact workspace checkpoint before committing a workspace replay", async () => {
-    const pair = createPair();
-    const sourceWorkspace = await createWorkspaceEffect(pair.source, "before", "after");
-    const targetWorkspace = await createWorkspaceEffect(pair.target, "before");
-    const replay = await openReplay(pair);
-    const decision = await replay.tryReplayCall({
-      operationId: targetWorkspace.effect.operationId,
-      semanticKey: hash("workspace-effect"),
-      completionAuthority: "host-effect",
-      replayPolicy: "workspace",
-      workspace: {
-        workspaceId: targetWorkspace.workspaceId,
-        lineageHash: hash("target-lineage"),
-        expectedPreTreeHash: targetWorkspace.initialTreeHash,
-      },
-      at: time(pair.target.database),
-    });
-    expect(decision).toMatchObject({
-      kind: "hit",
-      workspaceRestored: true,
-      workspaceCheckpoint: {
-        workspaceId: targetWorkspace.workspaceId,
-        treeHash: sourceWorkspace.postTreeHash,
-        writeScopeHash: targetWorkspace.writeScopeHash,
-      },
-    });
-    expect(fs.readFileSync(path.join(targetWorkspace.root, "value.txt"), "utf8")).toBe("after");
-    const call = pair.target.database.readScopeCall(targetWorkspace.effect.operationId)!;
-    expect(call.postWorkspaceCheckpointId).toBe((decision as { workspaceCheckpoint: { checkpointId: string } })
-      .workspaceCheckpoint.checkpointId);
-    pair.target.database.validateIntegrity();
-  });
-
   it("fails closed on corrupt source evidence without committing a partial target call", async () => {
     const pair = createPair();
     const source = claim(pair.source.database, pair.source.rootScope, 0, "agent", "artifact-corrupt");
@@ -527,34 +494,6 @@ describe("workflow causal replay", () => {
       })).toMatchObject({ kind: "hit", source: { callKey: sourceCall.callKey } });
       pair.target.database.validateIntegrity();
     }
-  });
-
-  it("recovers after workspace restoration but before replay evidence commits", async () => {
-    const pair = createPair();
-    const sourceWorkspace = await createWorkspaceEffect(pair.source, "before", "after-crash");
-    const targetWorkspace = await createWorkspaceEffect(pair.target, "before");
-    const crashed = await openReplay(pair, "after-workspace-restored");
-    const request = {
-      operationId: targetWorkspace.effect.operationId,
-      semanticKey: hash("workspace-effect"),
-      completionAuthority: "host-effect" as const,
-      replayPolicy: "workspace" as const,
-      workspace: {
-        workspaceId: targetWorkspace.workspaceId,
-        lineageHash: hash("target-lineage"),
-        expectedPreTreeHash: targetWorkspace.initialTreeHash,
-      },
-      at: time(pair.target.database),
-    };
-    await expect(crashed.tryReplayCall(request)).rejects.toThrow("crash:after-workspace-restored");
-    expect(pair.target.database.readScopeCall(targetWorkspace.effect.operationId)).toBeUndefined();
-    expect(fs.readFileSync(path.join(targetWorkspace.root, "value.txt"), "utf8")).toBe("after-crash");
-    crashed.close();
-    closeables.delete(crashed);
-    const resumed = await openReplay(pair);
-    expect(await resumed.tryReplayCall(request)).toMatchObject({
-      kind: "hit", source: { callKey: sourceWorkspace.call!.callKey }, workspaceRestored: false,
-    });
   });
 
   it("recovers a structural join committed immediately before a crash", async () => {
@@ -680,7 +619,10 @@ function createRun(runDir: string, runId: string, workflowId: string, source = S
   const database = track(WorkflowRunDatabase.create(databasePath, {
     runId,
     snapshot,
-    projectSnapshotHash: hash("project"),
+    projectBinding: workflowTestProjectBinding(
+      runId,
+      "2026-01-01T00:00:00.000Z",
+    ),
     routeSnapshotHash: hash("routes"),
     staticResourcesHash: hash("static-resources"),
     contextIdentityHash: hash("context"),
@@ -888,76 +830,6 @@ function writeArtifact(
   fs.writeFileSync(path.join(runDir, bodyPath), body, { mode: 0o400 });
   fs.writeFileSync(path.join(directory, "metadata.json"), stableJson({ ...record }), { mode: 0o400 });
   return record;
-}
-
-async function createWorkspaceEffect(
-  run: ReturnType<typeof createRun>,
-  initial: string,
-  post?: string,
-) {
-  const candidate = claim(run.database, run.rootScope, 0, "candidate", "candidate-input");
-  const bodySeed = workflowLaneSeed({
-    parentPreviousCallKey: WORKFLOW_ROOT_SCOPE_SEED,
-    ownerOperationPath: candidate.path,
-    ownerKind: "candidate",
-    childKind: "candidate-body",
-  });
-  const body = run.database.createChildScopes(run.database.readRun().revision, candidate.operationId, [{
-    kind: "candidate-body", seedKey: bodySeed,
-  }], time(run.database)).scopes[0]!;
-  const workspaceId = `workspace_${run.database.readRun().runId.replace(/[^a-z0-9]/gu, "")}`;
-  const rootPath = `workspaces/candidates/${workspaceId}/project`;
-  const root = path.join(run.runDir, rootPath);
-  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(path.join(root, "value.txt"), initial);
-  const initialTree = (await scanCandidateTree(root)).treeHash;
-  const writeScopeHash = hash("workspace-write-scope");
-  run.database.createCandidateWorkspace({
-    expectedRevision: run.database.readRun().revision,
-    workspaceId,
-    candidateOperationId: candidate.operationId,
-    bodyScopeId: body.scopeId,
-    initialTreeHash: initialTree,
-    baseLineageHash: hash("workspace-base-lineage"),
-    writeScope: { allow: ["value.txt"] },
-    writeScopeHash,
-    rootPath,
-    at: time(run.database),
-  });
-  const effect = claim(run.database, body.scopeId, 0, "command", "workspace-input");
-  if (!post) return { candidate, body, effect, workspaceId, root, initialTreeHash: initialTree, writeScopeHash };
-
-  fs.writeFileSync(path.join(root, "value.txt"), post);
-  const postTreeHash = (await scanCandidateTree(root)).treeHash;
-  const checkpointId = `checkpoint_${run.database.readRun().runId.replace(/[^a-z0-9]/gu, "")}`;
-  const storagePath = `workspaces/checkpoints/${checkpointId}`;
-  const checkpointRoot = path.join(run.runDir, storagePath);
-  const manifest = await cloneCandidateTree(root, checkpointRoot, { durable: true });
-  if (manifest.treeHash !== postTreeHash) throw new Error("source checkpoint clone changed");
-  const checkpoint = {
-    checkpointId,
-    runId: run.database.readRun().runId,
-    operationId: effect.operationId,
-    workspaceId,
-    treeHash: postTreeHash,
-    lineageHash: hash("source-lineage"),
-    writeScopeHash,
-    storagePath,
-    createdAt: time(run.database),
-  };
-  const call = completeFresh(run.database, effect, {
-    previous: bodySeed,
-    semantic: "workspace-effect",
-    authority: "host-effect",
-    policy: "workspace",
-    result: { changed: true },
-    postWorkspaceCheckpointId: checkpointId,
-    workspaceCheckpoint: checkpoint,
-  });
-  return {
-    candidate, body, effect, workspaceId, root, initialTreeHash: initialTree,
-    writeScopeHash, postTreeHash, call, checkpoint,
-  };
 }
 
 function hash(value: string) { return stableHash({ value }); }

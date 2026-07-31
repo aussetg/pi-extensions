@@ -23,8 +23,7 @@ import type { WorkflowAgentDescriptor } from "../definition/workflow-types.js";
 import type { WorkflowRunDatabase } from "../persistence/run-database.js";
 import type { WorkflowInvocationSnapshot } from "../persistence/workflow-invocation.js";
 import type { JsonObject, JsonSchema, JsonValue } from "../types.js";
-import { stableHash } from "../utils/hashes.js";
-import { stableJson } from "../utils/stable-json.js";
+import { sha256, stableHash } from "../utils/hashes.js";
 import { cloneStorageFile } from "../utils/storage-clone.js";
 import type { VerificationProfileSnapshot, VerificationCommandGate } from "../verification/profiles.js";
 import { verificationCommandProfile } from "../verification/environment.js";
@@ -32,7 +31,6 @@ import {
   generateCandidateReviewDiff,
   WorkflowCandidateReviewDiffError,
 } from "../candidates/review-diff.js";
-import { scanCandidateTree } from "../candidates/tree.js";
 import {
   WorkflowAgentEffectExecutionError,
   type WorkflowAgentEffectExecutor,
@@ -44,15 +42,44 @@ import {
   type WorkflowVerificationExecutor,
 } from "./effect-adapters.js";
 import { WorkflowHumanSuspension } from "./semantic-engine.js";
-import { scanProjectSource } from "../workspaces/project-snapshot.js";
 import { withWorkflowApplyLock } from "../workspaces/apply-lock.js";
+import {
+  BtrfsNativeHelper,
+  BtrfsNativeHelperError,
+  type BtrfsPhysicalAuthorityV1,
+} from "../workspaces/btrfs-native.js";
+import {
+  WorkflowBtrfsObjectStore,
+  mintWorkflowSubvolumeActionId,
+  mintWorkflowSubvolumeObjectId,
+} from "../workspaces/btrfs-object-store.js";
+import { WorkflowBtrfsProjectStorage } from "../workspaces/btrfs-project-storage.js";
+import {
+  fingerprintWorkflowPath,
+  sameWorkflowPathFingerprint,
+} from "../workspaces/mutations.js";
+
+export type WorkflowApprovalMode = "auto-approve" | "require-approval";
+
+export const DEFAULT_WORKFLOW_APPROVAL_MODE: WorkflowApprovalMode = "auto-approve";
+
+export interface WorkflowProductionApplyExecutorOptions {
+  approvalMode?: WorkflowApprovalMode;
+  now?: () => Date;
+}
 
 /** Production bridge from reviewed agent descriptors to the supervised SDK worker. */
 export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecutor {
   constructor(
     private readonly executor: AgentExecutor,
     private readonly protocol: AgentProtocolServer,
-    private readonly launchWorkspace: { root: string; cwd: string; treeHash: string },
+    private readonly launchWorkspace: {
+      root: string;
+      cwd: string;
+      objectId: string;
+      authorityHash: string;
+      mutationHead: string;
+    },
     private readonly eventSink: AgentEventSink = { emit: async () => undefined },
   ) {}
 
@@ -61,28 +88,46 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
     const executionId = request.attempt.executionId;
     if (!executionId) throw new Error("Workflow agent attempt lacks an execution id");
     const workspace: AgentWorkspaceHandle = request.workspace
-      ? {
+      ? request.workspace.record.state === "mutable"
+        ? {
           mode: "candidate",
           root: request.workspace.root,
           cwd: request.workspace.cwd,
-          preTreeHash: request.workspace.currentTreeHash,
+          authorityHash: request.workspace.authorityHash,
           workspace: {
             kind: "candidate",
             workspaceId: request.workspace.record.workspaceId,
-            treeHash: request.workspace.currentTreeHash,
+            objectId: request.workspace.object.objectId,
+            authorityHash: request.workspace.authorityHash,
+            mutationHead: request.workspace.mutationHead,
             lineageHash: request.workspace.record.baseLineageHash,
             writeScopeHash: request.workspace.record.writeScopeHash,
           },
         }
+        : {
+            mode: "read-only",
+            root: request.workspace.root,
+            cwd: request.workspace.cwd,
+            authorityHash: request.workspace.authorityHash,
+            workspace: {
+              kind: "snapshot",
+              workspaceId: request.workspace.record.workspaceId,
+              objectId: request.workspace.object.objectId,
+              authorityHash: request.workspace.authorityHash,
+              mutationHead: request.workspace.mutationHead,
+            },
+          }
       : {
           mode: "read-only",
           root: this.launchWorkspace.root,
           cwd: this.launchWorkspace.cwd,
-          preTreeHash: this.launchWorkspace.treeHash,
+          authorityHash: this.launchWorkspace.authorityHash,
           workspace: {
             kind: "snapshot",
-            workspaceId: `snapshot_${this.launchWorkspace.treeHash.slice(7, 39)}`,
-            treeHash: this.launchWorkspace.treeHash,
+            workspaceId: `snapshot_${this.launchWorkspace.objectId.slice(4)}`,
+            objectId: this.launchWorkspace.objectId,
+            authorityHash: this.launchWorkspace.authorityHash,
+            mutationHead: this.launchWorkspace.mutationHead,
           },
         };
     let observed: AgentExecutionResult | undefined;
@@ -95,7 +140,15 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
           operationId: request.operation.operationId,
           attemptId: request.attempt.attemptId,
           outputSchema: request.descriptor.output,
-          workspace: { mode: workspace.mode === "candidate" ? "candidate" : "read-only", root: workspace.root, cwd: workspace.cwd },
+          workspace: {
+            mode: workspace.mode === "candidate" ? "candidate" : "read-only",
+            root: workspace.root,
+            cwd: workspace.cwd,
+            workspaceId: workspace.workspace.workspaceId,
+            objectId: workspace.workspace.objectId,
+            authorityHash: workspace.workspace.authorityHash,
+            mutationHead: workspace.workspace.mutationHead,
+          },
           network: request.descriptor.network,
           signal: request.signal,
         });
@@ -273,18 +326,28 @@ export class WorkflowProductionVerificationExecutor implements WorkflowVerificat
     if (!profile || profile.hash !== request.binding.authority.profileHash) throw new Error("Pinned verification profile is corrupt");
     const evidence: JsonObject = {};
     const failures: string[] = [];
-    const tree = await scanCandidateTree(request.workspace.root);
-    if (tree.treeHash !== request.candidate.treeHash) {
-      throw new Error("Frozen candidate tree changed before verification");
+    if (request.workspace.object.objectId !== request.candidate.finalObjectId
+      || request.workspace.authorityHash !== request.workspace.object.bindingHash
+      || request.workspace.mutationHead !== request.candidate.mutationHead) {
+      throw new Error("Frozen candidate object changed before verification");
     }
     if (profile.diffInspection.requireChanges && request.candidate.changedPaths.length === 0) failures.push("candidate has no changes");
     if (request.candidate.changedPaths.length > profile.diffInspection.maximumChangedPaths) failures.push("too many changed paths");
-    for (const changed of request.candidate.changedPaths) {
-      const entry = tree.entries.find(value => value.path === changed);
-      if (entry?.type === "file" && entry.bytes > profile.diffInspection.maximumFileBytes) failures.push(`${changed} is too large`);
-      if (entry?.type === "file" && profile.diffInspection.forbidSecrets) {
-        const text = await fs.promises.readFile(path.join(request.workspace.root, changed), "utf8");
-        if (/(?:api[_-]?key|secret|private[_-]?key)\s*[:=]/iu.test(text)) failures.push(`${changed} resembles a secret`);
+    for (const state of request.candidate.pathStates) {
+      if (state.finalFingerprint.kind !== "file") continue;
+      const file = path.join(request.workspace.root, state.path);
+      const bytes = await fs.promises.readFile(file);
+      if (bytes.byteLength > profile.diffInspection.maximumFileBytes) {
+        failures.push(`${state.path} is too large`);
+      }
+      if (sha256(bytes) !== state.finalFingerprint.digest) {
+        throw new Error(`Frozen candidate path changed at ${state.path}`);
+      }
+      if (profile.diffInspection.forbidSecrets
+        && /(?:api[_-]?key|secret|private[_-]?key)\s*[:=]/iu.test(
+          bytes.toString("utf8"),
+        )) {
+        failures.push(`${state.path} resembles a secret`);
       }
     }
     evidence.tests = await this.runGate("tests", profile.tests, request, failures);
@@ -307,7 +370,9 @@ export class WorkflowProductionVerificationExecutor implements WorkflowVerificat
         location: { line: 1, column: 1 },
       };
       const reviewInputs = path.join(this.runDir, "sessions", request.operation.operationId, "review-inputs");
-      const metadata = this.products.store.database.readArtifact(request.candidate.diffArtifactDigest);
+      const metadata = this.products.store.database.readArtifact(
+        request.candidate.changesArtifactDigest,
+      );
       if (!metadata) throw new Error("Candidate diff metadata is unavailable for adversarial review");
       const context = await this.products.store.putJson({
         kind: "verification-review-context",
@@ -355,8 +420,8 @@ export class WorkflowProductionVerificationExecutor implements WorkflowVerificat
           },
           prompt: [
             "Inspect the exact candidate workspace and all three attached inputs.",
-            "candidateDiff is the complete Git binary patch for file contents, symlinks, and regular-file modes.",
-            "candidateMetadata is the authoritative tree delta, including directory changes; paths absent from it are unchanged baseline.",
+        "candidateDiff is a bounded Git binary patch for every ledger-recorded changed path.",
+        "candidateMetadata is the authoritative mutation delta; paths absent from it were not durably mutated.",
             "verificationContext contains the reviewed workflow input, candidate claims, changed paths, and configured gate results.",
             "Judge the delta against that exact objective and evidence. Do not require unrelated or unconfigured repository-wide checks.",
             "Report passed only when the delta is safe, correct, scoped, and adequately tested.",
@@ -424,107 +489,116 @@ export class WorkflowProductionVerificationExecutor implements WorkflowVerificat
     const workspace = request.workspace.record;
     if (workspace.runId !== request.run.runId
       || workspace.workspaceId !== request.candidate.workspaceId
-      || workspace.state !== "frozen"
-      || path.resolve(request.workspace.root)
-        !== containedRunPath(this.runDir, workspace.rootPath)) {
+      || workspace.state !== "frozen") {
       throw new Error("Candidate review workspace authority is corrupt");
     }
-    let baselineRoot: string;
-    let expectedBaselineTreeHash: string;
-    if (request.candidate.parentCandidateId) {
-      const parent = this.products.store.database.readCandidate(
-        request.candidate.parentCandidateId,
-      );
-      const parentWorkspace = parent
-        ? this.products.store.database.readCandidateWorkspace(parent.workspaceId)
-        : undefined;
-      if (!parent || !parentWorkspace
-        || parent.runId !== request.run.runId
-        || parentWorkspace.runId !== request.run.runId
-        || parentWorkspace.state !== "frozen"
-        || workspace.parentCandidateId !== parent.candidateId
-        || parent.treeHash !== workspace.initialTreeHash) {
-        throw new Error("Candidate review baseline authority is unavailable");
-      }
-      baselineRoot = containedRunPath(this.runDir, parentWorkspace.rootPath);
-      expectedBaselineTreeHash = parent.treeHash;
-    } else {
-      if (workspace.parentCandidateId
-        || workspace.initialTreeHash !== request.run.projectSnapshotHash) {
-        throw new Error("Candidate review launch baseline authority is corrupt");
-      }
-      baselineRoot = path.join(this.runDir, "context", "project");
-      expectedBaselineTreeHash = request.run.projectSnapshotHash;
+    const database = this.products.store.database;
+    const baseline = database.readSubvolumeObject(workspace.baseObjectId);
+    const candidate = database.readSubvolumeObject(
+      request.candidate.finalObjectId,
+    );
+    if (!baseline || !candidate || !baseline.authority.readOnly
+      || !candidate.authority.readOnly
+      || candidate.bindingHash !== request.workspace.authorityHash) {
+      throw new Error("Candidate review object authority is unavailable");
     }
-
-    const [baselineBefore, candidateBefore] = await Promise.all([
-      scanCandidateTree(baselineRoot),
-      scanCandidateTree(request.workspace.root),
-    ]);
-    if (baselineBefore.treeHash !== expectedBaselineTreeHash
-      || candidateBefore.treeHash !== request.candidate.treeHash) {
-      throw new Error("Candidate review trees differ from their frozen authority");
-    }
+    const baselineRoot = containedRunPath(
+      this.runDir,
+      path.join("trees", baseline.storageName),
+    );
     const text = await generateCandidateReviewDiff({
       baselineRoot,
       candidateRoot: request.workspace.root,
       temporaryRoot,
       maximumBytes,
+      changedPaths: request.candidate.changedPaths,
       signal: request.signal,
     });
-    const [baselineAfter, candidateAfter] = await Promise.all([
-      scanCandidateTree(baselineRoot),
-      scanCandidateTree(request.workspace.root),
-    ]);
-    if (baselineAfter.treeHash !== baselineBefore.treeHash
-      || candidateAfter.treeHash !== candidateBefore.treeHash) {
-      throw new Error("Candidate review tree changed while its diff was captured");
-    }
     return (await this.products.store.putText({
       kind: "candidate-review-diff",
       text,
       maximumBytes,
       metadata: {
-        baseTreeHash: baselineBefore.treeHash,
-        candidateTreeHash: candidateBefore.treeHash,
+        baseObjectId: baseline.objectId,
+        baseAuthorityHash: baseline.bindingHash,
+        candidateObjectId: candidate.objectId,
+        candidateAuthorityHash: candidate.bindingHash,
+        mutationHead: request.candidate.mutationHead,
       },
     })).record;
   }
 }
 
 export class WorkflowProductionApplyExecutor implements WorkflowApplyExecutor {
+  private readonly approvalMode: WorkflowApprovalMode;
+  private readonly now: () => Date;
+  private readonly helper = new BtrfsNativeHelper();
+  private readonly objects: WorkflowBtrfsObjectStore;
+  private readonly project: WorkflowBtrfsProjectStorage;
+
   constructor(
     private readonly database: WorkflowRunDatabase,
+    runDir: string,
     private readonly sourceRoot: string,
-    private readonly launchRoot: string,
-    private readonly launchTreeHash: string,
-    private readonly now: () => Date = () => new Date(),
-  ) {}
+    options: WorkflowProductionApplyExecutorOptions = {},
+  ) {
+    this.approvalMode = options.approvalMode ?? DEFAULT_WORKFLOW_APPROVAL_MODE;
+    if (this.approvalMode !== "auto-approve"
+      && this.approvalMode !== "require-approval") {
+      throw new TypeError("Workflow approval mode is invalid");
+    }
+    this.now = options.now ?? (() => new Date());
+    const runId = database.readRun().runId;
+    this.objects = new WorkflowBtrfsObjectStore(
+      runDir,
+      runId,
+      database,
+      this.helper,
+      this.now,
+    );
+    this.project = new WorkflowBtrfsProjectStorage(
+      runDir,
+      runId,
+      database,
+      this.helper,
+      this.now,
+    );
+  }
 
   async apply(request: Parameters<WorkflowApplyExecutor["apply"]>[0]) {
     let interaction = this.database.readHumanInteractionByOperation(request.operation.operationId);
     if (!interaction) {
-      const live = await scanProjectSource(this.sourceRoot);
+      const observed = await observeApplyPaths(
+        this.sourceRoot,
+        request.candidate.pathStates,
+      );
       const requestBody = {
         kind: "apply",
         operationId: request.operation.operationId,
         candidateId: request.candidate.candidateId,
-        candidateTreeHash: request.candidate.treeHash,
+        candidateObjectId: request.candidate.finalObjectId,
+        candidateMutationHead: request.candidate.mutationHead,
         verificationBindingHash: request.verification.bindingHash,
         changedPaths: request.candidate.changedPaths,
-        observedLiveTreeHash: live.treeHash,
+        observedPathStatesHash: stableHash(observed),
+        approvalMode: this.approvalMode,
       } as JsonObject;
       const challengeHash = stableHash(requestBody);
       const interactionId = `interaction_${stableHash({ operationId: request.operation.operationId, challengeHash }).slice(7, 39)}`;
-      interaction = this.database.requestHumanInteraction({
+      const interactionRequest = {
         expectedRevision: this.database.readRun().revision,
         interactionId,
         operationId: request.operation.operationId,
-        kind: "apply",
         challengeHash,
         request: requestBody,
         at: timestamp(this.now),
-      });
+      };
+      interaction = this.approvalMode === "auto-approve"
+        ? this.database.autoApproveApplyInteraction(interactionRequest)
+        : this.database.requestHumanInteraction({
+            ...interactionRequest,
+            kind: "apply",
+          });
     }
     if (interaction.status === "waiting") throw new WorkflowHumanSuspension(interaction.interactionId, {
       category: "human", code: "apply-waiting", summary: "Workflow is waiting for exact apply approval",
@@ -533,20 +607,58 @@ export class WorkflowProductionApplyExecutor implements WorkflowApplyExecutor {
     if (interaction.status === "rejected") throw new Error("Exact workflow apply was rejected by the human");
     if (interaction.status !== "approved") throw new Error(`Workflow apply interaction is ${interaction.status}`);
 
+    let preApplyObjectId: string | undefined;
     await withWorkflowApplyLock(this.sourceRoot, request.signal, async () => {
-      const candidateTree = await scanCandidateTree(request.workspace.root);
-      if (candidateTree.treeHash !== request.candidate.treeHash) {
-        throw new Error("Frozen candidate tree changed before apply");
+      const binding = this.database.readProjectBinding();
+      if (!binding || path.resolve(binding.canonicalRoot)
+        !== path.resolve(this.sourceRoot)) {
+        throw new Error("Workflow apply project binding is unavailable");
       }
-      await applyWorkflowCandidateTree({
+      await this.project.validateBinding(binding, request.signal);
+      const candidateObject = this.database.readSubvolumeObject(
+        request.candidate.finalObjectId,
+      );
+      if (!candidateObject || candidateObject.role !== "candidate"
+        || candidateObject.bindingHash !== request.workspace.authorityHash) {
+        throw new Error("Workflow apply candidate object is unavailable");
+      }
+      await this.objects.validateObject(candidateObject, request.signal);
+      const prior = this.database.listSubvolumeActions().find(action =>
+        action.kind === "snapshot"
+          && action.targetRole === "pre-apply"
+          && action.ownerKind === "apply"
+          && action.ownerId === request.operation.operationId);
+      const preApply = prior
+        ? await this.objects.recoverSnapshot(prior.actionId, {
+            liveSourcePath: this.sourceRoot,
+            signal: request.signal,
+          })
+        : await this.objects.createSnapshot({
+            actionId: mintWorkflowSubvolumeActionId(),
+            objectId: mintWorkflowSubvolumeObjectId(),
+            source: {
+              kind: "live",
+              path: this.sourceRoot,
+              authority: binding.liveAuthority,
+            },
+            role: "pre-apply",
+            lifecycle: "retained",
+            readOnly: true,
+            ownerKind: "apply",
+            ownerId: request.operation.operationId,
+            signal: request.signal,
+          });
+      await applyWorkflowCandidatePaths({
         sourceRoot: this.sourceRoot,
-        launchRoot: this.launchRoot,
+        sourceAuthority: binding.liveAuthority,
         candidateRoot: request.workspace.root,
-        expectedLaunchTreeHash: this.launchTreeHash,
-        expectedCandidateTreeHash: request.candidate.treeHash,
-        changedPaths: request.candidate.changedPaths,
+        candidateAuthorityHash: candidateObject.bindingHash,
+        pathStates: request.candidate.pathStates,
+        helper: this.helper,
         signal: request.signal,
       });
+      await this.project.validateBinding(binding, request.signal);
+      preApplyObjectId = preApply.objectId;
     });
     const receiptId = `apply_${stableHash({
       interactionId: interaction.interactionId,
@@ -558,6 +670,7 @@ export class WorkflowProductionApplyExecutor implements WorkflowApplyExecutor {
       approvalId: interaction.interactionId,
       candidateId: request.candidate.candidateId,
       verificationBindingHash: request.verification.bindingHash,
+      preApplyObjectId: preApplyObjectId!,
       changedPaths: [...request.candidate.changedPaths],
     };
     return { ...result, authorityHash: stableHash({ ...result }) };
@@ -601,129 +714,59 @@ function reviewSchema(): JsonSchema {
   };
 }
 
-export async function applyWorkflowCandidateTree(options: {
+export async function applyWorkflowCandidatePaths(options: {
   sourceRoot: string;
-  launchRoot: string;
+  sourceAuthority: BtrfsPhysicalAuthorityV1;
   candidateRoot: string;
-  expectedLaunchTreeHash: string;
-  expectedCandidateTreeHash: string;
-  changedPaths: readonly string[];
+  candidateAuthorityHash: string;
+  pathStates: readonly import(
+    "../persistence/run-database-types.js"
+  ).WorkflowCandidatePathStateRecord[];
+  helper: BtrfsNativeHelper;
   signal: AbortSignal;
 }): Promise<void> {
-  const [before, after] = await Promise.all([
-    scanCandidateTree(options.launchRoot),
-    scanCandidateTree(options.candidateRoot),
-  ]);
-  if (before.treeHash !== options.expectedLaunchTreeHash || after.treeHash !== options.expectedCandidateTreeHash) {
-    throw new Error("Workflow apply source evidence changed");
-  }
-  const beforeEntries = new Map(before.entries.map(entry => [entry.path, entry]));
-  const afterEntries = new Map(after.entries.map(entry => [entry.path, entry]));
-  for (const entryPath of options.changedPaths) {
-    const post = afterEntries.get(entryPath);
-    if (post && post.type !== "directory") {
-      const target = safePath(options.sourceRoot, entryPath);
-      await assertSafeApplyAncestors(options.sourceRoot, target);
-      await removeApplyTemporary(applyTemporaryPath(
-        target,
-        options.expectedCandidateTreeHash,
-        entryPath,
-      ));
-    }
-  }
-  const live = await scanProjectSource(options.sourceRoot);
-  if (live.treeHash === after.treeHash) return;
-  const liveEntries = new Map(live.entries.map(entry => [entry.path, entry]));
-  const changed = new Set(options.changedPaths);
-  const outsidePaths = new Set([...beforeEntries.keys(), ...liveEntries.keys()]);
-  for (const entryPath of outsidePaths) {
-    if (!changed.has(entryPath) && !sameTreeEntry(liveEntries.get(entryPath), beforeEntries.get(entryPath))) {
-      throw new Error(`Live project drifted outside apply scope at ${entryPath}`);
-    }
-  }
-  for (const entryPath of changed) {
-    const current = liveEntries.get(entryPath);
-    const pre = beforeEntries.get(entryPath);
-    const post = afterEntries.get(entryPath);
-    if (current !== undefined && !sameTreeEntry(current, pre) && !sameTreeEntry(current, post)) {
-      throw new Error(`Live project conflicts with apply at ${entryPath}`);
-    }
-  }
-  const removals = [...changed].filter(entryPath => !afterEntries.has(entryPath))
-    .sort((a, b) => b.split("/").length - a.split("/").length || b.localeCompare(a));
-  const dirtyDirectories = new Set<string>([path.resolve(options.sourceRoot)]);
-  for (const entryPath of removals) {
+  const states = [...options.pathStates].sort((left, right) =>
+    Buffer.compare(Buffer.from(left.path, "utf8"), Buffer.from(right.path, "utf8")));
+  for (const state of states) {
     options.signal.throwIfAborted();
-    const target = safePath(options.sourceRoot, entryPath);
+    const target = safePath(options.sourceRoot, state.path);
+    const candidate = safePath(options.candidateRoot, state.path);
     await assertSafeApplyAncestors(options.sourceRoot, target);
-    await fs.promises.rm(target, { recursive: true, force: true });
-    markApplyParents(dirtyDirectories, options.sourceRoot, path.dirname(target));
-  }
-  const additions = [...changed].filter(entryPath => afterEntries.has(entryPath))
-    .sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b));
-  for (const entryPath of additions) {
-    options.signal.throwIfAborted();
-    const entry = afterEntries.get(entryPath)!;
-    const target = safePath(options.sourceRoot, entryPath);
-    const source = safePath(options.candidateRoot, entryPath);
-    await assertSafeApplyAncestors(options.sourceRoot, target);
-    await fs.promises.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
-    await assertSafeApplyAncestors(options.sourceRoot, target);
-    const current = await lstatOptional(target);
-    if (entry.type === "directory") {
-      if (current && (!current.isDirectory() || current.isSymbolicLink())) {
-        await fs.promises.rm(target, { recursive: true, force: true });
-      }
-      await fs.promises.mkdir(target, { recursive: true, mode: entry.mode });
-      await fs.promises.chmod(target, entry.mode);
-      dirtyDirectories.add(target);
-    } else {
-      const temporary = applyTemporaryPath(target, options.expectedCandidateTreeHash, entryPath);
-      await removeApplyTemporary(temporary);
-      try {
-        if (entry.type === "symlink") await fs.promises.symlink(entry.target, temporary);
-        else {
-          await cloneStorageFile(source, temporary);
-          await fs.promises.chmod(temporary, entry.mode);
-          await syncFile(temporary);
-        }
-        if (current?.isDirectory() && !current.isSymbolicLink()) {
-          await fs.promises.rm(target, { recursive: true, force: true });
-        }
-        await fs.promises.rename(temporary, target);
-      } catch (error) {
-        await fs.promises.rm(temporary, { recursive: true, force: true }).catch(() => undefined);
-        throw error;
-      }
+    const candidateState = await fingerprintWorkflowPath(candidate);
+    if (!sameWorkflowPathFingerprint(
+      candidateState,
+      state.finalFingerprint,
+    )) {
+      throw new Error(`Candidate object differs at ${state.path}`);
     }
-    markApplyParents(dirtyDirectories, options.sourceRoot, path.dirname(target));
+    await applyWorkflowPath({
+      root: options.sourceRoot,
+      rootAuthority: options.sourceAuthority,
+      target,
+      candidate,
+      launchState: state.launchFingerprint,
+      pathState: state.finalFingerprint,
+      authorityHash: options.candidateAuthorityHash,
+      relativePath: state.path,
+      helper: options.helper,
+      signal: options.signal,
+    });
+    const settled = await fingerprintWorkflowPath(target);
+    if (!sameWorkflowPathFingerprint(settled, state.finalFingerprint)) {
+      throw new Error(`Live project differs after apply at ${state.path}`);
+    }
   }
-  for (const directory of [...dirtyDirectories]
-    .sort((left, right) => right.split(path.sep).length - left.split(path.sep).length)) {
-    await syncDirectory(directory);
+  await options.helper.sync(options.sourceRoot);
+  for (const state of states) {
+    const settled = await fingerprintWorkflowPath(
+      safePath(options.sourceRoot, state.path),
+    );
+    if (!sameWorkflowPathFingerprint(settled, state.finalFingerprint)) {
+      throw new Error(
+        `Live project changed while finalizing apply at ${state.path}`,
+      );
+    }
   }
-  if ((await scanProjectSource(options.sourceRoot)).treeHash !== after.treeHash) {
-    throw new Error("Live project differs from candidate after apply");
-  }
-}
-
-function applyTemporaryPath(target: string, candidateTreeHash: string, entryPath: string): string {
-  const suffix = stableHash({ candidateTreeHash, entryPath }).slice(7, 23);
-  return path.join(path.dirname(target), `.${path.basename(target)}.pi-workflow-${suffix}.tmp`);
-}
-
-async function removeApplyTemporary(temporary: string): Promise<void> {
-  const current = await lstatOptional(temporary);
-  if (!current) return;
-  if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1) {
-    throw new Error(`Workflow apply temporary path is unsafe: ${temporary}`);
-  }
-  await fs.promises.rm(temporary);
-}
-
-async function lstatOptional(target: string): Promise<fs.Stats | undefined> {
-  try { return await fs.promises.lstat(target); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
 }
 
 async function assertSafeApplyAncestors(rootInput: string, targetInput: string): Promise<void> {
@@ -740,40 +783,441 @@ async function assertSafeApplyAncestors(rootInput: string, targetInput: string):
         throw new Error(`Workflow apply ancestor is unsafe: ${current}`);
       }
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new Error(`Workflow apply ancestor is missing: ${current}`);
+      }
       throw error;
     }
   }
 }
 
-function markApplyParents(directories: Set<string>, rootInput: string, startInput: string): void {
-  const root = path.resolve(rootInput);
-  let current = path.resolve(startInput);
-  while (current !== root) {
-    directories.add(current);
-    const parent = path.dirname(current);
-    if (parent === current || path.relative(root, parent).startsWith("..")) break;
-    current = parent;
+async function applyWorkflowPath(input: {
+  root: string;
+  rootAuthority: BtrfsPhysicalAuthorityV1;
+  target: string;
+  candidate: string;
+  launchState: JsonObject;
+  pathState: JsonObject;
+  authorityHash: string;
+  relativePath: string;
+  helper: BtrfsNativeHelper;
+  signal: AbortSignal;
+}): Promise<void> {
+  if (!["absent", "file", "symlink"].includes(String(input.pathState.kind))) {
+    throw new Error("Workflow apply does not admit directory mutations");
   }
-  directories.add(root);
+  const parentRelative = path.posix.dirname(input.relativePath);
+  const targetName = path.posix.basename(input.relativePath);
+  const residueTag = stableHash({
+    authorityHash: input.authorityHash,
+    path: input.relativePath,
+  }).slice(7, 31);
+  const stageName = `.pi-workflow-apply-${residueTag}.stage`;
+  const retiredName = `.pi-workflow-apply-${residueTag}.retired`;
+  if (targetName === stageName || targetName === retiredName) {
+    throw new Error("Workflow apply residue name collides with its target");
+  }
+  const parent = path.dirname(input.target);
+  const stage = path.join(parent, stageName);
+  const retired = path.join(parent, retiredName);
+  const rename = async (
+    fromName: string,
+    toName: string,
+    mode: "exchange" | "noreplace",
+  ) => {
+    input.signal.throwIfAborted();
+    await input.helper.renameWithinSubvolume({
+      rootPath: input.root,
+      expectedRoot: input.rootAuthority,
+      parentRelative,
+      fromName,
+      toName,
+      mode,
+      signal: input.signal,
+    });
+  };
+
+  if (input.pathState.kind === "absent") {
+    await publishWorkflowDeletion({
+      ...input,
+      targetName,
+      stage,
+      stageName,
+      retired,
+      retiredName,
+      rename,
+    });
+    return;
+  }
+  await publishWorkflowReplacement({
+    ...input,
+    targetName,
+    stage,
+    stageName,
+    retired,
+    retiredName,
+    rename,
+  });
 }
 
-async function syncFile(file: string): Promise<void> {
-  const handle = await fs.promises.open(file, fs.constants.O_RDONLY);
-  try { await handle.sync(); } finally { await handle.close(); }
+interface WorkflowApplyPublication {
+  root: string;
+  rootAuthority: BtrfsPhysicalAuthorityV1;
+  target: string;
+  candidate: string;
+  launchState: JsonObject;
+  pathState: JsonObject;
+  authorityHash: string;
+  relativePath: string;
+  helper: BtrfsNativeHelper;
+  signal: AbortSignal;
+  targetName: string;
+  stage: string;
+  stageName: string;
+  retired: string;
+  retiredName: string;
+  rename(
+    fromName: string,
+    toName: string,
+    mode: "exchange" | "noreplace",
+  ): Promise<void>;
 }
 
-async function syncDirectory(directory: string): Promise<void> {
-  const handle = await fs.promises.open(directory, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
-  try { await handle.sync(); } finally { await handle.close(); }
+async function publishWorkflowReplacement(
+  input: WorkflowApplyPublication,
+): Promise<void> {
+  let live = await fingerprintWorkflowPath(input.target);
+  let staged = await fingerprintWorkflowPath(input.stage);
+  const retired = await fingerprintWorkflowPath(input.retired);
+  if (retired.kind !== "absent") {
+    throw new Error(
+      `Workflow apply has an unexpected retired residue at ${input.relativePath}`,
+    );
+  }
+  if (sameWorkflowPathFingerprint(live, input.pathState)) {
+    await removeKnownApplyResidue(
+      input.stage,
+      staged,
+      [input.launchState, input.pathState],
+      input.relativePath,
+    );
+    return;
+  }
+  if (!sameWorkflowPathFingerprint(live, input.launchState)) {
+    await removeKnownApplyResidue(
+      input.stage,
+      staged,
+      [input.launchState, input.pathState],
+      input.relativePath,
+    );
+    throw new Error(`Live project conflicts with apply at ${input.relativePath}`);
+  }
+
+  if (!sameWorkflowPathFingerprint(staged, input.pathState)) {
+    if (staged.kind !== "absent") {
+      await removeKnownApplyResidue(
+        input.stage,
+        staged,
+        [input.launchState],
+        input.relativePath,
+      );
+    }
+    await stageWorkflowReplacement(input);
+    staged = await fingerprintWorkflowPath(input.stage);
+    if (!sameWorkflowPathFingerprint(staged, input.pathState)) {
+      throw new Error(
+        `Workflow apply staging differs at ${input.relativePath}`,
+      );
+    }
+  }
+
+  if (input.launchState.kind === "absent") {
+    try {
+      await input.rename(input.stageName, input.targetName, "noreplace");
+      return;
+    } catch (error) {
+      if (!isNativeErrno(error, 17)) throw error;
+      live = await fingerprintWorkflowPath(input.target);
+      if (sameWorkflowPathFingerprint(live, input.pathState)) {
+        await removeKnownApplyResidue(
+          input.stage,
+          await fingerprintWorkflowPath(input.stage),
+          [input.pathState],
+          input.relativePath,
+        );
+        return;
+      }
+      await removeKnownApplyResidue(
+        input.stage,
+        await fingerprintWorkflowPath(input.stage),
+        [input.pathState],
+        input.relativePath,
+      );
+      throw new Error(
+        `Live project conflicts with apply at ${input.relativePath}`,
+      );
+    }
+  }
+
+  await input.rename(input.stageName, input.targetName, "exchange");
+  const exchanged = await fingerprintWorkflowPath(input.stage);
+  if (
+    sameWorkflowPathFingerprint(exchanged, input.launchState)
+    || sameWorkflowPathFingerprint(exchanged, input.pathState)
+  ) {
+    await removeKnownApplyResidue(
+      input.stage,
+      exchanged,
+      [input.launchState, input.pathState],
+      input.relativePath,
+    );
+    return;
+  }
+
+  await input.rename(input.stageName, input.targetName, "exchange");
+  const restored = await fingerprintWorkflowPath(input.target);
+  const rollbackStage = await fingerprintWorkflowPath(input.stage);
+  if (
+    !sameWorkflowPathFingerprint(restored, exchanged)
+    || !sameWorkflowPathFingerprint(rollbackStage, input.pathState)
+  ) {
+    throw new Error(
+      `Workflow apply could not restore a raced path at ${input.relativePath}`,
+    );
+  }
+  await removeKnownApplyResidue(
+    input.stage,
+    rollbackStage,
+    [input.pathState],
+    input.relativePath,
+  );
+  throw new Error(`Live project conflicts with apply at ${input.relativePath}`);
 }
 
-function sameTreeEntry(
-  left: Awaited<ReturnType<typeof scanCandidateTree>>["entries"][number] | undefined,
-  right: Awaited<ReturnType<typeof scanCandidateTree>>["entries"][number] | undefined,
-): boolean {
-  if (left === undefined || right === undefined) return left === right;
-  return stableJson(left) === stableJson(right);
+async function publishWorkflowDeletion(
+  input: WorkflowApplyPublication,
+): Promise<void> {
+  const markerContent = Buffer.from(
+    `pi-workflow-delete-v1 ${stableHash({
+      authorityHash: input.authorityHash,
+      path: input.relativePath,
+    })}\n`,
+    "utf8",
+  );
+  const markerState: JsonObject = {
+    format: "pi-workflow-path-v1",
+    kind: "file",
+    mode: 0o600,
+    uid: process.getuid?.() ?? 0,
+    gid: process.getgid?.() ?? 0,
+    xattrs: [],
+    bytes: markerContent.length,
+    digest: sha256(markerContent),
+  };
+  let live = await fingerprintWorkflowPath(input.target);
+  let staged = await fingerprintWorkflowPath(input.stage);
+  let retired = await fingerprintWorkflowPath(input.retired);
+
+  if (live.kind === "absent") {
+    await removeKnownApplyResidue(
+      input.stage,
+      staged,
+      [input.launchState, markerState],
+      input.relativePath,
+    );
+    await removeKnownApplyResidue(
+      input.retired,
+      retired,
+      [markerState],
+      input.relativePath,
+    );
+    return;
+  }
+  if (
+    !sameWorkflowPathFingerprint(live, input.launchState)
+    && !sameWorkflowPathFingerprint(live, markerState)
+  ) {
+    await removeKnownApplyResidue(
+      input.stage,
+      staged,
+      [input.launchState, markerState],
+      input.relativePath,
+    );
+    await removeKnownApplyResidue(
+      input.retired,
+      retired,
+      [markerState],
+      input.relativePath,
+    );
+    throw new Error(`Live project conflicts with apply at ${input.relativePath}`);
+  }
+  if (retired.kind !== "absent") {
+    if (!sameWorkflowPathFingerprint(retired, markerState)) {
+      throw new Error(
+        `Workflow apply has an unexpected retired residue at ${input.relativePath}`,
+      );
+    }
+    await fs.promises.unlink(input.retired);
+    retired = await fingerprintWorkflowPath(input.retired);
+  }
+
+  if (sameWorkflowPathFingerprint(live, input.launchState)) {
+    if (!sameWorkflowPathFingerprint(staged, markerState)) {
+      if (staged.kind !== "absent") {
+        await removeKnownApplyResidue(
+          input.stage,
+          staged,
+          [input.launchState],
+          input.relativePath,
+        );
+      }
+      await stageWorkflowDeleteMarker(input.stage, markerContent);
+    }
+    await input.rename(input.stageName, input.targetName, "exchange");
+    const exchanged = await fingerprintWorkflowPath(input.stage);
+    if (!sameWorkflowPathFingerprint(exchanged, input.launchState)) {
+      await input.rename(input.stageName, input.targetName, "exchange");
+      const restored = await fingerprintWorkflowPath(input.target);
+      const rollbackStage = await fingerprintWorkflowPath(input.stage);
+      if (
+        !sameWorkflowPathFingerprint(restored, exchanged)
+        || !sameWorkflowPathFingerprint(rollbackStage, markerState)
+      ) {
+        throw new Error(
+          `Workflow apply could not restore a raced path at ${input.relativePath}`,
+        );
+      }
+      await removeKnownApplyResidue(
+        input.stage,
+        rollbackStage,
+        [markerState],
+        input.relativePath,
+      );
+      throw new Error(
+        `Live project conflicts with apply at ${input.relativePath}`,
+      );
+    }
+    live = await fingerprintWorkflowPath(input.target);
+    staged = exchanged;
+  }
+
+  if (!sameWorkflowPathFingerprint(live, markerState)) {
+    throw new Error(
+      `Workflow apply deletion marker changed at ${input.relativePath}`,
+    );
+  }
+  if (!sameWorkflowPathFingerprint(staged, input.launchState)) {
+    throw new Error(
+      `Workflow apply preserved an unexpected residue at ${input.relativePath}`,
+    );
+  }
+  try {
+    await input.rename(input.targetName, input.retiredName, "noreplace");
+  } catch (error) {
+    if (!isNativeErrno(error, 2)) throw error;
+  }
+  retired = await fingerprintWorkflowPath(input.retired);
+  if (retired.kind !== "absent"
+    && !sameWorkflowPathFingerprint(retired, markerState)) {
+    try {
+      await input.rename(input.retiredName, input.targetName, "noreplace");
+    } catch {
+      throw new Error(
+        `Workflow apply preserved a raced deletion at ${input.relativePath}`,
+      );
+    }
+    await removeKnownApplyResidue(
+      input.stage,
+      await fingerprintWorkflowPath(input.stage),
+      [input.launchState],
+      input.relativePath,
+    );
+    throw new Error(`Live project conflicts with apply at ${input.relativePath}`);
+  }
+  await removeKnownApplyResidue(
+    input.stage,
+    await fingerprintWorkflowPath(input.stage),
+    [input.launchState],
+    input.relativePath,
+  );
+  await removeKnownApplyResidue(
+    input.retired,
+    retired,
+    [markerState],
+    input.relativePath,
+  );
+}
+
+async function stageWorkflowReplacement(
+  input: WorkflowApplyPublication,
+): Promise<void> {
+  if (input.pathState.kind === "symlink") {
+    await fs.promises.symlink(
+      await fs.promises.readlink(input.candidate),
+      input.stage,
+    );
+    return;
+  }
+  await cloneStorageFile(input.candidate, input.stage);
+  await fs.promises.chmod(input.stage, Number(input.pathState.mode));
+  const file = await fs.promises.open(input.stage, fs.constants.O_RDONLY);
+  try {
+    await file.sync();
+  } finally {
+    await file.close();
+  }
+}
+
+async function stageWorkflowDeleteMarker(
+  stage: string,
+  content: Buffer,
+): Promise<void> {
+  const file = await fs.promises.open(stage, "wx", 0o600);
+  try {
+    await file.writeFile(content);
+    await file.chmod(0o600);
+    await file.sync();
+  } finally {
+    await file.close();
+  }
+}
+
+async function removeKnownApplyResidue(
+  residue: string,
+  observed: JsonObject,
+  allowed: readonly JsonObject[],
+  relativePath: string,
+): Promise<void> {
+  if (observed.kind === "absent") return;
+  if (!allowed.some(value =>
+    sameWorkflowPathFingerprint(observed, value))) {
+    throw new Error(
+      `Workflow apply preserved an unexpected residue at ${relativePath}`,
+    );
+  }
+  await fs.promises.unlink(residue);
+}
+
+function isNativeErrno(
+  error: unknown,
+  errno: number,
+): error is BtrfsNativeHelperError {
+  return error instanceof BtrfsNativeHelperError && error.errno === errno;
+}
+
+async function observeApplyPaths(
+  root: string,
+  pathStates: readonly import(
+    "../persistence/run-database-types.js"
+  ).WorkflowCandidatePathStateRecord[],
+): Promise<JsonObject> {
+  const observations: Record<string, JsonValue> = {};
+  for (const state of pathStates) {
+    observations[state.path] = await fingerprintWorkflowPath(
+      safePath(root, state.path),
+    );
+  }
+  return observations;
 }
 
 function safePath(rootInput: string, relative: string): string {

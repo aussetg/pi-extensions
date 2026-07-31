@@ -1,6 +1,13 @@
-import fs from "node:fs";
-import path from "node:path";
-import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import {
+  createEditToolDefinition,
+  createFindToolDefinition,
+  createGrepToolDefinition,
+  createLsToolDefinition,
+  createReadToolDefinition,
+  createWriteToolDefinition,
+  defineTool,
+  type ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
 import type { JsonValue } from "../types.js";
 import { stableJson } from "../utils/stable-json.js";
 import type { AgentExecutionRequest } from "./executor.js";
@@ -19,17 +26,33 @@ export function createSdkSemanticTools(
 ): ToolDefinition[] {
   const requested = new Set(request.tools.map((tool) => tool.name));
   const tools: ToolDefinition[] = [];
+  const builtin = new Map<string, ToolDefinition<any, any, any>>([
+    ["read", createReadToolDefinition(request.workspace.cwd)],
+    ["grep", createGrepToolDefinition(request.workspace.cwd)],
+    ["find", createFindToolDefinition(request.workspace.cwd)],
+    ["ls", createLsToolDefinition(request.workspace.cwd)],
+    ["edit", createEditToolDefinition(request.workspace.cwd)],
+    ["write", createWriteToolDefinition(request.workspace.cwd)],
+  ]);
+  for (const [name, definition] of builtin) {
+    if (requested.has(name)) {
+      tools.push(mediatedDefinition(definition, protocol));
+    }
+  }
   if (requested.has("delete_file")) {
     if (request.workspace.mode !== "candidate") throw new Error("delete_file requires a candidate workspace");
     tools.push(defineTool({
       name: "delete_file",
       label: "Delete File",
-      description: "Delete one regular file or symbolic link from the disposable candidate workspace.",
+      description: "Durably delete one candidate regular file or symbolic link through the coordinator.",
       parameters: DELETE_FILE_PARAMETERS,
       executionMode: "sequential",
-      async execute(_toolCallId, params) {
-        const deleted = await deleteCandidateFile(request.workspace.root, request.workspace.cwd, params.path);
-        return { content: [{ type: "text", text: `Deleted ${deleted}.` }], details: { path: deleted } };
+      async execute(toolCallId, params) {
+        return toolResult(await protocol.request(
+          "delete_file",
+          toolCallId,
+          json(params),
+        ));
       },
     }));
   }
@@ -37,7 +60,7 @@ export function createSdkSemanticTools(
     tools.push(mediatedTool(
       "workspace_command",
       "Workspace Command",
-      "Run one argv-only command in the candidate workspace. The command has no network namespace.",
+      "Run one argv-only command in a disposable workspace overlay with no network namespace.",
       WORKSPACE_COMMAND_PARAMETERS,
       protocol,
     ));
@@ -63,6 +86,23 @@ export function createSdkSemanticTools(
   return tools;
 }
 
+function mediatedDefinition(
+  definition: ToolDefinition<any, any, any>,
+  protocol: AgentWorkerProtocol,
+): ToolDefinition<any, any, any> {
+  return {
+    ...definition,
+    executionMode: "sequential",
+    async execute(toolCallId, params) {
+      return toolResult(await protocol.request(
+        definition.name as "read" | "grep" | "find" | "ls" | "edit" | "write",
+        toolCallId,
+        json(params),
+      ));
+    },
+  };
+}
+
 function mediatedTool(
   name: "workspace_command" | "web_search" | "web_fetch",
   label: string,
@@ -86,30 +126,15 @@ function mediatedTool(
   });
 }
 
-async function deleteCandidateFile(rootInput: string, cwdInput: string, requested: string): Promise<string> {
-  if (requested.includes("\0")) throw new Error("delete_file path contains NUL");
-  const root = path.resolve(rootInput);
-  const cwd = path.resolve(cwdInput);
-  const target = path.resolve(cwd, requested);
-  const relative = path.relative(root, target);
-  if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-    throw new Error("delete_file path escapes the candidate workspace");
-  }
-  let current = root;
-  const parts = relative.split(path.sep);
-  for (const part of parts.slice(0, -1)) {
-    current = path.join(current, part);
-    const stat = await fs.promises.lstat(current);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("delete_file path traverses a symbolic link");
-  }
-  const stat = await fs.promises.lstat(target);
-  if (stat.isDirectory() && !stat.isSymbolicLink()) throw new Error("delete_file does not remove directories");
-  await fs.promises.unlink(target);
-  return relative.split(path.sep).join("/");
-}
-
 function json(value: unknown): JsonValue {
   return JSON.parse(JSON.stringify(value)) as JsonValue;
+}
+
+function toolResult(value: JsonValue): any {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Mediated filesystem tool returned an invalid result");
+  }
+  return value;
 }
 
 function bounded(value: string, maximum: number): string {

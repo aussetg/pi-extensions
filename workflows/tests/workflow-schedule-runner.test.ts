@@ -5,7 +5,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseWorkflow } from "../src/definition/workflow-frontend.js";
 import { WORKFLOW_RUNTIME_API_HASH } from "../src/definition/workflow-language.js";
 import { WorkflowScheduleInboxService } from "../src/inbox/service.js";
-import { WorkflowRunCatalog } from "../src/persistence/run-catalog.js";
+import {
+  WorkflowRunCatalog,
+  workflowRunPaths,
+} from "../src/persistence/run-catalog.js";
 import { WorkflowRunDatabaseReader } from "../src/persistence/run-database.js";
 import { createWorkflowInvocationSnapshot } from "../src/persistence/workflow-invocation.js";
 import {
@@ -42,6 +45,10 @@ import {
 } from "../src/schedules/store.js";
 import { workflowScheduleLaunchTemplateBinding } from "../src/schedules/template-store.js";
 import { stableHash } from "../src/utils/hashes.js";
+import {
+  createWorkflowTestSubvolume,
+  removeWorkflowTestTree,
+} from "./workflow-btrfs-fixture.js";
 
 const roots: string[] = [];
 const API = path.resolve("workflow-api.d.ts");
@@ -63,7 +70,7 @@ export default workflow({
 
 afterEach(async () => {
   await Promise.all(roots.splice(0).map(root =>
-    fs.promises.rm(root, { recursive: true, force: true })));
+    removeWorkflowTestTree(root)));
 });
 
 describe("durable workflow schedule occurrences", () => {
@@ -318,7 +325,9 @@ describe("durable workflow schedule occurrences", () => {
       SCHEDULE_ID,
       fixture.authority,
     );
-    await fixture.catalog.delete(first.run!.runId);
+    await removeWorkflowTestTree(
+      workflowRunPaths(fixture.catalog.root, first.run!.runId).root,
+    );
     fixture.now = new Date(fixture.now.getTime() + 60_000);
 
     const second = await fixture.runner.runManual(
@@ -652,14 +661,19 @@ async function runnerFixture(options: {
   const project = path.join(root, "project");
   const scheduleRoot = path.join(root, "schedules");
   const runRoot = path.join(root, "runs");
+  createWorkflowTestSubvolume(project);
   await Promise.all([
-    fs.promises.mkdir(path.join(project, ".git"), { recursive: true }),
+    fs.promises.writeFile(
+      path.join(project, "README.md"),
+      "scheduled runner fixture\n",
+      "utf8",
+    ),
+    fs.promises.writeFile(
+      path.join(project, "package.json"),
+      "{\"private\":true}\n",
+      "utf8",
+    ),
   ]);
-  await fs.promises.writeFile(
-    path.join(project, "README.md"),
-    "scheduled runner fixture\n",
-    "utf8",
-  );
   const parsed = parseWorkflow(SOURCE, {
     fileName: path.join(project, "fixture.flow.ts"),
     apiPath: API,

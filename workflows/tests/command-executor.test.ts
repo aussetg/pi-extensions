@@ -56,7 +56,9 @@ describe("systemd + Bubblewrap command execution", () => {
 
     const candidate = await execute(fixture, touch, { path: "candidate.txt" }, "candidate");
     expect(candidate).toMatchObject({ status: "completed", exitCode: 0 });
-    expect(await fs.promises.readFile(path.join(fixture.workspace, "candidate.txt"), "utf8")).toBe("");
+    await expect(fs.promises.lstat(
+      path.join(fixture.workspace, "candidate.txt"),
+    )).rejects.toMatchObject({ code: "ENOENT" });
 
     const readOnly = await execute(fixture, touch, { path: "forbidden.txt" }, "read-only");
     expect(readOnly.status).toBe("completed");
