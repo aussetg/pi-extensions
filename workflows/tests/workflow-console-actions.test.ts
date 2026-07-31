@@ -256,6 +256,72 @@ describe("workflow console authoritative actions", () => {
     );
   });
 
+  it("uses the rich apply overlay when custom TUI support is available", async () => {
+    const base = workflowConsoleFixture();
+    const run = base.runs.find(candidate => candidate.status === "waiting")!;
+    const attention = {
+      ...base.attention.find(candidate => candidate.kind === "apply")!,
+      id: "interaction_apply_overlay",
+      interactionId: "interaction_apply_overlay",
+    };
+    const projection = {
+      ...run,
+      humanInteractions: run.humanInteractions.map(interaction => ({
+        ...interaction,
+        interactionId: attention.interactionId,
+      })),
+    };
+    const snapshot = {
+      ...base,
+      runs: base.runs.map(candidate =>
+        candidate.runId === run.runId ? projection : candidate),
+      attention: [attention],
+    };
+    const harness = createHarness(snapshot);
+    const prepared = {
+      summary: summary(projection),
+      interactionId: attention.interactionId,
+      operationId: projection.humanInteractions[0]!.operationId,
+      kind: "apply",
+      token: "challenge_apply_overlay",
+      request: { candidateId: projection.candidates[0]!.candidateId },
+    } satisfies WorkflowHumanChallenge;
+    harness.workflows.humanChallenge.mockResolvedValueOnce(prepared);
+    harness.workflows.open.mockResolvedValueOnce(projection);
+    const custom = vi.fn(async (factory, _options) =>
+      await new Promise<"approve">(resolve => {
+        const hosted = factory({
+          terminal: { rows: 44 },
+          requestRender: vi.fn(),
+        }, {
+          fg: (_color: string, text: string) => text,
+          bg: (_color: string, text: string) => text,
+          bold: (text: string) => text,
+        }, {}, resolve);
+        hosted.handleInput("\u001b[C");
+        hosted.handleInput("\u001b[C");
+        hosted.handleInput("\r");
+      }));
+    Object.assign(harness.ui, { custom });
+
+    const outcome = await createDispatcher(harness).dispatch({
+      kind: "review",
+      attentionId: attention.id,
+      runId: run.runId,
+    });
+
+    expect(outcome.status).toBe("committed");
+    expect(custom).toHaveBeenCalledOnce();
+    expect(custom.mock.calls[0]![1]).toMatchObject({ overlay: true });
+    expect(harness.ui.select).not.toHaveBeenCalled();
+    expect(harness.workflows.decideApproval).toHaveBeenCalledWith(
+      run.runId,
+      "approve",
+      prepared.token,
+      harness.context,
+    );
+  });
+
   it("rejects an interaction that changed before review", async () => {
     const base = workflowConsoleFixture();
     const run = base.runs.find(candidate => candidate.status === "waiting")!;

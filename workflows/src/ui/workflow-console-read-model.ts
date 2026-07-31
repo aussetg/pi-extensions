@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { DEFINITION_LIMITS } from "../definition/limits.js";
 import {
   PROJECT_CONFIG_DIR_NAME,
 } from "../persistence/paths.js";
@@ -16,9 +15,6 @@ import type {
   WorkflowRunRecord,
   WorkflowRunStatus,
 } from "../persistence/run-database-types.js";
-import {
-  readBoundedTextFile,
-} from "../persistence/safe-paths.js";
 import {
   readWorkflowInvocationSnapshot,
 } from "../persistence/workflow-invocation.js";
@@ -37,16 +33,16 @@ import type {
   WorkflowDefinitionRef,
 } from "../registry/structured-workflows.js";
 import type { JsonObject } from "../types.js";
-import { stableJson } from "../utils/stable-json.js";
 import { sanitizeRenderedLine } from "../utils/truncate.js";
-import {
-  assertProjectSnapshotManifest,
-  type ProjectSnapshotManifest,
-} from "../workspaces/project-snapshot.js";
+import { mapWithBoundedConcurrency } from "../schedules/bounded-concurrency.js";
 import type {
   WorkflowConsoleAttention,
   WorkflowConsoleSnapshot,
 } from "./workflow-console.js";
+import {
+  humanizeWorkflowName,
+  workflowDisplayName,
+} from "./workflow-run-presentation.js";
 
 export const WORKFLOW_CONSOLE_READ_LIMITS = Object.freeze({
   catalogEntries: 256,
@@ -171,7 +167,7 @@ export class WorkflowConsoleReadModel {
     const entries = await this.catalog.list();
     const scannedEntries = entries.slice(0, this.limits.catalogEntries);
     const shortIds = workflowShortRunIds(entries.map(entry => entry.runId));
-    const scopedResults = await mapConcurrent(
+    const scopedResults = await mapWithBoundedConcurrency(
       scannedEntries,
       this.limits.projectReads,
       entry => scopeCatalogEntry(entry, canonicalProjectRoot),
@@ -367,7 +363,7 @@ async function scopeCatalogEntry(
   try {
     const runProject = entry.run.origin.kind === "interactive"
       ? entry.run.origin.projectRoot
-      : await readScheduledRunProjectRoot(entry.paths.projectManifest);
+      : await readScheduledRunProjectRoot(entry.paths.database);
     return path.resolve(runProject) === projectRoot
       ? { entry: { ...entry, run: entry.run }, unavailable: false }
       : { unavailable: false };
@@ -376,23 +372,15 @@ async function scopeCatalogEntry(
   }
 }
 
-async function readScheduledRunProjectRoot(manifestPath: string): Promise<string> {
-  const source = await readBoundedTextFile(
-    manifestPath,
-    DEFINITION_LIMITS.projectManifestBytes,
-  );
-  let value: unknown;
+async function readScheduledRunProjectRoot(databasePath: string): Promise<string> {
+  const reader = WorkflowRunDatabaseReader.open(databasePath);
   try {
-    value = JSON.parse(source);
-  } catch {
-    throw new Error("Scheduled run project manifest is not JSON");
+    const binding = reader.readProjectBinding();
+    if (!binding) throw new Error("Scheduled run project binding is missing");
+    return binding.canonicalRoot;
+  } finally {
+    reader.close();
   }
-  if (source !== `${stableJson(value)}\n`) {
-    throw new Error("Scheduled run project manifest is not canonical");
-  }
-  const manifest = value as ProjectSnapshotManifest;
-  assertProjectSnapshotManifest(manifest);
-  return manifest.sourceRoot;
 }
 
 function attentionFromRun(run: WorkflowRunProjection): WorkflowConsoleAttention[] {
@@ -459,7 +447,6 @@ function interactionAttention(
     ...(interaction.interactionId
       ? { interactionId: interaction.interactionId }
       : {}),
-    ...(request ? { request: structuredClone(request) } : {}),
     workflowId: run.workflowId,
     runId: run.runId,
     shortRunId: run.shortRunId,
@@ -683,27 +670,6 @@ function positiveLoweredLimit(
   return result;
 }
 
-async function mapConcurrent<T, R>(
-  values: readonly T[],
-  concurrency: number,
-  project: (value: T) => Promise<R>,
-): Promise<R[]> {
-  const result = new Array<R>(values.length);
-  let cursor = 0;
-  const workers = Array.from(
-    { length: Math.min(concurrency, values.length) },
-    async () => {
-      for (;;) {
-        const index = cursor++;
-        if (index >= values.length) return;
-        result[index] = await project(values[index]!);
-      }
-    },
-  );
-  await Promise.all(workers);
-  return result;
-}
-
 function pushIssue(
   issues: WorkflowConsoleReadIssue[],
   limit: number,
@@ -725,10 +691,7 @@ function errorText(error: unknown): string {
 }
 
 function runLabel(run: WorkflowRunProjection): string {
-  return boundedLine(
-    run.title ?? humanize(run.workflowName),
-    192,
-  );
+  return workflowDisplayName(run);
 }
 
 function operationLabel(
@@ -737,16 +700,9 @@ function operationLabel(
   return boundedLine(
     operation.title
       ?? operation.descriptor?.binding
-      ?? humanize(operation.kind),
+      ?? humanizeWorkflowName(operation.kind),
     512,
   );
-}
-
-function humanize(value: string): string {
-  return value
-    .replace(/([a-z0-9])([A-Z])/gu, "$1 $2")
-    .replace(/[-_]+/gu, " ")
-    .replace(/(^|\s)\S/gu, part => part.toUpperCase());
 }
 
 function stringField(

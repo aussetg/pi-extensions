@@ -4,12 +4,7 @@ import {
   paint,
   workflowRunSignal,
   type WorkflowPresentationTheme,
-  type WorkflowRunSignal,
 } from "./workflow-run-presentation.js";
-import {
-  sanitizeRenderedLine,
-  truncateToWidth,
-} from "../utils/truncate.js";
 
 export interface FlowUiContextLike {
   mode?: "tui" | "rpc" | "json" | "print";
@@ -18,9 +13,8 @@ export interface FlowUiContextLike {
 }
 
 const REMOVE_FROM_AMBIENT = new Set(["completed", "stopped"]);
-const MAX_AMBIENT_ROWS = 2;
 
-/** Presentation-only alarm strip for detached active runs and human attention. */
+/** Compact footer state for detached active runs and human attention. */
 export class FlowUiController {
   private context?: FlowUiContextLike;
   private readonly active = new Map<string, WorkflowRunProjection>();
@@ -82,13 +76,6 @@ export class FlowUiController {
       "flow",
       renderWorkflowAmbientStatus(runs, ctx.ui?.theme),
     );
-    const snapshot = runs.map(run => structuredClone(run));
-    ctx.ui?.setWidget?.(
-      "flow",
-      (_tui: unknown, theme: WorkflowPresentationTheme) =>
-        new WorkflowAmbientComponent(snapshot, theme),
-      { placement: "aboveEditor" },
-    );
   }
 
   private clearPresentation(ctx: FlowUiContextLike): void {
@@ -130,82 +117,7 @@ export function renderWorkflowAmbientStatus(
   return parts.join(" ");
 }
 
-export function renderWorkflowAmbientRows(
-  runs: readonly WorkflowRunProjection[],
-  options: {
-    width: number;
-    now?: number;
-    theme?: WorkflowPresentationTheme;
-  },
-): string[] {
-  const width = Math.max(1, Math.trunc(options.width));
-  if (!runs.length) return [];
-  const sorted = selectWorkflowAmbientRuns(runs);
-  const selected = sorted.slice(0, MAX_AMBIENT_ROWS);
-  const signals = selected.map(run =>
-    workflowRunSignal(run, options.now ?? observedAt(run)));
-  const prefix = width < 28 ? "wf " : "workflow  ";
-  const continuation = " ".repeat(prefix.length);
-  let lines: string[];
-
-  if (signals.length === 1) {
-    lines = [ambientSignalLine(signals[0]!, prefix, options.theme)];
-    if (signals[0]!.detail) {
-      lines.push(`${continuation}${paint(options.theme, "muted", signals[0]!.detail!)}`);
-    }
-  } else {
-    lines = signals.map((signal, index) =>
-      ambientSignalLine(
-        signal,
-        index === 0 ? prefix : continuation,
-        options.theme,
-      ));
-  }
-
-  const omitted = sorted.length - selected.length;
-  if (omitted > 0 && lines.length) {
-    lines[lines.length - 1] += paint(options.theme, "dim", ` · +${omitted} more`);
-  }
-  return lines.slice(0, MAX_AMBIENT_ROWS).map(line => truncateToWidth(
-    sanitizeRenderedLine(line, 16_384, { preserveAnsi: true }),
-    width,
-  ));
-}
-
-function ambientSignalLine(
-  signal: WorkflowRunSignal,
-  prefix: string,
-  theme?: WorkflowPresentationTheme,
-): string {
-  return `${paint(theme, "dim", prefix)}${
-    paint(theme, signal.color, signal.glyph)
-  } ${emphasize(theme, signal.title)} · ${
-    paint(theme, "dim", signal.run.shortRunId)
-  } · ${paint(
-    theme,
-    signal.requiresAttention ? "warning" : "text",
-    signal.headline,
-  )} · ${paint(theme, "dim", signal.elapsed)}`;
-}
-
 function observedAt(run: WorkflowRunProjection): number {
   const value = Date.parse(run.updatedAt);
   return Number.isFinite(value) ? value : Date.now();
-}
-
-class WorkflowAmbientComponent {
-  constructor(
-    private readonly runs: readonly WorkflowRunProjection[],
-    private readonly theme: WorkflowPresentationTheme,
-  ) {}
-
-  render(width: number): string[] {
-    return renderWorkflowAmbientRows(this.runs, {
-      width,
-      now: Date.now(),
-      theme: this.theme,
-    });
-  }
-
-  invalidate(): void {}
 }

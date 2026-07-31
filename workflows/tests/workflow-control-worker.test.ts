@@ -194,6 +194,71 @@ describe("workflow control process", () => {
     });
   });
 
+  it("preserves sequential context through unroll and item callbacks", async () => {
+    const workflow = parse("presentation-context", `
+      import { schema as s, workflow } from "pi/workflows";
+      export default workflow({
+        description: "Exercise presentation callbacks.",
+        input: s.object({
+          items: s.array(s.object({ key: s.id(), label: s.string() })),
+        }),
+        output: s.json(),
+        async run(flow, input) {
+          const values: string[] = [];
+          await flow.unroll(input.items, async () => {
+            for (const item of input.items) {
+              const value = await flow.item(item.key, async () => item.label);
+              values.push(value);
+            }
+          }, { title: "Plan r1" });
+          return { values };
+        },
+      });
+    `);
+    const storage = new AsyncLocalStorage<string>();
+    const authority = new WorkflowControlAuthorityRegistry(
+      "run:presentation-context",
+    );
+    const itemSites: string[] = [];
+    const flow: WorkflowHostFlow = {
+      unroll: async (site, items, body, options) => {
+        expect(site).toBe("presentation-000000");
+        expect(items).toEqual([
+          { key: "inspect", label: "Inspect" },
+          { key: "verify", label: "Verify" },
+        ]);
+        expect(options).toEqual({ title: "Plan r1" });
+        return await storage.run(
+          "presentation",
+          body as () => Promise<unknown>,
+        );
+      },
+      item: async (site, _key, body) => {
+        itemSites.push(site);
+        expect(storage.getStore()).toBe("presentation");
+        return await (body as () => Promise<unknown>)();
+      },
+    };
+
+    await expect(execute(
+      workflow,
+      flow,
+      authority,
+      {
+        items: [
+          { key: "inspect", label: "Inspect" },
+          { key: "verify", label: "Verify" },
+        ],
+      },
+      undefined,
+      storage,
+    )).resolves.toEqual({ values: ["Inspect", "Verify"] });
+    expect(itemSites).toEqual([
+      "presentation-000001",
+      "presentation-000001",
+    ]);
+  });
+
   it("supports synchronous metric-set creation and preserves the opaque reference", async () => {
     const workflow = parse("metric-reference", `
       import { schema as s, workflow } from "pi/workflows";

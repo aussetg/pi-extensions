@@ -4,6 +4,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type {
   WorkflowOperationProjection,
+  WorkflowPresentationGroupProjection,
   WorkflowRunProjection,
   WorkflowStructureProjection,
 } from "../projection/types.js";
@@ -30,14 +31,24 @@ export function workflowRunSignal(
 ): WorkflowRunSignal {
   const current = currentOperation(run);
   const structure = current ? enclosingStructure(run, current) : undefined;
+  const presentation = activePresentation(run);
   const interaction = run.humanInteractions.find(value => value.status === "waiting");
-  const agentAttempts = run.observability.attempts
-    .filter(attempt => attempt.agent && (
-      attempt.status === "running" || attempt.status === "waiting"
-    ))
-    .sort((left, right) =>
-      time(right.agent!.updatedAt) - time(left.agent!.updatedAt));
-  const agent = agentAttempts[0]?.agent;
+  let activeAgentCount = 0;
+  let agent: NonNullable<WorkflowRunProjection["observability"]["attempts"][number]["agent"]>
+    | undefined;
+  let agentUpdatedAt = Number.NEGATIVE_INFINITY;
+  for (const attempt of run.observability.attempts) {
+    if (!attempt.agent
+      || (attempt.status !== "running" && attempt.status !== "waiting")) {
+      continue;
+    }
+    activeAgentCount++;
+    const updatedAt = time(attempt.agent.updatedAt);
+    if (!agent || updatedAt > agentUpdatedAt) {
+      agent = attempt.agent;
+      agentUpdatedAt = updatedAt;
+    }
+  }
   const requiresAttention = run.status === "waiting"
     || run.status === "paused"
     || run.status === "failed"
@@ -60,7 +71,9 @@ export function workflowRunSignal(
   }
   else if (run.status === "queued") headline = "queued";
   else if (run.status === "running") {
-    headline = structure && current
+    headline = presentation
+      ? `${presentationLabel(presentation)}${presentationProgress(presentation)}`
+      : structure && current
       ? `${structureLabel(structure, current)}${structureProgress(structure)}`
       : current
         ? operationLabel(current)
@@ -68,18 +81,25 @@ export function workflowRunSignal(
   } else headline = run.status;
 
   let detail: string | undefined;
-  if (requiresAttention) {
+  if (interaction?.kind === "apply") {
+    detail = [candidateAttentionDetail(run), "/flow to review"]
+      .filter((value): value is string => Boolean(value))
+      .join(" · ");
+  } else if (requiresAttention) {
     detail = candidateAttentionDetail(run)
       ?? distinct(run.attention[0]?.summary, headline);
   } else if (run.status === "running") {
     const parts: string[] = [];
-    if (current && structure && operationLabel(current) !== structureLabel(structure, current)) {
+    const item = presentation?.items.find(value => value.status === "active");
+    if (item) {
+      parts.push(clean(item.label, 512));
+    } else if (current && structure && operationLabel(current) !== structureLabel(structure, current)) {
       parts.push(operationLabel(current));
     }
     const progress = agentProgress(agent);
     if (progress) parts.push(progress);
-    if (agentAttempts.length) {
-      parts.push(`${agentAttempts.length} agent${agentAttempts.length === 1 ? "" : "s"}`);
+    if (activeAgentCount) {
+      parts.push(`${activeAgentCount} agent${activeAgentCount === 1 ? "" : "s"}`);
     }
     if (agent?.progress.toolCount) {
       parts.push(`${agent.progress.toolCount} tool${agent.progress.toolCount === 1 ? "" : "s"}`);
@@ -109,6 +129,12 @@ export function workflowRunSignal(
       ? time(interaction.requestedAt)
       : time(run.updatedAt),
   };
+}
+
+export function activeWorkflowPresentation(
+  run: WorkflowRunProjection,
+): WorkflowPresentationGroupProjection | undefined {
+  return activePresentation(run);
 }
 
 export function workflowDisplayName(
@@ -196,39 +222,56 @@ export function statusPresentation(
 function currentOperation(
   run: WorkflowRunProjection,
 ): WorkflowOperationProjection | undefined {
-  const preferred = run.status === "waiting"
-    ? ["waiting", "running"]
-    : ["running", "waiting"];
-  for (const status of preferred) {
-    const operation = run.operations
-      .filter(value => value.status === status)
-      .sort((left, right) =>
-        right.depth - left.depth
-        || time(right.updatedAt) - time(left.updatedAt)
-        || right.ordinal - left.ordinal)[0];
-    if (operation) return operation;
+  let running: WorkflowOperationProjection | undefined;
+  let waiting: WorkflowOperationProjection | undefined;
+  for (const operation of run.operations) {
+    if (operation.status === "running"
+      && (!running || operationRanksAfter(operation, running))) {
+      running = operation;
+    }
+    else if (operation.status === "waiting"
+      && (!waiting || operationRanksAfter(operation, waiting))) {
+      waiting = operation;
+    }
   }
-  return run.operations.at(-1);
+  return run.status === "waiting"
+    ? waiting ?? running ?? run.operations.at(-1)
+    : running ?? waiting ?? run.operations.at(-1);
+}
+
+function operationRanksAfter(
+  candidate: WorkflowOperationProjection,
+  current: WorkflowOperationProjection,
+): boolean {
+  if (candidate.depth !== current.depth) return candidate.depth > current.depth;
+  const candidateUpdatedAt = time(candidate.updatedAt);
+  const currentUpdatedAt = time(current.updatedAt);
+  return candidateUpdatedAt > currentUpdatedAt
+    || (
+      candidateUpdatedAt === currentUpdatedAt
+      && candidate.ordinal > current.ordinal
+    );
 }
 
 function enclosingStructure(
   run: WorkflowRunProjection,
   operation: WorkflowOperationProjection,
 ): WorkflowStructureProjection | undefined {
-  return run.structures
-    .filter(structure =>
-      structure.status === "running"
-      && (
-        structure.operationId === operation.operationId
-        || structure.lanes.some(lane =>
-          lane.scopeId === operation.scopeId
-          || lane.operationIds.includes(operation.operationId))
-      ))
-    .sort((left, right) => {
-      const leftDirect = left.operationId === operation.operationId ? 1 : 0;
-      const rightDirect = right.operationId === operation.operationId ? 1 : 0;
-      return leftDirect - rightDirect;
-    })[0];
+  let direct: WorkflowStructureProjection | undefined;
+  for (const structure of run.structures) {
+    if (structure.status !== "running") continue;
+    if (structure.operationId === operation.operationId) {
+      direct ??= structure;
+      continue;
+    }
+    for (const lane of structure.lanes) {
+      if (lane.scopeId === operation.scopeId
+        || lane.operationIds.includes(operation.operationId)) {
+        return structure;
+      }
+    }
+  }
+  return direct;
 }
 
 function structureLabel(
@@ -240,8 +283,38 @@ function structureLabel(
 
 function structureProgress(structure: WorkflowStructureProjection): string {
   if (!structure.lanes.length) return "";
-  const settled = structure.lanes.filter(lane => lane.outcome !== "active").length;
+  let settled = 0;
+  for (const lane of structure.lanes) {
+    if (lane.outcome !== "active") settled++;
+  }
   return ` ${settled}/${structure.lanes.length}`;
+}
+
+function activePresentation(
+  run: WorkflowRunProjection,
+): WorkflowPresentationGroupProjection | undefined {
+  let selected: WorkflowPresentationGroupProjection | undefined;
+  for (const presentation of run.presentations) {
+    if (presentation.status !== "active") continue;
+    if (!selected || time(presentation.updatedAt) >= time(selected.updatedAt)) {
+      selected = presentation;
+    }
+  }
+  return selected;
+}
+
+function presentationLabel(
+  presentation: WorkflowPresentationGroupProjection,
+): string {
+  return clean(presentation.title ?? "Plan", 256);
+}
+
+function presentationProgress(
+  presentation: WorkflowPresentationGroupProjection,
+): string {
+  return presentation.totalCount
+    ? ` ${presentation.settledCount}/${presentation.totalCount}`
+    : " 0/0";
 }
 
 function agentProgress(
@@ -268,7 +341,10 @@ function candidateAttentionDetail(
     `${candidate.changedPathCount} changed path${candidate.changedPathCount === 1 ? "" : "s"}`,
   ];
   if (candidate.verification.length) {
-    const passed = candidate.verification.filter(value => value.status === "passed").length;
+    let passed = 0;
+    for (const verification of candidate.verification) {
+      if (verification.status === "passed") passed++;
+    }
     parts.push(passed === candidate.verification.length
       ? "checks passed"
       : `${passed}/${candidate.verification.length} checks passed`);

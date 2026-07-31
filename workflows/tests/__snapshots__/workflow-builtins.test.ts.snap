@@ -27,6 +27,12 @@ operations
   Verify · completed
   Accept · completed
   Apply · completed
+plans
+  Plan r1 · completed · 2/2
+    schema · define schema · completed
+    storage · implement storage · completed
+  Plan r2 · completed · 1/1
+    transaction · add atomic transaction · completed
 candidates
   1 · applied · 1 paths
     verification · passed

@@ -50,7 +50,17 @@ function title(projection: WorkflowRunProjection): string {
 }
 
 function choices(projection: WorkflowRunProjection): Array<{ label: string; action: string }> {
-  const pages: WorkflowInspectorPageKind[] = ["operations", "attempts", "candidates", "measurements", "experiments", "artifacts", "resources", "events"];
+  const pages: WorkflowInspectorPageKind[] = [
+    "operations",
+    "presentations",
+    "attempts",
+    "candidates",
+    "measurements",
+    "experiments",
+    "artifacts",
+    "resources",
+    "events",
+  ];
   const result = pages.map(kind => ({ label: `${kind[0]!.toUpperCase()}${kind.slice(1)}`, action: `page:${kind}` }));
   if (projection.status === "running" || projection.status === "queued") result.push({ label: "Pause", action: "pause" });
   if (projection.status === "paused" || projection.status === "waiting") result.push({ label: "Resume", action: "resume" });

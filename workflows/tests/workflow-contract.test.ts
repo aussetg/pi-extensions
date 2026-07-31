@@ -20,7 +20,7 @@ describe("workflow public contract", () => {
     expect(WORKFLOW_MODULE).toBe("pi/workflows");
     expect(WORKFLOW_SOURCE_EXTENSION).toBe(".flow.ts");
     expect(WORKFLOW_RUNTIME_API_HASH).toBe(
-      "sha256:266734901150f4999a2c07585c1522188ffc2584cc61e65b3008995b07fbcf7c",
+      "sha256:d8d58fc073dfc2db44cfb042f2640906de2ed27e347c607a93392232f334aedc",
     );
   });
 

@@ -51,6 +51,37 @@ describe("workflow console shell", () => {
     expect(text.split("\n").some(line => line.includes("│") && line.indexOf("│") !== line.lastIndexOf("│"))).toBe(true);
   });
 
+  it("uses the muted border color for the entire frame", () => {
+    const borderOpen = "\u001b[38;5;8m";
+    const borderClose = "\u001b[39m";
+    const component = new WorkflowConsoleComponent({
+      snapshot: workflowConsoleFixture(),
+      theme: {
+        ...theme,
+        fg: (color, text) => color === "borderMuted"
+          ? `${borderOpen}${text}${borderClose}`
+          : text,
+      },
+      viewportRows: 12,
+    });
+
+    const lines = component.render(120);
+
+    expect(lines).toHaveLength(12);
+    expect(lines.every(line => line.startsWith(borderOpen))).toBe(true);
+    expect(lines.every(line => {
+      const finalGlyph = Math.max(
+        line.lastIndexOf("┐"),
+        line.lastIndexOf("┤"),
+        line.lastIndexOf("│"),
+        line.lastIndexOf("┘"),
+      );
+      const colorStart = line.lastIndexOf(borderOpen, finalGlyph);
+      const colorEnd = line.indexOf(borderClose, finalGlyph);
+      return finalGlyph >= 0 && colorStart >= 0 && colorEnd > finalGlyph;
+    })).toBe(true);
+  });
+
   it("renders live agent activity and coordinator freshness", () => {
     const component = new WorkflowConsoleComponent({
       snapshot: workflowConsoleFixture(),
@@ -67,6 +98,26 @@ describe("workflow console shell", () => {
     expect(text).toContain("Checking runtime ownership · 2/3");
     expect(text).toContain("26.1k tok · 3 requests · $0.041");
     expect(text).toContain("read started");
+  });
+
+  it("renders failures as readable fields instead of raw JSON", () => {
+    const component = new WorkflowConsoleComponent({
+      snapshot: workflowConsoleFixture(),
+      theme,
+      viewportRows: 36,
+    });
+    component.handleInput("1");
+    component.handleInput("\u001b[B");
+    component.handleInput("\u001b[B");
+    component.handleInput("\u001b[B");
+    component.handleInput("\r");
+
+    const text = component.render(120).join("\n");
+
+    expect(text).toContain("Verification could not establish the requested invariant.");
+    expect(text).toContain("effect");
+    expect(text).toContain("WorkerError");
+    expect(text).not.toContain('{"name":"WorkerError"');
   });
 
   it("uses list then detail navigation below the wide breakpoint", () => {

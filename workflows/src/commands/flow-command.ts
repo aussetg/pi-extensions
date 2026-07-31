@@ -1,4 +1,9 @@
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionCommandContext,
+  ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
+import { Key } from "@earendil-works/pi-tui";
 import type { WorkflowDraftService } from "../drafts/service.js";
 import type { WorkflowNamedClient, WorkflowRunSummary } from "../runtime/named-workflow-types.js";
 import type { JsonObject, JsonValue } from "../types.js";
@@ -11,6 +16,11 @@ import {
 } from "../ui/flow-protocol.js";
 import { boundedWorkflowProjectionText as sanitizeProjectionText } from "../projection/run-projection.js";
 import { openWorkflowInspector } from "../ui/flow-inspector.js";
+import { openWorkflowConsole } from "../ui/workflow-console-host.js";
+import {
+  appendWorkflowStatus,
+  registerWorkflowStatusRenderer,
+} from "../ui/workflow-status-renderer.js";
 import {
   renderApplyApprovalConfirmation,
   renderDraftPromotionConfirmation,
@@ -25,13 +35,42 @@ export interface FlowCommandDependencies {
 }
 
 export function registerFlowCommand(pi: ExtensionAPI, dependencies: FlowCommandDependencies): void {
+  registerWorkflowStatusRenderer(pi);
+  let consoleOpen = false;
+  const showConsole = async (ctx: ExtensionContext): Promise<void> => {
+    if (consoleOpen) {
+      ctx.ui.notify("The workflow console is already open", "warning");
+      return;
+    }
+    consoleOpen = true;
+    try {
+      await openWorkflowConsole(dependencies.workflows, ctx);
+    } catch (error) {
+      ctx.ui.notify(`Workflow console failed: ${safeError(error)}`, "error");
+    } finally {
+      consoleOpen = false;
+    }
+  };
+
+  pi.registerShortcut(Key.ctrlAlt("w"), {
+    description: "Open workflow console",
+    handler: showConsole,
+  });
+
   pi.registerCommand("flow", {
     description: "Launch, inspect, control, replay, and promote durable named workflows",
     getArgumentCompletions: createFlowArgumentCompletions(dependencies.workflows.registry),
     handler: async (args, ctx) => {
       let envelope: FlowProtocolEnvelope;
       try {
-        envelope = await routeFlowCommand(parseFlowCommand(args), dependencies, ctx);
+        const command = ctx.mode === "tui" && args.trim() === ""
+          ? { action: "console" } as const
+          : parseFlowCommand(args);
+        if (command.action === "console" && ctx.mode === "tui") {
+          await showConsole(ctx);
+          return;
+        }
+        envelope = await routeFlowCommand(command, dependencies, ctx);
       } catch (error) {
         const message = safeError(error);
         envelope = createFlowEnvelope({
@@ -41,6 +80,7 @@ export function registerFlowCommand(pi: ExtensionAPI, dependencies: FlowCommandD
           error: { name: error instanceof Error ? error.name.slice(0, 128) : "Error", message },
         });
       }
+      if (ctx.mode === "tui" && appendWorkflowStatus(pi, envelope)) return;
       emitFlowEnvelope(ctx, envelope);
     },
   });
@@ -54,6 +94,16 @@ export async function routeFlowCommand(
   const workflows = dependencies.workflows;
   workflows.bindContext(ctx);
   switch (command.action) {
+    case "console":
+      return createFlowEnvelope({
+        kind: "flow-console-unavailable",
+        ok: false,
+        message: "The workflow console requires Pi's interactive TUI",
+        error: {
+          name: "WorkflowConsoleUnavailableError",
+          message: "The workflow console requires Pi's interactive TUI",
+        },
+      });
     case "help":
       return envelope("flow-help", flowHelpText());
     case "list": {
@@ -120,7 +170,11 @@ export async function routeFlowCommand(
         return projectionEnvelope("flow-status", projectionMessage(details), details);
       }
       const runs = (await workflows.list(ctx)).slice(0, 200);
-      return envelope("flow-status", `${runs.length} workflow runs`, runs);
+      return envelope(
+        "flow-status",
+        `${runs.length} workflow ${runs.length === 1 ? "run" : "runs"}`,
+        runs,
+      );
     }
     case "open": {
       const details = await workflows.open(command.runRef, ctx);

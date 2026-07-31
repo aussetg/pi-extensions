@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { boundedWorkflowProjectionText } from "../projection/run-projection.js";
 import { StaticTextComponent } from "./simple-components.js";
 import {
   formatWorkflowDuration,
@@ -33,15 +34,11 @@ export function registerWorkflowCompletionRenderers(pi: ExtensionAPI): void {
       `${theme.fg(presentation.color, presentation.glyph)} ${
         theme.bold(theme.fg("text", humanizeWorkflowName(workflowName)))
       } · ${theme.fg("dim", shortRunId)} · ${
-        theme.fg(presentation.color, bounded(status, 64))
+        theme.fg(presentation.color, boundedWorkflowProjectionText(status, 64))
       }${theme.fg("dim", elapsed)}`,
       { preserveAnsi: true },
     );
   });
-}
-
-function bounded(value: string, maximum: number): string {
-  return Array.from(value.replace(/[\u0000-\u001f\u007f]/g, " ")).slice(0, maximum).join("");
 }
 
 function completionPresentation(status: string): {

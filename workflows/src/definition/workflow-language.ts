@@ -151,6 +151,7 @@ export const WORKFLOW_RUNTIME_API_DESCRIPTOR = deepFreezeJson({
   descriptorConstructors: ["agent", "command"],
   descriptorKinds: [...WORKFLOW_DESCRIPTOR_KINDS],
   structuredOperations: ["parallel", "map", "candidate"],
+  presentationOperations: ["unroll", "item"],
   durableOperations: [
     "agent",
     "command",

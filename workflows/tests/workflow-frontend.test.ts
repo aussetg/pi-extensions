@@ -217,6 +217,63 @@ export default workflow({
     });
   });
 
+  test("reviews unrolled item callbacks as sequential presentation contexts", () => {
+    const parsed = parseWorkflow(workflowSource(`
+    const candidate = await flow.candidate(async workspace => {
+      await flow.unroll(
+        input.items.map(item => ({ key: item, label: item })),
+        async () => {
+          for (const item of input.items) {
+            await flow.item(item, async () =>
+              await flow.agent(write, { workspace, prompt: item }));
+          }
+        },
+        { title: "Plan r1" },
+      );
+      return { value: "done" };
+    });
+    await flow.reject(candidate, { reason: "probe" });
+`), { fileName: "unrolled-presentation.flow.ts" });
+
+    expect(parsed.operations.map(operation => ({
+      sourceSite: operation.sourceSite,
+      method: operation.method,
+      contexts: operation.contexts,
+    }))).toEqual([
+      { sourceSite: "site-000000", method: "candidate", contexts: ["root"] },
+      { sourceSite: "presentation-000000", method: "unroll", contexts: ["candidate"] },
+      { sourceSite: "presentation-000001", method: "item", contexts: ["candidate", "presentation"] },
+      { sourceSite: "site-000001", method: "agent", contexts: ["candidate", "presentation"] },
+      { sourceSite: "site-000002", method: "reject", contexts: ["root"] },
+    ]);
+  });
+
+  test.each([
+    {
+      name: "item outside unroll",
+      body: `await flow.item("point", async () =>
+        await flow.agent(inspect, { prompt: "point" }));`,
+      message: /flow\.item is available only inside a flow\.unroll callback/,
+    },
+    {
+      name: "nested unroll",
+      body: `await flow.unroll([], async () =>
+        await flow.unroll([], async () => undefined));`,
+      message: /flow\.unroll groups may not be nested/,
+    },
+    {
+      name: "unroll in concurrent lane",
+      body: `await flow.map(input.items, async item =>
+        await flow.unroll([{ key: item, label: item }], async () => item),
+        { key: item => item });`,
+      message: /flow\.unroll is unavailable in concurrent callbacks/,
+    },
+  ])("rejects $name", ({ body, message }) => {
+    expect(() => parseWorkflow(workflowSource(body), {
+      fileName: "invalid-presentation.flow.ts",
+    })).toThrow(message);
+  });
+
   test("applies candidate capture restrictions through helper chains", () => {
     expectWorkflowError(() => parseWorkflow(workflowSource(`
     const captured: string[] = [];

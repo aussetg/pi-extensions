@@ -81,6 +81,10 @@ export function registerWorkflowNamedTool(
   options: { definitions: readonly WorkflowDefinitionRef[]; measurementProfiles: readonly MeasurementProfileSnapshot[] },
   presentation?: WorkflowToolPresentationOwner,
 ): void {
+  pi.on("tool_result", event => {
+    if (event.toolName !== "workflow" || !isFailedWorkflowResult(event.details)) return;
+    return { isError: true };
+  });
   pi.registerTool({
     name: "workflow",
     label: "Workflow",
@@ -92,7 +96,7 @@ export function registerWorkflowNamedTool(
     ],
     parameters: workflowNamedToolParameters(options),
     executionMode: "sequential",
-    renderCall: (args, theme) => renderNamedWorkflowCall(args, theme),
+    renderCall: (args, theme, context) => renderNamedWorkflowCall(args, theme, context),
     renderResult: (result, options, theme, context) => renderNamedWorkflowResult(result as any, options, theme, context),
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const mode = params.mode ?? "await";
@@ -151,6 +155,17 @@ export function registerWorkflowNamedTool(
       }
     },
   });
+}
+
+function isFailedWorkflowResult(details: unknown): boolean {
+  if (!details || typeof details !== "object" || Array.isArray(details)) return false;
+  const projection = (details as { projection?: unknown }).projection;
+  return Boolean(
+    projection
+    && typeof projection === "object"
+    && !Array.isArray(projection)
+    && (projection as { status?: unknown }).status === "failed",
+  );
 }
 
 /** Replace protected authoring markers with the exact trust-filtered launch presentation. */

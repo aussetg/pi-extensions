@@ -34,6 +34,8 @@ import type {
 const WORKFLOW_FLOW_METHODS = Object.freeze([
   "parallel",
   "map",
+  "unroll",
+  "item",
   "agent",
   "command",
   "ask",
@@ -48,7 +50,7 @@ const WORKFLOW_FLOW_METHODS = Object.freeze([
 ] as const);
 
 type FlowMethod = WorkflowOperationSite["method"];
-type ContextBoundaryKind = "concurrent" | "candidate" | "key";
+type ContextBoundaryKind = "concurrent" | "candidate" | "presentation" | "key";
 
 interface ContextBoundary {
   kind: ContextBoundaryKind;
@@ -110,7 +112,7 @@ export interface AnalyzeWorkflowSourceResult {
 
 const FLOW_METHOD_SET = new Set<string>(WORKFLOW_FLOW_METHODS);
 const PROFILE_SELECTOR = /^(?:builtin|user|project):[a-z][a-z0-9_-]{0,63}$/;
-const CONCURRENT_FORBIDDEN = new Set<FlowMethod>(["ask", "apply"]);
+const CONCURRENT_FORBIDDEN = new Set<FlowMethod>(["unroll", "item", "ask", "apply"]);
 const CANDIDATE_FORBIDDEN = new Set<FlowMethod>([
   "ask", "metrics", "measure", "candidate", "verify", "accept", "reject", "recordExperiment", "apply",
 ]);
@@ -131,7 +133,13 @@ const MUTATING_METHODS = new Set([
   "delete", "clear",
 ]);
 const FRESH_CONTAINER_METHODS = new Set(["concat", "filter", "flat", "flatMap", "map", "slice", "toReversed", "toSorted", "toSpliced"]);
-const CONTEXT_ORDER: WorkflowExecutionContext[] = ["root", "concurrent", "candidate", "key"];
+const CONTEXT_ORDER: WorkflowExecutionContext[] = [
+  "root",
+  "concurrent",
+  "candidate",
+  "presentation",
+  "key",
+];
 
 export function analyzeWorkflowSource(
   input: AnalyzeWorkflowSourceInput,
@@ -167,15 +175,24 @@ export function analyzeWorkflowSource(
   const calls = model.functions.flatMap((owner) =>
     directEffects.get(owner)!.map(({ node, method }) => ({ node, method, owner })))
     .sort((left, right) => left.node.start - right.node.start);
-  const internalSites: InternalOperationSite[] = calls.map((call, index) => ({
-    sourceSite: `site-${String(index).padStart(6, "0")}`,
-    method: assertFlowMethod(call.method, call.node),
-    function: model.names.get(call.owner)!,
-    contexts: summarizeContexts(signatures.get(call.owner)!),
-    location: sourceLocation(call.node),
-    node: call.node,
-    owner: call.owner,
-  }));
+  let semanticSite = 0;
+  let presentationSite = 0;
+  const internalSites: InternalOperationSite[] = calls.map(call => {
+    const method = assertFlowMethod(call.method, call.node);
+    const presentation = method === "unroll" || method === "item";
+    const index = presentation ? presentationSite++ : semanticSite++;
+    return {
+      sourceSite: `${presentation ? "presentation" : "site"}-${
+        String(index).padStart(6, "0")
+      }`,
+      method,
+      function: model.names.get(call.owner)!,
+      contexts: summarizeContexts(signatures.get(call.owner)!),
+      location: sourceLocation(call.node),
+      node: call.node,
+      owner: call.owner,
+    };
+  });
 
   const metricBindings = collectMetricBindings(input, internalSites);
   const dynamicResources: WorkflowDynamicResourceUse[] = [];
@@ -300,6 +317,39 @@ function validateOperationSite(state: ValidateOperationInput): void {
       Object.assign(site, validateMapCall(call));
       validateSiteConcurrency(input, site);
       break;
+    case "unroll": {
+      expectCallArguments(call, 2, 3);
+      if (signatures.some(signature =>
+        signature.some(entry => entry.kind === "presentation"))) {
+        throw new WorkflowScriptError("flow.unroll groups may not be nested", location(call));
+      }
+      const callback = resolveCallback(model, site.owner, args[1]);
+      if (!callback || callback.params.length !== 0) {
+        throw new WorkflowScriptError(
+          "flow.unroll requires one lexically known callback without parameters",
+          location(args[1]),
+        );
+      }
+      break;
+    }
+    case "item": {
+      expectCallArguments(call, 2, 2);
+      if (signatures.length === 0 || signatures.some(signature =>
+        !signature.some(entry => entry.kind === "presentation"))) {
+        throw new WorkflowScriptError(
+          "flow.item is available only inside a flow.unroll callback",
+          location(call),
+        );
+      }
+      const callback = resolveCallback(model, site.owner, args[1]);
+      if (!callback || callback.params.length !== 0) {
+        throw new WorkflowScriptError(
+          "flow.item requires one lexically known callback without parameters",
+          location(args[1]),
+        );
+      }
+      break;
+    }
     case "candidate": {
       expectCallArguments(call, 1, 2);
       const callback = resolveCallback(model, site.owner, args[0]);
@@ -686,6 +736,8 @@ function markStructuredCallbacks(
       : undefined, "key");
   } else if (method === "candidate") {
     mark(call.arguments?.[0], "candidate");
+  } else if (method === "unroll" || method === "item") {
+    mark(call.arguments?.[1], "presentation");
   } else if (method === "parallel") {
     const branches = call.arguments?.[0];
     if (branches?.type !== "ObjectExpression") {
@@ -842,6 +894,9 @@ function isExactStructuredCallback(
     const method = flowMethod(parent, input.flowName);
     if (method === "map") return parent.arguments?.[1] === node;
     if (method === "candidate") return parent.arguments?.[0] === node;
+    if (method === "unroll" || method === "item") {
+      return parent.arguments?.[1] === node;
+    }
   }
   if (parent?.type !== "Property" || key !== "value" || parent.value !== node) return false;
   const object = input.parents.get(parent)?.parent;
@@ -991,7 +1046,8 @@ function validateBoundaryMutations(
         throw new WorkflowScriptError(`Workflow control may not mutate parameter-derived state ${root}`, location(node));
       }
       for (const signature of boundarySignatures) {
-        for (const boundary of signature.filter((entry) => entry.kind !== "key")) {
+        for (const boundary of signature.filter((entry) =>
+          entry.kind === "candidate" || entry.kind === "concurrent")) {
           const aliases = aliasesFromUnsafeSources(input, model, fn, boundary.root);
           const safe = bindingSafeForBoundary(model, fn, owner, boundary.root);
           if (mutationSources(node).some((source) =>

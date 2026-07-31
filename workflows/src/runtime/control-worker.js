@@ -3,13 +3,13 @@ import vm from "node:vm";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createWorkflowControlRealm } from "./control-realm.js";
 
-const RUNTIME_API_HASH = "sha256:266734901150f4999a2c07585c1522188ffc2584cc61e65b3008995b07fbcf7c";
+const RUNTIME_API_HASH = "sha256:d8d58fc073dfc2db44cfb042f2640906de2ed27e347c607a93392232f334aedc";
 const WIRE_BYTES = 4 * 1024 * 1024;
 const WIRE_DEPTH = 48;
 const WIRE_NODES = 50_000;
 const SOURCE_BYTES = WIRE_BYTES;
 const ASYNC_METHODS = Object.freeze([
-  "parallel", "map", "agent", "command", "ask", "measure", "candidate", "verify", "accept",
+  "parallel", "map", "unroll", "item", "agent", "command", "ask", "measure", "candidate", "verify", "accept",
   "reject", "recordExperiment", "apply",
 ]);
 const SYNC_METHODS = Object.freeze(["metrics"]);

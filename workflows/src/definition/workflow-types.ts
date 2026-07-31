@@ -42,13 +42,20 @@ export interface WorkflowCommandDescriptor extends WorkflowDescriptorBase {
 
 export type WorkflowDescriptor = WorkflowAgentDescriptor | WorkflowCommandDescriptor;
 
-export type WorkflowExecutionContext = "root" | "concurrent" | "candidate" | "key";
+export type WorkflowExecutionContext =
+  | "root"
+  | "concurrent"
+  | "candidate"
+  | "presentation"
+  | "key";
 
 export interface WorkflowOperationSite {
   sourceSite: string;
   method:
     | "parallel"
     | "map"
+    | "unroll"
+    | "item"
     | "agent"
     | "command"
     | "ask"

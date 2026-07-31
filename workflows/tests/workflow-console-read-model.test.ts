@@ -13,6 +13,7 @@ import {
 import {
   WorkflowRunDatabase,
 } from "../src/persistence/run-database.js";
+import { workflowTestProjectBinding } from "./workflow-btrfs-fixture.js";
 import type {
   WorkflowLaunchOrigin,
 } from "../src/persistence/workflow-launch-origin.js";
@@ -35,7 +36,6 @@ import {
   type WorkflowConsoleTheme,
 } from "../src/ui/workflow-console.js";
 import { stableHash } from "../src/utils/hashes.js";
-import { stableJson } from "../src/utils/stable-json.js";
 import { visibleWidth } from "../src/utils/truncate.js";
 
 const roots: string[] = [];
@@ -117,11 +117,6 @@ describe("workflow console read model", () => {
       title: "Choose the next step",
       summary: "Continue with the verified candidate?",
       runId: `flow_${"1".repeat(32)}`,
-      request: {
-        kind: "ask",
-        title: "Choose the next step",
-        prompt: "Continue with the verified candidate?",
-      },
     });
     expect(snapshot.attention[1]).toMatchObject({
       id: `run-failure:flow_${"2".repeat(32)}`,
@@ -365,7 +360,6 @@ async function createRun(options: {
     await writeWorkflowInvocationSnapshot(runDirectory, snapshot);
   }
   if (options.scheduled) {
-    await writeProjectManifest(runDirectory, options.projectRoot);
   }
   const origin: WorkflowLaunchOrigin = options.scheduled
     ? {
@@ -390,7 +384,11 @@ async function createRun(options: {
     {
       runId: options.runId,
       snapshot,
-      projectSnapshotHash: stableHash(`project:${options.runId}`),
+      projectBinding: workflowTestProjectBinding(
+        options.runId,
+        options.createdAt,
+        await fs.promises.realpath(options.projectRoot),
+      ),
       routeSnapshotHash: stableHash(`routes:${options.runId}`),
       staticResourcesHash: stableHash(`resources:${options.runId}`),
       contextIdentityHash: stableHash(`context:${options.runId}`),
@@ -451,30 +449,6 @@ async function createRun(options: {
   } finally {
     database.close();
   }
-}
-
-async function writeProjectManifest(
-  runDirectory: string,
-  projectRoot: string,
-): Promise<void> {
-  const body = {
-    sourceRoot: await fs.promises.realpath(projectRoot),
-    cwd: ".",
-    rootMode: 0o755,
-    entries: [],
-    exclusions: [],
-    fileCount: 0,
-    totalBytes: 0,
-    treeHash: stableHash("empty-project"),
-  };
-  const manifest = { ...body, manifestHash: stableHash(body) };
-  const context = path.join(runDirectory, "context");
-  await fs.promises.mkdir(context, { recursive: true });
-  await fs.promises.writeFile(
-    path.join(context, "project-manifest.json"),
-    `${stableJson(manifest)}\n`,
-    "utf8",
-  );
 }
 
 function plusSeconds(value: string, seconds: number): string {

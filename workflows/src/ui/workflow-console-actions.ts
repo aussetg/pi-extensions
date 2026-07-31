@@ -13,6 +13,10 @@ import type {
 } from "../runtime/named-workflow-types.js";
 import type { JsonObject, JsonSchema, JsonValue } from "../types.js";
 import { renderApplyApprovalConfirmation } from "./flow-confirmations.js";
+import {
+  showWorkflowApplyApproval,
+  type WorkflowApplyDecision,
+} from "./workflow-approval-dialog.js";
 import type {
   WorkflowConsoleAction,
   WorkflowConsoleAttention,
@@ -42,7 +46,6 @@ export interface WorkflowConsoleActionDispatcherOptions {
   readSnapshot: () => Promise<WorkflowConsoleSnapshot>;
   /** Receives a best-effort refresh after a committed action. */
   onSnapshot?: (snapshot: WorkflowConsoleSnapshot) => void | Promise<void>;
-  onBusyChange?: (busy: boolean) => void;
 }
 
 /**
@@ -57,7 +60,6 @@ export class WorkflowConsoleActionDispatcher {
   private readonly context: ExtensionContext;
   private readonly readSnapshot: () => Promise<WorkflowConsoleSnapshot>;
   private readonly onSnapshot?: (snapshot: WorkflowConsoleSnapshot) => void | Promise<void>;
-  private readonly onBusyChange?: (busy: boolean) => void;
   private busy = false;
 
   constructor(options: WorkflowConsoleActionDispatcherOptions) {
@@ -65,7 +67,6 @@ export class WorkflowConsoleActionDispatcher {
     this.context = options.context;
     this.readSnapshot = options.readSnapshot;
     this.onSnapshot = options.onSnapshot;
-    this.onBusyChange = options.onBusyChange;
   }
 
   async dispatch(action: WorkflowConsoleAction): Promise<WorkflowConsoleActionOutcome> {
@@ -79,7 +80,6 @@ export class WorkflowConsoleActionDispatcher {
     }
 
     this.busy = true;
-    this.setBusy(true);
     try {
       if (action.kind === "launch") {
         await this.workflows.refreshDefinitions(this.context);
@@ -102,7 +102,6 @@ export class WorkflowConsoleActionDispatcher {
       return outcome;
     } finally {
       this.busy = false;
-      this.setBusy(false);
     }
   }
 
@@ -244,12 +243,6 @@ export class WorkflowConsoleActionDispatcher {
     attention: WorkflowConsoleAttention,
     snapshot: WorkflowConsoleSnapshot,
   ): Promise<WorkflowConsoleActionOutcome> {
-    if (attention.kind === "draft") {
-      return {
-        status: "unchanged",
-        message: "Draft promotion is not part of the workflow console read model yet",
-      };
-    }
     if (!attention.runId) {
       throw new Error("Workflow attention has no run identity");
     }
@@ -302,22 +295,10 @@ export class WorkflowConsoleActionDispatcher {
       || projection.revision !== prepared.summary.revision) {
       throw new Error("Workflow apply review changed while it was being prepared");
     }
-    const review = renderApplyApprovalConfirmation(
-      projection,
-      prepared.token,
-      "approve",
-    ).join("\n");
-    const choice = await this.context.ui.select(
-      `Review exact apply\n${review}`,
-      [APPLY_APPROVE, APPLY_REJECT, APPLY_LEAVE],
-    );
-    if (choice === undefined || choice === APPLY_LEAVE) {
+    const decision = await this.applyDecision(projection, prepared);
+    if (decision === "leave") {
       return { status: "cancelled", message: "Workflow apply left waiting" };
     }
-    if (choice !== APPLY_APPROVE && choice !== APPLY_REJECT) {
-      throw new Error("Unknown workflow apply decision");
-    }
-    const decision = choice === APPLY_APPROVE ? "approve" : "reject";
     const summary = await this.workflows.decideApproval(
       run.runId,
       decision,
@@ -328,6 +309,34 @@ export class WorkflowConsoleActionDispatcher {
       decision === "approve" ? "Apply approval" : "Apply rejection",
       summary,
     );
+  }
+
+  private async applyDecision(
+    projection: WorkflowRunProjection,
+    prepared: WorkflowHumanChallenge,
+  ): Promise<WorkflowApplyDecision> {
+    if (typeof this.context.ui.custom === "function") {
+      return await showWorkflowApplyApproval(
+        this.context,
+        projection,
+        prepared,
+      );
+    }
+
+    // Text-mode fallback retained for hosts without custom TUI support.
+    const review = renderApplyApprovalConfirmation(
+      projection,
+      prepared.token,
+      "approve",
+    ).join("\n");
+    const choice = await this.context.ui.select(
+      `Review exact apply\n${review}`,
+      [APPLY_APPROVE, APPLY_REJECT, APPLY_LEAVE],
+    );
+    if (choice === undefined || choice === APPLY_LEAVE) return "leave";
+    if (choice === APPLY_APPROVE) return "approve";
+    if (choice === APPLY_REJECT) return "reject";
+    throw new Error("Unknown workflow apply decision");
   }
 
   private async reviewBlocked(
@@ -380,14 +389,6 @@ export class WorkflowConsoleActionDispatcher {
         `Workflow action committed; console refresh failed: ${safeError(error)}`,
         "warning",
       );
-    }
-  }
-
-  private setBusy(value: boolean): void {
-    try {
-      this.onBusyChange?.(value);
-    } catch {
-      // Presentation callbacks never control an authoritative action.
     }
   }
 

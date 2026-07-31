@@ -14,6 +14,11 @@ import {
   truncateToWidth,
   visibleWidth,
 } from "../utils/truncate.js";
+import {
+  humanizeWorkflowName,
+  operationLabel as workflowOperationLabel,
+  workflowDisplayName,
+} from "./workflow-run-presentation.js";
 
 const WIDE_LAYOUT_COLUMNS = 110;
 const MINIMUM_FRAME_COLUMNS = 32;
@@ -26,12 +31,11 @@ export type WorkflowConsoleTheme = Pick<Theme, "fg" | "bg" | "bold">;
 
 export interface WorkflowConsoleAttention {
   id: string;
-  kind: "ask" | "apply" | "failure" | "blocked" | "draft";
+  kind: "ask" | "apply" | "failure" | "blocked";
   title: string;
   summary: string;
   createdAt: string;
   interactionId?: string;
-  request?: JsonObject;
   workflowId?: string;
   runId?: string;
   shortRunId?: string;
@@ -39,12 +43,7 @@ export interface WorkflowConsoleAttention {
   facts?: readonly { label: string; value: string }[];
 }
 
-/**
- * Fixture-shaped input for the first console shell.
- *
- * A later read-model adapter can construct this snapshot. The component itself
- * has no persistence or service dependencies.
- */
+/** Persistence-independent input for the console component. */
 export interface WorkflowConsoleSnapshot {
   projectLabel: string;
   observedAt: string;
@@ -108,6 +107,7 @@ export class WorkflowConsoleComponent implements Component {
   }
 
   setSnapshot(snapshot: WorkflowConsoleSnapshot): void {
+    const previousSection = this.state.section;
     const attentionRunId = this.state.section === "attention"
       ? this.selectedAttention()?.runId
       : undefined;
@@ -141,7 +141,12 @@ export class WorkflowConsoleComponent implements Component {
       this.state.focus = "list";
       this.state.narrowDetail = false;
     }
-    this.state.detailOffset = 0;
+    const selectedKey = selectedKeys[previousSection];
+    if (this.state.section !== previousSection
+      || selectedKey === undefined
+      || this.selectedKey(previousSection) !== selectedKey) {
+      this.state.detailOffset = 0;
+    }
     this.changed();
   }
 
@@ -260,14 +265,16 @@ export class WorkflowConsoleComponent implements Component {
     const bodyRows = this.viewportRows - 6;
     const lines = [
       topBorder(width, this.topTitle(), this.theme),
-      frameLine(this.renderTabs(width - 2), width),
-      this.isWide(width) ? splitBorder(width) : middleBorder(width),
+      frameLine(this.renderTabs(width - 2), width, this.theme),
+      this.isWide(width)
+        ? splitBorder(width, this.theme)
+        : middleBorder(width, this.theme),
       ...(this.isWide(width)
         ? this.renderWideBody(width, bodyRows)
         : this.renderSingleBody(width, bodyRows)),
-      middleBorder(width),
-      frameLine(this.renderActionBar(width - 2), width),
-      bottomBorder(width),
+      middleBorder(width, this.theme),
+      frameLine(this.renderActionBar(width - 2), width, this.theme),
+      bottomBorder(width, this.theme),
     ];
     return lines.map(line => truncateToWidth(line, width, ""));
   }
@@ -294,8 +301,9 @@ export class WorkflowConsoleComponent implements Component {
     const rightWidth = innerWidth - leftWidth - 1;
     const left = this.renderListPane(leftWidth, height, this.state.focus === "list");
     const right = this.renderDetailPane(rightWidth, height, this.state.focus === "detail");
+    const divider = this.theme.fg("borderMuted", "│");
     return Array.from({ length: height }, (_, index) =>
-      `│${padToWidth(left[index] ?? "", leftWidth)}│${padToWidth(right[index] ?? "", rightWidth)}│`);
+      `${divider}${padToWidth(left[index] ?? "", leftWidth)}${divider}${padToWidth(right[index] ?? "", rightWidth)}${divider}`);
   }
 
   private renderSingleBody(width: number, height: number): string[] {
@@ -304,7 +312,7 @@ export class WorkflowConsoleComponent implements Component {
     const pane = detail
       ? this.renderDetailPane(innerWidth, height, true)
       : this.renderListPane(innerWidth, height, true);
-    return pane.map(line => frameLine(line, width));
+    return pane.map(line => frameLine(line, width, this.theme));
   }
 
   private renderListPane(width: number, height: number, focused: boolean): string[] {
@@ -385,7 +393,7 @@ export class WorkflowConsoleComponent implements Component {
       ];
     } else if (section === "library") {
       const definition = this.snapshot.definitions[index]!;
-      const title = definition.title ?? humanize(definition.name);
+      const title = definition.title ?? humanizeWorkflowName(definition.name);
       lines = [
         columns(
           `${marker} ${this.theme.fg("text", clean(title, 192))}`,
@@ -521,14 +529,23 @@ export class WorkflowConsoleComponent implements Component {
 
     if (run.attention.length) {
       lines.push("", sectionHeading("Attention", this.theme));
+      const summaries = new Map<string, number>();
       for (const attention of run.attention) {
-        lines.push(`${this.theme.fg("warning", "!")} ${this.theme.fg("text", clean(attention.summary, 1_024))}`);
+        const summary = clean(attention.summary, 1_024);
+        summaries.set(summary, (summaries.get(summary) ?? 0) + 1);
+      }
+      for (const [summary, count] of summaries) {
+        lines.push(
+          `${this.theme.fg("warning", "!")} ${
+            this.theme.fg("text", summary)
+          }${count > 1 ? this.theme.fg("dim", ` ×${count}`) : ""}`,
+        );
       }
     }
     const failed = run.operations.find(operation => operation.failure);
     if (failed?.failure) {
       lines.push("", sectionHeading("Failure", this.theme));
-      lines.push(this.theme.fg("error", clean(JSON.stringify(failed.failure), 2_000)));
+      lines.push(...failureLines(failed.failure, this.theme));
     }
     return lines.map(line => truncateToWidth(line, width));
   }
@@ -537,7 +554,7 @@ export class WorkflowConsoleComponent implements Component {
     definition: WorkflowDefinitionReviewProjection,
     width: number,
   ): string[] {
-    const title = definition.title ?? humanize(definition.name);
+    const title = definition.title ?? humanizeWorkflowName(definition.name);
     const concurrency = definition.concurrency ?? 1;
     const lines = [
       columns(
@@ -557,7 +574,7 @@ export class WorkflowConsoleComponent implements Component {
       sectionHeading("Workers", this.theme),
       ...(definition.authority.descriptors.length
         ? definition.authority.descriptors.map(descriptor =>
-          `  ${humanize(descriptor.binding)} · ${descriptor.profile} · ${
+          `  ${humanizeWorkflowName(descriptor.binding)} · ${descriptor.profile} · ${
             descriptor.kind === "agent-task"
               ? `${descriptor.workspace} · network ${descriptor.network}`
               : descriptor.effect
@@ -586,13 +603,22 @@ export class WorkflowConsoleComponent implements Component {
       ...(attention.workflowId ? [field("workflow", attention.workflowId, this.theme)] : []),
       ...(attention.shortRunId ? [field("run", attention.shortRunId, this.theme)] : []),
       ...(attention.operationTitle ? [field("operation", attention.operationTitle, this.theme)] : []),
-      field("waiting", formatAge(attention.createdAt, this.snapshot.observedAt), this.theme),
+      field(
+        attention.kind === "failure" ? "failed" : "waiting",
+        formatAge(attention.createdAt, this.snapshot.observedAt),
+        this.theme,
+      ),
       ...(attention.facts?.length
         ? ["", sectionHeading("Facts", this.theme), ...attention.facts.map(fact =>
           field(fact.label, clean(fact.value, 2_000), this.theme))]
         : []),
       "",
-      this.theme.fg("dim", "Closing the console leaves this durable item waiting."),
+      this.theme.fg(
+        "dim",
+        attention.kind === "failure"
+          ? "This run is terminal. Replay starts a new durable run."
+          : "Closing the console leaves this durable item waiting.",
+      ),
     ];
     return lines.map(line => truncateToWidth(line, width));
   }
@@ -622,7 +648,11 @@ export class WorkflowConsoleComponent implements Component {
     const hints: string[] = [];
     if (this.detailHasFocus()) {
       if (this.state.section === "library") hints.push("l launch");
-      if (this.state.section === "attention") hints.push("Enter review");
+      if (this.state.section === "attention") {
+        hints.push(this.selectedAttention()?.kind === "failure"
+          ? "Enter replay"
+          : "Enter review");
+      }
       hints.push("↑↓ scroll", "← back", "Esc back");
     } else {
       if (this.state.section === "runs") {
@@ -634,7 +664,11 @@ export class WorkflowConsoleComponent implements Component {
         if (run && isTerminal(run.status)) hints.push("r replay");
       }
       if (this.state.section === "library") hints.push("l launch");
-      if (this.state.section === "attention") hints.push("a review");
+      if (this.state.section === "attention") {
+        hints.push(this.selectedAttention()?.kind === "failure"
+          ? "a replay"
+          : "a review");
+      }
       hints.push("↑↓ select", "Enter inspect", "←→ section", "Esc close");
     }
     return this.theme.fg("dim", fitHints(hints, width));
@@ -660,7 +694,9 @@ export class WorkflowConsoleComponent implements Component {
     }
     if (this.state.section === "library") {
       const definition = this.selectedDefinition();
-      return definition ? definition.title ?? humanize(definition.name) : "";
+      return definition
+        ? definition.title ?? humanizeWorkflowName(definition.name)
+        : "";
     }
     return this.selectedAttention()?.title ?? "";
   }
@@ -874,23 +910,31 @@ function topBorder(width: number, title: string, theme: WorkflowConsoleTheme): s
   return `${theme.fg("borderMuted", "┌")}${label}${theme.fg("borderMuted", "─".repeat(fillWidth))}${theme.fg("borderMuted", "┐")}`;
 }
 
-function middleBorder(width: number): string {
-  return `├${"─".repeat(Math.max(0, width - 2))}┤`;
+function middleBorder(width: number, theme: WorkflowConsoleTheme): string {
+  return theme.fg("borderMuted", `├${"─".repeat(Math.max(0, width - 2))}┤`);
 }
 
-function splitBorder(width: number): string {
+function splitBorder(width: number, theme: WorkflowConsoleTheme): string {
   const inner = width - 2;
   const left = clamp(Math.floor(inner * 0.36), 34, 44);
   const right = inner - left - 1;
-  return `├${"─".repeat(left)}┼${"─".repeat(right)}┤`;
+  return theme.fg(
+    "borderMuted",
+    `├${"─".repeat(left)}┼${"─".repeat(right)}┤`,
+  );
 }
 
-function bottomBorder(width: number): string {
-  return `└${"─".repeat(Math.max(0, width - 2))}┘`;
+function bottomBorder(width: number, theme: WorkflowConsoleTheme): string {
+  return theme.fg("borderMuted", `└${"─".repeat(Math.max(0, width - 2))}┘`);
 }
 
-function frameLine(content: string, width: number): string {
-  return `│${padToWidth(content, Math.max(0, width - 2))}│`;
+function frameLine(
+  content: string,
+  width: number,
+  theme: WorkflowConsoleTheme,
+): string {
+  const edge = theme.fg("borderMuted", "│");
+  return `${edge}${padToWidth(content, Math.max(0, width - 2))}${edge}`;
 }
 
 function paneHeader(
@@ -943,7 +987,7 @@ function fitHints(hints: readonly string[], width: number): string {
 }
 
 function runTitle(run: WorkflowRunProjection): string {
-  return clean(run.title ?? humanize(run.workflowName), 192);
+  return workflowDisplayName(run);
 }
 
 function runSummary(run: WorkflowRunProjection): string {
@@ -969,7 +1013,7 @@ function runSummary(run: WorkflowRunProjection): string {
   if (run.status === "completed") return "Completed";
   if (run.status === "failed") return "Failed";
   if (run.status === "stopped") return "Stopped";
-  return humanize(run.status);
+  return humanizeWorkflowName(run.status);
 }
 
 function coordinatorHealthLines(
@@ -1085,10 +1129,11 @@ function currentOperation(run: WorkflowRunProjection): WorkflowOperationProjecti
 }
 
 function operationLabel(operation: WorkflowOperationProjection): string {
-  const label = operation.title
-    ?? (operation.descriptor?.binding ? humanize(operation.descriptor.binding) : undefined)
-    ?? humanize(operation.kind);
-  return clean(operation.laneKey ? `${operation.laneKey} · ${label}` : label, 512);
+  const label = workflowOperationLabel(operation);
+  return clean(
+    operation.laneKey ? `${operation.laneKey} · ${label}` : label,
+    512,
+  );
 }
 
 function renderOperation(
@@ -1168,7 +1213,7 @@ function capabilityLabel(capability: string): string {
   if (capability === "host-command") return "commands";
   if (capability === "mediated-network") return "research network";
   if (capability === "human-input") return "human input";
-  return humanize(capability);
+  return humanizeWorkflowName(capability);
 }
 
 function schemaLines(
@@ -1201,6 +1246,33 @@ function schemaLines(
 function plainObject(value: JsonValue | undefined): JsonObject | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   return value;
+}
+
+function failureLines(
+  failure: JsonObject,
+  theme: WorkflowConsoleTheme,
+): string[] {
+  const summary = textValue(failure.summary)
+    ?? textValue(failure.message)
+    ?? "Workflow effect failed";
+  const category = [textValue(failure.category), textValue(failure.code)]
+    .filter((value): value is string => value !== undefined)
+    .join(" · ");
+  const effect = [textValue(failure.effectKind), textValue(failure.name)]
+    .filter((value): value is string => value !== undefined)
+    .join(" · ");
+  return [
+    theme.fg("error", clean(summary, 2_000)),
+    ...(category ? [field("code", category, theme, "error")] : []),
+    ...(effect ? [field("effect", effect, theme)] : []),
+    ...(typeof failure.retryable === "boolean"
+      ? [field("retryable", failure.retryable ? "yes" : "no", theme)]
+      : []),
+  ];
+}
+
+function textValue(value: JsonValue | undefined): string | undefined {
+  return typeof value === "string" ? value : undefined;
 }
 
 function field(
@@ -1238,13 +1310,6 @@ function date(value: string): number {
 
 function isTerminal(status: WorkflowRunProjection["status"]): boolean {
   return status === "completed" || status === "failed" || status === "stopped";
-}
-
-function humanize(value: string): string {
-  return clean(value, 512)
-    .replace(/([a-z0-9])([A-Z])/gu, "$1 $2")
-    .replace(/[-_]+/gu, " ")
-    .replace(/(^|\s)\S/gu, part => part.toUpperCase());
 }
 
 function clean(value: unknown, maximum = 4_096): string {

@@ -193,12 +193,12 @@ function appendSgrResetIfOpen(text: string, maxBytes?: number): string {
 }
 
 function hasOpenSgr(text: string): boolean {
-  let active = false;
+  const active = new Set<SgrStyle>();
   for (let i = 0; i < text.length; ) {
     if (text.charCodeAt(i) === 0x1b) {
       const end = readAnsiSequenceEnd(text, i) ?? i + 1;
       const sequence = text.slice(i, end);
-      if (isSafeSgrSequence(sequence)) active = applySgrSequence(active, sequence);
+      if (isSafeSgrSequence(sequence)) applySgrSequence(active, sequence);
       i = end;
       continue;
     }
@@ -207,26 +207,90 @@ function hasOpenSgr(text: string): boolean {
     if (codePoint === undefined) break;
     i += String.fromCodePoint(codePoint).length;
   }
-  return active;
+  return active.size > 0;
 }
 
-function applySgrSequence(active: boolean, sequence: string): boolean {
+type SgrStyle =
+  | "background"
+  | "blink"
+  | "conceal"
+  | "font"
+  | "foreground"
+  | "frame"
+  | "ideogram"
+  | "intensity"
+  | "inverse"
+  | "italic"
+  | "overline"
+  | "proportional"
+  | "strike"
+  | "underline"
+  | "underline-color"
+  | "unknown";
+
+function applySgrSequence(active: Set<SgrStyle>, sequence: string): void {
   const body = sequence.slice(2, -1);
-  if (body === "") return false;
-
-  let next = active;
-  for (const token of body.split(/[;:]/)) {
-    if (!token) continue;
-    const code = Number(token);
-    if (!Number.isInteger(code)) continue;
-    if (code === 0) next = false;
-    else if (!isSgrResetOnlyCode(code)) next = true;
+  if (body === "") {
+    active.clear();
+    return;
   }
-  return next;
+  const parameters = body.split(";");
+  for (let index = 0; index < parameters.length; index++) {
+    const parameter = parameters[index]!;
+    const code = Number(parameter.split(":", 1)[0]);
+    if (!Number.isInteger(code)) continue;
+    if (code === 0) active.clear();
+    else if (code === 1 || code === 2) active.add("intensity");
+    else if (code === 3) active.add("italic");
+    else if (code === 4 || code === 21) active.add("underline");
+    else if (code === 5 || code === 6) active.add("blink");
+    else if (code === 7) active.add("inverse");
+    else if (code === 8) active.add("conceal");
+    else if (code === 9) active.add("strike");
+    else if (code >= 11 && code <= 20) active.add("font");
+    else if (code === 22) active.delete("intensity");
+    else if (code === 23) active.delete("italic");
+    else if (code === 24) active.delete("underline");
+    else if (code === 25) active.delete("blink");
+    else if (code === 26) active.add("proportional");
+    else if (code === 27) active.delete("inverse");
+    else if (code === 28) active.delete("conceal");
+    else if (code === 29) active.delete("strike");
+    else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) active.add("foreground");
+    else if (code === 38) {
+      active.add("foreground");
+      index += extendedColorParameterCount(parameters, index);
+    }
+    else if (code === 39) active.delete("foreground");
+    else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) active.add("background");
+    else if (code === 48) {
+      active.add("background");
+      index += extendedColorParameterCount(parameters, index);
+    }
+    else if (code === 49) active.delete("background");
+    else if (code === 10) active.delete("font");
+    else if (code === 50) active.delete("proportional");
+    else if (code === 51 || code === 52) active.add("frame");
+    else if (code === 53) active.add("overline");
+    else if (code === 54) active.delete("frame");
+    else if (code === 55) active.delete("overline");
+    else if (code === 58) {
+      active.add("underline-color");
+      index += extendedColorParameterCount(parameters, index);
+    }
+    else if (code === 59) active.delete("underline-color");
+    else if (code >= 60 && code <= 64) active.add("ideogram");
+    else if (code === 65) active.delete("ideogram");
+    else active.add("unknown");
+  }
 }
 
-function isSgrResetOnlyCode(code: number): boolean {
-  return code === 22 || code === 23 || code === 24 || code === 25 || code === 27 || code === 28 || code === 29 || code === 39 || code === 49 || code === 59;
+function extendedColorParameterCount(parameters: readonly string[], index: number): number {
+  if (parameters[index]?.includes(":")) return 0;
+  const mode = Number(parameters[index + 1]);
+  if (mode === 5) return Math.min(2, parameters.length - index - 1);
+  if (mode === 2) return Math.min(4, parameters.length - index - 1);
+  return 0;
 }
 
 function isSafeSgrSequence(sequence: string): boolean {

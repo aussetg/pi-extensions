@@ -85,7 +85,7 @@ const PROFILE_SELECTOR = /^(?:builtin|user|project):[a-z][a-z0-9_-]{0,63}$/;
 const TYPESCRIPT_SUPPRESSION = /\/\/[ \t]*@ts-(?:ignore|expect-error|nocheck|check)\b|\/\*[\s\S]*?@ts-(?:ignore|expect-error|nocheck|check)\b/giu;
 
 /** Bump whenever frontend or analyzer behavior can change a parsed workflow or diagnostic. */
-export const WORKFLOW_FRONTEND_REVISION = 2;
+export const WORKFLOW_FRONTEND_REVISION = 3;
 
 /** Parse, typecheck, statically review, and instrument one workflow source module. */
 export function parseWorkflow(

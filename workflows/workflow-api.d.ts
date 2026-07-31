@@ -334,6 +334,11 @@ declare module "pi/workflows" {
     learned: string;
   }
 
+  export interface UnrollItem {
+    readonly key: string;
+    readonly label: string;
+  }
+
   export interface Flow {
     readonly snapshot: LaunchSnapshot;
 
@@ -399,6 +404,17 @@ declare module "pi/workflows" {
         errors: "collect";
       },
     ): Promise<Array<Result<Output, BranchError>>>;
+
+    unroll<Output>(
+      items: readonly UnrollItem[],
+      body: () => Promise<Output>,
+      options?: { title?: string },
+    ): Promise<Output>;
+
+    item<Output>(
+      key: string,
+      body: () => Promise<Output>,
+    ): Promise<Output>;
 
     ask<S extends Schema<JsonValue>>(request: {
       prompt: string;

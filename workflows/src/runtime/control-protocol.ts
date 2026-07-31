@@ -12,6 +12,8 @@ import {
 export const WORKFLOW_ASYNC_FLOW_METHODS = Object.freeze([
   "parallel",
   "map",
+  "unroll",
+  "item",
   "agent",
   "command",
   "ask",

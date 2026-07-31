@@ -48,6 +48,10 @@ describe("workflow extension cutover", () => {
       expect(refresh).toHaveBeenCalledTimes(1);
       expect(refresh).toHaveBeenCalledWith(ctx.cwd, { includeProject: false });
       expect(tools.map(tool => tool.name).sort()).toEqual(["workflow", "workflow_draft"]);
+      expect(pi.registerShortcut).toHaveBeenCalledWith(
+        "ctrl+alt+w",
+        expect.objectContaining({ description: "Open workflow console" }),
+      );
       expect(commands.sort()).toEqual([
         "execute-plan",
         "flow",
@@ -71,6 +75,7 @@ describe("workflow extension cutover", () => {
   }, 30_000);
 
   it("parses explicit promotion exposure and rejects unknown commands", () => {
+    expect(parseFlowCommand("console")).toEqual({ action: "console" });
     expect(parseFlowCommand("promote user:fixture --exposure model --challenge sha256:" + "a".repeat(64))).toEqual({
       action: "promote", draftId: "user:fixture", exposure: "model", challenge: `sha256:${"a".repeat(64)}`,
     });
@@ -111,6 +116,7 @@ function fakePi(tools: any[], commands: string[], events: Map<string, Function[]
   return {
     registerTool: (tool: any) => tools.push(tool),
     registerCommand: (name: string) => commands.push(name),
+    registerShortcut: vi.fn(),
     registerMessageRenderer: vi.fn(),
     registerEntryRenderer: vi.fn(),
     on: (name: string, callback: Function) => events.set(name, [...(events.get(name) ?? []), callback]),

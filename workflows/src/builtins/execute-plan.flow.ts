@@ -12,7 +12,7 @@ const Check = s.string({ minLength: 1, maxLength: 2_000 });
 
 const PlanPoint = s.object({
   id: s.id(),
-  objective: s.string({ minLength: 1, maxLength: 8_000 }),
+  objective: s.string({ minLength: 1, maxLength: 2_000 }),
   checks: s.array(Check, { maxItems: 16 }),
 });
 type PlanPoint = Infer<typeof PlanPoint>;
@@ -130,88 +130,123 @@ export default workflow({
         : `Initial plan contains duplicate point ID ${initialDuplicate}.`;
 
       let admissions = 0;
+      let planPasses = 0;
       for (
         ;
-        admissions < 64 && status === "ready" && pointIndex < plan.points.length;
-        admissions++
+        planPasses < 9
+        && admissions < 64
+        && status === "ready"
+        && pointIndex < plan.points.length;
+        planPasses++
       ) {
-        const point = plan.points[pointIndex];
-        if (!point) throw new Error(`plan point ${pointIndex} disappeared`);
-        const alreadyCompleted = ledger.some(entry =>
-          entry.pointId === point.id && entry.outcome === "completed");
-        if (alreadyCompleted) {
-          pointIndex++;
-          continue;
-        }
+        const remainingPoints = plan.points.slice(pointIndex).filter(point =>
+          !ledger.some(entry =>
+            entry.pointId === point.id && entry.outcome === "completed"));
+        const replanRequest = await flow.unroll(
+          remainingPoints.map(point => ({
+            key: point.id,
+            label: point.objective,
+          })),
+          async (): Promise<AgentResult<PointOutcome, "candidate"> | null> => {
+            for (
+              ;
+              admissions < 64
+              && status === "ready"
+              && pointIndex < plan.points.length;
+              admissions++
+            ) {
+              const point = plan.points[pointIndex];
+              if (!point) {
+                throw new Error(`plan point ${pointIndex} disappeared`);
+              }
+              const alreadyCompleted = ledger.some(entry =>
+                entry.pointId === point.id && entry.outcome === "completed");
+              if (alreadyCompleted) {
+                pointIndex++;
+                continue;
+              }
 
-        const pointResult: AgentResult<PointOutcome, "candidate"> = await flow.agent(executePoint, {
-          title: `Point ${point.id}`,
-          workspace,
-          prompt: [
-            `Overall objective: ${objective}`,
-            `Plan revision: ${planRevision}. Point ${pointIndex + 1}/${plan.points.length}.`,
-            `Stable point ID: ${point.id}`,
-            `Point objective: ${point.objective}`,
-            `Point checks: ${JSON.stringify(point.checks)}`,
-            `Whole-plan final checks: ${JSON.stringify(plan.finalChecks)}`,
-            `Completed-point ledger: ${JSON.stringify(ledger)}`,
-            "Preserve prior point work and run relevant bounded checks.",
-            "Return completed only with evidence; otherwise return skipped, blocked, replan, or failed.",
-            "The returned pointId must exactly match the stable point ID.",
-          ].join("\n\n"),
-          artifacts: {
-            currentPlan: planArtifact,
-            ...(latestPoint ? { priorPoint: latestPoint } : {}),
+              const pointResult: AgentResult<PointOutcome, "candidate"> = await flow.item(
+                point.id,
+                async () => await flow.agent(executePoint, {
+                  title: `Point ${point.id}`,
+                  workspace,
+                  prompt: [
+                    `Overall objective: ${objective}`,
+                    `Plan revision: ${planRevision}. Point ${pointIndex + 1}/${plan.points.length}.`,
+                    `Stable point ID: ${point.id}`,
+                    `Point objective: ${point.objective}`,
+                    `Point checks: ${JSON.stringify(point.checks)}`,
+                    `Whole-plan final checks: ${JSON.stringify(plan.finalChecks)}`,
+                    `Completed-point ledger: ${JSON.stringify(ledger)}`,
+                    "Preserve prior point work and run relevant bounded checks.",
+                    "Return completed only with evidence; otherwise return skipped, blocked, replan, or failed.",
+                    "The returned pointId must exactly match the stable point ID.",
+                  ].join("\n\n"),
+                  artifacts: {
+                    currentPlan: planArtifact,
+                    ...(latestPoint ? { priorPoint: latestPoint } : {}),
+                  },
+                }),
+              );
+
+              latestPoint = pointResult;
+              const matchesPoint = pointResult.output.pointId === point.id;
+              const outcome: PointOutcome["outcome"] = matchesPoint
+                ? pointResult.output.outcome
+                : "failed";
+              summary = matchesPoint
+                ? pointResult.output.summary
+                : `Point agent returned ${pointResult.output.pointId} while executing ${point.id}.`;
+              ledger.push({
+                planRevision,
+                pointId: point.id,
+                outcome,
+                summary,
+                evidence: pointResult.output.evidence,
+              });
+              ledger = ledger.slice(-64);
+
+              if (outcome === "completed" || outcome === "skipped") {
+                pointIndex++;
+                continue;
+              }
+              if (outcome === "blocked" || outcome === "failed") {
+                status = outcome;
+                summary = pointResult.output.blocker ?? summary;
+                admissions++;
+                return null;
+              }
+              if (replans >= 8) {
+                status = "blocked";
+                summary = "The execute-plan replan limit was reached with all evidence preserved.";
+                admissions++;
+                return null;
+              }
+              admissions++;
+              return pointResult;
+            }
+            return null;
           },
-        });
+          { title: `Plan r${planRevision}` },
+        );
 
-        latestPoint = pointResult;
-        const matchesPoint = pointResult.output.pointId === point.id;
-        const outcome: PointOutcome["outcome"] = matchesPoint
-          ? pointResult.output.outcome
-          : "failed";
-        summary = matchesPoint
-          ? pointResult.output.summary
-          : `Point agent returned ${pointResult.output.pointId} while executing ${point.id}.`;
-        ledger.push({
-          planRevision,
-          pointId: point.id,
-          outcome,
-          summary,
-          evidence: pointResult.output.evidence,
-        });
-        ledger = ledger.slice(-64);
-
-        if (outcome === "completed" || outcome === "skipped") {
-          pointIndex++;
-          continue;
-        }
-        if (outcome === "blocked" || outcome === "failed") {
-          status = outcome;
-          summary = pointResult.output.blocker ?? summary;
-          continue;
-        }
-        if (replans >= 8) {
-          status = "blocked";
-          summary = "The execute-plan replan limit was reached with all evidence preserved.";
-          continue;
-        }
-
+        if (!replanRequest) continue;
         const replanned: AgentResult<Plan, "candidate"> = await flow.agent(revisePlan, {
           title: `Replan ${planRevision + 1}`,
           workspace,
           prompt: [
             `Overall objective: ${objective}`,
             `Current plan revision: ${planRevision}.`,
-            `Replan request: ${JSON.stringify(pointResult.output.nextWork)}`,
+            `Replan request: ${JSON.stringify(replanRequest.output.nextWork)}`,
             `Completed-point ledger: ${JSON.stringify(ledger)}`,
             "Preserve completed candidate work and return a fresh plan for only the remaining work.",
             "Omit completed point IDs unless a new objective genuinely requires revisiting them.",
           ].join("\n\n"),
           artifacts: {
             currentPlan: planArtifact,
-            completedPoint: pointResult,
-            workspaceCheckpoint: pointResult.checkpoint,
+            completedPoint: replanRequest,
+            workspaceCheckpoint: replanRequest.checkpoint,
           },
         });
 

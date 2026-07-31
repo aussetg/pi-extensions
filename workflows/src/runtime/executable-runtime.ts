@@ -9,12 +9,14 @@ import {
 } from "./control-worker-host.js";
 import {
   WorkflowSemanticEngine,
+  WorkflowSemanticEngineCrashError,
   type WorkflowSemanticEngineFaultPoint,
   type WorkflowSemanticRunOutcome,
   type WorkflowSequentialFlow,
 } from "./semantic-engine.js";
 import {
   WorkflowRunDatabase,
+  WorkflowRunDatabaseRevisionConflictError,
   workflowInvocationIdentityHash,
 } from "../persistence/run-database.js";
 import type { WorkflowInvocationSnapshot } from "../persistence/workflow-invocation.js";
@@ -48,6 +50,10 @@ import {
   type WorkflowVerificationExecutor,
 } from "./effect-adapters.js";
 import { WorkflowStructuralValueCodec } from "./structural-values.js";
+import type {
+  WorkflowPresentationGroupState,
+  WorkflowPresentationItemDefinition,
+} from "./presentation-contract.js";
 
 export interface WorkflowExecutableRuntimeOptions {
   workflow: ParsedWorkflow;
@@ -82,6 +88,12 @@ export interface WorkflowExecutableRuntimeOptions {
 
 /** Connect the reviewed control process to the cursor engine and effect adapters. */
 export class WorkflowExecutableRuntime {
+  private readonly presentationOccurrences = new Map<string, number>();
+  private activePresentation?: {
+    state: WorkflowPresentationGroupState;
+    encountered: Set<string>;
+  };
+
   constructor(private readonly options: WorkflowExecutableRuntimeOptions) {
     assertWorkflowStaticEffectResources(options.workflow, options.resources);
     if (options.database.readRun().workflow.sourceHash !== options.workflow.sourceHash
@@ -102,6 +114,8 @@ export class WorkflowExecutableRuntime {
   }
 
   async run(): Promise<WorkflowSemanticRunOutcome> {
+    this.presentationOccurrences.clear();
+    this.activePresentation = undefined;
     this.options.metrics?.beginExecution();
     const adapters = this.adapters();
     const engine = new WorkflowSemanticEngine(this.options.database, adapters, {
@@ -168,6 +182,22 @@ export class WorkflowExecutableRuntime {
           },
         );
       },
+      unroll: async (
+        sourceSite,
+        itemsValue,
+        bodyValue,
+        optionsValue,
+      ) => await this.unroll(
+        sourceSite,
+        itemsValue,
+        bodyValue,
+        optionsValue,
+      ),
+      item: async (sourceSite, keyValue, bodyValue) => await this.presentationItem(
+        sourceSite,
+        keyValue,
+        bodyValue,
+      ),
       agent: async (sourceSite, task, invocationValue) => {
         const descriptor = this.descriptor(task, sourceSite, "agent-task");
         const invocation = plainRecord(invocationValue, "workflow agent invocation");
@@ -315,6 +345,157 @@ export class WorkflowExecutableRuntime {
     return descriptor as Extract<WorkflowDescriptor, { kind: K }>;
   }
 
+  private async unroll(
+    sourceSite: string,
+    itemsValue: unknown,
+    bodyValue: unknown,
+    optionsValue: unknown,
+  ): Promise<unknown> {
+    if (this.activePresentation) {
+      throw new TypeError("Workflow presentation groups may not be nested");
+    }
+    if (typeof bodyValue !== "function") {
+      throw new TypeError("Workflow unroll body must be a callback");
+    }
+    const items = presentationItems(itemsValue);
+    const options = optionsValue === undefined
+      ? {}
+      : exactRecord(
+          optionsValue,
+          new Set(["title"]),
+          "workflow unroll options",
+        );
+    if (options.title !== undefined && typeof options.title !== "string") {
+      throw new TypeError("Workflow unroll title must be text");
+    }
+    const occurrence = this.presentationOccurrences.get(sourceSite) ?? 0;
+    this.presentationOccurrences.set(sourceSite, occurrence + 1);
+    const state = this.presentationMutation(revision =>
+      this.options.database.registerPresentationGroup({
+        expectedRevision: revision,
+        sourceSite,
+        occurrence,
+        ...(typeof options.title === "string" ? { title: options.title } : {}),
+        items,
+        at: this.presentationTime(),
+      }));
+    const context = { state, encountered: new Set<string>() };
+    this.activePresentation = context;
+    try {
+      const result = await (
+        bodyValue as () => Promise<unknown>
+      )();
+      context.state = this.presentationMutation(revision =>
+        this.options.database.settlePresentationGroup({
+          expectedRevision: revision,
+          groupId: context.state.groupId,
+          status: "completed",
+          at: this.presentationTime(),
+        }));
+      return result;
+    } catch (error) {
+      if (error instanceof WorkflowSemanticEngineCrashError) throw error;
+      try {
+        context.state = this.presentationMutation(revision =>
+          this.options.database.settlePresentationGroup({
+            expectedRevision: revision,
+            groupId: context.state.groupId,
+            status: "failed",
+            at: this.presentationTime(),
+          }));
+      } catch (settlementError) {
+        throw new AggregateError(
+          [error, settlementError],
+          "Workflow presentation failure could not be settled",
+        );
+      }
+      throw error;
+    } finally {
+      this.activePresentation = undefined;
+    }
+  }
+
+  private async presentationItem(
+    _sourceSite: string,
+    keyValue: unknown,
+    bodyValue: unknown,
+  ): Promise<unknown> {
+    const context = this.activePresentation;
+    if (!context) {
+      throw new TypeError(
+        "Workflow flow.item is available only inside flow.unroll",
+      );
+    }
+    if (typeof keyValue !== "string" || typeof bodyValue !== "function") {
+      throw new TypeError("Workflow item arguments are invalid");
+    }
+    if (context.encountered.has(keyValue)) {
+      throw new TypeError(
+        `Workflow presentation item ${keyValue} was entered more than once`,
+      );
+    }
+    context.encountered.add(keyValue);
+    context.state = this.presentationMutation(revision =>
+      this.options.database.startPresentationItem({
+        expectedRevision: revision,
+        groupId: context.state.groupId,
+        key: keyValue,
+        at: this.presentationTime(),
+      }));
+    try {
+      const result = await (
+        bodyValue as () => Promise<unknown>
+      )();
+      context.state = this.presentationMutation(revision =>
+        this.options.database.settlePresentationItem({
+          expectedRevision: revision,
+          groupId: context.state.groupId,
+          key: keyValue,
+          status: "completed",
+          at: this.presentationTime(),
+        }));
+      return result;
+    } catch (error) {
+      if (error instanceof WorkflowSemanticEngineCrashError) throw error;
+      try {
+        context.state = this.presentationMutation(revision =>
+          this.options.database.settlePresentationItem({
+            expectedRevision: revision,
+            groupId: context.state.groupId,
+            key: keyValue,
+            status: "failed",
+            at: this.presentationTime(),
+          }));
+      } catch (settlementError) {
+        throw new AggregateError(
+          [error, settlementError],
+          "Workflow presentation item failure could not be settled",
+        );
+      }
+      throw error;
+    }
+  }
+
+  private presentationMutation<T>(
+    mutate: (revision: number) => T,
+  ): T {
+    for (let attempt = 0; attempt < 8; attempt++) {
+      try {
+        return mutate(this.options.database.readRun().revision);
+      } catch (error) {
+        if (!(error instanceof WorkflowRunDatabaseRevisionConflictError)
+          || attempt === 7) {
+          throw error;
+        }
+      }
+    }
+    throw new Error("Workflow presentation mutation retry exhausted");
+  }
+
+  private presentationTime(): string {
+    return (this.options.now?.() ?? new Date()).toISOString();
+  }
+
   private adapters() {
     const common = {
       database: this.options.database,
@@ -414,6 +595,41 @@ function validateSchema(schema: JsonSchema, value: unknown, label: string): void
 function plainRecord(value: unknown, label: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new TypeError(`${label} must be an object`);
   return value as Record<string, unknown>;
+}
+
+function exactRecord(
+  value: unknown,
+  allowed: ReadonlySet<string>,
+  label: string,
+): Record<string, unknown> {
+  const record = plainRecord(value, label);
+  for (const key of Object.keys(record)) {
+    if (!allowed.has(key)) {
+      throw new TypeError(`${label} contains unknown field ${key}`);
+    }
+  }
+  return record;
+}
+
+function presentationItems(
+  value: unknown,
+): WorkflowPresentationItemDefinition[] {
+  if (!Array.isArray(value)) {
+    throw new TypeError("Workflow unroll items must be an array");
+  }
+  return value.map((entry, index) => {
+    const item = exactRecord(
+      entry,
+      new Set(["key", "label"]),
+      `workflow unroll item ${index}`,
+    );
+    if (typeof item.key !== "string" || typeof item.label !== "string") {
+      throw new TypeError(
+        `Workflow unroll item ${index} requires text key and label`,
+      );
+    }
+    return { key: item.key, label: item.label };
+  });
 }
 
 function schemaLimits() {

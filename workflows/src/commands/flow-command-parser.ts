@@ -1,6 +1,7 @@
 import { tokenizeCommand } from "./command-tokenizer.js";
 
 export type FlowCommand =
+  | { action: "console" }
   | { action: "help" }
   | { action: "list"; activeOnly: boolean; namespace?: "builtin" | "user" | "project" }
   | { action: "explain"; name: string }
@@ -19,7 +20,7 @@ export type FlowCommand =
   | { action: "delete"; runRef: string; challenge?: string };
 
 export const FLOW_SUBCOMMANDS = [
-  "list", "explain", "run", "status", "open", "pause", "resume", "stop", "stop-effect",
+  "console", "list", "explain", "run", "status", "open", "pause", "resume", "stop", "stop-effect",
   "respond", "approve", "reject", "replay", "fresh-run", "drafts", "validate", "promote",
   "discard-draft", "delete", "help",
 ] as const;
@@ -29,6 +30,9 @@ export function parseFlowCommand(raw: string): FlowCommand {
   if (argv.length === 0) return { action: "help" };
   const action = argv.shift()!;
   switch (action) {
+    case "console":
+      exact(argv, "/flow console");
+      return { action: "console" };
     case "help":
       exact(argv, "/flow help");
       return { action: "help" };
@@ -94,6 +98,7 @@ export function parseFlowCommand(raw: string): FlowCommand {
 
 export function flowHelpText(): string {
   return [
+    "/flow console",
     "/flow list [--active] [--namespace builtin|user|project]",
     "/flow explain NAME",
     "/flow run NAME [--await|--async] [--args JSON]",
