@@ -412,10 +412,14 @@ export function findContext(
   eof: boolean,
 ): ContextMatchResult {
   if (eof) {
+    // split("\n") leaves an empty sentinel after a trailing newline. It is not
+    // a logical line, so do not include it when locating the file suffix.
+    const logicalLength =
+      cache.raw.at(-1) === "" ? cache.raw.length - 1 : cache.raw.length;
     const atEof = findContextCore(
       cache,
       contextRaw,
-      Math.max(0, cache.raw.length - contextRaw.length),
+      Math.max(0, logicalLength - contextRaw.length),
     );
     if (atEof.index !== -1) return atEof;
     const fallback = findContextCore(cache, contextRaw, start);

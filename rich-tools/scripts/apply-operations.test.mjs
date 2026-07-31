@@ -230,6 +230,43 @@ test("applyOperations surfaces fuzzy matching warnings", async (t) => {
   assert.match(result.warnings.join("\n"), /trailing whitespace/);
 });
 
+test("applyOperations anchors exact EOF edits to the final duplicate", async (t) => {
+  const cwd = await tempDir(t);
+  const input =
+    "function first() {\n" +
+    "}\n" +
+    "\n" +
+    "function last() {\n" +
+    "}\n" +
+    "\n";
+  await writeFile(join(cwd, "duplicates.ts"), input, "utf8");
+
+  const result = await applyOperations(
+    [
+      {
+        type: "update_file",
+        path: "duplicates.ts",
+        diff: "@@\n }\n-\n*** End of File\n",
+      },
+    ],
+    cwd,
+  );
+
+  assert.equal(result.results[0].status, "completed");
+  assert.equal(result.fuzz, 0);
+  assert.deepEqual(result.warnings, []);
+  assert.equal(result.results[0].firstChangedLine, 6);
+  assert.equal(result.results[0].change?.type, "update");
+  assert.match(
+    result.results[0].change?.unifiedDiff ?? "",
+    /@@ -2,5 \+2,4 @@\n }\n \n function last\(\) \{\n }\n-\n$/,
+  );
+  assert.equal(
+    await readFile(join(cwd, "duplicates.ts"), "utf8"),
+    "function first() {\n}\n\nfunction last() {\n}\n",
+  );
+});
+
 test("applyOperations surfaces a trailing patch end marker in update diffs", async (t) => {
   const cwd = await tempDir(t);
   await writeFile(join(cwd, "marker.txt"), "old\n", "utf8");
