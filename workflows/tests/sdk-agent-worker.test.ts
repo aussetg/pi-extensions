@@ -75,6 +75,8 @@ describe("SDK agent worker", () => {
     expect(captured).not.toHaveProperty("authStorage");
     expect(captured).not.toHaveProperty("modelRegistry");
     expect(captured?.resourceLoader?.getExtensions().extensions).toEqual([]);
+    expect(captured?.resourceLoader?.getSystemPromptSource()).toBeUndefined();
+    expect(captured?.resourceLoader?.getAppendSystemPromptSources()).toEqual([]);
     expect(protocol.events.some(event => event.type === "termination")).toBe(true);
   });
 
