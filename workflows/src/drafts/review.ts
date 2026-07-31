@@ -19,6 +19,7 @@ import { WorkflowScriptError } from "../runtime/errors.js";
 import { sha256, stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
 import { VerificationProfileRegistry } from "../verification/profiles.js";
+import { discoverVerificationPackageRoots } from "../verification/package-resources.js";
 import type { WorkflowDraftRevision, WorkflowDraftSourceDiff } from "./types.js";
 import type {
   WorkflowDraftDiagnostic,
@@ -173,7 +174,10 @@ async function validateResources(
 
     const verifications = options.verificationProfileRegistry ?? new VerificationProfileRegistry();
     if (parsed.review.verificationProfiles.length && !options.verificationProfileRegistry) {
-      await verifications.refresh(options.cwd, { includeProject });
+      const packageRoots = await discoverVerificationPackageRoots(options.cwd, {
+        includeProject,
+      });
+      await verifications.refresh(options.cwd, { includeProject, packageRoots });
     }
     const resolvedVerifications = parsed.review.verificationProfiles.map(selector => verifications.resolve(selector));
 

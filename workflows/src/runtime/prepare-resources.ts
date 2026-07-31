@@ -10,6 +10,7 @@ import { MeasurementProfileRegistry } from "../measurements/profiles.js";
 import type { JsonObject } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 import { VerificationProfileRegistry } from "../verification/profiles.js";
+import { discoverVerificationPackageRoots } from "../verification/package-resources.js";
 import {
   workflowStaticEffectResources,
   type WorkflowStaticEffectResources,
@@ -50,7 +51,13 @@ export async function prepareWorkflowResources(
 
   const verifications = new VerificationProfileRegistry();
   if (options.workflow.review.verificationProfiles.length) {
-    await verifications.refresh(options.cwd, { includeProject: options.includeProject });
+    const packageRoots = await discoverVerificationPackageRoots(options.cwd, {
+      includeProject: options.includeProject,
+    });
+    await verifications.refresh(options.cwd, {
+      includeProject: options.includeProject,
+      packageRoots,
+    });
   }
   const verificationProfiles = options.workflow.review.verificationProfiles.map(selector => verifications.resolve(selector));
   for (const verification of verificationProfiles) {

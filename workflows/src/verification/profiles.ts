@@ -8,6 +8,7 @@ import type { JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 import { normalizeCandidateWriteScope } from "../candidates/runtime.js";
 import type { CandidateWriteScope } from "../runtime/durable-types.js";
+import type { VerificationPackageRoot } from "./package-resources.js";
 
 export type VerificationProfileNamespace = "builtin" | "user" | "project";
 
@@ -64,6 +65,7 @@ export interface VerificationProfileRegistryRefreshOptions {
   userDir?: string;
   projectDir?: string;
   builtins?: readonly VerificationProfileDefinition[];
+  packageRoots?: readonly VerificationPackageRoot[];
 }
 
 const PROFILE_FIELDS = new Set([
@@ -96,22 +98,36 @@ export class VerificationProfileRegistry {
         dir: options.projectDir ?? path.join(projectRoot(cwd), PROJECT_CONFIG_DIR_NAME, "verifications"),
       });
     }
+    const entriesByNamespace: Record<
+      "user" | "project",
+      Array<{ ref?: VerificationProfileRef; error?: InvalidVerificationProfileRef }>
+    > = { user: [], project: [] };
     for (const root of roots) {
-      const entries: Array<{ ref?: VerificationProfileRef; error?: InvalidVerificationProfileRef }> = [];
       let files: string[];
       try { files = await listJsonFiles(root.dir); }
       catch (error) { invalid.push(invalidRef(root.namespace, root.dir, "<registry>", error)); continue; }
-      for (const filePath of files) {
-        try {
-          const stat = await fs.promises.lstat(filePath);
-          if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("Verification profile must be a regular non-symlink file");
-          const text = await readBoundedTextFile(filePath, DEFINITION_LIMITS.verificationProfileBytes);
-          entries.push({ ref: profileRef(root.namespace, filePath, parseVerificationProfile(text, filePath)) });
-        } catch (error) {
-          entries.push({ error: invalidRef(root.namespace, filePath, path.basename(filePath, ".json"), error) });
-        }
+      entriesByNamespace[root.namespace].push(
+        ...await readProfileEntries(root.namespace, files),
+      );
+    }
+    for (const packageRoot of options.packageRoots ?? []) {
+      if (packageRoot.namespace === "project" && options.includeProject !== true) continue;
+      try {
+        const files = await packageVerificationFiles(packageRoot.path);
+        entriesByNamespace[packageRoot.namespace].push(
+          ...await readProfileEntries(packageRoot.namespace, files),
+        );
+      } catch (error) {
+        invalid.push(invalidRef(
+          packageRoot.namespace,
+          packageRoot.path,
+          "<package>",
+          error,
+        ));
       }
-      addNamespace(root.namespace, entries, refs, invalid);
+    }
+    for (const namespace of ["user", "project"] as const) {
+      addNamespace(namespace, entriesByNamespace[namespace], refs, invalid);
     }
     this.refs = refs;
     this.invalid = invalid;
@@ -227,19 +243,21 @@ async function discoverBuiltinProfiles(cwd: string): Promise<VerificationProfile
   const command = (id: string, argv: string[]): VerificationCommandProfile => ({ id, argv, timeoutMs: 30 * 60_000 });
   let tests: VerificationCommandProfile[] | undefined;
   let diagnostics: VerificationCommandProfile[] | undefined;
-  try {
-    const packagePath = path.join(root, "package.json");
-    const stat = await fs.promises.lstat(packagePath);
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > DEFINITION_LIMITS.verificationProfileBytes) throw new Error("package.json is unsafe");
-    const pkg = JSON.parse(await fs.promises.readFile(packagePath, "utf8"));
+  const packagePath = await nearestProjectFile(cwd, root, "package.json");
+  if (packagePath) {
+    const pkg = JSON.parse(await readBoundedTextFile(
+      packagePath,
+      DEFINITION_LIMITS.verificationProfileBytes,
+    ));
     const scripts = pkg?.scripts && typeof pkg.scripts === "object" ? pkg.scripts : {};
     if (typeof scripts.test === "string" && scripts.test.trim()) tests = [command("tests", ["/usr/bin/npm", "test"] )];
     for (const script of ["typecheck", "check", "lint"]) {
       if (typeof scripts[script] === "string" && scripts[script].trim()) { diagnostics = [command(script, ["/usr/bin/npm", "run", script])]; break; }
     }
-  } catch (error: any) { if (error?.code !== "ENOENT") throw error; }
-  if (!tests && await exists(path.join(root, "Cargo.toml"))) tests = [command("tests", ["/usr/bin/cargo", "test"] )];
-  if (!diagnostics && await exists(path.join(root, "Cargo.toml"))) diagnostics = [command("check", ["/usr/bin/cargo", "check"] )];
+  }
+  const cargoPath = await nearestProjectFile(cwd, root, "Cargo.toml");
+  if (!tests && cargoPath) tests = [command("tests", ["/usr/bin/cargo", "test"] )];
+  if (!diagnostics && cargoPath) diagnostics = [command("check", ["/usr/bin/cargo", "check"] )];
   // Missing mandatory discovery means builtin:coding does not exist. A workflow
   // selecting it is blocked during resource preparation instead of receiving a
   // weaker profile.
@@ -259,6 +277,140 @@ async function discoverBuiltinProfiles(cwd: string): Promise<VerificationProfile
     },
     adversarialReview: { profile: "builtin:reviewer" },
   }];
+}
+
+async function readProfileEntries(
+  namespace: "user" | "project",
+  files: readonly string[],
+): Promise<Array<{ ref?: VerificationProfileRef; error?: InvalidVerificationProfileRef }>> {
+  const entries: Array<{ ref?: VerificationProfileRef; error?: InvalidVerificationProfileRef }> = [];
+  for (const filePath of files) {
+    try {
+      const stat = await fs.promises.lstat(filePath);
+      if (!stat.isFile() || stat.isSymbolicLink()) {
+        throw new Error("Verification profile must be a regular non-symlink file");
+      }
+      const text = await readBoundedTextFile(
+        filePath,
+        DEFINITION_LIMITS.verificationProfileBytes,
+      );
+      entries.push({
+        ref: profileRef(
+          namespace,
+          filePath,
+          parseVerificationProfile(text, filePath),
+        ),
+      });
+    } catch (error) {
+      entries.push({
+        error: invalidRef(
+          namespace,
+          filePath,
+          path.basename(filePath, ".json"),
+          error,
+        ),
+      });
+    }
+  }
+  return entries;
+}
+
+/**
+ * Pi packages opt in with `pi.verifications`; packages without a Pi manifest
+ * use the conventional `verifications/` directory.
+ */
+async function packageVerificationFiles(packageRootInput: string): Promise<string[]> {
+  const packageRoot = await fs.promises.realpath(path.resolve(packageRootInput));
+  const rootStat = await fs.promises.lstat(packageRoot);
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+    throw new Error("Verification package root is unsafe");
+  }
+  const packageJson = path.join(packageRoot, "package.json");
+  let entries: unknown = ["verifications"];
+  try {
+    const source = await readBoundedTextFile(
+      packageJson,
+      DEFINITION_LIMITS.verificationProfileBytes,
+    );
+    const parsed = JSON.parse(source);
+    const manifest = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>).pi
+      : undefined;
+    if (manifest && typeof manifest === "object" && !Array.isArray(manifest)) {
+      entries = (manifest as Record<string, unknown>).verifications;
+      if (entries === undefined) return [];
+    }
+  } catch (error: any) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+  if (!Array.isArray(entries)
+    || entries.length > DEFINITION_LIMITS.verificationProfileFilesPerNamespace
+    || entries.some(entry => typeof entry !== "string" || !entry || entry.includes("\0"))) {
+    throw new Error("pi.verifications must be a bounded string array");
+  }
+  const files = new Set<string>();
+  for (const entry of entries) {
+    if (hasGlobSyntax(entry)) {
+      throw new Error("pi.verifications glob patterns are not supported; name a file or directory");
+    }
+    const target = path.resolve(packageRoot, entry);
+    const relative = path.relative(packageRoot, target);
+    if (relative === ".."
+      || relative.startsWith(`..${path.sep}`)
+      || path.isAbsolute(relative)) {
+      throw new Error("pi.verifications path escapes its package");
+    }
+    let stat: fs.Stats;
+    try { stat = await fs.promises.lstat(target); }
+    catch (error: any) {
+      if (error?.code === "ENOENT") continue;
+      throw error;
+    }
+    if (stat.isSymbolicLink()) throw new Error("pi.verifications path is a symlink");
+    if (stat.isDirectory()) {
+      for (const file of await listJsonFiles(target)) files.add(file);
+    }
+    else if (stat.isFile() && target.endsWith(".json")) files.add(target);
+    else throw new Error("pi.verifications entry must be a JSON file or directory");
+  }
+  if (files.size > DEFINITION_LIMITS.verificationProfileFilesPerNamespace) {
+    throw new Error("Package verification profiles exceed their entry bound");
+  }
+  return [...files].sort();
+}
+
+function hasGlobSyntax(value: string): boolean {
+  return /[*?[\]{}]/u.test(value) || value.startsWith("!");
+}
+
+/** Match package-manager lookup from the launch cwd without escaping the project. */
+async function nearestProjectFile(
+  cwd: string,
+  root: string,
+  name: "package.json" | "Cargo.toml",
+): Promise<string | undefined> {
+  const project = path.resolve(root);
+  let current = path.resolve(cwd);
+  const relative = path.relative(project, current);
+  if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    throw new Error("Verification discovery cwd escapes the project");
+  }
+  while (true) {
+    const candidate = path.join(current, name);
+    try {
+      const stat = await fs.promises.lstat(candidate);
+      if (!stat.isFile() || stat.isSymbolicLink()) {
+        throw new Error(`${name} is unsafe`);
+      }
+      return candidate;
+    } catch (error: any) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+    if (current === project) return undefined;
+    const parent = path.dirname(current);
+    if (parent === current) return undefined;
+    current = parent;
+  }
 }
 
 function profileRef(namespace: VerificationProfileNamespace, filePath: string, definition: VerificationProfileDefinition): VerificationProfileRef {
@@ -357,7 +509,6 @@ function invalidRef(namespace: VerificationProfileNamespace, filePath: string, n
   return { namespace, path: filePath, name, error: message(error) };
 }
 function message(error: unknown): string { return error instanceof Error ? error.message : String(error); }
-async function exists(filePath: string): Promise<boolean> { try { return (await fs.promises.lstat(filePath)).isFile(); } catch { return false; } }
 function profileLimits() {
   return { maxBytes: DEFINITION_LIMITS.verificationProfileBytes, maxDepth: DEFINITION_LIMITS.schemaDepth, maxNodes: DEFINITION_LIMITS.schemaNodes, maxStringScalars: DEFINITION_LIMITS.agentPromptScalars };
 }
