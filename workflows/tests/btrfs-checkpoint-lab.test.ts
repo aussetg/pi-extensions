@@ -7,12 +7,67 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   BTRFS_CHECKPOINT_LAB_LIMITS,
   BtrfsCheckpointLab,
+  type BtrfsCheckpointLabFaultPoint,
 } from "../src/experiments/btrfs-checkpoint-lab.js";
 import { BtrfsNativeHelper } from "../src/workspaces/btrfs-native.js";
 
 const execute = promisify(execFile);
 let root = "";
 let lab: BtrfsCheckpointLab;
+
+async function emptyFixtureObjectForTest(
+  name: string,
+  readOnly: boolean,
+): Promise<void> {
+  const object = path.join(root, "objects", name);
+  expect((await fs.promises.readdir(object)).sort()).toEqual(["fixture"]);
+  const fixture = path.join(object, "fixture");
+  expect((await fs.promises.readdir(fixture)).sort()).toEqual([
+    "message-link",
+    "message.txt",
+    "tool.sh",
+  ]);
+  if (readOnly) {
+    await execute("/usr/bin/btrfs", [
+      "property", "set", "-ts", object, "ro", "false",
+    ]);
+  }
+  await fs.promises.unlink(path.join(fixture, "message-link"));
+  await fs.promises.unlink(path.join(fixture, "message.txt"));
+  await fs.promises.unlink(path.join(fixture, "tool.sh"));
+  await fs.promises.rmdir(fixture);
+  if (readOnly) {
+    await execute("/usr/bin/btrfs", [
+      "property", "set", "-ts", object, "ro", "true",
+    ]);
+  }
+}
+
+async function removeFixtureExperimentForTest(
+  experimentId: string,
+): Promise<void> {
+  let report = await lab.inspect(experimentId);
+  if (["fixture-running", "sealing"].includes(
+    report.experiments[0]!.experiment.state,
+  )) {
+    await lab.resume(experimentId);
+    report = await lab.inspect(experimentId);
+  }
+  const experiment = report.experiments[0]!;
+  for (const object of experiment.objects) {
+    if (!object.exists || !object.hasEntries) continue;
+    expect(["w0", "f1"]).toContain(object.role);
+    await emptyFixtureObjectForTest(
+      object.name,
+      object.authority?.readOnly ?? false,
+    );
+  }
+  if (experiment.experiment.state !== "cleanup-required"
+    && experiment.experiment.state !== "quarantined") {
+    await lab.abandon(experimentId);
+  }
+  await lab.cleanupEmpty(experimentId);
+}
 
 class FailingSnapshotHelper extends BtrfsNativeHelper {
   override async snapshot(
@@ -66,12 +121,10 @@ describe("disposable Btrfs checkpoint laboratory", () => {
     if (!root) return;
     const report = await lab.inspect();
     for (const experiment of report.experiments) {
-      if (experiment.experiment.state === "active"
-        || experiment.experiment.state === "initializing") {
-        await lab.abandon(experiment.experiment.experimentId);
-      }
       if (experiment.experiment.state !== "cleaned") {
-        await lab.cleanupEmpty(experiment.experiment.experimentId);
+        await removeFixtureExperimentForTest(
+          experiment.experiment.experimentId,
+        );
       }
     }
     const marker = await lab.marker();
@@ -93,6 +146,7 @@ describe("disposable Btrfs checkpoint laboratory", () => {
     const report = await lab.inspect();
 
     expect(report.marker.root).toBe(root);
+    expect(report.marker.format).toBe("pi-workflow-btrfs-lab-v2");
     expect(report.marker.anchorAuthority).toMatchObject({
       readOnly: true,
       receivedUuid: "00000000-0000-0000-0000-000000000000",
@@ -115,6 +169,12 @@ describe("disposable Btrfs checkpoint laboratory", () => {
     }))).toEqual([
       { role: "q0", exists: true, readOnly: true, authorityMatches: true },
       { role: "w0", exists: true, readOnly: false, authorityMatches: true },
+      {
+        role: "f1",
+        exists: false,
+        readOnly: undefined,
+        authorityMatches: undefined,
+      },
     ]);
     expect(started.objects[1]!.authority?.parentUuid)
       .toBe(started.objects[0]!.authority?.subvolumeUuid);
@@ -161,6 +221,200 @@ describe("disposable Btrfs checkpoint laboratory", () => {
     expect(cleaned.experiment.state).toBe("cleaned");
   });
 
+  it("runs one fixed writer process and seals its exact F1 snapshot", async () => {
+    const started = await lab.begin("single-process fixture");
+    const id = started.experiment.experimentId;
+    const fixtureReady = await lab.applyFixture(id);
+
+    expect(fixtureReady.experiment).toMatchObject({
+      evidenceScope: "single-process-test-evidence-v1",
+      productionAdmission: false,
+      state: "fixture-ready",
+      fixture: {
+        profile: "regular-create-v1",
+        productionAdmission: false,
+        state: "exited",
+        attempt: 1,
+        writer: {
+          exitCode: 0,
+          exitSignal: null,
+          completion: "observed-zero-exit",
+          processAbsent: true,
+        },
+      },
+    });
+    const w0 = fixtureReady.objects.find(object => object.role === "w0")!;
+    await expect(fs.promises.readFile(
+      path.join(root, "objects", w0.name, "fixture", "message.txt"),
+      "utf8",
+    )).resolves.toBe("pi-workflow Btrfs fixture v1\n");
+
+    const sealed = await lab.seal(id);
+    const f1 = sealed.objects.find(object => object.role === "f1")!;
+    expect(sealed.experiment.state).toBe("sealed");
+    expect(f1).toMatchObject({
+      exists: true,
+      authorityMatches: true,
+      authority: {
+        parentUuid: w0.authority?.subvolumeUuid,
+        readOnly: true,
+      },
+      hasEntries: true,
+      hasChildSubvolumes: false,
+    });
+    await expect(fs.promises.readlink(path.join(
+      root,
+      "objects",
+      f1.name,
+      "fixture",
+      "message-link",
+    ))).resolves.toBe("message.txt");
+    await expect(lab.applyFixture(id)).resolves.toEqual(sealed);
+    await expect(lab.seal(id)).resolves.toEqual(sealed);
+    expect((await lab.cleanupPlan(id)).allowedWithoutBroker).toBe(false);
+
+
+    await removeFixtureExperimentForTest(id);
+  });
+
+  it("quarantines changed fixture evidence instead of sealing it", async () => {
+    const started = await lab.begin("changed fixture evidence");
+    const id = started.experiment.experimentId;
+    const fixtureReady = await lab.applyFixture(id);
+    const w0 = fixtureReady.objects.find(object => object.role === "w0")!;
+    await fs.promises.writeFile(
+      path.join(root, "objects", w0.name, "fixture", "message.txt"),
+      "changed after writer exit\n",
+    );
+
+    await expect(lab.seal(id)).rejects.toThrow(
+      "fixture regular file changed",
+    );
+    expect((await lab.inspect(id)).experiments[0]?.experiment.state)
+      .toBe("quarantined");
+    await removeFixtureExperimentForTest(id);
+  });
+
+  it("recovers Q0 and W0 across every intent, effect, and receipt crash", async () => {
+    const points: BtrfsCheckpointLabFaultPoint[] = [
+      "q0-after-intent",
+      "q0-after-snapshot",
+      "q0-after-receipt",
+      "w0-after-intent",
+      "w0-after-snapshot",
+      "w0-after-receipt",
+    ];
+    for (const point of points) {
+      let injected = false;
+      const crashingLab = await BtrfsCheckpointLab.open({
+        root,
+        forbiddenRoots: [
+          path.resolve(root, "..", "protected-project"),
+          path.resolve(root, "..", "protected-runs"),
+        ],
+        fault: candidate => {
+          if (!injected && candidate === point) {
+            injected = true;
+            throw new Error(point);
+          }
+        },
+      });
+      const label = `initial snapshot crash ${point}`;
+      await expect(crashingLab.begin(label)).rejects.toThrow(
+        `Injected Btrfs checkpoint lab crash at ${point}`,
+      );
+      expect(injected).toBe(true);
+      const pending = (await lab.inspect()).experiments.find(item =>
+        item.experiment.label === label)!;
+      expect(pending.experiment.state).toBe("initializing");
+
+      const recovered = await lab.resume(pending.experiment.experimentId);
+      expect(recovered.experiment.state).toBe("active");
+      expect(recovered.experiment.objects.map(object => object.state)).toEqual([
+        "receipted",
+        "receipted",
+        "planned",
+      ]);
+      if (point.endsWith("-after-snapshot")) {
+        const role = point.startsWith("q0") ? "q0" : "w0";
+        expect(recovered.experiment.objects.find(object =>
+          object.role === role)?.snapshotIoctlErrno).toBe(17);
+      }
+      await lab.abandon(recovered.experiment.experimentId);
+      await lab.cleanupEmpty(recovered.experiment.experimentId);
+    }
+  });
+
+  it("recovers fixture execution and F1 across every durable crash boundary", async () => {
+    const points: BtrfsCheckpointLabFaultPoint[] = [
+      "fixture-after-intent",
+      "fixture-after-writer-start",
+      "fixture-after-writer-exit",
+      "fixture-after-receipt",
+      "f1-after-intent",
+      "f1-after-snapshot",
+      "f1-after-receipt",
+    ];
+    for (const point of points) {
+      const started = await lab.begin(`fixture crash ${point}`);
+      const id = started.experiment.experimentId;
+      if (point.startsWith("f1-")) await lab.applyFixture(id);
+      let injected = false;
+      const crashingLab = await BtrfsCheckpointLab.open({
+        root,
+        forbiddenRoots: [
+          path.resolve(root, "..", "protected-project"),
+          path.resolve(root, "..", "protected-runs"),
+        ],
+        fault: candidate => {
+          if (!injected && candidate === point) {
+            injected = true;
+            throw new Error(point);
+          }
+        },
+      });
+      const operation = point.startsWith("fixture-")
+        ? crashingLab.applyFixture(id)
+        : crashingLab.seal(id);
+      await expect(operation).rejects.toThrow(
+        `Injected Btrfs checkpoint lab crash at ${point}`,
+      );
+      expect(injected).toBe(true);
+
+      const resumed = await lab.resume(id);
+      expect([
+        "fixture-ready",
+        "sealed",
+      ]).toContain(resumed.experiment.state);
+      const sealed = resumed.experiment.state === "sealed"
+        ? resumed
+        : await lab.seal(id);
+      expect(sealed.experiment.state).toBe("sealed");
+      expect(sealed.experiment.fixture).toMatchObject({
+        state: "exited",
+        writer: { processAbsent: true },
+      });
+      if (point === "fixture-after-writer-start") {
+        expect(sealed.experiment.fixture.attempt).toBe(2);
+      }
+      if (point === "fixture-after-writer-exit") {
+        expect(sealed.experiment.fixture.writer).toMatchObject({
+          exitCode: null,
+          completion: "recovered-exact-output-after-process-exit",
+        });
+      }
+      const f1 = sealed.experiment.objects.find(object => object.role === "f1")!;
+      expect(f1).toMatchObject({
+        state: "receipted",
+        authority: { readOnly: true },
+      });
+      if (point === "f1-after-snapshot") {
+        expect(f1.snapshotIoctlErrno).toBe(17);
+      }
+      await removeFixtureExperimentForTest(id);
+    }
+  });
+
   it("cleans absent unreceipted objects after snapshot initialization fails", async () => {
     const failingLab = await BtrfsCheckpointLab.open({
       root,
@@ -182,6 +436,7 @@ describe("disposable Btrfs checkpoint laboratory", () => {
     expect(failed?.experiment.objects.map(object => object.state)).toEqual([
       "intent",
       "planned",
+      "planned",
     ]);
 
     const cleaned = await failingLab.cleanupEmpty(
@@ -189,6 +444,7 @@ describe("disposable Btrfs checkpoint laboratory", () => {
     );
     expect(cleaned.experiment.state).toBe("cleaned");
     expect(cleaned.experiment.objects.map(object => object.state)).toEqual([
+      "removed",
       "removed",
       "removed",
     ]);

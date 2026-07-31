@@ -55,6 +55,12 @@ try {
   } else if (command === "resume" && argv.length === 1) {
     const lab = await BtrfsCheckpointLab.open(options);
     print(await lab.resume(argv[0]));
+  } else if (command === "fixture" && argv.length === 1) {
+    const lab = await BtrfsCheckpointLab.open(options);
+    print(await lab.applyFixture(argv[0]));
+  } else if (command === "seal" && argv.length === 1) {
+    const lab = await BtrfsCheckpointLab.open(options);
+    print(await lab.seal(argv[0]));
   } else if (command === "abandon" && argv.length === 1) {
     const lab = await BtrfsCheckpointLab.open(options);
     print(await lab.abandon(argv[0]));
@@ -72,6 +78,7 @@ try {
     throw new Error(
       "Usage: npm run lab:btrfs -- "
       + "init|inspect [EXPERIMENT]|begin [LABEL]|resume EXPERIMENT|"
+      + "fixture EXPERIMENT|seal EXPERIMENT|"
       + "abandon EXPERIMENT|cleanup-plan EXPERIMENT|"
       + "cleanup-empty EXPERIMENT|unlock-stale",
     );

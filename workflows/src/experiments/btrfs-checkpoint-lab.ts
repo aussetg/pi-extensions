@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import type { JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
@@ -18,16 +18,100 @@ import {
 const execute = promisify(execFile);
 const BTRFS = "/usr/bin/btrfs";
 const BTRFS_SUPER_MAGIC = 0x9123_683e;
-const LAB_FORMAT = "pi-workflow-btrfs-lab-v1";
-const INIT_FORMAT = "pi-workflow-btrfs-lab-init-v1";
-const EXPERIMENT_FORMAT = "pi-workflow-btrfs-lab-experiment-v1";
+const LAB_FORMAT = "pi-workflow-btrfs-lab-v2";
+const INIT_FORMAT = "pi-workflow-btrfs-lab-init-v2";
+const EXPERIMENT_FORMAT = "pi-workflow-btrfs-lab-experiment-v2";
 const LOCK_FORMAT = "pi-workflow-btrfs-lab-lock-v1";
+const FIXTURE_FORMAT = "pi-workflow-btrfs-lab-fixture-v1";
+const FIXTURE_PROFILE = "regular-create-v1";
+const EVIDENCE_SCOPE = "single-process-test-evidence-v1";
 const EXPERIMENT_ID = /^exp_[a-f0-9]{32}$/u;
 const OBJECT_NAME = /^obj_[a-f0-9]{32}$/u;
 const ACTION_ID = /^lab_action_[a-f0-9]{32}$/u;
 const CONTROL_WRITE_TEMP = /^\.write-([1-9][0-9]*)-[a-f0-9]{16}$/u;
 const MAX_CONTROL_FILE_BYTES = 1024 * 1024;
 const MAX_CONTROL_WRITE_RESIDUES = 16;
+const MAX_FIXTURE_STDERR_BYTES = 64 * 1024;
+const FIXTURE_WRITER_TIMEOUT_MS = 10_000;
+
+const FIXTURE_MESSAGE = "pi-workflow Btrfs fixture v1\n";
+const FIXTURE_TOOL = "#!/bin/sh\nprintf '%s\\n' pi-workflow-fixture\n";
+const FIXTURE_SPEC_HASH = stableHash({
+  format: FIXTURE_FORMAT,
+  profile: FIXTURE_PROFILE,
+  paths: [
+    { kind: "directory", mode: 0o755, path: "fixture" },
+    {
+      bytes: FIXTURE_MESSAGE,
+      kind: "regular",
+      mode: 0o644,
+      path: "fixture/message.txt",
+    },
+    {
+      bytes: FIXTURE_TOOL,
+      kind: "regular",
+      mode: 0o755,
+      path: "fixture/tool.sh",
+    },
+    {
+      kind: "symlink",
+      path: "fixture/message-link",
+      target: "message.txt",
+    },
+  ],
+});
+const FIXTURE_WRITER_SOURCE = String.raw`
+"use strict";
+const fs = require("node:fs");
+const path = require("node:path");
+const root = process.argv[1];
+const gate = Buffer.alloc(1);
+if (fs.readSync(0, gate, 0, 1, null) !== 1 || gate[0] !== 0x47) {
+  process.exit(72);
+}
+const rootStatus = fs.lstatSync(root);
+if (!rootStatus.isDirectory() || rootStatus.isSymbolicLink()
+    || fs.realpathSync(root) !== path.resolve(root)
+    || fs.readdirSync(root).length !== 0) {
+  throw new Error("fixture workspace is not an empty real directory");
+}
+const directory = path.join(root, "fixture");
+fs.mkdirSync(directory, { mode: 0o755 });
+fs.chmodSync(directory, 0o755);
+function write(name, bytes, mode) {
+  const target = path.join(directory, name);
+  const descriptor = fs.openSync(
+    target,
+    fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
+    mode,
+  );
+  try {
+    fs.writeFileSync(descriptor, bytes, "utf8");
+    fs.fchmodSync(descriptor, mode);
+    fs.fsyncSync(descriptor);
+  } finally {
+    fs.closeSync(descriptor);
+  }
+}
+write("message.txt", ${JSON.stringify(FIXTURE_MESSAGE)}, 0o644);
+write("tool.sh", ${JSON.stringify(FIXTURE_TOOL)}, 0o755);
+fs.symlinkSync("message.txt", path.join(directory, "message-link"));
+for (const target of [directory, root]) {
+  const descriptor = fs.openSync(
+    target,
+    fs.constants.O_RDONLY | fs.constants.O_DIRECTORY,
+  );
+  try {
+    fs.fsyncSync(descriptor);
+  } finally {
+    fs.closeSync(descriptor);
+  }
+}
+`;
+const FIXTURE_WRITER_HASH = stableHash({
+  format: "pi-workflow-btrfs-lab-fixture-writer-v1",
+  source: FIXTURE_WRITER_SOURCE,
+});
 
 export const BTRFS_CHECKPOINT_LAB_LIMITS = Object.freeze({
   logicalWriteBudgetBytes: 32 * 1024 * 1024 * 1024,
@@ -37,7 +121,7 @@ export const BTRFS_CHECKPOINT_LAB_LIMITS = Object.freeze({
 });
 
 type LabLimits = typeof BTRFS_CHECKPOINT_LAB_LIMITS;
-type LabObjectRole = "q0" | "w0";
+type LabObjectRole = "q0" | "w0" | "f1";
 type LabObjectState =
   | "planned"
   | "intent"
@@ -47,9 +131,30 @@ type LabObjectState =
 type ExperimentState =
   | "initializing"
   | "active"
+  | "fixture-running"
+  | "fixture-ready"
+  | "sealing"
+  | "sealed"
   | "cleanup-required"
   | "quarantined"
   | "cleaned";
+
+type LabFixtureState = "planned" | "intent" | "running" | "exited";
+
+export type BtrfsCheckpointLabFaultPoint =
+  | "q0-after-intent"
+  | "q0-after-snapshot"
+  | "q0-after-receipt"
+  | "w0-after-intent"
+  | "w0-after-snapshot"
+  | "w0-after-receipt"
+  | "fixture-after-intent"
+  | "fixture-after-writer-start"
+  | "fixture-after-writer-exit"
+  | "fixture-after-receipt"
+  | "f1-after-intent"
+  | "f1-after-snapshot"
+  | "f1-after-receipt";
 
 interface LabInitIntent {
   format: typeof INIT_FORMAT;
@@ -85,12 +190,44 @@ interface LabObjectRecord {
   role: LabObjectRole;
   name: string;
   actionId: string;
-  sourceRole: "anchor" | "q0";
+  sourceRole: "anchor" | "q0" | "w0";
   requestedReadOnly: boolean;
   state: LabObjectState;
   authority?: BtrfsPhysicalAuthorityV1;
   authorityHash?: string;
   snapshotIoctlErrno?: number;
+}
+
+interface LabFixtureWriterReceipt {
+  pid: number;
+  processStartTicks: string;
+  startedAt: string;
+  exitedAt: string;
+  exitCode: 0 | null;
+  exitSignal: string | null;
+  completion:
+    | "observed-zero-exit"
+    | "recovered-exact-output-after-process-exit";
+  processAbsent: true;
+}
+
+type LabFixtureWriterStart = Omit<
+  LabFixtureWriterReceipt,
+  "exitedAt" | "exitCode" | "exitSignal" | "completion" | "processAbsent"
+>;
+
+interface LabFixtureRecord {
+  format: typeof FIXTURE_FORMAT;
+  profile: typeof FIXTURE_PROFILE;
+  evidenceScope: typeof EVIDENCE_SCOPE;
+  productionAdmission: false;
+  actionId: string;
+  specHash: string;
+  writerProgramHash: string;
+  state: LabFixtureState;
+  attempt: number;
+  writer?: LabFixtureWriterStart | LabFixtureWriterReceipt;
+  receiptHash?: string;
 }
 
 export interface BtrfsCheckpointLabExperiment {
@@ -99,10 +236,13 @@ export interface BtrfsCheckpointLabExperiment {
   labBindingHash: string;
   experimentId: string;
   label: string;
+  evidenceScope: typeof EVIDENCE_SCOPE;
+  productionAdmission: false;
   state: ExperimentState;
   createdAt: string;
   updatedAt: string;
-  objects: [LabObjectRecord, LabObjectRecord];
+  fixture: LabFixtureRecord;
+  objects: [LabObjectRecord, LabObjectRecord, LabObjectRecord];
   failure?: string;
   manifestHash: string;
 }
@@ -153,6 +293,9 @@ export interface BtrfsCheckpointLabOptions {
   forbiddenRoots: string[];
   helper?: BtrfsNativeHelper;
   now?: () => Date;
+  fault?: (
+    point: BtrfsCheckpointLabFaultPoint,
+  ) => void | Promise<void>;
 }
 
 interface LabLockRecord {
@@ -167,6 +310,23 @@ interface OperationLockIdentity {
   inode: number;
 }
 
+class BtrfsCheckpointLabInjectedCrash extends Error {
+  constructor(
+    readonly point: BtrfsCheckpointLabFaultPoint,
+    cause: unknown,
+  ) {
+    super(`Injected Btrfs checkpoint lab crash at ${point}`, { cause });
+    this.name = "BtrfsCheckpointLabInjectedCrash";
+  }
+}
+
+class BtrfsCheckpointLabWriterActive extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BtrfsCheckpointLabWriterActive";
+  }
+}
+
 /**
  * Standalone laboratory storage. It deliberately has no imports from the
  * workflow runtime, run catalog, or production run database.
@@ -176,6 +336,7 @@ export class BtrfsCheckpointLab {
   readonly helper: BtrfsNativeHelper;
   private readonly forbiddenRoots: string[];
   private readonly now: () => Date;
+  private readonly fault?: BtrfsCheckpointLabOptions["fault"];
 
   private constructor(
     options: BtrfsCheckpointLabOptions,
@@ -186,6 +347,7 @@ export class BtrfsCheckpointLab {
     this.forbiddenRoots = forbiddenRoots;
     this.helper = options.helper ?? new BtrfsNativeHelper();
     this.now = options.now ?? (() => new Date());
+    this.fault = options.fault;
   }
 
   static async initialize(
@@ -224,15 +386,14 @@ export class BtrfsCheckpointLab {
     return await this.withOperationLock(async () => {
       const marker = await this.readMarker();
       const manifests = await this.readAllExperiments();
-      if (manifests.some(item =>
-        item.state === "initializing" || item.state === "active")) {
+      if (manifests.some(item => isLiveExperiment(item.state))) {
         throw new Error("Btrfs checkpoint lab already has an active experiment");
       }
       if (manifests.length >= marker.limits.maximumExperimentRecords) {
         throw new Error("Btrfs checkpoint lab experiment-record limit reached");
       }
       const inventory = await this.objectInventory(manifests);
-      if (inventory.names.length + 2
+      if (inventory.names.length + 3
         > marker.limits.maximumRetainedSubvolumes) {
         throw new Error("Btrfs checkpoint lab retained-subvolume limit reached");
       }
@@ -245,25 +406,32 @@ export class BtrfsCheckpointLab {
       const q0 = plannedObject(marker, experimentId, "q0", "anchor", true);
       q0.state = "intent";
       const w0 = plannedObject(marker, experimentId, "w0", "q0", false);
+      const f1 = plannedObject(marker, experimentId, "f1", "w0", true);
       let manifest = withManifestHash({
         format: EXPERIMENT_FORMAT,
         labId: marker.labId,
         labBindingHash: marker.bindingHash,
         experimentId,
         label: normalizedLabel,
+        evidenceScope: EVIDENCE_SCOPE,
+        productionAdmission: false,
         state: "initializing",
         createdAt: at,
         updatedAt: at,
-        objects: [q0, w0],
+        fixture: plannedFixture(marker, experimentId),
+        objects: [q0, w0, f1],
       });
       await this.writeExperiment(manifest);
+      await this.maybeCrash("q0-after-intent");
       try {
         manifest = await this.resumeUnlocked(marker, manifest);
       } catch (error) {
-        await this.quarantine(
-          await this.readExperiment(experimentId).catch(() => manifest),
-          error,
-        );
+        if (!(error instanceof BtrfsCheckpointLabInjectedCrash)) {
+          await this.quarantine(
+            await this.readExperiment(experimentId).catch(() => manifest),
+            error,
+          );
+        }
         throw error;
       }
       return await this.experimentReport(manifest);
@@ -277,18 +445,118 @@ export class BtrfsCheckpointLab {
     return await this.withOperationLock(async () => {
       const marker = await this.readMarker();
       const manifest = await this.readExperiment(experimentId);
-      if (manifest.state !== "initializing") {
+      if (![
+        "initializing",
+        "active",
+        "fixture-running",
+        "fixture-ready",
+        "sealing",
+        "sealed",
+      ].includes(manifest.state)) {
+        throw new Error(`Btrfs checkpoint lab experiment is ${manifest.state}`);
+      }
+      try {
+        if (manifest.state === "initializing") {
+          return await this.experimentReport(
+            await this.resumeUnlocked(marker, manifest),
+          );
+        }
+        if (manifest.state === "fixture-running") {
+          return await this.experimentReport(
+            await this.applyFixtureUnlocked(marker, manifest),
+          );
+        }
+        if (manifest.state === "sealing") {
+          return await this.experimentReport(
+            await this.sealUnlocked(marker, manifest),
+          );
+        }
+        if (manifest.state === "active") {
+          return await this.experimentReport(manifest);
+        }
+        if (manifest.state === "fixture-ready") {
+          await this.assertFixtureReady(manifest);
+          return await this.experimentReport(manifest);
+        }
+        if (manifest.state === "sealed") {
+          await this.assertFixtureReady(manifest);
+          await this.assertF1Receipt(marker, manifest);
+          return await this.experimentReport(manifest);
+        }
+        throw new Error("Btrfs checkpoint lab recovery state is invalid");
+      } catch (error) {
+        if (!(error instanceof BtrfsCheckpointLabInjectedCrash)
+          && !(error instanceof BtrfsCheckpointLabWriterActive)) {
+          await this.quarantine(
+            await this.readExperiment(experimentId).catch(() => manifest),
+            error,
+          );
+        }
+        throw error;
+      }
+    });
+  }
+
+  async applyFixture(
+    experimentId: string,
+  ): Promise<BtrfsCheckpointLabExperimentReport> {
+    assertExperimentId(experimentId);
+    return await this.withOperationLock(async () => {
+      const marker = await this.readMarker();
+      const manifest = await this.readExperiment(experimentId);
+      if (manifest.state === "fixture-ready" || manifest.state === "sealed") {
+        await this.assertFixtureReady(manifest);
+        return await this.experimentReport(manifest);
+      }
+      if (manifest.state !== "active"
+        && manifest.state !== "fixture-running") {
         throw new Error(`Btrfs checkpoint lab experiment is ${manifest.state}`);
       }
       try {
         return await this.experimentReport(
-          await this.resumeUnlocked(marker, manifest),
+          await this.applyFixtureUnlocked(marker, manifest),
         );
       } catch (error) {
-        await this.quarantine(
-          await this.readExperiment(experimentId).catch(() => manifest),
-          error,
+        if (!(error instanceof BtrfsCheckpointLabInjectedCrash)
+          && !(error instanceof BtrfsCheckpointLabWriterActive)) {
+          await this.quarantine(
+            await this.readExperiment(experimentId).catch(() => manifest),
+            error,
+          );
+        }
+        throw error;
+      }
+    });
+  }
+
+  async seal(
+    experimentId: string,
+  ): Promise<BtrfsCheckpointLabExperimentReport> {
+    assertExperimentId(experimentId);
+    return await this.withOperationLock(async () => {
+      const marker = await this.readMarker();
+      const manifest = await this.readExperiment(experimentId);
+      if (manifest.state === "sealed") {
+        await this.assertFixtureReady(manifest);
+        await this.assertF1Receipt(marker, manifest);
+        return await this.experimentReport(manifest);
+      }
+      if (manifest.state !== "fixture-ready"
+        && manifest.state !== "sealing") {
+        throw new Error(`Btrfs checkpoint lab experiment is ${manifest.state}`);
+      }
+      try {
+        return await this.experimentReport(
+          await this.sealUnlocked(marker, manifest),
         );
+      } catch (error) {
+        if (!(error instanceof BtrfsCheckpointLabInjectedCrash)
+          && !(error instanceof BtrfsCheckpointLabWriterActive)) {
+          await this.quarantine(
+            await this.readExperiment(experimentId).catch(() => manifest),
+            error,
+          );
+        }
         throw error;
       }
     });
@@ -300,8 +568,19 @@ export class BtrfsCheckpointLab {
     assertExperimentId(experimentId);
     return await this.withOperationLock(async () => {
       const manifest = await this.readExperiment(experimentId);
-      if (manifest.state !== "active" && manifest.state !== "initializing") {
+      if (!isLiveExperiment(manifest.state)) {
         throw new Error(`Btrfs checkpoint lab experiment is ${manifest.state}`);
+      }
+      if (
+        manifest.fixture.writer
+        && await processMatches(
+          manifest.fixture.writer.pid,
+          manifest.fixture.writer.processStartTicks,
+        )
+      ) {
+        throw new BtrfsCheckpointLabWriterActive(
+          "Btrfs checkpoint lab fixture writer is still active",
+        );
       }
       const updated = await this.replaceExperiment(manifest, {
         state: "cleanup-required",
@@ -340,7 +619,25 @@ export class BtrfsCheckpointLab {
     await this.readMarker();
     const manifest = await this.readExperiment(experimentId);
     const entries: BtrfsCheckpointLabCleanupPlan["entries"] = [];
-    for (const role of ["w0", "q0"] as const) {
+    if (
+      manifest.fixture.writer
+      && await processMatches(
+        manifest.fixture.writer.pid,
+        manifest.fixture.writer.processStartTicks,
+      )
+    ) {
+      return {
+        experimentId,
+        allowedWithoutBroker: false,
+        entries: (["f1", "w0", "q0"] as const).map(role => ({
+          role,
+          name: objectByRole(manifest, role).name,
+          action: "blocked" as const,
+          reason: "fixture writer is still active",
+        })),
+      };
+    }
+    for (const role of ["f1", "w0", "q0"] as const) {
       const object = objectByRole(manifest, role);
       const target = this.objectPath(object.name);
       const status = await lstatOptional(target);
@@ -441,7 +738,7 @@ export class BtrfsCheckpointLab {
         );
       }
 
-      for (const role of ["w0", "q0"] as const) {
+      for (const role of ["f1", "w0", "q0"] as const) {
         let object = objectByRole(manifest, role);
         if (object.state === "removed") continue;
         const target = this.objectPath(object.name);
@@ -680,7 +977,9 @@ export class BtrfsCheckpointLab {
     let q0 = objectByRole(manifest, "q0");
     if (q0.state === "intent") {
       q0 = await this.receiptSnapshot(marker, manifest, q0);
+      await this.maybeCrash("q0-after-snapshot");
       manifest = await this.replaceObject(manifest, q0);
+      await this.maybeCrash("q0-after-receipt");
     } else if (q0.state !== "receipted") {
       throw new Error("Btrfs checkpoint lab Q0 action is not recoverable");
     }
@@ -689,14 +988,240 @@ export class BtrfsCheckpointLab {
     if (w0.state === "planned") {
       w0 = { ...w0, state: "intent" };
       manifest = await this.replaceObject(manifest, w0);
+      await this.maybeCrash("w0-after-intent");
     }
     if (w0.state === "intent") {
       w0 = await this.receiptSnapshot(marker, manifest, w0);
+      await this.maybeCrash("w0-after-snapshot");
       manifest = await this.replaceObject(manifest, w0);
+      await this.maybeCrash("w0-after-receipt");
     } else if (w0.state !== "receipted") {
       throw new Error("Btrfs checkpoint lab W0 action is not recoverable");
     }
     return await this.replaceExperiment(manifest, { state: "active" });
+  }
+
+  private async applyFixtureUnlocked(
+    marker: BtrfsCheckpointLabMarker,
+    input: BtrfsCheckpointLabExperiment,
+  ): Promise<BtrfsCheckpointLabExperiment> {
+    let manifest = input;
+    if (manifest.fixture.state === "exited") {
+      await this.assertFixtureReady(manifest);
+      if (manifest.state !== "fixture-ready" && manifest.state !== "sealed") {
+        manifest = await this.replaceExperiment(manifest, {
+          state: "fixture-ready",
+        });
+      }
+      return manifest;
+    }
+    if (manifest.fixture.state === "planned") {
+      manifest = await this.replaceExperiment(manifest, {
+        fixture: {
+          ...manifest.fixture,
+          state: "intent",
+        },
+        state: "fixture-running",
+      });
+      await this.maybeCrash("fixture-after-intent");
+    }
+    if (manifest.fixture.state === "running") {
+      const running = runningFixtureWriter(manifest.fixture);
+      if (await processMatches(running.pid, running.processStartTicks)) {
+        throw new BtrfsCheckpointLabWriterActive(
+          "Btrfs checkpoint lab fixture writer is still active",
+        );
+      }
+      const workspace = await this.assertWritableWorkspace(marker, manifest);
+      if (await hasDirectoryEntry(workspace.path)) {
+        await assertDeterministicFixture(workspace.path);
+        manifest = await this.replaceExperiment(manifest, {
+          fixture: withFixtureReceipt(manifest.fixture, {
+            ...running,
+            exitedAt: this.timestamp(),
+            exitCode: null,
+            exitSignal: null,
+            completion: "recovered-exact-output-after-process-exit",
+            processAbsent: true,
+          }),
+          state: "fixture-ready",
+        });
+        await this.maybeCrash("fixture-after-receipt");
+        return manifest;
+      }
+      manifest = await this.replaceExperiment(manifest, {
+        fixture: fixtureIntent(manifest.fixture),
+        state: "fixture-running",
+      });
+    }
+    if (manifest.fixture.state !== "intent") {
+      throw new Error("Btrfs checkpoint lab fixture action is not recoverable");
+    }
+
+    const workspace = await this.assertWritableWorkspace(marker, manifest);
+    if (await hasDirectoryEntry(workspace.path)) {
+      throw new Error(
+        "Btrfs checkpoint lab fixture workspace is not initially empty",
+      );
+    }
+    const startedAt = this.timestamp();
+    const attempt = manifest.fixture.attempt + 1;
+    const result = await runGatedFixtureWriter({
+      target: workspace.path,
+      startedAt,
+      onStarted: async writer => {
+        manifest = await this.replaceExperiment(manifest, {
+          fixture: {
+            ...manifest.fixture,
+            state: "running",
+            attempt,
+            writer,
+          },
+          state: "fixture-running",
+        });
+        await this.maybeCrash("fixture-after-writer-start");
+      },
+    });
+    if (await processMatches(result.pid, result.processStartTicks)) {
+      throw new Error(
+        "Btrfs checkpoint lab fixture writer remained alive after exit",
+      );
+    }
+    await this.maybeCrash("fixture-after-writer-exit");
+    await this.assertWritableWorkspace(marker, manifest);
+    await assertDeterministicFixture(workspace.path);
+    manifest = await this.replaceExperiment(manifest, {
+      fixture: withFixtureReceipt(manifest.fixture, {
+        ...result,
+        exitedAt: this.timestamp(),
+        completion: "observed-zero-exit",
+        processAbsent: true,
+      }),
+      state: "fixture-ready",
+    });
+    await this.maybeCrash("fixture-after-receipt");
+    return manifest;
+  }
+
+  private async sealUnlocked(
+    marker: BtrfsCheckpointLabMarker,
+    input: BtrfsCheckpointLabExperiment,
+  ): Promise<BtrfsCheckpointLabExperiment> {
+    let manifest = input;
+    await this.assertFixtureReady(manifest);
+    let f1 = objectByRole(manifest, "f1");
+    if (f1.state === "planned") {
+      f1 = { ...f1, state: "intent" };
+      manifest = await this.replaceExperiment(manifest, {
+        objects: replaceObjectRecord(manifest.objects, f1),
+        state: "sealing",
+      });
+      await this.maybeCrash("f1-after-intent");
+    }
+    if (f1.state === "intent") {
+      f1 = await this.receiptSnapshot(marker, manifest, f1);
+      await this.maybeCrash("f1-after-snapshot");
+      manifest = await this.replaceExperiment(manifest, {
+        objects: replaceObjectRecord(manifest.objects, f1),
+        state: "sealed",
+      });
+      await this.maybeCrash("f1-after-receipt");
+    } else if (f1.state !== "receipted") {
+      throw new Error("Btrfs checkpoint lab F1 action is not recoverable");
+    } else if (manifest.state !== "sealed") {
+      manifest = await this.replaceExperiment(manifest, { state: "sealed" });
+    }
+    await this.assertF1Receipt(marker, manifest);
+    return manifest;
+  }
+
+  private async assertWritableWorkspace(
+    marker: BtrfsCheckpointLabMarker,
+    manifest: BtrfsCheckpointLabExperiment,
+  ): Promise<{ path: string; inspection: BtrfsSubvolumeInspection }> {
+    const w0 = objectByRole(manifest, "w0");
+    if (
+      w0.state !== "receipted"
+      || !w0.authority
+      || !w0.authorityHash
+      || w0.authority.readOnly
+    ) {
+      throw new Error("Btrfs checkpoint lab writable workspace is unavailable");
+    }
+    const workspacePath = this.objectPath(w0.name);
+    const inspection = await this.helper.inspect(workspacePath);
+    const authority = btrfsPhysicalAuthority(inspection);
+    if (
+      stableJson(authority) !== stableJson(w0.authority)
+      || btrfsPhysicalAuthorityHash(authority) !== w0.authorityHash
+      || authority.filesystemUuid !== marker.anchorAuthority.filesystemUuid
+      || authority.metadataUuid !== marker.anchorAuthority.metadataUuid
+      || authority.receivedUuid !== ZERO_BTRFS_UUID
+      || authority.readOnly
+      || (await this.helper.children(workspacePath)).hasChildren
+    ) {
+      throw new Error("Btrfs checkpoint lab writable workspace authority changed");
+    }
+    return { path: workspacePath, inspection };
+  }
+
+  private async assertFixtureReady(
+    manifest: BtrfsCheckpointLabExperiment,
+  ): Promise<void> {
+    const fixture = manifest.fixture;
+    const writer = exitedFixtureWriter(fixture);
+    if (await processMatches(writer.pid, writer.processStartTicks)) {
+      throw new BtrfsCheckpointLabWriterActive(
+        "Btrfs checkpoint lab receipted fixture writer is active",
+      );
+    }
+    const w0 = objectByRole(manifest, "w0");
+    if (!w0.authority || w0.state !== "receipted") {
+      throw new Error("Btrfs checkpoint lab fixture lost W0 authority");
+    }
+    const workspacePath = this.objectPath(w0.name);
+    const inspection = await this.helper.inspect(workspacePath);
+    if (
+      stableJson(btrfsPhysicalAuthority(inspection))
+        !== stableJson(w0.authority)
+      || inspection.readOnly
+      || (await this.helper.children(workspacePath)).hasChildren
+    ) {
+      throw new Error("Btrfs checkpoint lab fixture workspace changed");
+    }
+    await assertDeterministicFixture(workspacePath);
+  }
+
+  private async assertF1Receipt(
+    marker: BtrfsCheckpointLabMarker,
+    manifest: BtrfsCheckpointLabExperiment,
+  ): Promise<void> {
+    const f1 = objectByRole(manifest, "f1");
+    const w0 = objectByRole(manifest, "w0");
+    if (
+      f1.state !== "receipted"
+      || !f1.authority
+      || !f1.authorityHash
+      || !w0.authority
+    ) {
+      throw new Error("Btrfs checkpoint lab F1 receipt is unavailable");
+    }
+    const target = this.objectPath(f1.name);
+    const inspection = await this.helper.inspect(target);
+    const authority = btrfsPhysicalAuthority(inspection);
+    if (
+      stableJson(authority) !== stableJson(f1.authority)
+      || btrfsPhysicalAuthorityHash(authority) !== f1.authorityHash
+      || authority.filesystemUuid !== marker.anchorAuthority.filesystemUuid
+      || authority.metadataUuid !== marker.anchorAuthority.metadataUuid
+      || authority.parentUuid !== w0.authority.subvolumeUuid
+      || authority.receivedUuid !== ZERO_BTRFS_UUID
+      || !authority.readOnly
+      || (await this.helper.children(target)).hasChildren
+    ) {
+      throw new Error("Btrfs checkpoint lab F1 authority changed");
+    }
+    await assertDeterministicFixture(target);
   }
 
   private async receiptSnapshot(
@@ -713,20 +1238,23 @@ export class BtrfsCheckpointLab {
         authority: marker.anchorAuthority,
       }
       : (() => {
-        const q0 = objectByRole(manifest, "q0");
-        if (!q0.authority || q0.state !== "receipted") {
-          throw new Error("Btrfs checkpoint lab workspace source is unavailable");
+        const sourceObject = objectByRole(manifest, object.sourceRole);
+        if (!sourceObject.authority || sourceObject.state !== "receipted") {
+          throw new Error("Btrfs checkpoint lab snapshot source is unavailable");
         }
         return {
-          path: this.objectPath(q0.name),
-          authority: q0.authority,
+          path: this.objectPath(sourceObject.name),
+          authority: sourceObject.authority,
         };
       })();
     const sourceInspection = await this.helper.inspect(source.path);
     if (
       stableJson(btrfsPhysicalAuthority(sourceInspection))
         !== stableJson(source.authority)
-      || !sourceInspection.readOnly
+      || sourceInspection.readOnly !== source.authority.readOnly
+      || (object.sourceRole === "w0"
+        ? sourceInspection.readOnly
+        : !sourceInspection.readOnly)
     ) {
       throw new Error("Btrfs checkpoint lab snapshot source changed");
     }
@@ -745,7 +1273,8 @@ export class BtrfsCheckpointLab {
       || authority.receivedUuid !== ZERO_BTRFS_UUID
       || authority.readOnly !== object.requestedReadOnly
       || (await this.helper.children(this.objectPath(object.name))).hasChildren
-      || await hasDirectoryEntry(this.objectPath(object.name))
+      || (object.role !== "f1"
+        && await hasDirectoryEntry(this.objectPath(object.name)))
     ) {
       throw new Error("Btrfs checkpoint lab snapshot effect is invalid");
     }
@@ -939,11 +1468,7 @@ export class BtrfsCheckpointLab {
     manifest: BtrfsCheckpointLabExperiment,
     object: LabObjectRecord,
   ): Promise<BtrfsCheckpointLabExperiment> {
-    const objects = manifest.objects.map(current =>
-      current.role === object.role ? object : current) as [
-      LabObjectRecord,
-      LabObjectRecord,
-    ];
+    const objects = replaceObjectRecord(manifest.objects, object);
     return await this.replaceExperiment(manifest, { objects });
   }
 
@@ -951,7 +1476,7 @@ export class BtrfsCheckpointLab {
     manifest: BtrfsCheckpointLabExperiment,
     patch: Partial<Pick<
       BtrfsCheckpointLabExperiment,
-      "state" | "objects" | "failure"
+      "state" | "fixture" | "objects" | "failure"
     >>,
   ): Promise<BtrfsCheckpointLabExperiment> {
     const body = withoutManifestHash(manifest);
@@ -1039,6 +1564,17 @@ export class BtrfsCheckpointLab {
     return value.toISOString();
   }
 
+  private async maybeCrash(
+    point: BtrfsCheckpointLabFaultPoint,
+  ): Promise<void> {
+    if (!this.fault) return;
+    try {
+      await this.fault(point);
+    } catch (error) {
+      throw new BtrfsCheckpointLabInjectedCrash(point, error);
+    }
+  }
+
   private controlPath(): string {
     return path.join(this.root, "control");
   }
@@ -1084,14 +1620,14 @@ function plannedObject(
   marker: BtrfsCheckpointLabMarker,
   experimentId: string,
   role: LabObjectRole,
-  sourceRole: "anchor" | "q0",
+  sourceRole: "anchor" | "q0" | "w0",
   requestedReadOnly: boolean,
 ): LabObjectRecord {
   return {
     role,
     name: objectName({ labId: marker.labId, experimentId, role }),
     actionId: `lab_action_${stableHash({
-      format: "pi-workflow-btrfs-lab-action-v1",
+      format: "pi-workflow-btrfs-lab-action-v2",
       labId: marker.labId,
       experimentId,
       role,
@@ -1102,9 +1638,107 @@ function plannedObject(
   };
 }
 
+function plannedFixture(
+  marker: BtrfsCheckpointLabMarker,
+  experimentId: string,
+): LabFixtureRecord {
+  return {
+    format: FIXTURE_FORMAT,
+    profile: FIXTURE_PROFILE,
+    evidenceScope: EVIDENCE_SCOPE,
+    productionAdmission: false,
+    actionId: `lab_action_${stableHash({
+      format: "pi-workflow-btrfs-lab-fixture-action-v1",
+      labId: marker.labId,
+      experimentId,
+    }).slice(7, 39)}`,
+    specHash: FIXTURE_SPEC_HASH,
+    writerProgramHash: FIXTURE_WRITER_HASH,
+    state: "planned",
+    attempt: 0,
+  };
+}
+
+function fixtureIntent(fixture: LabFixtureRecord): LabFixtureRecord {
+  return {
+    format: fixture.format,
+    profile: fixture.profile,
+    evidenceScope: fixture.evidenceScope,
+    productionAdmission: false,
+    actionId: fixture.actionId,
+    specHash: fixture.specHash,
+    writerProgramHash: fixture.writerProgramHash,
+    state: "intent",
+    attempt: fixture.attempt,
+  };
+}
+
+function withFixtureReceipt(
+  fixture: LabFixtureRecord,
+  writer: LabFixtureWriterReceipt,
+): LabFixtureRecord {
+  const body: Omit<LabFixtureRecord, "receiptHash"> = {
+    format: fixture.format,
+    profile: fixture.profile,
+    evidenceScope: fixture.evidenceScope,
+    productionAdmission: false,
+    actionId: fixture.actionId,
+    specHash: fixture.specHash,
+    writerProgramHash: fixture.writerProgramHash,
+    state: "exited",
+    attempt: fixture.attempt,
+    writer,
+  };
+  return { ...body, receiptHash: stableHash(body) };
+}
+
+function runningFixtureWriter(
+  fixture: LabFixtureRecord,
+): Extract<LabFixtureRecord["writer"], { pid: number }> {
+  if (fixture.state !== "running" || !fixture.writer) {
+    throw new Error("Btrfs checkpoint lab fixture writer is not running");
+  }
+  return fixture.writer;
+}
+
+function exitedFixtureWriter(
+  fixture: LabFixtureRecord,
+): LabFixtureWriterReceipt {
+  if (
+    fixture.state !== "exited"
+    || !fixture.writer
+    || !("exitedAt" in fixture.writer)
+  ) {
+    throw new Error("Btrfs checkpoint lab fixture writer has no exit receipt");
+  }
+  return fixture.writer;
+}
+
+function replaceObjectRecord(
+  objects: BtrfsCheckpointLabExperiment["objects"],
+  object: LabObjectRecord,
+): BtrfsCheckpointLabExperiment["objects"] {
+  const replaced = objects.map(current =>
+    current.role === object.role ? object : current);
+  return [
+    objectByArrayRole(replaced, "q0"),
+    objectByArrayRole(replaced, "w0"),
+    objectByArrayRole(replaced, "f1"),
+  ];
+}
+
+function objectByArrayRole(
+  objects: LabObjectRecord[],
+  role: LabObjectRole,
+): LabObjectRecord {
+  const object = objects.find(item => item.role === role);
+  if (!object) throw new Error(`Btrfs checkpoint lab lost ${role}`);
+  return object;
+}
+
 function objectName(identity: Record<string, string>): string {
   return `obj_${stableHash({
-    format: "pi-workflow-btrfs-lab-object-v1",
+    format: "pi-workflow-btrfs-lab-object-v2",
     ...identity,
   }).slice(7, 39)}`;
 }
@@ -1145,9 +1779,12 @@ function withoutManifestHash(
     labBindingHash,
     experimentId,
     label,
+    evidenceScope,
+    productionAdmission,
     state,
     createdAt,
     updatedAt,
+    fixture,
     objects,
     failure,
   } = value;
@@ -1157,9 +1794,12 @@ function withoutManifestHash(
     labBindingHash,
     experimentId,
     label,
+    evidenceScope,
+    productionAdmission,
     state,
     createdAt,
     updatedAt,
+    fixture,
     objects,
     ...(failure === undefined ? {} : { failure }),
   };
@@ -1215,14 +1855,17 @@ function parseExperiment(value: unknown): BtrfsCheckpointLabExperiment {
   ) as unknown as BtrfsCheckpointLabExperiment;
   exactKeys(manifest as unknown as Record<string, unknown>, [
     "createdAt",
+    "evidenceScope",
     ...(manifest.failure === undefined ? [] : ["failure"]),
     "experimentId",
+    "fixture",
     "format",
     "labBindingHash",
     "labId",
     "label",
     "manifestHash",
     "objects",
+    "productionAdmission",
     "state",
     "updatedAt",
   ], "experiment manifest");
@@ -1231,9 +1874,21 @@ function parseExperiment(value: unknown): BtrfsCheckpointLabExperiment {
     || !/^lab_[a-f0-9]{32}$/u.test(manifest.labId)
     || !EXPERIMENT_ID.test(manifest.experimentId)
     || typeof manifest.labBindingHash !== "string"
+    || manifest.evidenceScope !== EVIDENCE_SCOPE
+    || manifest.productionAdmission !== false
     || !Array.isArray(manifest.objects)
-    || manifest.objects.length !== 2
-    || !["initializing", "active", "cleanup-required", "quarantined", "cleaned"]
+    || manifest.objects.length !== 3
+    || ![
+      "initializing",
+      "active",
+      "fixture-running",
+      "fixture-ready",
+      "sealing",
+      "sealed",
+      "cleanup-required",
+      "quarantined",
+      "cleaned",
+    ]
       .includes(manifest.state)
     || experimentLabel(manifest.label) !== manifest.label
     || (manifest.failure !== undefined
@@ -1241,10 +1896,12 @@ function parseExperiment(value: unknown): BtrfsCheckpointLabExperiment {
   ) {
     throw new Error("Btrfs checkpoint lab experiment is invalid");
   }
+  parseFixture(manifest.fixture);
   const roles = manifest.objects.map(object => parseLabObject(object).role);
-  if (roles[0] !== "q0" || roles[1] !== "w0") {
+  if (roles[0] !== "q0" || roles[1] !== "w0" || roles[2] !== "f1") {
     throw new Error("Btrfs checkpoint lab experiment objects are not canonical");
   }
+  assertExperimentPhase(manifest);
   const { manifestHash, ...body } = manifest;
   if (manifestHash !== stableHash(body)) {
     throw new Error("Btrfs checkpoint lab experiment hash is invalid");
@@ -1268,16 +1925,18 @@ function parseLabObject(value: unknown): LabObjectRecord {
     "state",
   ], "lab object");
   if (
-    !["q0", "w0"].includes(object.role)
+    !["q0", "w0", "f1"].includes(object.role)
     || !OBJECT_NAME.test(object.name)
     || !ACTION_ID.test(object.actionId)
-    || !["anchor", "q0"].includes(object.sourceRole)
+    || !["anchor", "q0", "w0"].includes(object.sourceRole)
     || typeof object.requestedReadOnly !== "boolean"
     || !["planned", "intent", "receipted", "removal-intent", "removed"]
       .includes(object.state)
     || (object.role === "q0"
       ? object.sourceRole !== "anchor" || !object.requestedReadOnly
-      : object.sourceRole !== "q0" || object.requestedReadOnly)
+      : object.role === "w0"
+        ? object.sourceRole !== "q0" || object.requestedReadOnly
+        : object.sourceRole !== "w0" || !object.requestedReadOnly)
   ) {
     throw new Error("Btrfs checkpoint lab object is invalid");
   }
@@ -1299,6 +1958,166 @@ function parseLabObject(value: unknown): LabObjectRecord {
     throw new Error("Btrfs checkpoint lab object receipt is missing");
   }
   return object;
+}
+
+function parseFixture(value: unknown): LabFixtureRecord {
+  const fixture = record(value, "lab fixture") as unknown as LabFixtureRecord;
+  exactKeys(fixture as unknown as Record<string, unknown>, [
+    "actionId",
+    "attempt",
+    "evidenceScope",
+    "format",
+    "productionAdmission",
+    "profile",
+    ...(fixture.receiptHash === undefined ? [] : ["receiptHash"]),
+    "specHash",
+    "state",
+    ...(fixture.writer === undefined ? [] : ["writer"]),
+    "writerProgramHash",
+  ], "lab fixture");
+  if (
+    fixture.format !== FIXTURE_FORMAT
+    || fixture.profile !== FIXTURE_PROFILE
+    || fixture.evidenceScope !== EVIDENCE_SCOPE
+    || fixture.productionAdmission !== false
+    || !ACTION_ID.test(fixture.actionId)
+    || fixture.specHash !== FIXTURE_SPEC_HASH
+    || fixture.writerProgramHash !== FIXTURE_WRITER_HASH
+    || !["planned", "intent", "running", "exited"].includes(fixture.state)
+    || !Number.isSafeInteger(fixture.attempt)
+    || fixture.attempt < 0
+    || fixture.attempt > 16
+  ) {
+    throw new Error("Btrfs checkpoint lab fixture is invalid");
+  }
+  if (fixture.state === "planned" || fixture.state === "intent") {
+    if (
+      fixture.writer !== undefined
+      || fixture.receiptHash !== undefined
+      || (fixture.state === "planned" && fixture.attempt !== 0)
+    ) {
+      throw new Error("Btrfs checkpoint lab fixture intent is invalid");
+    }
+    return fixture;
+  }
+  if (!fixture.writer || fixture.attempt < 1) {
+    throw new Error("Btrfs checkpoint lab fixture writer is missing");
+  }
+  parseFixtureWriter(fixture.writer, fixture.state === "exited");
+  if (fixture.state === "running") {
+    if (fixture.receiptHash !== undefined) {
+      throw new Error("Btrfs checkpoint lab running fixture has a receipt");
+    }
+    return fixture;
+  }
+  if (!("exitedAt" in fixture.writer)) {
+    throw new Error("Btrfs checkpoint lab fixture exit receipt is missing");
+  }
+  const { receiptHash, ...body } = fixture;
+  if (receiptHash !== stableHash(body)) {
+    throw new Error("Btrfs checkpoint lab fixture receipt hash is invalid");
+  }
+  return fixture;
+}
+
+function parseFixtureWriter(
+  writer: unknown,
+  exited: boolean,
+): void {
+  const value = record(writer, "fixture writer");
+  exactKeys(value, exited
+    ? [
+      "completion",
+      "exitCode",
+      "exitSignal",
+      "exitedAt",
+      "pid",
+      "processAbsent",
+      "processStartTicks",
+      "startedAt",
+    ]
+    : ["pid", "processStartTicks", "startedAt"], "fixture writer");
+  if (
+    !Number.isSafeInteger(value.pid)
+    || (value.pid as number) < 1
+    || typeof value.processStartTicks !== "string"
+    || !/^[0-9]+$/u.test(value.processStartTicks)
+    || typeof value.startedAt !== "string"
+  ) {
+    throw new Error("Btrfs checkpoint lab fixture writer is invalid");
+  }
+  assertIsoDate(value.startedAt);
+  if (!exited) return;
+  if (
+    typeof value.exitedAt !== "string"
+    || value.exitSignal !== null
+    || value.processAbsent !== true
+    || ![
+      "observed-zero-exit",
+      "recovered-exact-output-after-process-exit",
+    ].includes(value.completion as string)
+    || (value.completion === "observed-zero-exit"
+      ? value.exitCode !== 0
+      : value.exitCode !== null)
+  ) {
+    throw new Error("Btrfs checkpoint lab fixture exit receipt is invalid");
+  }
+  assertIsoDate(value.exitedAt);
+  if ((value.exitedAt as string) < value.startedAt) {
+    throw new Error("Btrfs checkpoint lab fixture writer times are invalid");
+  }
+}
+
+function assertExperimentPhase(
+  manifest: BtrfsCheckpointLabExperiment,
+): void {
+  if (["cleanup-required", "quarantined"].includes(manifest.state)) return;
+  const q0 = objectByRole(manifest, "q0");
+  const w0 = objectByRole(manifest, "w0");
+  const f1 = objectByRole(manifest, "f1");
+  if (manifest.state === "cleaned") {
+    if (manifest.objects.some(object => object.state !== "removed")) {
+      throw new Error("Btrfs checkpoint lab cleaned experiment retains objects");
+    }
+    return;
+  }
+  if (manifest.state === "initializing") {
+    if (manifest.fixture.state !== "planned" || f1.state !== "planned") {
+      throw new Error("Btrfs checkpoint lab initialization phase is invalid");
+    }
+    return;
+  }
+  if (q0.state !== "receipted" || w0.state !== "receipted") {
+    throw new Error("Btrfs checkpoint lab active experiment lost Q0 or W0");
+  }
+  if (manifest.state === "active") {
+    if (manifest.fixture.state !== "planned" || f1.state !== "planned") {
+      throw new Error("Btrfs checkpoint lab active phase is invalid");
+    }
+  } else if (manifest.state === "fixture-running") {
+    if (
+      !["intent", "running"].includes(manifest.fixture.state)
+      || f1.state !== "planned"
+    ) {
+      throw new Error("Btrfs checkpoint lab fixture phase is invalid");
+    }
+  } else if (manifest.state === "fixture-ready") {
+    if (manifest.fixture.state !== "exited" || f1.state !== "planned") {
+      throw new Error("Btrfs checkpoint lab fixture receipt phase is invalid");
+    }
+  } else if (manifest.state === "sealing") {
+    if (
+      manifest.fixture.state !== "exited"
+      || !["intent", "receipted"].includes(f1.state)
+    ) {
+      throw new Error("Btrfs checkpoint lab sealing phase is invalid");
+    }
+  } else if (
+    manifest.state === "sealed"
+    && (manifest.fixture.state !== "exited" || f1.state !== "receipted")
+  ) {
+    throw new Error("Btrfs checkpoint lab sealed phase is invalid");
+  }
 }
 
 async function readInitIntent(file: string): Promise<LabInitIntent> {
@@ -1614,6 +2433,174 @@ async function readOperationLockFile(lockPath: string): Promise<{
   };
 }
 
+async function runGatedFixtureWriter(options: {
+  target: string;
+  startedAt: string;
+  onStarted: (writer: LabFixtureWriterStart) => Promise<void>;
+}): Promise<LabFixtureWriterStart & {
+  exitCode: 0;
+  exitSignal: null;
+}> {
+  const child = spawn(
+    "/usr/bin/node",
+    [
+      "--input-type=commonjs",
+      "--eval",
+      FIXTURE_WRITER_SOURCE,
+      options.target,
+    ],
+    {
+      cwd: "/",
+      env: fixedEnvironment(),
+      stdio: ["pipe", "ignore", "pipe"],
+      windowsHide: true,
+    },
+  );
+  const pid = child.pid;
+  if (!pid) {
+    child.kill("SIGKILL");
+    throw new Error("Btrfs checkpoint lab fixture writer did not start");
+  }
+  let stderr = Buffer.alloc(0);
+  let stderrOverflow = false;
+  let timedOut = false;
+  child.stderr.on("data", (chunk: Buffer) => {
+    if (stderr.length < MAX_FIXTURE_STDERR_BYTES) {
+      stderr = Buffer.concat([
+        stderr,
+        chunk.subarray(0, MAX_FIXTURE_STDERR_BYTES - stderr.length),
+      ]);
+    }
+    if (stderr.length >= MAX_FIXTURE_STDERR_BYTES) {
+      stderrOverflow = true;
+      child.kill("SIGKILL");
+    }
+  });
+  const completion = new Promise<{
+    code: number | null;
+    signal: NodeJS.Signals | null;
+  }>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", (code, signal) => resolve({ code, signal }));
+  });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    child.kill("SIGKILL");
+  }, FIXTURE_WRITER_TIMEOUT_MS);
+  timer.unref();
+  try {
+    const writer: LabFixtureWriterStart = {
+      pid,
+      processStartTicks: await processStartTicks(pid),
+      startedAt: options.startedAt,
+    };
+    await options.onStarted(writer);
+    child.stdin.end(Buffer.from("G", "ascii"));
+    const result = await completion;
+    if (
+      timedOut
+      || stderrOverflow
+      || result.code !== 0
+      || result.signal !== null
+    ) {
+      throw new Error(
+        "Btrfs checkpoint lab fixture writer failed"
+        + ` (code=${String(result.code)}, signal=${String(result.signal)}`
+        + `, stderr=${boundedText(stderr)})`,
+      );
+    }
+    return {
+      ...writer,
+      exitCode: 0,
+      exitSignal: null,
+    };
+  } catch (error) {
+    child.stdin.destroy();
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+    }
+    await completion.catch(() => undefined);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function assertDeterministicFixture(root: string): Promise<void> {
+  await assertExactDirectoryEntries(root, ["fixture"]);
+  const directory = path.join(root, "fixture");
+  const directoryStatus = await fs.promises.lstat(directory);
+  if (
+    !directoryStatus.isDirectory()
+    || directoryStatus.isSymbolicLink()
+    || directoryStatus.uid !== currentUid()
+    || directoryStatus.gid !== currentGid()
+    || (directoryStatus.mode & 0o7777) !== 0o755
+  ) {
+    throw new Error("Btrfs checkpoint lab fixture directory changed");
+  }
+  await assertExactDirectoryEntries(directory, [
+    "message-link",
+    "message.txt",
+    "tool.sh",
+  ]);
+  await assertFixtureRegular(
+    path.join(directory, "message.txt"),
+    FIXTURE_MESSAGE,
+    0o644,
+  );
+  await assertFixtureRegular(
+    path.join(directory, "tool.sh"),
+    FIXTURE_TOOL,
+    0o755,
+  );
+  const link = path.join(directory, "message-link");
+  const linkStatus = await fs.promises.lstat(link);
+  if (
+    !linkStatus.isSymbolicLink()
+    || linkStatus.uid !== currentUid()
+    || linkStatus.gid !== currentGid()
+    || await fs.promises.readlink(link, "utf8") !== "message.txt"
+  ) {
+    throw new Error("Btrfs checkpoint lab fixture symlink changed");
+  }
+}
+
+async function assertExactDirectoryEntries(
+  directory: string,
+  expected: string[],
+): Promise<void> {
+  const names = (await fs.promises.readdir(directory)).sort((left, right) =>
+    Buffer.compare(Buffer.from(left), Buffer.from(right)));
+  if (stableJson(names) !== stableJson(expected)) {
+    throw new Error("Btrfs checkpoint lab fixture path set changed");
+  }
+}
+
+async function assertFixtureRegular(
+  target: string,
+  expected: string,
+  mode: number,
+): Promise<void> {
+  const status = await fs.promises.lstat(target);
+  const expectedBytes = Buffer.from(expected, "utf8");
+  if (
+    !status.isFile()
+    || status.isSymbolicLink()
+    || status.nlink !== 1
+    || status.uid !== currentUid()
+    || status.gid !== currentGid()
+    || (status.mode & 0o7777) !== mode
+    || status.size !== expectedBytes.length
+  ) {
+    throw new Error("Btrfs checkpoint lab fixture regular file changed");
+  }
+  const actual = await fs.promises.readFile(target);
+  if (!actual.equals(expectedBytes)) {
+    throw new Error("Btrfs checkpoint lab fixture bytes changed");
+  }
+}
+
 async function createEmptySubvolume(target: string): Promise<void> {
   await execute(BTRFS, ["subvolume", "create", target], {
     cwd: "/",
@@ -1839,6 +2826,17 @@ function assertExperimentId(value: string): void {
   }
 }
 
+function isLiveExperiment(state: ExperimentState): boolean {
+  return [
+    "initializing",
+    "active",
+    "fixture-running",
+    "fixture-ready",
+    "sealing",
+    "sealed",
+  ].includes(state);
+}
+
 function controlWriteProcessId(name: string): number | undefined {
   const match = CONTROL_WRITE_TEMP.exec(name);
   if (!match) return undefined;
@@ -1878,6 +2876,13 @@ function boundedError(error: unknown): string {
   return Array.from(value.replace(/[\u0000-\u001f\u007f]/gu, " ").trim())
     .slice(0, 1_024)
     .join("") || "unknown laboratory failure";
+}
+
+function boundedText(value: Buffer): string {
+  return Array.from(value.toString("utf8")
+    .replace(/[\u0000-\u001f\u007f]/gu, " ").trim())
+    .slice(0, 1_024)
+    .join("") || "(empty)";
 }
 
 async function processStartTicks(pid: number): Promise<string> {
