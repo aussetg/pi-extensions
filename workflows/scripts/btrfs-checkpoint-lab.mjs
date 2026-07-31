@@ -5,6 +5,10 @@ import { fileURLToPath } from "node:url";
 import {
   BtrfsCheckpointLab,
 } from "../dist/src/experiments/btrfs-checkpoint-lab.js";
+import {
+  createBtrfsDeleteSubvolumeRequest,
+  createBtrfsNoDataSendRequest,
+} from "../dist/src/experiments/btrfs-privileged-brokers.js";
 
 const packageRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -61,6 +65,25 @@ try {
   } else if (command === "seal" && argv.length === 1) {
     const lab = await BtrfsCheckpointLab.open(options);
     print(await lab.seal(argv[0]));
+  } else if (command === "send-request" && argv.length === 1) {
+    const lab = await BtrfsCheckpointLab.open(options);
+    const report = await lab.inspect(argv[0]);
+    print(createBtrfsNoDataSendRequest({
+      marker: report.marker,
+      experiment: report.experiments[0].experiment,
+    }));
+  } else if (
+    command === "delete-request"
+    && argv.length === 2
+    && ["q0", "w0", "f1"].includes(argv[1])
+  ) {
+    const lab = await BtrfsCheckpointLab.open(options);
+    const report = await lab.inspect(argv[0]);
+    print(createBtrfsDeleteSubvolumeRequest({
+      marker: report.marker,
+      experiment: report.experiments[0].experiment,
+      role: argv[1],
+    }));
   } else if (command === "abandon" && argv.length === 1) {
     const lab = await BtrfsCheckpointLab.open(options);
     print(await lab.abandon(argv[0]));
@@ -79,6 +102,7 @@ try {
       "Usage: npm run lab:btrfs -- "
       + "init|inspect [EXPERIMENT]|begin [LABEL]|resume EXPERIMENT|"
       + "fixture EXPERIMENT|seal EXPERIMENT|"
+      + "send-request EXPERIMENT|delete-request EXPERIMENT q0|w0|f1|"
       + "abandon EXPERIMENT|cleanup-plan EXPERIMENT|"
       + "cleanup-empty EXPERIMENT|unlock-stale",
     );

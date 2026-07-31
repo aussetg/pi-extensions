@@ -9,6 +9,12 @@ import {
   BtrfsCheckpointLab,
   type BtrfsCheckpointLabFaultPoint,
 } from "../src/experiments/btrfs-checkpoint-lab.js";
+import {
+  btrfsDeleteSubvolumeBrokerArgv,
+  btrfsNoDataSendBrokerArgv,
+  createBtrfsDeleteSubvolumeRequest,
+  createBtrfsNoDataSendRequest,
+} from "../src/experiments/btrfs-privileged-brokers.js";
 import { BtrfsNativeHelper } from "../src/workspaces/btrfs-native.js";
 
 const execute = promisify(execFile);
@@ -273,6 +279,62 @@ describe("disposable Btrfs checkpoint laboratory", () => {
     await expect(lab.seal(id)).resolves.toEqual(sealed);
     expect((await lab.cleanupPlan(id)).allowedWithoutBroker).toBe(false);
 
+    const marker = await lab.marker();
+    const sendRequest = createBtrfsNoDataSendRequest({
+      marker,
+      experiment: sealed.experiment,
+    });
+    expect(sendRequest).toMatchObject({
+      operation: "send-no-data",
+      protocolVersion: 1,
+      flags: 9,
+      sourceObjectName: sealed.experiment.objects[0].name,
+      targetObjectName: sealed.experiment.objects[2].name,
+    });
+    expect(btrfsNoDataSendBrokerArgv(sendRequest, {
+      device: 58,
+      inode: 1234,
+    })).toEqual([
+      "send-no-data",
+      sendRequest.sourceAuthority.filesystemUuid,
+      sendRequest.sourceAuthority.metadataUuid,
+      sendRequest.sourceAuthority.subvolumeUuid,
+      sendRequest.sourceAuthority.parentUuid,
+      sendRequest.targetAuthority.subvolumeUuid,
+      sendRequest.targetAuthority.parentUuid,
+      String(sendRequest.maximumStreamBytes),
+      String(sendRequest.deadlineMilliseconds),
+      "58",
+      "1234",
+    ]);
+    expect(() => btrfsNoDataSendBrokerArgv({
+      ...sendRequest,
+      deadlineMilliseconds: sendRequest.deadlineMilliseconds + 1,
+    }, {
+      device: 58,
+      inode: 1234,
+    })).toThrow("request hash changed");
+    const abandoned = await lab.abandon(id);
+    const deleteRequest = createBtrfsDeleteSubvolumeRequest({
+      marker,
+      experiment: abandoned.experiment,
+      role: "f1",
+    });
+    expect(btrfsDeleteSubvolumeBrokerArgv(deleteRequest, {
+      device: 58,
+      inode: 5678,
+    })).toEqual([
+      "delete-subvolume",
+      f1.name,
+      f1.authority!.filesystemUuid,
+      f1.authority!.metadataUuid,
+      f1.authority!.subvolumeUuid,
+      f1.authority!.parentUuid,
+      "1",
+      "58",
+      "5678",
+      String(deleteRequest.deadlineMilliseconds),
+    ]);
 
     await removeFixtureExperimentForTest(id);
   });

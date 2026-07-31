@@ -37,9 +37,50 @@ try {
   await fs.promises.cp(path.join(sourceRoot, "builtins"), path.join(temporary, "src", "builtins"), {
     recursive: true,
   });
-  await compileNativeHelper(
+  await compileNativeProgram(
     path.join(root, "native", "workflow-btrfs-helper.c"),
     path.join(temporary, "native", "workflow-btrfs-helper"),
+  );
+  const sendBroker = path.join(
+    temporary,
+    "native",
+    "workflow-btrfs-send-broker",
+  );
+  const deleteBroker = path.join(
+    temporary,
+    "native",
+    "workflow-btrfs-delete-broker",
+  );
+  await compileNativeProgram(
+    path.join(root, "native", "workflow-btrfs-send-broker.c"),
+    sendBroker,
+  );
+  await compileNativeProgram(
+    path.join(root, "native", "workflow-btrfs-delete-broker.c"),
+    deleteBroker,
+  );
+  await fs.promises.writeFile(
+    path.join(temporary, "native", "privileged-brokers.json"),
+    `${JSON.stringify({
+      format: "pi-workflow-btrfs-privileged-brokers-v1",
+      brokers: [
+        {
+          operation: "send-no-data",
+          file: "workflow-btrfs-send-broker",
+          sha256: await sha256File(sendBroker),
+          inheritedDescriptors: ["source", "target", "output"],
+          requiresEffectiveUid: 0,
+        },
+        {
+          operation: "delete-subvolume",
+          file: "workflow-btrfs-delete-broker",
+          sha256: await sha256File(deleteBroker),
+          inheritedDescriptors: ["parent"],
+          requiresEffectiveUid: 0,
+        },
+      ],
+    }, null, 2)}\n`,
+    { encoding: "utf8", mode: 0o600 },
   );
   await fs.promises.writeFile(
     path.join(temporary, "runtime.json"),
@@ -54,7 +95,7 @@ try {
   throw error;
 }
 
-async function compileNativeHelper(sourcePath, targetPath) {
+async function compileNativeProgram(sourcePath, targetPath) {
   await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
   const argv = [
     "-std=c17",
@@ -86,6 +127,12 @@ async function compileNativeHelper(sourcePath, targetPath) {
     });
   });
   await fs.promises.chmod(targetPath, 0o755);
+}
+
+async function sha256File(file) {
+  const hash = crypto.createHash("sha256");
+  hash.update(await fs.promises.readFile(file));
+  return `sha256:${hash.digest("hex")}`;
 }
 
 async function files(directory) {
