@@ -1,5 +1,7 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
@@ -7,6 +9,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const sourceRoot = path.join(root, "src");
 const output = path.join(root, "dist");
 const temporary = path.join(root, `.dist-${process.pid}`);
+const runtimeVersion = crypto.randomBytes(16).toString("hex");
 
 await fs.promises.rm(temporary, { recursive: true, force: true });
 await fs.promises.mkdir(temporary, { recursive: true });
@@ -16,9 +19,17 @@ try {
     const relative = path.relative(root, sourcePath);
     if (sourcePath.endsWith(".d.ts") || sourcePath.endsWith(".flow.ts")) continue;
     if (sourcePath.endsWith(".ts")) {
-      await emitTypeScript(sourcePath, path.join(temporary, relative.replace(/\.ts$/u, ".js")));
+      await emitTypeScript(
+        sourcePath,
+        path.join(temporary, relative.replace(/\.ts$/u, ".js")),
+        runtimeVersion,
+      );
     } else if (sourcePath.endsWith(".js")) {
-      await copy(sourcePath, path.join(temporary, relative));
+      await copyJavaScript(
+        sourcePath,
+        path.join(temporary, relative),
+        runtimeVersion,
+      );
     }
   }
 
@@ -26,12 +37,55 @@ try {
   await fs.promises.cp(path.join(sourceRoot, "builtins"), path.join(temporary, "src", "builtins"), {
     recursive: true,
   });
+  await compileNativeHelper(
+    path.join(root, "native", "workflow-btrfs-helper.c"),
+    path.join(temporary, "native", "workflow-btrfs-helper"),
+  );
+  await fs.promises.writeFile(
+    path.join(temporary, "runtime.json"),
+    `${JSON.stringify({ version: runtimeVersion })}\n`,
+    "utf8",
+  );
 
   await fs.promises.rm(output, { recursive: true, force: true });
   await fs.promises.rename(temporary, output);
 } catch (error) {
   await fs.promises.rm(temporary, { recursive: true, force: true });
   throw error;
+}
+
+async function compileNativeHelper(sourcePath, targetPath) {
+  await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
+  const argv = [
+    "-std=c17",
+    "-O2",
+    "-D_FORTIFY_SOURCE=3",
+    "-fstack-protector-strong",
+    "-fPIE",
+    "-pie",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-Wformat=2",
+    "-Wconversion",
+    "-Wl,-z,relro,-z,now,-z,noexecstack",
+    "-o",
+    targetPath,
+    sourcePath,
+  ];
+  await new Promise((resolve, reject) => {
+    const child = spawn("/usr/bin/cc", argv, {
+      cwd: root,
+      stdio: ["ignore", "inherit", "inherit"],
+      env: { PATH: "/usr/bin", LANG: "C.UTF-8", LC_ALL: "C.UTF-8" },
+    });
+    child.once("error", reject);
+    child.once("close", (code, signal) => {
+      if (code === 0) resolve();
+      else reject(new Error(`Native Btrfs helper build failed (${signal ?? code ?? "unknown"})`));
+    });
+  });
+  await fs.promises.chmod(targetPath, 0o755);
 }
 
 async function files(directory) {
@@ -45,7 +99,7 @@ async function files(directory) {
   return result;
 }
 
-async function emitTypeScript(sourcePath, targetPath) {
+async function emitTypeScript(sourcePath, targetPath, version) {
   const source = await fs.promises.readFile(sourcePath, "utf8");
   const emitted = ts.transpileModule(source, {
     fileName: sourcePath,
@@ -66,10 +120,41 @@ async function emitTypeScript(sourcePath, targetPath) {
     }));
   }
   await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
-  await fs.promises.writeFile(targetPath, emitted.outputText, "utf8");
+  await fs.promises.writeFile(
+    targetPath,
+    versionRelativeModuleSpecifiers(emitted.outputText, version),
+    "utf8",
+  );
 }
 
 async function copy(sourcePath, targetPath) {
   await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
   await fs.promises.copyFile(sourcePath, targetPath);
+}
+
+async function copyJavaScript(sourcePath, targetPath, version) {
+  const source = await fs.promises.readFile(sourcePath, "utf8");
+  await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
+  await fs.promises.writeFile(
+    targetPath,
+    versionRelativeModuleSpecifiers(source, version),
+    "utf8",
+  );
+}
+
+function versionRelativeModuleSpecifiers(source, version) {
+  const suffix = `?v=${version}`;
+  return source
+    .replace(
+      /(\bfrom\s+["'])(\.\.?\/[^"'?#\n]+\.js)(["'])/gu,
+      `$1$2${suffix}$3`,
+    )
+    .replace(
+      /(\bimport\s+["'])(\.\.?\/[^"'?#\n]+\.js)(["'])/gu,
+      `$1$2${suffix}$3`,
+    )
+    .replace(
+      /(\bimport\s*\(\s*["'])(\.\.?\/[^"'?#\n]+\.js)(["'])/gu,
+      `$1$2${suffix}$3`,
+    );
 }
