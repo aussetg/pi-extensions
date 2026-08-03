@@ -50,7 +50,7 @@ describe("workflow schedule contracts", () => {
     expect(WORKFLOW_SCHEDULE_MAXIMUM_GLOBAL_NONTERMINAL_RUNS).toBe(4);
     expect(WORKFLOW_SCHEDULE_MAXIMUM_RECONCILIATION_CONCURRENCY).toBe(4);
     expect(WORKFLOW_SCHEDULE_RUNTIME_API_HASH).toBe(
-      "sha256:ef6391d562fdab57fd3e126ec71f0bc29f1d26ae2a01522e6300a4e5505ae001",
+      "sha256:d3c3b93f52a2ebb5d3b3b242fc16a178fe097dc1a5682a9fcadb2e2596189948",
     );
     expect(WORKFLOW_SCHEDULE_RUNTIME_API_DESCRIPTOR).toMatchObject({
       formatVersion: 1,

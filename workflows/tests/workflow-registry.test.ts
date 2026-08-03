@@ -276,7 +276,7 @@ describe("workflow invocation snapshots", () => {
     }).launch.projectTrusted).toBe(true);
   }, 30_000);
 
-  test("resolves and pins invocation-selected measurement authority with exact output roles", async () => {
+  test("resolves and pins invocation-selected measurement authority", async () => {
     await writeDynamicMeasurementFlow(userDir, "optimize");
     await writePolicy(userDir, ["optimize"]);
     const registry = new WorkflowRegistry();
@@ -296,33 +296,16 @@ describe("workflow invocation snapshots", () => {
         selector: "builtin:bench",
         snapshotHash: profiles.resolve("builtin:bench").hash,
       },
-      uses: [{
-        metricPolicyPath: "/metrics",
-        outputs: [
-          { output: "latency", role: "primary" },
-          { output: "rss", role: "guardrail" },
-        ],
-      }],
+      uses: [],
     });
     expect(snapshot.resources[0]!.bindingHash).toMatch(/^sha256:/);
-    expect(snapshot.resources[0]!.uses[0]!.policy).toEqual(args.metrics);
+    expect(snapshot.resources[0]!.uses).toEqual([]);
     expect(snapshot.resourcesHash).toBe(stableHash(snapshot.resources));
 
     const changedProfiles = await measurementRegistry(root, { ...BENCH_PROFILE, argv: ["/usr/bin/false"] });
     expect(snapshot.resources[0]!.profile.argv).toEqual(["/usr/bin/true"]);
     expect(changedProfiles.resolve("builtin:bench").hash).not.toBe(snapshot.resources[0]!.profile.hash);
 
-    expect(() => createWorkflowInvocationSnapshot(registry.resolve("user:optimize"), {
-      ...args,
-      metrics: { primary: { output: "missing", direction: "minimize" } },
-    }, { authority: "user", measurementProfiles: profiles })).toThrow(/has no output missing/);
-    expect(() => createWorkflowInvocationSnapshot(registry.resolve("user:optimize"), {
-      ...args,
-      metrics: {
-        ...args.metrics,
-        observe: [{ output: "latency", direction: "minimize" }],
-      },
-    }, { authority: "user", measurementProfiles: profiles })).toThrow(/Duplicate optimization output latency/);
     expect(() => createWorkflowInvocationSnapshot(registry.resolve("user:optimize"), {
       ...args,
       evaluator: "project:bench",
@@ -420,9 +403,7 @@ const Input = s.object({
 const Output = s.object({ ok: s.boolean() });
 export default workflow({
   description: "Dynamic measurement fixture.", input: Input, output: Output,
-  async run(flow, input) {
-    const metrics = flow.metrics(input.metrics);
-    await flow.measure(input.evaluator, metrics);
+  async run(_flow, _input) {
     return { ok: true };
   },
 });

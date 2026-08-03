@@ -13,19 +13,45 @@ import type {
   WorkflowSubvolumeObjectLifecycle,
   WorkflowSubvolumeObjectRecord,
   WorkflowSubvolumeObjectRole,
+  WorkflowProposalDatabaseSnapshot,
+  WorkflowProposalStartupObservation,
 } from "../persistence/run-database-types.js";
-import { stableJson } from "../utils/stable-json.js";
 import {
   BtrfsNativeHelper,
   btrfsPhysicalAuthority,
   btrfsPhysicalAuthorityHash,
-  type BtrfsPhysicalAuthorityV1,
+  type BtrfsPhysicalAuthority,
   type BtrfsSubvolumeInspection,
+  ZERO_BTRFS_UUID,
 } from "./btrfs-native.js";
+import {
+  createProposalPhysicalObjectReceipt,
+  normalizeProposalPhysicalObjectBinding,
+  normalizeProposalPhysicalObjectReceipt,
+} from "../proposals/handoff-contract.js";
+import type {
+  ProposalObjectRole,
+  ProposalPhysicalAuthority,
+  ProposalPhysicalObjectBinding,
+  ProposalPhysicalObjectReceipt,
+  ProposalPhysicalObservation,
+} from "../proposals/handoff-types.js";
+import {
+  PROPOSAL_SETTLEMENT_LIMITS,
+} from "../proposals/settlement-policy.js";
+import {
+  createWorkflowProposalPhysicalAccounting,
+  createWorkflowProposalStorageObservation,
+} from "../proposals/settlement.js";
+import { stableHash } from "../utils/hashes.js";
+import { stableJson } from "../utils/stable-json.js";
 
 const OBJECT_ID = /^obj_[a-f0-9]{32}$/u;
 const ACTION_ID = /^subvol_action_[a-f0-9]{32}$/u;
+const UUID = /^(?:[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|00000000-0000-0000-0000-000000000000)$/u;
+const UNSIGNED = /^(?:0|[1-9][0-9]*)$/u;
 const MAX_OBJECTS = 4_096;
+const HASH = /^sha256:[a-f0-9]{64}$/u;
 
 export interface WorkflowSubvolumeObjectCatalog {
   readSubvolumeAction(actionId: string): WorkflowSubvolumeActionRecord | undefined;
@@ -71,6 +97,25 @@ export interface CreateWorkflowBtrfsSnapshotInput {
 export interface WorkflowBtrfsReconciliationResult {
   objects: WorkflowSubvolumeObjectRecord[];
   recoveredActionIds: string[];
+}
+
+export interface WorkflowProposalBtrfsSourceObject {
+  objectId: string;
+  role: ProposalObjectRole;
+  authority: ProposalPhysicalAuthority;
+  authorityHash: string;
+  receiptHash: string;
+  readOnly: boolean;
+}
+
+export interface WorkflowProposalBtrfsObject
+  extends WorkflowProposalBtrfsSourceObject {
+  role: Exclude<ProposalObjectRole, "Q">;
+  binding: ProposalPhysicalObjectBinding;
+  receipt: ProposalPhysicalObjectReceipt;
+  inspection: BtrfsSubvolumeInspection;
+  snapshotIoctlErrno: number;
+  path: string;
 }
 
 export class WorkflowBtrfsObjectAuthorityError extends Error {
@@ -432,6 +477,439 @@ export class WorkflowBtrfsObjectStore {
   }
 }
 
+/**
+ * Physical Q/W/P/C/F store for the proposal lifecycle.
+ *
+ * Transition and selection bindings are durable before this class runs. It
+ * creates only the one snapshot allowed by the exact role edge and returns
+ * the receipt that the semantic reducer can commit.
+ */
+export class WorkflowProposalBtrfsObjectStore {
+  readonly root: string;
+  readonly treesDir: string;
+
+  constructor(
+    root: string,
+    readonly helper: BtrfsNativeHelper = new BtrfsNativeHelper(),
+  ) {
+    this.root = path.resolve(root);
+    this.treesDir = path.join(this.root, "trees");
+  }
+
+  objectPath(objectId: string): string {
+    assertObjectId(objectId);
+    return path.join(this.treesDir, objectId);
+  }
+
+  async createSnapshot(input: {
+    binding: ProposalPhysicalObjectBinding;
+    source: WorkflowProposalBtrfsSourceObject;
+    createdAt: string;
+    signal?: AbortSignal;
+  }): Promise<WorkflowProposalBtrfsObject> {
+    const binding = normalizeProposalPhysicalObjectBinding(input.binding);
+    assertProposalSnapshotEdge(binding, input.source);
+    await assertRealDirectory(
+      this.treesDir,
+      "managed proposal object parent",
+    );
+    const sourceInspection = await this.validateSource(
+      input.source,
+      input.signal,
+    );
+    const result = await this.helper.snapshot({
+      sourcePath: this.objectPath(input.source.objectId),
+      parentPath: this.treesDir,
+      name: binding.storageName,
+      readOnly: binding.expectedReadOnly,
+      expectedSource: sourceInspection,
+      ...(input.signal ? { signal: input.signal } : {}),
+    });
+    const children = await this.helper.children(
+      this.objectPath(binding.objectId),
+      input.signal,
+    );
+    if (children.hasChildren) {
+      throw new WorkflowBtrfsObjectAuthorityError(
+        `Proposal object ${binding.objectId} contains nested subvolumes`,
+      );
+    }
+    const inspection = withoutSnapshotErrno(result);
+    const authority = proposalPhysicalAuthority(inspection);
+    const receipt = createProposalPhysicalObjectReceipt({
+      binding,
+      authority,
+      readOnly: result.readOnly,
+      inspectionHash: proposalBtrfsInspectionHash(binding, inspection),
+      createdAt: input.createdAt,
+    });
+    return {
+      objectId: binding.objectId,
+      role: binding.role,
+      authority,
+      authorityHash: receipt.authorityHash,
+      receiptHash: receipt.receiptHash,
+      readOnly: receipt.readOnly,
+      binding,
+      receipt,
+      inspection,
+      snapshotIoctlErrno: result.snapshotIoctlErrno,
+      path: this.objectPath(binding.objectId),
+    };
+  }
+
+  async validateObject(
+    input: {
+      binding: ProposalPhysicalObjectBinding;
+      receipt: ProposalPhysicalObjectReceipt;
+    },
+    signal?: AbortSignal,
+  ): Promise<BtrfsSubvolumeInspection> {
+    const binding = normalizeProposalPhysicalObjectBinding(input.binding);
+    const receipt = normalizeProposalPhysicalObjectReceipt(
+      input.receipt,
+      binding,
+    );
+    const inspection = await this.helper.inspect(
+      this.objectPath(binding.objectId),
+      signal,
+    );
+    const authority = proposalPhysicalAuthority(inspection);
+    if (
+      !sameProposalPhysicalIdentity(receipt.authority, authority)
+      || inspection.readOnly !== receipt.readOnly
+      || (receipt.readOnly
+        && (
+          stableJson(receipt.authority) !== stableJson(authority)
+          || receipt.authorityHash !== proposalPhysicalAuthorityHash(authority)
+          || receipt.inspectionHash
+            !== proposalBtrfsInspectionHash(binding, inspection)
+        ))
+    ) {
+      throw new WorkflowBtrfsObjectAuthorityError(
+        `Proposal object ${binding.objectId} changed physical authority`,
+      );
+    }
+    const children = await this.helper.children(
+      this.objectPath(binding.objectId),
+      signal,
+    );
+    if (children.hasChildren) {
+      throw new WorkflowBtrfsObjectAuthorityError(
+        `Proposal object ${binding.objectId} contains nested subvolumes`,
+      );
+    }
+    return inspection;
+  }
+
+  private async validateSource(
+    source: WorkflowProposalBtrfsSourceObject,
+    signal?: AbortSignal,
+  ): Promise<BtrfsSubvolumeInspection> {
+    assertProposalSourceObject(source);
+    const inspection = await this.helper.inspect(
+      this.objectPath(source.objectId),
+      signal,
+    );
+    const authority = proposalPhysicalAuthority(inspection);
+    if (
+      !sameProposalPhysicalIdentity(authority, source.authority)
+      || inspection.readOnly !== source.readOnly
+    ) {
+      throw new WorkflowBtrfsObjectAuthorityError(
+        `Proposal source ${source.objectId} changed physical authority`,
+      );
+    }
+    if (
+      source.readOnly
+      && stableJson(authority) !== stableJson(source.authority)
+    ) {
+      throw new WorkflowBtrfsObjectAuthorityError(
+        `Immutable proposal source ${source.objectId} changed generation`,
+      );
+    }
+    const children = await this.helper.children(
+      this.objectPath(source.objectId),
+      signal,
+    );
+    if (children.hasChildren) {
+      throw new WorkflowBtrfsObjectAuthorityError(
+        `Proposal source ${source.objectId} contains nested subvolumes`,
+      );
+    }
+    return inspection;
+  }
+}
+
+/**
+ * Exact settlement startup scan. It never creates, deletes, freezes, or resumes an
+ * object. Unknown names remain visible as orphan observations.
+ */
+export class WorkflowProposalBtrfsPhysicalObserver {
+  readonly root: string;
+  readonly treesDir: string;
+  readonly objects: WorkflowProposalBtrfsObjectStore;
+
+  constructor(
+    root: string,
+    readonly helper: BtrfsNativeHelper = new BtrfsNativeHelper(),
+    private readonly now: () => Date = () => new Date(),
+  ) {
+    this.root = path.resolve(root);
+    this.treesDir = path.join(this.root, "trees");
+    this.objects = new WorkflowProposalBtrfsObjectStore(
+      this.root,
+      this.helper,
+    );
+  }
+
+  async observe(input: {
+    snapshot: WorkflowProposalDatabaseSnapshot;
+    signal?: AbortSignal;
+  }): Promise<WorkflowProposalStartupObservation> {
+    await assertRealDirectory(
+      this.treesDir,
+      "managed proposal object parent",
+    );
+    input.signal?.throwIfAborted();
+    const measuredAt = exactObserverTime(this.now());
+    const names = await readObjectNames(this.treesDir);
+    const present = new Set(names);
+    const acceptedIds = new Set(
+      input.snapshot.acceptedLineages.map(entry => entry.acceptedObjectId),
+    );
+    const knownIds = new Set<string>();
+    const accounting: ReturnType<
+      typeof createWorkflowProposalPhysicalAccounting
+    >[] = [];
+    const transitions: WorkflowProposalStartupObservation["transitions"] = [];
+
+    for (const state of input.snapshot.transitions) {
+      const bindings = [
+        state.reservation.writableObject,
+        state.reservation.proposalObject,
+        ...state.selectionObjects.flatMap(entry => [
+          entry.candidateObject,
+          entry.finalObject,
+        ]),
+      ];
+      const observations: ProposalPhysicalObservation[] = [];
+      for (const binding of bindings) {
+        input.signal?.throwIfAborted();
+        knownIds.add(binding.objectId);
+        if (!present.has(binding.objectId)) {
+          observations.push({
+            transitionId: state.reservation.transitionId,
+            objectId: binding.objectId,
+            bindingHash: binding.bindingHash,
+            exists: false,
+            readOnly: null,
+            receiptHash: null,
+          });
+          continue;
+        }
+        const inspection = await this.helper.inspect(
+          this.objects.objectPath(binding.objectId),
+          input.signal,
+        );
+        const children = await this.helper.children(
+          this.objects.objectPath(binding.objectId),
+          input.signal,
+        );
+        if (children.hasChildren) {
+          throw new WorkflowBtrfsObjectAuthorityError(
+            `Proposal object ${binding.objectId} contains nested subvolumes`,
+          );
+        }
+        const authority = proposalPhysicalAuthority(inspection);
+        const receipt = state.objectReceipts.find(entry =>
+          entry.objectId === binding.objectId);
+        const exactReceipt = receipt
+          && receipt.readOnly === inspection.readOnly
+          && sameProposalPhysicalIdentity(receipt.authority, authority)
+          && receipt.authorityHash
+            === proposalPhysicalAuthorityHash(authority)
+          && receipt.inspectionHash
+            === proposalBtrfsInspectionHash(binding, inspection)
+          && (!receipt.readOnly
+            || stableJson(receipt.authority) === stableJson(authority));
+        observations.push({
+          transitionId: state.reservation.transitionId,
+          objectId: binding.objectId,
+          bindingHash: binding.bindingHash,
+          exists: true,
+          readOnly: inspection.readOnly,
+          receiptHash: exactReceipt
+            ? receipt.receiptHash
+            : observedObjectHash(binding.objectId, authority, inspection.readOnly),
+        });
+        const measured = await measureProposalObject(
+          this.objects.objectPath(binding.objectId),
+          input.signal,
+        );
+        accounting.push(createWorkflowProposalPhysicalAccounting({
+          objectId: binding.objectId,
+          createdAt:
+            receipt?.createdAt ?? state.reservation.reservedAt,
+          logicalBytes: measured.logicalBytes,
+          sizeComplete: measured.complete,
+          measuredAt,
+        }));
+      }
+      transitions.push({
+        transitionId: state.reservation.transitionId,
+        objects: observations,
+      });
+    }
+
+    const orphanedObjects: ProposalPhysicalObservation[] = [];
+    for (const objectId of names) {
+      input.signal?.throwIfAborted();
+      if (knownIds.has(objectId) || acceptedIds.has(objectId)) continue;
+      const objectPath = this.objects.objectPath(objectId);
+      const [inspection, status] = await Promise.all([
+        this.helper.inspect(objectPath, input.signal),
+        fs.promises.lstat(objectPath),
+      ]);
+      const authority = proposalPhysicalAuthority(inspection);
+      const transitionId = `transition_${stableHash({
+        format: "pi-workflow-orphan-transition",
+        objectId,
+      }).slice(7, 39)}`;
+      orphanedObjects.push({
+        transitionId,
+        objectId,
+        bindingHash: stableHash({
+          format: "pi-workflow-orphan-object-binding",
+          objectId,
+        }),
+        exists: true,
+        readOnly: inspection.readOnly,
+        receiptHash: observedObjectHash(
+          objectId,
+          authority,
+          inspection.readOnly,
+        ),
+      });
+      const measured = await measureProposalObject(
+        objectPath,
+        input.signal,
+      );
+      accounting.push(createWorkflowProposalPhysicalAccounting({
+        objectId,
+        createdAt: objectCreationTime(status, measuredAt),
+        logicalBytes: measured.logicalBytes,
+        sizeComplete: measured.complete,
+        measuredAt,
+      }));
+    }
+    const accountedIds = new Set(accounting.map(entry => entry.objectId));
+    const acceptedObjects:
+      NonNullable<WorkflowProposalStartupObservation["acceptedObjects"]> = [];
+    for (const lineage of input.snapshot.acceptedLineages) {
+      input.signal?.throwIfAborted();
+      if (!present.has(lineage.acceptedObjectId)) {
+        acceptedObjects.push({
+          projectId: lineage.projectId,
+          objectId: lineage.acceptedObjectId,
+          exists: false,
+          readOnly: null,
+          receiptHash: null,
+          authorityHash: null,
+        });
+        continue;
+      }
+      const objectPath = this.objects.objectPath(lineage.acceptedObjectId);
+      const inspection = await this.helper.inspect(
+        objectPath,
+        input.signal,
+      );
+      const authority = proposalPhysicalAuthority(inspection);
+      const authorityHash = proposalPhysicalAuthorityHash(authority);
+      const exact = inspection.readOnly
+        && authorityHash === lineage.acceptedAuthorityHash;
+      acceptedObjects.push({
+        projectId: lineage.projectId,
+        objectId: lineage.acceptedObjectId,
+        exists: true,
+        readOnly: inspection.readOnly,
+        receiptHash: exact
+          ? lineage.acceptedObjectReceiptHash
+          : observedObjectHash(
+              lineage.acceptedObjectId,
+              authority,
+              inspection.readOnly,
+            ),
+        authorityHash,
+      });
+      if (!accountedIds.has(lineage.acceptedObjectId)) {
+        const measured = await measureProposalObject(
+          objectPath,
+          input.signal,
+        );
+        accounting.push(createWorkflowProposalPhysicalAccounting({
+          objectId: lineage.acceptedObjectId,
+          createdAt: lineage.acceptedAt,
+          logicalBytes: measured.logicalBytes,
+          sizeComplete: measured.complete,
+          measuredAt,
+        }));
+      }
+    }
+    const filesystem = await fs.promises.statfs(
+      this.treesDir,
+      { bigint: true },
+    );
+    return {
+      transitions,
+      orphanedObjects,
+      acceptedObjects,
+      accounting,
+      storage: createWorkflowProposalStorageObservation({
+        capacityBytes: String(filesystem.blocks * filesystem.bsize),
+        availableBytes: String(filesystem.bavail * filesystem.bsize),
+        observedAt: measuredAt,
+      }),
+    };
+  }
+}
+
+export function proposalPhysicalAuthority(
+  inspection: BtrfsSubvolumeInspection,
+): ProposalPhysicalAuthority {
+  const btrfs = btrfsPhysicalAuthority(inspection);
+  return {
+    filesystemUuid: btrfs.filesystemUuid,
+    metadataUuid: btrfs.metadataUuid,
+    subvolumeUuid: btrfs.subvolumeUuid,
+    parentUuid: btrfs.parentUuid,
+    receivedUuid: btrfs.receivedUuid,
+    subvolumeId: inspection.subvolumeId,
+    generation: inspection.generation,
+  };
+}
+
+export function proposalPhysicalAuthorityHash(
+  authority: ProposalPhysicalAuthority,
+): string {
+  return stableHash({
+    format: "pi-workflow-proposal-record-hash",
+    domain: "physical-authority",
+    value: authority,
+  });
+}
+
+export function proposalBtrfsInspectionHash(
+  binding: Pick<ProposalPhysicalObjectBinding, "bindingHash">,
+  inspection: BtrfsSubvolumeInspection,
+): string {
+  return stableHash({
+    format: "pi-workflow-proposal-btrfs-inspection",
+    bindingHash: binding.bindingHash,
+    inspection,
+  });
+}
+
 export function mintWorkflowSubvolumeObjectId(): string {
   return `obj_${crypto.randomBytes(16).toString("hex")}`;
 }
@@ -441,7 +919,7 @@ export function mintWorkflowSubvolumeActionId(): string {
 }
 
 function assertExpectedAuthority(
-  actual: BtrfsPhysicalAuthorityV1,
+  actual: BtrfsPhysicalAuthority,
   expected: WorkflowBtrfsPhysicalAuthorityRecord,
   label: string,
 ): void {
@@ -487,6 +965,88 @@ async function readObjectNames(directory: string): Promise<string[]> {
     Buffer.compare(Buffer.from(left), Buffer.from(right)));
 }
 
+async function measureProposalObject(
+  root: string,
+  signal?: AbortSignal,
+): Promise<{ logicalBytes: string; complete: boolean }> {
+  const pending = [root];
+  let entries = 0;
+  let bytes = 0n;
+  const maximumEntries =
+    PROPOSAL_SETTLEMENT_LIMITS.maximumAccountingEntriesPerObject;
+  const maximumBytes = BigInt(
+    PROPOSAL_SETTLEMENT_LIMITS.maximumAccountingLogicalBytesPerObject,
+  );
+  while (pending.length) {
+    signal?.throwIfAborted();
+    const directory = pending.pop()!;
+    const names = await fs.promises.readdir(directory);
+    names.sort((left, right) =>
+      Buffer.compare(Buffer.from(left), Buffer.from(right)));
+    for (const name of names) {
+      signal?.throwIfAborted();
+      if (
+        !name
+        || name === "."
+        || name === ".."
+        || Buffer.from(name).toString("utf8") !== name
+      ) {
+        throw new WorkflowBtrfsObjectAuthorityError(
+          "Proposal accounting encountered an invalid path",
+        );
+      }
+      entries++;
+      if (entries > maximumEntries) {
+        return { logicalBytes: String(bytes), complete: false };
+      }
+      const target = path.join(directory, name);
+      const status = await fs.promises.lstat(target);
+      if (status.isDirectory()) {
+        pending.push(target);
+      } else if (status.isSymbolicLink()) {
+        bytes += BigInt(Buffer.byteLength(
+          await fs.promises.readlink(target),
+        ));
+      } else {
+        bytes += BigInt(status.size);
+      }
+      if (bytes > maximumBytes) {
+        return { logicalBytes: String(bytes), complete: false };
+      }
+    }
+  }
+  return { logicalBytes: String(bytes), complete: true };
+}
+
+function observedObjectHash(
+  objectId: string,
+  authority: ProposalPhysicalAuthority,
+  readOnly: boolean,
+): string {
+  return stableHash({
+    format: "pi-workflow-observed-proposal-object",
+    objectId,
+    authority,
+    readOnly,
+  });
+}
+
+function exactObserverTime(value: Date): string {
+  if (!(value instanceof Date) || !Number.isFinite(value.getTime())) {
+    throw new TypeError("Invalid proposal observer clock");
+  }
+  return value.toISOString();
+}
+
+function objectCreationTime(status: fs.Stats, fallback: string): string {
+  const milliseconds = status.birthtimeMs > 0
+    ? status.birthtimeMs
+    : status.ctimeMs;
+  if (!Number.isFinite(milliseconds) || milliseconds <= 0) return fallback;
+  const value = new Date(milliseconds).toISOString();
+  return value > fallback ? fallback : value;
+}
+
 function assertObjectId(value: string): void {
   if (typeof value !== "string" || !OBJECT_ID.test(value)) {
     throw new TypeError("Invalid Btrfs object id");
@@ -508,4 +1068,87 @@ function assertRoleState(
   if (workspace !== (lifecycle === "active") || workspace === readOnly) {
     throw new TypeError("Btrfs object role, lifecycle, and read-only state differ");
   }
+}
+
+function assertProposalSnapshotEdge(
+  binding: ProposalPhysicalObjectBinding,
+  source: WorkflowProposalBtrfsSourceObject,
+): void {
+  assertProposalSourceObject(source);
+  const expectedSourceRole = {
+    W: "Q",
+    P: "W",
+    C: "Q",
+    F: "C",
+  } as const;
+  if (
+    binding.sourceObjectId !== source.objectId
+    || source.role !== expectedSourceRole[binding.role]
+  ) {
+    throw new WorkflowBtrfsObjectAuthorityError(
+      `Proposal ${binding.role} source differs from its exact role edge`,
+    );
+  }
+}
+
+function assertProposalSourceObject(
+  source: WorkflowProposalBtrfsSourceObject,
+): void {
+  assertObjectId(source.objectId);
+  if (
+    !["Q", "W", "C"].includes(source.role)
+    || source.readOnly !== (source.role === "Q")
+    || !HASH.test(source.authorityHash)
+    || !HASH.test(source.receiptHash)
+    || Object.keys(source.authority).sort().join(",") !== [
+      "filesystemUuid",
+      "generation",
+      "metadataUuid",
+      "parentUuid",
+      "receivedUuid",
+      "subvolumeId",
+      "subvolumeUuid",
+    ].sort().join(",")
+  ) {
+    throw new TypeError("Invalid proposal Btrfs source object");
+  }
+  for (const value of [
+    source.authority.filesystemUuid,
+    source.authority.metadataUuid,
+    source.authority.subvolumeUuid,
+    source.authority.parentUuid,
+    source.authority.receivedUuid,
+  ]) {
+    if (!UUID.test(value)) {
+      throw new TypeError("Invalid proposal Btrfs source authority");
+    }
+  }
+  if (
+    source.authority.receivedUuid !== ZERO_BTRFS_UUID
+    || !UNSIGNED.test(source.authority.subvolumeId)
+    || !UNSIGNED.test(source.authority.generation)
+    || proposalPhysicalAuthorityHash(source.authority)
+      !== source.authorityHash
+  ) {
+    throw new TypeError("Invalid proposal Btrfs source authority");
+  }
+}
+
+function sameProposalPhysicalIdentity(
+  left: ProposalPhysicalAuthority,
+  right: ProposalPhysicalAuthority,
+): boolean {
+  return left.filesystemUuid === right.filesystemUuid
+    && left.metadataUuid === right.metadataUuid
+    && left.subvolumeUuid === right.subvolumeUuid
+    && left.parentUuid === right.parentUuid
+    && left.receivedUuid === right.receivedUuid
+    && left.subvolumeId === right.subvolumeId;
+}
+
+function withoutSnapshotErrno(
+  input: BtrfsSubvolumeInspection & { snapshotIoctlErrno: number },
+): BtrfsSubvolumeInspection {
+  const { snapshotIoctlErrno: _snapshotIoctlErrno, ...inspection } = input;
+  return inspection;
 }

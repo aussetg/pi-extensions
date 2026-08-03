@@ -1,17 +1,18 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import os from "node:os";
 import { DEFINITION_LIMITS } from "../definition/limits.js";
 import type { SafetyConfiguration } from "../runtime/durable-types.js";
 import type { CgroupMetrics } from "../systemd/cgroup-metrics.js";
 import { discoverPhysicalCoreTopology, physicalCoreAffinity } from "../systemd/cpu-topology.js";
 import {
   SystemdUserUnitLauncher,
+  proposalWriterUnitName,
   workflowUnitName,
   type WorkflowUnitHandle,
 } from "../systemd/launcher.js";
 import type { WorkflowUnitKind } from "../systemd/unit-properties.js";
-import { bubblewrapProjectViewArgs } from "../workspaces/bubblewrap-project-view.js";
 import {
   resolveCommandInvocation,
   type CommandArgumentValues,
@@ -24,6 +25,10 @@ import {
   type HostCommandExecutorDescriptor,
   type SandboxedCommandExecutorOptions,
 } from "./executor-descriptor.js";
+import {
+  DurableWorkflowProposalWriter,
+  type WorkflowWriterOperation,
+} from "../systemd/proposal-writer.js";
 
 export {
   sameCommandExecutorProtocol,
@@ -38,7 +43,7 @@ export interface HostCommandRequest {
   attempt: number;
   executionId: string;
   runDir: string;
-  /** Immutable launch snapshot or the exact candidate workspace root. */
+  /** Immutable launch snapshot or the exact assigned workspace root. */
   workspaceRoot: string;
   /** Exact cwd inside workspaceRoot, chosen by the coordinator rather than workflow arguments. */
   cwd: string;
@@ -117,26 +122,37 @@ export interface HostCommandExecutor {
 }
 
 /**
- * Linux-only command containment. There is intentionally no direct-spawn or
- * portable fallback: every command is a transient systemd service whose payload
- * is a networkless Bubblewrap process.
+ * Linux-only command containment. Every command runs in one hardened,
+ * networkless systemd service against a fresh disposable workspace copy.
  */
 export class SandboxedCommandExecutor implements HostCommandExecutor {
-  private readonly bwrap: string;
   private readonly systemdRun: string;
   private readonly systemctl: string;
   private readonly launcher: SystemdUserUnitLauncher;
   private readonly descriptor: HostCommandExecutorDescriptor;
+  private readonly serviceOwner?: { uid: number; gid: number };
 
   constructor(options: SandboxedCommandExecutorOptions = {}) {
-    this.bwrap = options.bwrapPath ?? "/usr/bin/bwrap";
     this.systemdRun = options.systemdRunPath ?? "/usr/bin/systemd-run";
     this.systemctl = options.systemctlPath ?? "/usr/bin/systemctl";
+    const systemdScope = options.systemdScope
+      ?? ((process.geteuid?.() ?? -1) === 0
+        ? "system-storage"
+        : "user");
+    this.serviceOwner = systemdScope === "system-storage"
+      ? { uid: 1_000, gid: 1_000 }
+      : undefined;
     this.launcher = new SystemdUserUnitLauncher({
       systemdRunPath: this.systemdRun,
       systemctlPath: this.systemctl,
+      ...(this.serviceOwner
+        ? { systemServiceOwner: this.serviceOwner }
+        : {}),
     });
-    this.descriptor = sandboxedCommandExecutorDescriptor(options);
+    this.descriptor = sandboxedCommandExecutorDescriptor({
+      ...options,
+      systemdScope,
+    });
   }
 
   describe(): HostCommandExecutorDescriptor {
@@ -158,14 +174,23 @@ export class SandboxedCommandExecutor implements HostCommandExecutor {
       Math.min(invocation.outputLimitBytes, request.maximumOutputBytes),
     );
     const inlineLimitBytes = Math.min(request.inlineLimitBytes, limits.outputBytes);
-    await Promise.all([assertExecutable(this.bwrap), this.launcher.preflight()]);
+    await this.launcher.preflight();
     await assertExecutionDirectories(request.runDir, request.workspaceRoot, request.cwd);
 
-    const relativeCwd = path.relative(request.workspaceRoot, request.cwd).split(path.sep).join("/");
-    const sandboxCwd = relativeCwd && relativeCwd !== "." ? `/workspace/${relativeCwd}` : "/workspace";
-    const scratchRoot = path.join(request.runDir, "workspaces", "overlays", "commands", request.executionId);
+    const relativeCwd = path.relative(
+      request.workspaceRoot,
+      request.cwd,
+    );
+    const scratchRoot = path.join(
+      await commandRuntimeRoot(),
+      request.runId,
+      request.executionId,
+    );
     const home = path.join(scratchRoot, "home");
-    const temporary = path.join(scratchRoot, "tmp");
+    const workspace = path.join(scratchRoot, "workspace");
+    const serviceCwd = relativeCwd && relativeCwd !== "."
+      ? path.join(workspace, relativeCwd)
+      : workspace;
     const outputRoot = path.join(request.runDir, "outputs", request.executionId);
     const unitIdentity = `${unitKind}_${commandExecutionHash(request.executionId, unitKind)}`;
     const unit = workflowUnitName(unitKind, unitIdentity);
@@ -179,52 +204,30 @@ export class SandboxedCommandExecutor implements HostCommandExecutor {
       fs.promises.rm(scratchRoot, { recursive: true, force: true }),
       fs.promises.rm(outputRoot, { recursive: true, force: true }),
     ]);
-    await createExecutionDirectories(home, temporary, outputRoot);
+    await prepareCommandRunParent(
+      path.dirname(scratchRoot),
+      this.serviceOwner,
+    );
+    await createExecutionDirectories(home, outputRoot);
+    await copyDisposableWorkspace(request.workspaceRoot, workspace);
+    if (this.serviceOwner) {
+      await chownDisposableTree(scratchRoot, this.serviceOwner);
+    }
 
     const stdoutCapture = new StreamCapture("stdout", outputRoot, request.runDir, inlineLimitBytes);
     const stderrCapture = new StreamCapture("stderr", outputRoot, request.runDir, inlineLimitBytes);
-    const projectView = bubblewrapProjectViewArgs(
-      request.workspaceRoot,
-      "/workspace",
-      request.effect === "read-only" ? "inspection" : "temporary",
-    );
-    const gitMask = fs.existsSync(path.join(request.workspaceRoot, ".git"))
-      ? ["--ro-bind", "/dev/null", "/workspace/.git"]
-      : [];
-    const bwrapArgs = [
-      "--die-with-parent",
-      "--new-session",
-      "--unshare-pid",
-      "--unshare-uts",
-      "--unshare-ipc",
-      "--unshare-net",
-      "--tmpfs", "/",
-      "--ro-bind", "/usr", "/usr",
-      "--ro-bind", "/bin", "/bin",
-      "--ro-bind", "/sbin", "/sbin",
-      "--ro-bind", "/lib", "/lib",
-      "--ro-bind", "/lib64", "/lib64",
-      "--ro-bind", "/etc", "/etc",
-      "--ro-bind-try", "/opt", "/opt",
-      "--dir", "/home",
-      "--dir", "/home/workflow",
-      ...projectView,
-      ...gitMask,
-      "--bind", home, "/home/workflow",
-      "--bind", temporary, "/tmp",
-      "--proc", "/proc",
-      "--dev", "/dev",
-      "--chdir", sandboxCwd,
-      "--clearenv",
-      "--setenv", "HOME", "/home/workflow",
-      "--setenv", "PATH", "/usr/local/sbin:/usr/local/bin:/usr/bin",
-      "--setenv", "LANG", "C.UTF-8",
-      "--setenv", "LC_ALL", "C.UTF-8",
+    const serviceArgv = [
+      "/usr/bin/env",
+      "-i",
+      `HOME=${home}`,
+      "PATH=/usr/local/sbin:/usr/local/bin:/usr/bin",
+      "LANG=C.UTF-8",
+      "LC_ALL=C.UTF-8",
+      ...Object.entries(invocation.env)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([key, value]) => `${key}=${value}`),
+      ...invocation.argv,
     ];
-    for (const [key, value] of Object.entries(invocation.env).sort(([left], [right]) => left.localeCompare(right))) {
-      bwrapArgs.push("--setenv", key, value);
-    }
-    bwrapArgs.push("--", ...invocation.argv);
 
     const cpuAffinity = request.physicalCoreAffinity === undefined
       ? undefined
@@ -264,10 +267,22 @@ export class SandboxedCommandExecutor implements HostCommandExecutor {
     service = await this.launcher.launch({
       kind: unitKind,
       id: unitIdentity,
-      argv: [this.bwrap, ...bwrapArgs],
-      workingDirectory: "/",
+      argv: serviceArgv,
+      workingDirectory: serviceCwd,
       pipe: true,
       resourcePolicy: limits.resourcePolicy,
+      sandbox: {
+        network: "private",
+        inaccessiblePaths: [
+          commonAncestor(request.runDir, request.workspaceRoot),
+        ],
+        readOnlyPaths: request.effect === "read-only"
+          ? [workspace]
+          : [],
+        readWritePaths: request.effect === "read-only"
+          ? [home, outputRoot]
+          : [scratchRoot, outputRoot],
+      },
       ...(cpuAffinity ? { cpuAffinity } : {}),
       onSpawn: (spawned) => {
         service = spawned;
@@ -315,7 +330,13 @@ export class SandboxedCommandExecutor implements HostCommandExecutor {
       throw error;
     }
     const stderrText = stderr.inline.toString("utf8");
-    const containmentFailure = /Failed to (?:connect to bus|start transient scope unit|set unit properties)|bwrap: (?:Creating new namespace failed|No permissions to create a new namespace|setting up uid map)/i.test(stderrText);
+    const containmentFailure =
+      /Failed to (?:connect to bus|start transient scope unit|set unit properties)/i.test(stderrText)
+      || (
+        completion.exitCode !== null
+        && completion.exitCode >= 200
+        && completion.exitCode <= 242
+      );
     const serviceFailed = !["success", "exit-code"].includes(completion.outcome) || completion.signal !== undefined;
     const status: HostCommandStatus = stopReason === "cancel"
       ? "cancelled"
@@ -340,6 +361,7 @@ export class SandboxedCommandExecutor implements HostCommandExecutor {
     const cleanup = await service.collect();
     const unitCleaned = cleanup.collected;
     await fs.promises.rm(scratchRoot, { recursive: true, force: true }).catch(() => undefined);
+    await cleanupCommandRuntimeParents(scratchRoot);
     await removeEmptyDirectory(outputRoot);
     const message = containmentFailure
         ? "Command containment failed before verified execution"
@@ -380,6 +402,136 @@ export class SandboxedCommandExecutor implements HostCommandExecutor {
       ...((cleanup.metrics ?? completion.metrics) ? { resources: cleanup.metrics ?? completion.metrics } : {}),
       unitCleaned,
       ...(message ? { message } : {}),
+    };
+  }
+}
+
+/**
+ * Proposal command path. The command is a child of the already-running exact writer
+ * supervisor, so its provisional output persists in W and cannot escape into
+ * a separate overlay or cgroup.
+ */
+export class ProposalWriterCommandExecutor implements HostCommandExecutor {
+  constructor(readonly writer: DurableWorkflowProposalWriter) {}
+
+  describe(): HostCommandExecutorDescriptor {
+    return {
+      id: "proposal-writer-command",
+      sandbox: "systemd-writer-supervisor",
+    };
+  }
+
+  async execute(
+    request: HostCommandRequest,
+    signal: AbortSignal,
+    onStart?: (pid: number, unit: string) => void | Promise<void>,
+  ): Promise<HostCommandResult> {
+    validateRequest(request);
+    if (
+      request.effect !== "candidate"
+      || path.resolve(request.workspaceRoot)
+        !== this.writer.authority.providerViewRoot
+      || path.resolve(request.cwd) !== this.writer.authority.providerViewCwd
+    ) {
+      throw new Error(
+        "Proposal writer commands require the exact writable epoch authority",
+      );
+    }
+    const invocation = resolveCommandInvocation(
+      request.profile,
+      request.arguments,
+      request.effect,
+    );
+    const limits = resolveCommandExecutionLimits(
+      request.unitKind ?? "command",
+      request.safety,
+      invocation.timeoutMs,
+      Math.min(invocation.outputLimitBytes, request.maximumOutputBytes),
+    );
+    await this.writer.ready(signal);
+    const unit = proposalWriterUnitName(this.writer.authority.transitionId);
+    await onStart?.(this.writer.authority.writerMainPid, unit);
+    const relativeCwd = path.relative(
+      request.workspaceRoot,
+      request.cwd,
+    ).split(path.sep).join("/") || ".";
+    const operation: WorkflowWriterOperation = {
+      kind: "command",
+      argv: [...invocation.argv],
+      cwd: relativeCwd,
+      environment: { ...invocation.env },
+      timeoutMs: limits.timeoutMs,
+      outputLimitBytes: limits.outputBytes,
+    };
+    const startedAt = new Date().toISOString();
+    const value = await this.writer.executeOperation({
+      workspace: {
+        mode: "candidate",
+        root: this.writer.authority.providerViewRoot,
+        cwd: this.writer.authority.providerViewCwd,
+        workspaceId: this.writer.authority.workspaceId,
+        objectId: this.writer.authority.writableObjectId,
+        authorityHash: this.writer.authority.writableAuthorityHash,
+        mutationHead: this.writer.authority.writableBindingHash,
+      },
+      executionId: request.executionId,
+      attemptId: `${request.executionId}:attempt:${request.attempt}`,
+      toolCallId: `${request.executionId}:command`,
+      operation,
+      signal,
+    });
+    const response = writerCommandResponse(value);
+    const stdout = Buffer.from(response.stdout, "utf8");
+    const stderr = Buffer.from(response.stderr, "utf8");
+    const status: HostCommandStatus = response.timedOut
+      ? "timed-out"
+      : response.outputLimited
+        ? "output-limited"
+        : response.infrastructureFailure
+          ? "infrastructure-failure"
+          : "completed";
+    const exitKind: CommandExitEvidence["kind"] = response.timedOut
+      ? "timeout"
+      : response.outputLimited
+        ? "output-limit"
+        : response.signal
+          ? "signal"
+          : "exit";
+    return {
+      status,
+      exitCode: response.exitCode,
+      ...(response.signal ? { signal: response.signal } : {}),
+      timedOut: response.timedOut,
+      stdout: stdout.subarray(0, request.inlineLimitBytes),
+      stderr: stderr.subarray(0, request.inlineLimitBytes),
+      stdoutEvidence: writerStreamEvidence(
+        stdout,
+        request.inlineLimitBytes,
+        response.outputLimited,
+      ),
+      stderrEvidence: writerStreamEvidence(
+        stderr,
+        request.inlineLimitBytes,
+        response.outputLimited,
+      ),
+      exitEvidence: {
+        kind: exitKind,
+        code: response.exitCode,
+        ...(response.signal ? { signal: response.signal } : {}),
+      },
+      invocation,
+      executor: this.describe(),
+      startedAt,
+      endedAt: new Date().toISOString(),
+      pid: this.writer.authority.writerMainPid,
+      unit,
+      cgroup: this.writer.authority.writerControlGroup,
+      // The command child is gone. The intentionally persistent supervisor
+      // is collected only at proposal capture.
+      unitCleaned: true,
+      ...(!response.ok
+        ? { message: response.error ?? "Writer command failed" }
+        : {}),
     };
   }
 }
@@ -505,13 +657,42 @@ function commandExecutionHash(
   return match[2];
 }
 
-async function createExecutionDirectories(home: string, temporary: string, outputRoot: string): Promise<void> {
+async function createExecutionDirectories(home: string, outputRoot: string): Promise<void> {
   await fs.promises.mkdir(path.dirname(outputRoot), { recursive: true, mode: 0o700 });
   await fs.promises.mkdir(outputRoot, { mode: 0o700 });
-  await Promise.all([
-    fs.promises.mkdir(home, { recursive: true, mode: 0o700 }),
-    fs.promises.mkdir(temporary, { recursive: true, mode: 0o700 }),
-  ]);
+  await fs.promises.mkdir(home, { recursive: true, mode: 0o700 });
+}
+
+async function commandRuntimeRoot(): Promise<string> {
+  const system = (process.geteuid?.() ?? -1) === 0;
+  const root = system
+    ? "/run/pi-workflow-commands"
+    : path.join(
+        process.env.XDG_RUNTIME_DIR
+          ?? `/run/user/${process.getuid?.() ?? 0}`,
+        "pi-workflow-commands",
+      );
+  await fs.promises.mkdir(root, {
+    recursive: true,
+    mode: 0o700,
+  });
+  await fs.promises.chmod(root, 0o700);
+  if (system) await fs.promises.chown(root, 1_000, 1_000);
+  return root;
+}
+
+async function prepareCommandRunParent(
+  target: string,
+  owner: { uid: number; gid: number } | undefined,
+): Promise<void> {
+  await fs.promises.mkdir(target, {
+    recursive: true,
+    mode: 0o700,
+  });
+  await fs.promises.chmod(target, 0o700);
+  if (owner) {
+    await fs.promises.chown(target, owner.uid, owner.gid);
+  }
 }
 
 async function assertExecutionDirectories(runDir: string, workspaceRoot: string, cwd: string): Promise<void> {
@@ -528,14 +709,6 @@ async function assertExecutionDirectories(runDir: string, workspaceRoot: string,
   }
 }
 
-async function assertExecutable(filePath: string): Promise<void> {
-  try {
-    await fs.promises.access(filePath, fs.constants.X_OK);
-  } catch {
-    throw new Error(`Required command sandbox executable is unavailable: ${filePath}`);
-  }
-}
-
 async function settleCommandTimers(
   timeout: NodeJS.Timeout,
   escalation: NodeJS.Timeout | undefined,
@@ -547,11 +720,48 @@ async function settleCommandTimers(
   signal.removeEventListener("abort", abort);
 }
 
+async function copyDisposableWorkspace(
+  source: string,
+  target: string,
+): Promise<void> {
+  await fs.promises.cp(source, target, {
+    recursive: true,
+    force: false,
+    errorOnExist: true,
+    dereference: false,
+    verbatimSymlinks: true,
+    preserveTimestamps: true,
+    filter: candidate =>
+      path.basename(candidate) !== ".git",
+  });
+}
+
+async function chownDisposableTree(
+  target: string,
+  owner: { uid: number; gid: number },
+): Promise<void> {
+  const status = await fs.promises.lstat(target);
+  if (status.isDirectory()) {
+    for (const entry of await fs.promises.readdir(target)) {
+      await chownDisposableTree(path.join(target, entry), owner);
+    }
+  } else if (!status.isFile() && !status.isSymbolicLink()) {
+    throw new Error("Disposable command workspace has an unsafe entry");
+  }
+  await fs.promises.lchown(target, owner.uid, owner.gid);
+}
+
 async function cleanupScratch(scratchRoot: string, outputRoot: string): Promise<void> {
   await Promise.all([
     fs.promises.rm(scratchRoot, { recursive: true, force: true }).catch(() => undefined),
     fs.promises.rm(outputRoot, { recursive: true, force: true }).catch(() => undefined),
   ]);
+  await cleanupCommandRuntimeParents(scratchRoot);
+}
+
+async function cleanupCommandRuntimeParents(scratchRoot: string): Promise<void> {
+  await removeEmptyDirectory(path.dirname(scratchRoot));
+  await removeEmptyDirectory(path.dirname(path.dirname(scratchRoot)));
 }
 
 async function removeEmptyDirectory(directory: string): Promise<void> {
@@ -573,4 +783,94 @@ function relativePath(root: string, target: string): string {
     throw new Error("Command overflow artifact escapes the run directory");
   }
   return relative.split(path.sep).join("/");
+}
+
+function commonAncestor(leftInput: string, rightInput: string): string {
+  let left = path.resolve(leftInput);
+  const right = path.resolve(rightInput);
+  while (left !== path.dirname(left)) {
+    const relative = path.relative(left, right);
+    if (
+      relative !== ".."
+      && !relative.startsWith(`..${path.sep}`)
+      && !path.isAbsolute(relative)
+    ) {
+      return left;
+    }
+    left = path.dirname(left);
+  }
+  throw new Error("Command run and workspace have no private common ancestor");
+}
+
+interface WriterCommandResponse {
+  ok: boolean;
+  exitCode: number | null;
+  signal?: NodeJS.Signals;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  outputLimited: boolean;
+  infrastructureFailure: boolean;
+  error?: string;
+}
+
+function writerCommandResponse(value: unknown): WriterCommandResponse {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Writer supervisor returned an invalid command result");
+  }
+  const response = value as Record<string, unknown>;
+  if (response.ok === false && typeof response.error === "string") {
+    return {
+      ok: false,
+      exitCode: null,
+      stdout: "",
+      stderr: "",
+      timedOut: false,
+      outputLimited: false,
+      infrastructureFailure: true,
+      error: response.error,
+    };
+  }
+  if (
+    typeof response.ok !== "boolean"
+    || (response.exitCode !== null
+      && (!Number.isSafeInteger(response.exitCode)
+        || (response.exitCode as number) < 0))
+    || typeof response.stdout !== "string"
+    || typeof response.stderr !== "string"
+    || typeof response.timedOut !== "boolean"
+    || typeof response.outputLimited !== "boolean"
+    || (response.signal !== undefined
+      && (
+        typeof response.signal !== "string"
+        || !(response.signal in os.constants.signals)
+      ))
+  ) {
+    throw new Error("Writer supervisor returned malformed command evidence");
+  }
+  return {
+    ok: response.ok,
+    exitCode: response.exitCode as number | null,
+    ...(response.signal
+      ? { signal: response.signal as NodeJS.Signals }
+      : {}),
+    stdout: response.stdout,
+    stderr: response.stderr,
+    timedOut: response.timedOut,
+    outputLimited: response.outputLimited,
+    infrastructureFailure: false,
+  };
+}
+
+function writerStreamEvidence(
+  value: Buffer,
+  inlineLimitBytes: number,
+  truncated: boolean,
+): CommandStreamEvidence {
+  return {
+    bytes: value.length,
+    digest: `sha256:${crypto.createHash("sha256").update(value).digest("hex")}`,
+    inlineBytes: Math.min(value.length, inlineLimitBytes),
+    truncated,
+  };
 }

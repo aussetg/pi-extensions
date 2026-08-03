@@ -29,7 +29,7 @@ afterEach(async () => {
   )));
 });
 
-describe("systemd + Bubblewrap command execution", () => {
+describe("systemd-native command execution", () => {
   it("passes declared arguments literally and selects exact workspace effects", async () => {
     const fixture = await setup("command-effects-");
     const literal = commandProfile({
@@ -187,7 +187,10 @@ describe("systemd + Bubblewrap command execution", () => {
     expect(failed.exitEvidence).toMatchObject({ kind: "exit", code: 1 });
     expect(failed.cgroup).toMatch(new RegExp(`/app\\.slice/${failed.unit.replaceAll(".", "\\.")}$`));
     expect(failed.executor.executables).toMatchObject({
-      bubblewrap: { path: "/usr/bin/bwrap", version: expect.stringContaining("bubblewrap") },
+      systemdRun: {
+        path: "/usr/bin/systemd-run",
+        version: expect.stringContaining("systemd"),
+      },
     });
     expect(await unitLoadState(failed.unit)).toBe("not-found");
   }, 30_000);
@@ -216,15 +219,28 @@ describe("systemd + Bubblewrap command execution", () => {
 
   it("records executable versions only as diagnostics and never pins executable bytes", async () => {
     const fixture = await setup("command-diagnostics-");
-    const wrapper = path.join(fixture.root, "bwrap-wrapper");
-    await fs.promises.writeFile(wrapper, "#!/bin/sh\nexec /usr/bin/bwrap \"$@\"\n", { mode: 0o700 });
-    const executor = new SandboxedCommandExecutor({ bwrapPath: wrapper });
+    const wrapper = path.join(fixture.root, "systemd-run-wrapper");
+    await fs.promises.writeFile(
+      wrapper,
+      "#!/bin/sh\nexec /usr/bin/systemd-run \"$@\"\n",
+      { mode: 0o700 },
+    );
+    const executor = new SandboxedCommandExecutor({
+      systemdRunPath: wrapper,
+    });
     const descriptor = executor.describe();
     expect(Object.keys(descriptor).sort()).toEqual(["executables", "id", "sandbox"]);
-    expect(descriptor.executables).toMatchObject({ bubblewrap: { path: wrapper, version: expect.stringContaining("bubblewrap") } });
+    expect(descriptor.executables).toMatchObject({
+      systemdRun: {
+        path: wrapper,
+        version: expect.stringContaining("systemd"),
+      },
+    });
     const changedDiagnostics = structuredClone(descriptor);
-    changedDiagnostics.executables!.bubblewrap.version = "bubblewrap upgraded after command completion";
-    changedDiagnostics.executables!.bubblewrap.path = "/different/diagnostic/path";
+    changedDiagnostics.executables!.systemdRun.version =
+      "systemd upgraded after command completion";
+    changedDiagnostics.executables!.systemdRun.path =
+      "/different/diagnostic/path";
     expect(sameCommandExecutorProtocol(descriptor, changedDiagnostics)).toBe(true);
     await fs.promises.appendFile(wrapper, "# changed after descriptor capture\n");
 

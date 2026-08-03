@@ -518,7 +518,12 @@ function parseAgentDescriptor(
   const output = evaluator.schema(definition.get("output")!.value, "agent output");
   if (output.type !== "object") throw new WorkflowScriptError("Agent output schema must have object root type", location(definition.get("output")!.value));
   rejectExecutableResources(output, definition.get("output")!.value, "Agent output");
-  const workspace = optionalEnumField(evaluator, definition, "workspace", ["snapshot", "candidate"] as const) ?? "snapshot";
+  const workspace = optionalEnumField(
+    evaluator,
+    definition,
+    "workspace",
+    ["snapshot", "proposal"] as const,
+  ) ?? "snapshot";
   const network = optionalEnumField(evaluator, definition, "network", ["none", "research"] as const) ?? "none";
   const instructions = optionalBoundedField(evaluator, definition, "instructions", DEFINITION_LIMITS.profileInstructionsScalars);
   const title = optionalBoundedField(evaluator, definition, "title", DEFINITION_LIMITS.titleScalars);
@@ -554,7 +559,7 @@ function parseCommandDescriptor(
   assertDefinitionKeys(definition, COMMAND_FIELDS, ["profile"], "command descriptor");
   const profile = profileField(evaluator, definition.get("profile")!.value, "command profile");
   const output = optionalEnumField(evaluator, definition, "output", ["summary", "text", "json"] as const) ?? "summary";
-  const effect = optionalEnumField(evaluator, definition, "effect", ["read-only", "temporary", "candidate"] as const) ?? "read-only";
+  const effect = optionalEnumField(evaluator, definition, "effect", ["read-only", "temporary"] as const) ?? "read-only";
   const allowFailureValue = definition.get("allowFailure")
     ? evaluator.json(definition.get("allowFailure")!.value, "command allowFailure")
     : false;

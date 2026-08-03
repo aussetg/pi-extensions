@@ -1,9 +1,18 @@
 import { Type } from "typebox";
 import { stableHash } from "../utils/hashes.js";
 import type { AgentToolDescriptor } from "./executor.js";
+import {
+  PROPOSAL_CURATION_TOOL_SCHEMAS,
+} from "./proposal-curation-tools.js";
+import {
+  PROPOSAL_VERIFICATION_TOOL_PARAMETERS,
+} from "./proposal-verification-tools.js";
+import {
+  PROPOSAL_VERIFICATION_MODEL_TOOL_BY_DISPOSITION,
+} from "../proposals/verification-policy.js";
 
 export const DELETE_FILE_PARAMETERS = Type.Object({
-  path: Type.String({ minLength: 1, maxLength: 4_096, description: "File path below the candidate workspace" }),
+  path: Type.String({ minLength: 1, maxLength: 4_096, description: "File path below the assigned workspace" }),
 }, { additionalProperties: false });
 
 export const WORKSPACE_COMMAND_PARAMETERS = Type.Object({
@@ -27,6 +36,17 @@ export function sdkSemanticToolDescriptors(): AgentToolDescriptor[] {
     descriptor("workspace_command", WORKSPACE_COMMAND_PARAMETERS, true, false),
     descriptor("web_search", WEB_SEARCH_PARAMETERS, false, true),
     descriptor("web_fetch", WEB_FETCH_PARAMETERS, false, true),
+    ...Object.entries(PROPOSAL_CURATION_TOOL_SCHEMAS).map(
+      ([name, parameters]) => descriptor(name, parameters, false, false),
+    ),
+    ...Object.values(PROPOSAL_VERIFICATION_MODEL_TOOL_BY_DISPOSITION).map(
+      name => descriptor(
+        name,
+        PROPOSAL_VERIFICATION_TOOL_PARAMETERS,
+        false,
+        false,
+      ),
+    ),
   ];
 }
 

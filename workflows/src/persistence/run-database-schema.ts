@@ -1,5 +1,485 @@
 export const WORKFLOW_RUN_DATABASE_BUSY_TIMEOUT_MS = 5_000;
 
+/**
+ * Semantic store for receiver-acknowledged proposal handoff.
+ *
+ * This is deliberately a separate SQLite format from the per-run execution
+ * database below. It has no candidate, workspace-mutation, or migration
+ * tables. The execution database owns ordinary workflow execution only; it is
+ * not an authority or compatibility backend for proposal transitions.
+ */
+export const WORKFLOW_PROPOSAL_DATABASE_FORMAT =
+  "pi-workflow-proposal-database" as const;
+export const WORKFLOW_PROPOSAL_DATABASE_FORMAT_VERSION = 4 as const;
+
+export const WORKFLOW_PROPOSAL_DATABASE_SQL = String.raw`
+CREATE TABLE proposal_database_metadata (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  format TEXT NOT NULL CHECK (format = 'pi-workflow-proposal-database'),
+    format_version INTEGER NOT NULL CHECK (format_version = 4),
+  policy_hash TEXT NOT NULL,
+  curation_policy_hash TEXT NOT NULL,
+  settlement_policy_hash TEXT NOT NULL,
+    live_apply_policy_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE managed_projects (
+  project_id TEXT PRIMARY KEY,
+  policy_hash TEXT NOT NULL,
+  initial_object_id TEXT NOT NULL UNIQUE,
+  project_hash TEXT NOT NULL UNIQUE,
+  record_json TEXT NOT NULL CHECK (json_valid(record_json)),
+  registered_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE accepted_lineages (
+  project_id TEXT PRIMARY KEY
+    REFERENCES managed_projects(project_id) ON DELETE RESTRICT,
+  revision INTEGER NOT NULL CHECK (revision >= 0),
+  accepted_object_id TEXT NOT NULL,
+  accepted_object_receipt_hash TEXT NOT NULL,
+  accepted_authority_hash TEXT NOT NULL,
+  lineage_hash TEXT NOT NULL UNIQUE,
+  source_transition_id TEXT
+    REFERENCES proposal_transitions(transition_id) ON DELETE RESTRICT,
+  policy_hash TEXT NOT NULL,
+  accepted_at TEXT NOT NULL,
+  record_hash TEXT NOT NULL UNIQUE,
+  record_json TEXT NOT NULL CHECK (json_valid(record_json))
+) STRICT;
+
+CREATE TABLE accepted_lineage_history (
+  project_id TEXT NOT NULL
+    REFERENCES managed_projects(project_id) ON DELETE RESTRICT,
+  revision INTEGER NOT NULL CHECK (revision >= 0),
+  accepted_object_id TEXT NOT NULL,
+  lineage_hash TEXT NOT NULL UNIQUE,
+  source_transition_id TEXT
+    REFERENCES proposal_transitions(transition_id) ON DELETE RESTRICT,
+  record_hash TEXT NOT NULL UNIQUE,
+  record_json TEXT NOT NULL CHECK (json_valid(record_json)),
+  accepted_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, revision),
+  UNIQUE (project_id, accepted_object_id)
+) STRICT;
+
+CREATE TABLE proposal_transitions (
+  transition_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL
+    REFERENCES managed_projects(project_id) ON DELETE RESTRICT,
+  status TEXT NOT NULL CHECK (status IN (
+    'preparing', 'proposal-ready', 'curating',
+    'physical-ready', 'accepted', 'rejected'
+  )),
+  semantic_revision INTEGER NOT NULL CHECK (semantic_revision >= 0),
+  policy_hash TEXT NOT NULL,
+  reservation_hash TEXT NOT NULL UNIQUE,
+  reservation_json TEXT NOT NULL CHECK (json_valid(reservation_json)),
+  state_hash TEXT NOT NULL,
+  inventory_artifact_digest TEXT
+    REFERENCES proposal_artifacts(digest) ON DELETE RESTRICT,
+  protected_artifact_digest TEXT
+    REFERENCES proposal_artifacts(digest) ON DELETE RESTRICT,
+  reserved_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  CHECK (
+    (inventory_artifact_digest IS NULL) =
+    (protected_artifact_digest IS NULL)
+  )
+) STRICT;
+CREATE UNIQUE INDEX proposal_transitions_one_open_per_project
+  ON proposal_transitions(project_id)
+  WHERE status NOT IN ('accepted', 'rejected');
+CREATE INDEX proposal_transitions_project_status
+  ON proposal_transitions(project_id, status, reserved_at, transition_id);
+
+CREATE TABLE proposal_object_bindings (
+  object_id TEXT PRIMARY KEY,
+  transition_id TEXT NOT NULL
+    REFERENCES proposal_transitions(transition_id) ON DELETE RESTRICT,
+  role TEXT NOT NULL CHECK (role IN ('W', 'P', 'C', 'F')),
+  selection_revision INTEGER
+    CHECK (selection_revision IS NULL OR selection_revision >= 1),
+  selection_id TEXT,
+  source_object_id TEXT NOT NULL,
+  expected_read_only INTEGER NOT NULL CHECK (expected_read_only IN (0, 1)),
+  policy_hash TEXT NOT NULL,
+  binding_hash TEXT NOT NULL UNIQUE,
+  binding_json TEXT NOT NULL CHECK (json_valid(binding_json)),
+  receipt_hash TEXT UNIQUE,
+  receipt_json TEXT CHECK (receipt_json IS NULL OR json_valid(receipt_json)),
+  bound_at TEXT NOT NULL,
+  receipted_at TEXT,
+  CHECK (
+    (role IN ('W', 'P')
+      AND selection_revision IS NULL AND selection_id IS NULL)
+    OR
+    (role IN ('C', 'F')
+      AND selection_revision IS NOT NULL AND selection_id IS NOT NULL)
+  ),
+  CHECK ((receipt_hash IS NULL) = (receipt_json IS NULL)),
+  CHECK ((receipt_hash IS NULL) = (receipted_at IS NULL)),
+  UNIQUE (transition_id, role, selection_revision)
+) STRICT;
+CREATE INDEX proposal_object_bindings_transition
+  ON proposal_object_bindings(transition_id, role, selection_revision);
+
+CREATE TABLE proposal_artifacts (
+  digest TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN (
+    'observed-inventory', 'protected-set'
+  )),
+  media_type TEXT NOT NULL CHECK (media_type = 'application/json'),
+  bytes INTEGER NOT NULL CHECK (bytes >= 1),
+  body_name TEXT NOT NULL UNIQUE,
+  content_hash TEXT NOT NULL,
+  record_hash TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL,
+  verified_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE proposal_inventories (
+  transition_id TEXT PRIMARY KEY
+    REFERENCES proposal_transitions(transition_id) ON DELETE RESTRICT,
+  inventory_hash TEXT NOT NULL UNIQUE,
+  protected_set_hash TEXT NOT NULL UNIQUE,
+  inventory_artifact_digest TEXT NOT NULL UNIQUE
+    REFERENCES proposal_artifacts(digest) ON DELETE RESTRICT,
+  protected_artifact_digest TEXT NOT NULL UNIQUE
+    REFERENCES proposal_artifacts(digest) ON DELETE RESTRICT,
+  entry_count INTEGER NOT NULL CHECK (entry_count >= 0),
+  protected_count INTEGER NOT NULL
+    CHECK (protected_count >= 0 AND protected_count <= entry_count),
+  created_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE proposal_inventory_index (
+  transition_id TEXT NOT NULL
+    REFERENCES proposal_inventories(transition_id) ON DELETE RESTRICT,
+  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+  change_id TEXT NOT NULL,
+  path TEXT NOT NULL,
+  operation TEXT NOT NULL CHECK (operation IN ('create', 'delete', 'replace')),
+  before_kind TEXT NOT NULL CHECK (before_kind IN (
+    'absent', 'directory', 'file', 'symlink', 'unsupported'
+  )),
+  after_kind TEXT NOT NULL CHECK (after_kind IN (
+    'absent', 'directory', 'file', 'symlink', 'unsupported'
+  )),
+  protected INTEGER NOT NULL CHECK (protected IN (0, 1)),
+  protection_reasons_json TEXT NOT NULL
+    CHECK (json_valid(protection_reasons_json)),
+  dependency_count INTEGER NOT NULL CHECK (dependency_count >= 0),
+  change_hash TEXT NOT NULL,
+  PRIMARY KEY (transition_id, ordinal),
+  UNIQUE (transition_id, change_id),
+  UNIQUE (transition_id, path)
+) STRICT;
+CREATE INDEX proposal_inventory_index_path
+  ON proposal_inventory_index(transition_id, path, ordinal);
+CREATE INDEX proposal_inventory_index_operation
+  ON proposal_inventory_index(transition_id, operation, ordinal);
+CREATE INDEX proposal_inventory_index_protected
+  ON proposal_inventory_index(transition_id, protected, ordinal);
+
+CREATE TABLE proposal_curation_tool_receipts (
+  transition_id TEXT NOT NULL
+    REFERENCES proposal_inventories(transition_id) ON DELETE RESTRICT,
+  target_selection_revision INTEGER NOT NULL
+    CHECK (target_selection_revision >= 1),
+  sequence INTEGER NOT NULL CHECK (sequence >= 0),
+  tool_call_id TEXT NOT NULL UNIQUE,
+  actor_session_id TEXT NOT NULL,
+  actor_turn_id TEXT NOT NULL,
+  tool_name TEXT NOT NULL CHECK (tool_name IN (
+    'changes.list', 'changes.stat', 'changes.read', 'changes.diff',
+    'changes.promote', 'changes.publish_artifact',
+    'changes.discard', 'changes.defer'
+  )),
+  binding_hash TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  response_hash TEXT NOT NULL,
+  receipt_hash TEXT NOT NULL UNIQUE,
+  receipt_json TEXT NOT NULL CHECK (json_valid(receipt_json)),
+  recorded_at TEXT NOT NULL,
+  PRIMARY KEY (transition_id, target_selection_revision, sequence)
+) STRICT;
+CREATE INDEX proposal_curation_tool_receipts_actor_turn
+  ON proposal_curation_tool_receipts(
+    transition_id, target_selection_revision,
+    actor_session_id, actor_turn_id, sequence
+  );
+CREATE INDEX proposal_curation_tool_receipts_tool
+  ON proposal_curation_tool_receipts(
+    transition_id, target_selection_revision, tool_name, sequence
+  );
+
+CREATE TABLE proposal_curation_decisions (
+  decision_id TEXT PRIMARY KEY,
+  transition_id TEXT NOT NULL,
+  target_selection_revision INTEGER NOT NULL CHECK (
+    target_selection_revision >= 1
+  ),
+  receipt_sequence INTEGER NOT NULL CHECK (receipt_sequence >= 0),
+  tool_call_id TEXT NOT NULL UNIQUE
+    REFERENCES proposal_curation_tool_receipts(tool_call_id)
+      ON DELETE RESTRICT,
+  decision_kind TEXT NOT NULL CHECK (
+    decision_kind IN ('project', 'artifact')
+  ),
+  action TEXT NOT NULL CHECK (action IN (
+    'promote', 'publish-artifact', 'discard', 'defer'
+  )),
+  scope TEXT NOT NULL CHECK (scope IN ('exact', 'prefix')),
+  path TEXT NOT NULL,
+  change_ids_json TEXT NOT NULL CHECK (json_valid(change_ids_json)),
+  decision_hash TEXT NOT NULL UNIQUE,
+  decision_json TEXT NOT NULL CHECK (json_valid(decision_json)),
+  recorded_at TEXT NOT NULL,
+  FOREIGN KEY (
+    transition_id, target_selection_revision, receipt_sequence
+  ) REFERENCES proposal_curation_tool_receipts(
+    transition_id, target_selection_revision, sequence
+  ) ON DELETE RESTRICT
+) STRICT;
+CREATE INDEX proposal_curation_decisions_revision
+  ON proposal_curation_decisions(
+    transition_id, target_selection_revision, receipt_sequence
+  );
+CREATE INDEX proposal_curation_decisions_path
+  ON proposal_curation_decisions(
+    transition_id, target_selection_revision, path, receipt_sequence
+  );
+
+CREATE TABLE proposal_state_records (
+  transition_id TEXT NOT NULL
+    REFERENCES proposal_transitions(transition_id) ON DELETE RESTRICT,
+  family TEXT NOT NULL CHECK (family IN (
+    'status-transition', 'object-receipt', 'message', 'selection',
+    'selection-objects', 'publication-manifest', 'publication-receipt',
+    'final-inspection', 'verification', 'process-absence',
+    'acknowledgement', 'failure', 'committed-command'
+  )),
+  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+  record_id TEXT NOT NULL,
+  record_hash TEXT NOT NULL,
+  record_json TEXT NOT NULL CHECK (json_valid(record_json)),
+  recorded_at TEXT NOT NULL,
+  PRIMARY KEY (transition_id, family, ordinal),
+  UNIQUE (transition_id, family, record_id)
+) STRICT;
+CREATE UNIQUE INDEX proposal_state_records_identity
+  ON proposal_state_records(family, record_id);
+
+CREATE TABLE proposal_command_attempts (
+  attempt_id TEXT PRIMARY KEY,
+  transition_id TEXT NOT NULL
+    REFERENCES proposal_transitions(transition_id) ON DELETE RESTRICT,
+  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+  command_id TEXT NOT NULL,
+  command_hash TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN (
+    'record-message', 'record-object', 'record-inventory',
+    'record-selection', 'record-publication', 'record-final-inspection',
+    'record-verification', 'record-process-absence',
+    'mark-physical-ready', 'record-acknowledgement', 'settle', 'reject'
+  )),
+  attempt_json TEXT NOT NULL CHECK (json_valid(attempt_json)),
+  result_json TEXT NOT NULL CHECK (json_valid(result_json)),
+  outcome TEXT NOT NULL CHECK (outcome IN ('applied', 'duplicate', 'rejected')),
+  failure_class TEXT,
+  observed_revision INTEGER NOT NULL CHECK (observed_revision >= 0),
+  result_revision INTEGER NOT NULL CHECK (result_revision >= 0),
+  attempted_at TEXT NOT NULL,
+  UNIQUE (transition_id, ordinal),
+  CHECK ((outcome = 'rejected') = (failure_class IS NOT NULL))
+) STRICT;
+CREATE INDEX proposal_command_attempts_command
+  ON proposal_command_attempts(transition_id, command_id, ordinal);
+CREATE INDEX proposal_command_attempts_kind
+  ON proposal_command_attempts(transition_id, kind, ordinal);
+
+CREATE TABLE proposal_selection_decisions (
+  transition_id TEXT NOT NULL
+    REFERENCES proposal_transitions(transition_id) ON DELETE RESTRICT,
+  selection_revision INTEGER NOT NULL CHECK (selection_revision >= 1),
+  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+  decision_kind TEXT NOT NULL CHECK (decision_kind IN ('project', 'artifact')),
+  decision_id TEXT NOT NULL,
+  action TEXT NOT NULL CHECK (action IN (
+    'promote', 'discard', 'defer', 'protected', 'publish-artifact'
+  )),
+  scope TEXT NOT NULL CHECK (scope IN ('exact', 'prefix')),
+  path TEXT NOT NULL,
+  change_count INTEGER NOT NULL CHECK (change_count >= 1),
+  decision_hash TEXT NOT NULL,
+  PRIMARY KEY (transition_id, selection_revision, ordinal),
+  UNIQUE (transition_id, selection_revision, decision_id)
+) STRICT;
+CREATE INDEX proposal_selection_decisions_path
+  ON proposal_selection_decisions(
+    transition_id, selection_revision, path, ordinal
+  );
+
+CREATE TABLE proposal_message_deliveries (
+  delivery_id TEXT PRIMARY KEY,
+  transition_id TEXT NOT NULL
+    REFERENCES proposal_transitions(transition_id) ON DELETE RESTRICT,
+  message_id TEXT NOT NULL,
+  recipient_role TEXT NOT NULL CHECK (recipient_role IN ('producer', 'receiver')),
+  recipient_session_id TEXT NOT NULL,
+  attempt_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'delivered', 'failed')),
+  delivery_hash TEXT NOT NULL,
+  delivery_json TEXT NOT NULL CHECK (json_valid(delivery_json)),
+  recorded_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX proposal_message_deliveries_message
+  ON proposal_message_deliveries(transition_id, message_id, recorded_at);
+CREATE INDEX proposal_message_deliveries_attempt
+  ON proposal_message_deliveries(transition_id, attempt_id, recorded_at);
+
+CREATE TABLE proposal_settlements (
+  settlement_id TEXT PRIMARY KEY,
+  transition_id TEXT NOT NULL UNIQUE
+    REFERENCES proposal_transitions(transition_id) ON DELETE RESTRICT,
+  project_id TEXT NOT NULL
+    REFERENCES managed_projects(project_id) ON DELETE RESTRICT,
+  settlement_hash TEXT NOT NULL UNIQUE,
+  settlement_json TEXT NOT NULL CHECK (json_valid(settlement_json)),
+  settled_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE proposal_published_artifacts (
+  transition_id TEXT PRIMARY KEY
+    REFERENCES proposal_settlements(transition_id) ON DELETE RESTRICT,
+  selection_id TEXT NOT NULL,
+  publication_hash TEXT NOT NULL UNIQUE,
+  record_json TEXT NOT NULL CHECK (json_valid(record_json)),
+  settled_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE proposal_workflow_settlements (
+  workflow_settlement_id TEXT PRIMARY KEY,
+  transition_id TEXT NOT NULL UNIQUE
+    REFERENCES proposal_settlements(transition_id) ON DELETE RESTRICT,
+  project_id TEXT NOT NULL
+    REFERENCES managed_projects(project_id) ON DELETE RESTRICT,
+  accepted_object_id TEXT NOT NULL,
+  settlement_hash TEXT NOT NULL UNIQUE,
+  record_json TEXT NOT NULL CHECK (json_valid(record_json)),
+  settled_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE proposal_recoveries (
+  recovery_hash TEXT PRIMARY KEY,
+  transition_id TEXT
+    REFERENCES proposal_transitions(transition_id) ON DELETE RESTRICT,
+  classification TEXT NOT NULL CHECK (classification IN (
+    'absent', 'resume-preparing', 'proposal-unresolved',
+    'resume-curating', 'resume-settlement', 'accepted',
+    'retained-rejected', 'unresolved-physical-work',
+    'orphaned-physical-object'
+  )),
+  recovery_json TEXT NOT NULL CHECK (json_valid(recovery_json)),
+  classified_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX proposal_recoveries_transition
+  ON proposal_recoveries(transition_id, classified_at, recovery_hash);
+
+CREATE TABLE proposal_accepted_object_recoveries (
+  recovery_hash TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL
+    REFERENCES managed_projects(project_id) ON DELETE RESTRICT,
+  object_id TEXT NOT NULL,
+  classification TEXT NOT NULL CHECK (
+    classification IN ('accepted', 'unresolved')
+  ),
+  recovery_json TEXT NOT NULL CHECK (json_valid(recovery_json)),
+  classified_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX proposal_accepted_object_recoveries_project
+  ON proposal_accepted_object_recoveries(
+    project_id, classified_at, recovery_hash
+  );
+
+CREATE TABLE proposal_retention_classifications (
+  classification_id TEXT PRIMARY KEY,
+  transition_id TEXT
+    REFERENCES proposal_transitions(transition_id) ON DELETE RESTRICT,
+  object_id TEXT NOT NULL,
+  role TEXT CHECK (role IS NULL OR role IN ('Q', 'W', 'P', 'C', 'F')),
+  classification TEXT NOT NULL CHECK (classification IN (
+    'accepted', 'active-proposal', 'retained-rejected',
+    'unresolved', 'orphaned'
+  )),
+  exists_now INTEGER NOT NULL CHECK (exists_now IN (0, 1)),
+  read_only INTEGER CHECK (read_only IS NULL OR read_only IN (0, 1)),
+  created_at TEXT NOT NULL,
+  age_milliseconds INTEGER NOT NULL CHECK (age_milliseconds >= 0),
+  logical_bytes TEXT,
+  size_complete INTEGER NOT NULL CHECK (size_complete IN (0, 1)),
+  recovery_hash TEXT
+    REFERENCES proposal_recoveries(recovery_hash) ON DELETE RESTRICT,
+  classification_hash TEXT NOT NULL,
+  classified_at TEXT NOT NULL,
+  record_json TEXT NOT NULL CHECK (json_valid(record_json)),
+  UNIQUE (object_id, classification_hash)
+) STRICT;
+CREATE INDEX proposal_retention_latest
+  ON proposal_retention_classifications(
+    classification, classified_at, object_id
+  );
+
+CREATE TABLE proposal_storage_observations (
+  observation_hash TEXT PRIMARY KEY,
+  capacity_bytes TEXT NOT NULL,
+  available_bytes TEXT NOT NULL,
+  exhausted INTEGER NOT NULL CHECK (exhausted IN (0, 1)),
+  observation_json TEXT NOT NULL CHECK (json_valid(observation_json)),
+  observed_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX proposal_storage_observations_time
+  ON proposal_storage_observations(observed_at, observation_hash);
+
+CREATE TABLE proposal_live_applications (
+  application_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL
+    REFERENCES managed_projects(project_id) ON DELETE RESTRICT,
+  transition_id TEXT NOT NULL UNIQUE
+    REFERENCES proposal_settlements(transition_id) ON DELETE RESTRICT,
+  accepted_lineage_hash TEXT NOT NULL,
+  final_object_id TEXT NOT NULL,
+  selection_id TEXT NOT NULL,
+  manifest_hash TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN (
+    'pending', 'applied', 'conflicted'
+  )),
+  semantic_revision INTEGER NOT NULL CHECK (semantic_revision >= 0),
+  record_hash TEXT NOT NULL UNIQUE,
+  record_json TEXT NOT NULL CHECK (json_valid(record_json)),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(project_id, accepted_lineage_hash)
+) STRICT;
+CREATE INDEX proposal_live_applications_project
+  ON proposal_live_applications(project_id, status, updated_at);
+
+CREATE TABLE proposal_live_application_history (
+  application_id TEXT NOT NULL
+    REFERENCES proposal_live_applications(application_id) ON DELETE RESTRICT,
+  semantic_revision INTEGER NOT NULL CHECK (semantic_revision >= 0),
+  status TEXT NOT NULL CHECK (status IN (
+    'pending', 'applied', 'conflicted'
+  )),
+  record_hash TEXT NOT NULL UNIQUE,
+  record_json TEXT NOT NULL CHECK (json_valid(record_json)),
+  recorded_at TEXT NOT NULL,
+  PRIMARY KEY(application_id, semantic_revision)
+) STRICT;
+`;
+
 export const WORKFLOW_RUN_DATABASE_SQL = String.raw`
 CREATE TABLE runs (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -477,14 +957,14 @@ CREATE TABLE project_bindings (
   live_subvolume_uuid TEXT NOT NULL,
   live_parent_uuid TEXT NOT NULL,
   live_received_uuid TEXT NOT NULL,
-  live_read_only INTEGER NOT NULL CHECK (live_read_only = 0),
+  live_read_only INTEGER NOT NULL CHECK (live_read_only IN (0, 1)),
   live_authority_hash TEXT NOT NULL,
   git_pointer_base64 TEXT,
   git_pointer_hash TEXT,
   git_dir TEXT,
   storage_filesystem_uuid TEXT NOT NULL,
   storage_metadata_uuid TEXT NOT NULL,
-  bootstrap_version TEXT NOT NULL,
+  bootstrap_format TEXT NOT NULL,
   launch_action_id TEXT NOT NULL UNIQUE,
   launch_object_id TEXT NOT NULL UNIQUE,
   binding_hash TEXT NOT NULL,

@@ -2,18 +2,27 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { stableHash } from "../utils/hashes.js";
+import type { JsonObject } from "../types.js";
+import { sha256, stableHash } from "../utils/hashes.js";
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/u;
 const UNSIGNED = /^(?:0|[1-9][0-9]*)$/u;
+const SHA256 = /^sha256:[a-f0-9]{64}$/u;
 const OBJECT_NAME = /^obj_[a-f0-9]{32}$/u;
-const MAX_OUTPUT_BYTES = 32 * 1024;
+const MAX_OUTPUT_BYTES = 512 * 1024;
 const MAX_ERROR_BYTES = 8 * 1024;
+const MAX_STATE_FILE_BYTES = 512 * 1024 * 1024;
+const MAX_STATE_XATTRS = 64;
+const MAX_STATE_XATTR_BYTES = 256 * 1024;
+const MAX_STATE_SYMLINK_BYTES = 4_096;
+const MAX_BOOTSTRAP_ENTRIES = 100_000;
+const MAX_BOOTSTRAP_AGGREGATE_BYTES = 4_294_967_296;
+const MAX_BOOTSTRAP_GIT_POINTER_BYTES = 8 * 1024;
 
 export const ZERO_BTRFS_UUID = "00000000-0000-0000-0000-000000000000";
 
 export interface BtrfsSubvolumeInspection {
-  format: "pi-workflow-btrfs-inspection-v1";
+  format: "pi-workflow-btrfs-inspection";
   filesystemUuid: string;
   metadataUuid: string;
   subvolumeUuid: string;
@@ -31,8 +40,47 @@ export interface BtrfsSnapshotResult extends BtrfsSubvolumeInspection {
   snapshotIoctlErrno: number;
 }
 
-export interface BtrfsPhysicalAuthorityV1 {
-  format: "pi-workflow-btrfs-physical-authority-v1";
+export interface BtrfsBootstrapSourceIdentity extends JsonObject {
+  inode: string;
+  subvolumeId: string;
+  mountId: string;
+  deviceMajor: string;
+  deviceMinor: string;
+  mode: number;
+  uid: string;
+  gid: string;
+}
+
+export type BtrfsBootstrapGitState =
+  | { kind: "absent" }
+  | { kind: "directory"; identity: BtrfsBootstrapSourceIdentity }
+  | {
+      kind: "file";
+      identity: BtrfsBootstrapSourceIdentity;
+      bytesBase64: string;
+      bytes: number;
+      sha256: string;
+    };
+
+export interface BtrfsBootstrapConstruction extends JsonObject {
+  format: "pi-workflow-btrfs-bootstrap-construction";
+  entries: string;
+  directories: string;
+  files: string;
+  symlinks: string;
+  bytes: string;
+  manifestHash: string;
+}
+
+export interface BtrfsBootstrapResult extends BtrfsSubvolumeInspection {
+  createIoctlErrno: 0;
+  sourceRoot: BtrfsBootstrapSourceIdentity;
+  rootGit: BtrfsBootstrapGitState;
+  construction: BtrfsBootstrapConstruction;
+}
+
+export interface BtrfsPhysicalAuthority {
+  format: "pi-workflow-btrfs-physical-authority";
   filesystemUuid: string;
   metadataUuid: string;
   subvolumeUuid: string;
@@ -47,6 +95,88 @@ export interface BtrfsChildSubvolumeState {
   firstSubvolumeId?: string;
   firstDirectoryId?: string;
 }
+
+export interface BtrfsPathXattr extends JsonObject {
+  nameBase64: string;
+  valueBase64: string;
+}
+
+interface BtrfsPresentPathState extends JsonObject {
+  format: "pi-workflow-btrfs-path-state";
+  mode: number;
+  uid: string;
+  gid: string;
+  linkCount: string;
+  statxAttributes: string;
+  statxAttributeMask: string;
+  xattrVisibility: "caller";
+  xattrs: BtrfsPathXattr[];
+}
+
+interface BtrfsPathStateWithFileProperties extends BtrfsPresentPathState {
+  inodeFlags: string;
+  fsxFlags: string;
+  projectId: string;
+  extentSizeHint: string;
+  cowExtentSizeHint: string;
+}
+
+export interface BtrfsAbsentPathState extends JsonObject {
+  format: "pi-workflow-btrfs-path-state";
+  kind: "absent";
+}
+
+export interface BtrfsFilePathState extends BtrfsPathStateWithFileProperties {
+  kind: "file";
+  bytes: string;
+  sha256: string;
+  sparse: boolean;
+}
+
+export interface BtrfsDirectoryPathState
+extends BtrfsPathStateWithFileProperties {
+  kind: "directory";
+}
+
+export interface BtrfsSymlinkPathState extends BtrfsPresentPathState {
+  kind: "symlink";
+  targetBase64: string;
+}
+
+export interface BtrfsUnsupportedPathState extends BtrfsPresentPathState {
+  kind: "unsupported";
+  fileType:
+    | "fifo"
+    | "socket"
+    | "block-device"
+    | "character-device"
+    | "subvolume"
+    | "other";
+  rdevMajor: string;
+  rdevMinor: string;
+}
+
+export type BtrfsImmutablePathState =
+  | BtrfsAbsentPathState
+  | BtrfsFilePathState
+  | BtrfsDirectoryPathState
+  | BtrfsSymlinkPathState
+  | BtrfsUnsupportedPathState;
+
+export type BtrfsImmutablePathIdentity =
+  | {
+      format: "pi-workflow-btrfs-path-identity";
+      kind: "absent";
+    }
+  | {
+      format: "pi-workflow-btrfs-path-identity";
+      kind: "file" | "directory" | "symlink" | "unsupported";
+      inode: string;
+      subvolumeId: string;
+      mountId: string;
+      deviceMajor: string;
+      deviceMinor: string;
+    };
 
 export type BtrfsDescriptorRenameMode = "exchange" | "noreplace";
 
@@ -142,6 +272,30 @@ export class BtrfsNativeHelper {
     }
   }
 
+  async bootstrap(options: {
+    sourcePath: string;
+    parentPath: string;
+    name: string;
+    signal?: AbortSignal;
+  }): Promise<BtrfsBootstrapResult> {
+    if (!OBJECT_NAME.test(options.name)) {
+      throw new TypeError("Btrfs bootstrap object name is invalid");
+    }
+    const [source, parent] = await Promise.all([
+      openRealDirectory(options.sourcePath, "bootstrap source"),
+      openRealDirectory(options.parentPath, "bootstrap parent"),
+    ]);
+    try {
+      return parseBootstrap(await this.run(
+        ["bootstrap", options.name],
+        [source.fd, parent.fd],
+        options.signal,
+      ));
+    } finally {
+      await Promise.all([source.close(), parent.close()]);
+    }
+  }
+
   async sync(filesystemPath: string, signal?: AbortSignal): Promise<void> {
     const source = await openRealDirectory(filesystemPath, "sync root");
     try {
@@ -195,9 +349,129 @@ export class BtrfsNativeHelper {
     }
   }
 
+  async inspectImmutablePath(options: {
+    rootPath: string;
+    expectedRoot: BtrfsPhysicalAuthority;
+    semanticPath: string;
+    signal?: AbortSignal;
+  }): Promise<BtrfsImmutablePathState> {
+    assertImmutableAuthority(options.expectedRoot);
+    const root = await openRealDirectory(options.rootPath, "immutable state root");
+    try {
+      return parsePathStateResponse(
+        await this.run([
+          "state",
+          ...physicalAuthorityArguments(options.expectedRoot),
+          immutableStateSemanticPath(options.semanticPath),
+        ], [root.fd], options.signal),
+        "state",
+      );
+    } finally {
+      await root.close();
+    }
+  }
+
+  async inspectImmutableRoot(options: {
+    rootPath: string;
+    expectedRoot: BtrfsPhysicalAuthority;
+    signal?: AbortSignal;
+  }): Promise<BtrfsDirectoryPathState> {
+    assertImmutableAuthority(options.expectedRoot);
+    const root = await openRealDirectory(options.rootPath, "immutable state root");
+    try {
+      const state = parsePathStateResponse(
+        await this.run([
+          "root-state",
+          ...physicalAuthorityArguments(options.expectedRoot),
+        ], [root.fd], options.signal),
+        "root-state",
+      );
+      if (state.kind !== "directory") {
+        throw new BtrfsNativeHelperError(
+          "root-state",
+          "Native Btrfs root state is not a directory",
+        );
+      }
+      return state;
+    } finally {
+      await root.close();
+    }
+  }
+
+  async inspectImmutablePathIdentity(options: {
+    rootPath: string;
+    expectedRoot: BtrfsPhysicalAuthority;
+    semanticPath: string;
+    signal?: AbortSignal;
+  }): Promise<BtrfsImmutablePathIdentity> {
+    assertImmutableAuthority(options.expectedRoot);
+    const root = await openRealDirectory(options.rootPath, "immutable identity root");
+    try {
+      return parsePathIdentityResponse(
+        await this.run([
+          "identity",
+          ...physicalAuthorityArguments(options.expectedRoot),
+          immutableStateSemanticPath(options.semanticPath),
+        ], [root.fd], options.signal),
+        "identity",
+      );
+    } finally {
+      await root.close();
+    }
+  }
+
+  async inspectImmutableRootIdentity(options: {
+    rootPath: string;
+    expectedRoot: BtrfsPhysicalAuthority;
+    signal?: AbortSignal;
+  }): Promise<Exclude<BtrfsImmutablePathIdentity, { kind: "absent" }>> {
+    assertImmutableAuthority(options.expectedRoot);
+    const root = await openRealDirectory(
+      options.rootPath,
+      "immutable identity root",
+    );
+    try {
+      const identity = parsePathIdentityResponse(
+        await this.run([
+          "root-identity",
+          ...physicalAuthorityArguments(options.expectedRoot),
+        ], [root.fd], options.signal),
+        "root-identity",
+      );
+      if (identity.kind !== "directory") {
+        throw new BtrfsNativeHelperError(
+          "root-identity",
+          "Native Btrfs root identity is invalid",
+        );
+      }
+      return identity;
+    } finally {
+      await root.close();
+    }
+  }
+
+  async inspectHostPath(options: {
+    rootPath: string;
+    semanticPath: string;
+    signal?: AbortSignal;
+  }): Promise<BtrfsImmutablePathState> {
+    const root = await openRealDirectory(options.rootPath, "host state root");
+    try {
+      return parsePathStateResponse(
+        await this.run([
+          "host-state",
+          immutableStateSemanticPath(options.semanticPath),
+        ], [root.fd], options.signal),
+        "host-state",
+      );
+    } finally {
+      await root.close();
+    }
+  }
+
   async renameWithinSubvolume(options: {
     rootPath: string;
-    expectedRoot: BtrfsPhysicalAuthorityV1;
+    expectedRoot: BtrfsPhysicalAuthority;
     parentRelative: string;
     fromName: string;
     toName: string;
@@ -243,6 +517,47 @@ export class BtrfsNativeHelper {
         throw new BtrfsNativeHelperError(
           "rename",
           "Native descriptor-relative rename returned invalid evidence",
+        );
+      }
+    } finally {
+      await root.close();
+    }
+  }
+
+  async renameWithinHost(options: {
+    rootPath: string;
+    parentRelative: string;
+    fromName: string;
+    toName: string;
+    mode: BtrfsDescriptorRenameMode;
+    signal?: AbortSignal;
+  }): Promise<void> {
+    const parentRelative = descriptorRelativeDirectory(
+      options.parentRelative,
+    );
+    const fromName = descriptorLeafName(options.fromName);
+    const toName = descriptorLeafName(options.toName);
+    if (fromName === toName) {
+      throw new TypeError("Descriptor-relative rename names must differ");
+    }
+    const root = await openRealDirectory(options.rootPath, "host rename root");
+    try {
+      const value = record(await this.run([
+        "host-rename",
+        options.mode,
+        parentRelative,
+        fromName,
+        toName,
+      ], [root.fd], options.signal), "host rename result");
+      exactKeys(value, ["mode", "ok", "operation"], "host rename result");
+      if (
+        value.ok !== true
+        || value.operation !== "host-rename"
+        || value.mode !== options.mode
+      ) {
+        throw new BtrfsNativeHelperError(
+          "host-rename",
+          "Native Btrfs host rename result is invalid",
         );
       }
     } finally {
@@ -324,13 +639,13 @@ export class BtrfsNativeHelper {
 
 export function btrfsPhysicalAuthority(
   inspection: BtrfsSubvolumeInspection,
-): BtrfsPhysicalAuthorityV1 {
+): BtrfsPhysicalAuthority {
   assertInspection(inspection);
   if (inspection.receivedUuid !== ZERO_BTRFS_UUID) {
     throw new TypeError("Received Btrfs subvolume authority is not admitted");
   }
   return {
-    format: "pi-workflow-btrfs-physical-authority-v1",
+    format: "pi-workflow-btrfs-physical-authority",
     filesystemUuid: inspection.filesystemUuid,
     metadataUuid: inspection.metadataUuid,
     subvolumeUuid: inspection.subvolumeUuid,
@@ -341,25 +656,37 @@ export function btrfsPhysicalAuthority(
 }
 
 export function btrfsPhysicalAuthorityHash(
-  authority: BtrfsPhysicalAuthorityV1,
+  authority: BtrfsPhysicalAuthority,
 ): string {
   assertPhysicalAuthority(authority);
   return stableHash(authority);
 }
 
+export function validateBtrfsImmutablePathState(
+  input: unknown,
+): BtrfsImmutablePathState {
+  return parseImmutablePathState(input, "state");
+}
+
+export function validateBtrfsImmutablePathIdentity(
+  input: unknown,
+): BtrfsImmutablePathIdentity {
+  return parseImmutablePathIdentity(input);
+}
+
 function parseInspection(
   input: unknown,
-  operation: "inspect" | "snapshot",
+  operation: "inspect" | "snapshot" | "bootstrap",
   snapshot: false,
 ): BtrfsSubvolumeInspection;
 function parseInspection(
   input: unknown,
-  operation: "inspect" | "snapshot",
+  operation: "inspect" | "snapshot" | "bootstrap",
   snapshot: true,
 ): BtrfsSnapshotResult;
 function parseInspection(
   input: unknown,
-  operation: "inspect" | "snapshot",
+  operation: "inspect" | "snapshot" | "bootstrap",
   snapshot: boolean,
 ): BtrfsSubvolumeInspection | BtrfsSnapshotResult {
   const value = record(input, `${operation} result`);
@@ -408,9 +735,484 @@ function parseInspection(
   return { ...result, snapshotIoctlErrno: value.snapshotIoctlErrno as number };
 }
 
+function parseBootstrap(input: unknown): BtrfsBootstrapResult {
+  const value = record(input, "bootstrap result");
+  const inspectionKeys = [
+    "changeTransaction",
+    "creationTransaction",
+    "filesystemUuid",
+    "format",
+    "generation",
+    "metadataUuid",
+    "ok",
+    "operation",
+    "parentUuid",
+    "readOnly",
+    "receivedUuid",
+    "rootItemFlags",
+    "subvolumeId",
+    "subvolumeUuid",
+  ];
+  exactKeys(value, [
+    ...inspectionKeys,
+    "construction",
+    "createIoctlErrno",
+    "rootGit",
+    "sourceRoot",
+  ], "bootstrap result");
+  const inspectionInput = Object.fromEntries(
+    inspectionKeys.map(key => [key, value[key]]),
+  );
+  const inspection = parseInspection(
+    inspectionInput,
+    "bootstrap",
+    false,
+  );
+  if (
+    value.createIoctlErrno !== 0
+    || !inspection.readOnly
+    || inspection.parentUuid !== ZERO_BTRFS_UUID
+    || inspection.receivedUuid !== ZERO_BTRFS_UUID
+  ) {
+    throw new BtrfsNativeHelperError(
+      "bootstrap",
+      "Native Btrfs bootstrap authority is invalid",
+    );
+  }
+  const sourceRoot = parseBootstrapSourceIdentity(value.sourceRoot);
+  const rootGit = parseBootstrapGit(value.rootGit);
+  const construction = parseBootstrapConstruction(value.construction);
+  return {
+    ...inspection,
+    createIoctlErrno: 0,
+    sourceRoot,
+    rootGit,
+    construction,
+  };
+}
+
+function parseBootstrapSourceIdentity(
+  input: unknown,
+): BtrfsBootstrapSourceIdentity {
+  const value = record(input, "bootstrap source identity");
+  exactKeys(value, [
+    "deviceMajor",
+    "deviceMinor",
+    "gid",
+    "inode",
+    "mode",
+    "mountId",
+    "subvolumeId",
+    "uid",
+  ], "bootstrap source identity");
+  if (
+    BigInt(unsigned(value.inode, "bootstrap inode")) === 0n
+    || BigInt(unsigned(value.mountId, "bootstrap mount id")) === 0n
+    || !Number.isSafeInteger(value.mode)
+    || (value.mode as number) < 0
+    || (value.mode as number) > 0o7777
+  ) {
+    throw new BtrfsNativeHelperError(
+      "bootstrap",
+      "Native Btrfs bootstrap source identity is invalid",
+    );
+  }
+  unsigned(value.subvolumeId, "bootstrap subvolume id");
+  unsigned32(value.deviceMajor, "bootstrap device major");
+  unsigned32(value.deviceMinor, "bootstrap device minor");
+  unsigned(value.uid, "bootstrap source owner");
+  unsigned(value.gid, "bootstrap source group");
+  return structuredClone(value) as unknown as BtrfsBootstrapSourceIdentity;
+}
+
+function parseBootstrapGit(input: unknown): BtrfsBootstrapGitState {
+  const value = record(input, "bootstrap Git state");
+  if (!["absent", "directory", "file"].includes(String(value.kind))) {
+    throw new BtrfsNativeHelperError(
+      "bootstrap",
+      "Native Btrfs bootstrap Git state is invalid",
+    );
+  }
+  if (value.kind === "absent") {
+    exactKeys(value, ["kind"], "absent bootstrap Git state");
+    return { kind: "absent" };
+  }
+  if (value.kind === "directory") {
+    exactKeys(value, ["identity", "kind"], "directory bootstrap Git state");
+    return {
+      kind: "directory",
+      identity: parseBootstrapSourceIdentity(value.identity),
+    };
+  }
+  exactKeys(value, [
+    "bytes",
+    "bytesBase64",
+    "identity",
+    "kind",
+    "sha256",
+  ], "file bootstrap Git state");
+  const bytes = canonicalBase64(
+    value.bytesBase64,
+    "bootstrap Git pointer",
+    "bootstrap",
+  );
+  if (
+    !Number.isSafeInteger(value.bytes)
+    || value.bytes !== bytes.length
+    || bytes.length < 1
+    || bytes.length > MAX_BOOTSTRAP_GIT_POINTER_BYTES
+    || typeof value.sha256 !== "string"
+    || !SHA256.test(value.sha256)
+    || value.sha256 !== sha256(bytes)
+  ) {
+    throw new BtrfsNativeHelperError(
+      "bootstrap",
+      "Native Btrfs bootstrap Git pointer is invalid",
+    );
+  }
+  return {
+    kind: "file",
+    identity: parseBootstrapSourceIdentity(value.identity),
+    bytesBase64: value.bytesBase64 as string,
+    bytes: value.bytes as number,
+    sha256: value.sha256,
+  };
+}
+
+function parseBootstrapConstruction(
+  input: unknown,
+): BtrfsBootstrapConstruction {
+  const value = record(input, "bootstrap construction");
+  exactKeys(value, [
+    "bytes",
+    "directories",
+    "entries",
+    "files",
+    "format",
+    "manifestHash",
+    "symlinks",
+  ], "bootstrap construction");
+  if (
+    value.format !== "pi-workflow-btrfs-bootstrap-construction"
+    || typeof value.manifestHash !== "string"
+    || !SHA256.test(value.manifestHash)
+  ) {
+    throw new BtrfsNativeHelperError(
+      "bootstrap",
+      "Native Btrfs bootstrap construction is invalid",
+    );
+  }
+  const entries = BigInt(unsigned(value.entries, "bootstrap entry count"));
+  const directories = BigInt(unsigned(
+    value.directories,
+    "bootstrap directory count",
+  ));
+  const files = BigInt(unsigned(value.files, "bootstrap file count"));
+  const symlinks = BigInt(unsigned(
+    value.symlinks,
+    "bootstrap symbolic-link count",
+  ));
+  const bytes = BigInt(unsigned(value.bytes, "bootstrap byte count"));
+  if (
+    entries < 1n
+    || directories < 1n
+    || entries !== directories + files + symlinks
+    || entries > BigInt(MAX_BOOTSTRAP_ENTRIES)
+    || bytes > BigInt(MAX_BOOTSTRAP_AGGREGATE_BYTES)
+  ) {
+    throw new BtrfsNativeHelperError(
+      "bootstrap",
+      "Native Btrfs bootstrap construction exceeds its bounds",
+    );
+  }
+  return structuredClone(value) as unknown as BtrfsBootstrapConstruction;
+}
+
+function parsePathStateResponse(
+  input: unknown,
+  operation: "state" | "root-state" | "host-state",
+): BtrfsImmutablePathState {
+  const response = record(input, `${operation} result`);
+  exactKeys(response, ["ok", "operation", "state"], `${operation} result`);
+  if (response.ok !== true || response.operation !== operation) {
+    throw new BtrfsNativeHelperError(
+      operation,
+      `Native Btrfs ${operation} result is invalid`,
+    );
+  }
+  return parseImmutablePathState(response.state, operation);
+}
+
+function parsePathIdentityResponse(
+  input: unknown,
+  operation: "identity" | "root-identity",
+): BtrfsImmutablePathIdentity {
+  const response = record(input, `${operation} result`);
+  exactKeys(response, ["identity", "ok", "operation"], `${operation} result`);
+  if (response.ok !== true || response.operation !== operation) {
+    throw new BtrfsNativeHelperError(
+      operation,
+      `Native Btrfs ${operation} result is invalid`,
+    );
+  }
+  return parseImmutablePathIdentity(response.identity);
+}
+
+function parseImmutablePathIdentity(
+  input: unknown,
+): BtrfsImmutablePathIdentity {
+  const value = record(input, "immutable path identity");
+  if (
+    value.format !== "pi-workflow-btrfs-path-identity"
+    || !["absent", "file", "directory", "symlink", "unsupported"].includes(
+      String(value.kind),
+    )
+  ) {
+    throw new BtrfsNativeHelperError(
+      "identity",
+      "Native Btrfs path identity is invalid",
+    );
+  }
+  if (value.kind === "absent") {
+    exactKeys(value, ["format", "kind"], "absent path identity");
+    return {
+      format: "pi-workflow-btrfs-path-identity",
+      kind: "absent",
+    };
+  }
+  exactKeys(value, [
+    "deviceMajor",
+    "deviceMinor",
+    "format",
+    "inode",
+    "kind",
+    "mountId",
+    "subvolumeId",
+  ], "path identity");
+  if (
+    BigInt(unsigned(value.inode, "path inode")) === 0n
+    || BigInt(unsigned(value.subvolumeId, "path subvolume id")) === 0n
+    || BigInt(unsigned(value.mountId, "path mount id")) === 0n
+  ) {
+    throw new BtrfsNativeHelperError(
+      "identity",
+      "Native Btrfs path identity is zero",
+    );
+  }
+  unsigned32(value.deviceMajor, "path device major");
+  unsigned32(value.deviceMinor, "path device minor");
+  return structuredClone(value) as unknown as BtrfsImmutablePathIdentity;
+}
+
+function parseImmutablePathState(
+  input: unknown,
+  operation: "state" | "root-state" | "host-state",
+): BtrfsImmutablePathState {
+  const value = record(input, `${operation} path state`);
+  if (
+    value.format !== "pi-workflow-btrfs-path-state"
+    || !["absent", "file", "directory", "symlink", "unsupported"].includes(
+      String(value.kind),
+    )
+  ) {
+    throw new BtrfsNativeHelperError(
+      operation,
+      "Native Btrfs path state is invalid",
+    );
+  }
+  if (value.kind === "absent") {
+    exactKeys(value, ["format", "kind"], `${operation} absent state`);
+    return {
+      format: "pi-workflow-btrfs-path-state",
+      kind: "absent",
+    };
+  }
+
+  const commonKeys = [
+    "format",
+    "gid",
+    "kind",
+    "linkCount",
+    "mode",
+    "statxAttributeMask",
+    "statxAttributes",
+    "uid",
+    "xattrVisibility",
+    "xattrs",
+  ];
+  const filePropertyKeys = [
+    "cowExtentSizeHint",
+    "extentSizeHint",
+    "fsxFlags",
+    "inodeFlags",
+    "projectId",
+  ];
+  const kindKeys = value.kind === "file"
+    ? ["bytes", "sha256", "sparse"]
+    : value.kind === "symlink"
+    ? ["targetBase64"]
+    : value.kind === "unsupported"
+    ? ["fileType", "rdevMajor", "rdevMinor"]
+    : [];
+  exactKeys(
+    value,
+    [
+      ...commonKeys,
+      ...(
+        value.kind === "symlink" || value.kind === "unsupported"
+          ? []
+          : filePropertyKeys
+      ),
+      ...kindKeys,
+    ],
+    `${operation} ${String(value.kind)} state`,
+  );
+  if (
+    !Number.isSafeInteger(value.mode)
+    || (value.mode as number) < 0
+    || (value.mode as number) > 0o7777
+    || value.xattrVisibility !== "caller"
+  ) {
+    throw new BtrfsNativeHelperError(
+      operation,
+      "Native Btrfs path metadata is invalid",
+    );
+  }
+  unsigned(value.uid, "path owner");
+  unsigned(value.gid, "path group");
+  if (BigInt(unsigned(value.linkCount, "path link count")) === 0n) {
+    throw new BtrfsNativeHelperError(
+      operation,
+      "Native Btrfs path link count is invalid",
+    );
+  }
+  unsigned(value.statxAttributes, "statx attributes");
+  unsigned(value.statxAttributeMask, "statx attribute mask");
+  if (value.kind !== "symlink" && value.kind !== "unsupported") {
+    unsigned(value.inodeFlags, "inode flags");
+    unsigned32(value.fsxFlags, "fsx flags");
+    unsigned32(value.projectId, "project id");
+    unsigned32(value.extentSizeHint, "extent size hint");
+    unsigned32(value.cowExtentSizeHint, "copy-on-write extent size hint");
+  }
+  parsePathXattrs(value.xattrs, operation);
+
+  if (value.kind === "file") {
+    const bytes = unsigned(value.bytes, "file byte length");
+    if (
+      BigInt(bytes) > BigInt(MAX_STATE_FILE_BYTES)
+      || typeof value.sha256 !== "string"
+      || !SHA256.test(value.sha256)
+      || typeof value.sparse !== "boolean"
+    ) {
+      throw new BtrfsNativeHelperError(
+        operation,
+        "Native Btrfs file state is invalid",
+      );
+    }
+  } else if (value.kind === "symlink") {
+    const target = canonicalBase64(
+      value.targetBase64,
+      "symbolic-link target",
+      operation,
+    );
+    if (target.length > MAX_STATE_SYMLINK_BYTES) {
+      throw new BtrfsNativeHelperError(
+        operation,
+        "Native Btrfs symbolic-link target exceeds its bound",
+      );
+    }
+  } else if (value.kind === "unsupported") {
+    if (
+      ![
+        "fifo",
+        "socket",
+        "block-device",
+        "character-device",
+        "subvolume",
+        "other",
+      ].includes(String(value.fileType))
+    ) {
+      throw new BtrfsNativeHelperError(
+        operation,
+        "Native Btrfs unsupported file type is invalid",
+      );
+    }
+    unsigned32(value.rdevMajor, "special device major");
+    unsigned32(value.rdevMinor, "special device minor");
+  }
+  return structuredClone(value) as unknown as BtrfsImmutablePathState;
+}
+
+function parsePathXattrs(
+  input: unknown,
+  operation: "state" | "root-state" | "host-state",
+): BtrfsPathXattr[] {
+  if (!Array.isArray(input) || input.length > MAX_STATE_XATTRS) {
+    throw new BtrfsNativeHelperError(
+      operation,
+      "Native Btrfs xattr set is invalid",
+    );
+  }
+  let previous: Buffer | undefined;
+  let aggregateBytes = 0;
+  const result: BtrfsPathXattr[] = [];
+  for (const entry of input) {
+    const value = record(entry, "path xattr");
+    exactKeys(value, ["nameBase64", "valueBase64"], "path xattr");
+    const name = canonicalBase64(value.nameBase64, "xattr name", operation);
+    const data = canonicalBase64(value.valueBase64, "xattr value", operation);
+    if (
+      name.length < 1
+      || name.length > 255
+      || name.includes(0)
+      || (previous !== undefined && Buffer.compare(previous, name) >= 0)
+    ) {
+      throw new BtrfsNativeHelperError(
+        operation,
+        "Native Btrfs xattr order is invalid",
+      );
+    }
+    aggregateBytes += name.length + data.length;
+    if (aggregateBytes > MAX_STATE_XATTR_BYTES) {
+      throw new BtrfsNativeHelperError(
+        operation,
+        "Native Btrfs xattrs exceed their byte bound",
+      );
+    }
+    previous = name;
+    result.push({
+      nameBase64: value.nameBase64 as string,
+      valueBase64: value.valueBase64 as string,
+    });
+  }
+  return result;
+}
+
+function canonicalBase64(
+  input: unknown,
+  label: string,
+  operation: "state" | "root-state" | "host-state" | "bootstrap",
+): Buffer {
+  if (typeof input !== "string" || input.length % 4 !== 0) {
+    throw new BtrfsNativeHelperError(
+      operation,
+      `Native Btrfs ${label} is invalid`,
+    );
+  }
+  const decoded = Buffer.from(input, "base64");
+  if (decoded.toString("base64") !== input) {
+    throw new BtrfsNativeHelperError(
+      operation,
+      `Native Btrfs ${label} is not canonical base64`,
+    );
+  }
+  return decoded;
+}
+
 function assertInspection(value: BtrfsSubvolumeInspection): void {
   if (
-    value.format !== "pi-workflow-btrfs-inspection-v1"
+    value.format !== "pi-workflow-btrfs-inspection"
     || !UUID.test(value.filesystemUuid)
     || !UUID.test(value.metadataUuid)
     || !UUID.test(value.subvolumeUuid)
@@ -433,9 +1235,9 @@ function assertInspection(value: BtrfsSubvolumeInspection): void {
   }
 }
 
-function assertPhysicalAuthority(value: BtrfsPhysicalAuthorityV1): void {
+function assertPhysicalAuthority(value: BtrfsPhysicalAuthority): void {
   if (
-    value.format !== "pi-workflow-btrfs-physical-authority-v1"
+    value.format !== "pi-workflow-btrfs-physical-authority"
     || !UUID.test(value.filesystemUuid)
     || !UUID.test(value.metadataUuid)
     || !UUID.test(value.subvolumeUuid)
@@ -447,6 +1249,26 @@ function assertPhysicalAuthority(value: BtrfsPhysicalAuthorityV1): void {
   ) {
     throw new TypeError("Btrfs physical authority is invalid");
   }
+}
+
+function assertImmutableAuthority(value: BtrfsPhysicalAuthority): void {
+  assertPhysicalAuthority(value);
+  if (!value.readOnly) {
+    throw new TypeError("Btrfs immutable-state authority must be read-only");
+  }
+}
+
+function physicalAuthorityArguments(
+  authority: BtrfsPhysicalAuthority,
+): string[] {
+  return [
+    authority.filesystemUuid,
+    authority.metadataUuid,
+    authority.subvolumeUuid,
+    authority.parentUuid,
+    authority.receivedUuid,
+    authority.readOnly ? "1" : "0",
+  ];
 }
 
 async function openRealDirectory(input: string, label: string): Promise<fs.promises.FileHandle> {
@@ -535,10 +1357,47 @@ function unsigned(value: unknown, label: string): string {
   return value;
 }
 
+function unsigned32(value: unknown, label: string): string {
+  const parsed = unsigned(value, label);
+  if (BigInt(parsed) > 0xffff_ffffn) {
+    throw new BtrfsNativeHelperError(
+      "protocol",
+      `Native Btrfs ${label} is invalid`,
+    );
+  }
+  return parsed;
+}
+
 function boundedMessage(value: string): string {
   return Array.from(value.replace(/[\u0000-\u001f\u007f]/gu, " ").trim())
     .slice(0, 1_024)
     .join("");
+}
+
+function immutableStateSemanticPath(value: string): string {
+  if (
+    typeof value !== "string"
+    || !value
+    || value.startsWith("/")
+    || value.endsWith("/")
+    || value.includes("\\")
+    || /[\u0000-\u001f\u007f]/u.test(value)
+    || Buffer.from(value, "utf8").toString("utf8") !== value
+    || Buffer.byteLength(value, "utf8") > 4_096
+  ) {
+    throw new TypeError("Btrfs immutable-state semantic path is invalid");
+  }
+  const components = value.split("/");
+  if (components.some(component =>
+    !component
+    || component === "."
+    || component === ".."
+    || component.startsWith(".pi-workflow-")
+    || Buffer.byteLength(component, "utf8") > 255
+  )) {
+    throw new TypeError("Btrfs immutable-state semantic path is invalid");
+  }
+  return value;
 }
 
 function descriptorRelativeDirectory(value: string): string {

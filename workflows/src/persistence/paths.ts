@@ -40,6 +40,31 @@ export function workflowApplyLockRoot(agentDir = getAgentDir()): string {
   return path.join(path.resolve(agentDir), "workflow-locks");
 }
 
+/** Project-global accepted proposal lineage and its managed Q/W/P/C/F tree. */
+export function workflowProposalRoot(agentDir = getAgentDir()): string {
+  return path.join(path.resolve(agentDir), "workflow-projects");
+}
+
+export function workflowProposalProjectRoot(
+  projectId: string,
+  agentDir = getAgentDir(),
+): string {
+  if (!/^project_[a-f0-9]{32}$/u.test(projectId)) {
+    throw new TypeError("Invalid workflow proposal project id");
+  }
+  return path.join(workflowProposalRoot(agentDir), projectId);
+}
+
+export function workflowProposalDatabasePath(
+  projectId: string,
+  agentDir = getAgentDir(),
+): string {
+  return path.join(
+    workflowProposalProjectRoot(projectId, agentDir),
+    "proposal.sqlite",
+  );
+}
+
 export function userWorkflowDir(): string {
   return path.join(getAgentDir(), "workflows");
 }

@@ -6,7 +6,6 @@ import type {
   WorkflowOperationRecord,
   WorkflowScopeCallRecord,
   WorkflowScopeRecord,
-  WorkflowWorkspaceCheckpointRecord,
 } from "../persistence/run-database-types.js";
 import {
   WorkflowRunDatabase,
@@ -15,10 +14,6 @@ import {
 } from "../persistence/run-database.js";
 import type { JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
-import {
-  WorkflowReplayWorkspaceImporter,
-  type WorkflowReplayWorkspaceTarget,
-} from "../workspaces/replay.js";
 import {
   sameWorkflowJoin,
   workflowOperationIdentity,
@@ -29,7 +24,6 @@ const MAX_REVISION_RETRIES = 16;
 
 export type WorkflowCausalReplayFaultPoint =
   | "after-artifacts-materialized"
-  | "after-workspace-restored"
   | "after-call-commit"
   | "after-join-commit";
 
@@ -43,8 +37,7 @@ export type WorkflowReplayMissCode =
   | "completion-authority-changed"
   | "replay-policy-changed"
   | "source-failed"
-  | "non-replayable"
-  | "workspace-required";
+  | "non-replayable";
 
 export interface WorkflowReplayMiss {
   kind: "miss";
@@ -66,8 +59,6 @@ export interface WorkflowReplayHit {
     callKey: string;
   };
   artifacts: number;
-  workspaceCheckpoint?: WorkflowWorkspaceCheckpointRecord;
-  workspaceRestored: boolean;
 }
 
 export type WorkflowReplayDecision = WorkflowReplayMiss | WorkflowReplayHit;
@@ -77,7 +68,6 @@ export interface WorkflowReplayCallRequest {
   semanticKey: string;
   completionAuthority: Exclude<WorkflowScopeCallRecord["completionAuthority"], "structural-join">;
   replayPolicy: WorkflowScopeCallRecord["replayPolicy"];
-  workspace?: WorkflowReplayWorkspaceTarget;
   at: string;
   signal?: AbortSignal;
 }
@@ -102,7 +92,6 @@ export class WorkflowCausalReplayError extends Error {
 /** One explicit source run. Eligibility is reconstructed from durable target replay evidence. */
 export class WorkflowCausalReplay implements Disposable {
   private readonly artifacts: WorkflowReplayArtifactImporter;
-  private readonly workspaces: WorkflowReplayWorkspaceImporter;
   private closed = false;
 
   private constructor(
@@ -114,7 +103,6 @@ export class WorkflowCausalReplay implements Disposable {
     private readonly faultInjector?: (point: WorkflowCausalReplayFaultPoint) => void,
   ) {
     this.artifacts = new WorkflowReplayArtifactImporter(sourceRunDir, source, targetRunDir, target);
-    this.workspaces = new WorkflowReplayWorkspaceImporter(sourceRunDir, source, targetRunDir, target);
   }
 
   static async open(input: {
@@ -180,7 +168,7 @@ export class WorkflowCausalReplay implements Disposable {
     if (operation.status !== "running" && operation.status !== "waiting") {
       throw new WorkflowCausalReplayError(`Replay target operation ${operation.path} is ${operation.status}`);
     }
-    if (operation.kind === "parallel" || operation.kind === "map" || operation.kind === "candidate") {
+    if (operation.kind === "parallel" || operation.kind === "map") {
       throw new WorkflowCausalReplayError("Structural operations complete through causal joins");
     }
     if (request.replayPolicy === "never") {
@@ -188,8 +176,8 @@ export class WorkflowCausalReplay implements Disposable {
     }
     const match = this.matchSourceCall(operation, request);
     if (match.kind === "miss") return match;
-    if (request.replayPolicy === "workspace" && !request.workspace) {
-      return miss("workspace-required", operation.path, "workspace replay requires current target authority");
+    if (request.replayPolicy === "workspace") {
+      return miss("non-replayable", operation.path, "workspace replay is retired");
     }
 
     const artifacts = await this.artifacts.importOperation(
@@ -197,28 +185,6 @@ export class WorkflowCausalReplay implements Disposable {
       request.at,
     );
     this.fault("after-artifacts-materialized");
-    let checkpoint: WorkflowWorkspaceCheckpointRecord | undefined;
-    let workspaceRestored = false;
-    if (request.replayPolicy === "workspace") {
-      const sourceCheckpointId = match.sourceCall.postWorkspaceCheckpointId;
-      const sourceCheckpoint = sourceCheckpointId
-        ? this.source.readWorkspaceCheckpoint(sourceCheckpointId)
-        : undefined;
-      if (!sourceCheckpoint || sourceCheckpoint.operationId !== match.sourceOperation.operationId) {
-        throw new WorkflowCausalReplayError("Replayable workspace call lacks its exact source checkpoint");
-      }
-      const imported = await this.workspaces.importAndRestore({
-        source: sourceCheckpoint,
-        targetOperationId: operation.operationId,
-        target: request.workspace!,
-        createdAt: request.at,
-        ...(request.signal ? { signal: request.signal } : {}),
-      });
-      checkpoint = imported.record;
-      workspaceRestored = imported.restored;
-      this.fault("after-workspace-restored");
-    }
-
     const replay = {
       sourceRunId: this.source.readRun().runId,
       sourceOperationId: match.sourceOperation.operationId,
@@ -241,10 +207,6 @@ export class WorkflowCausalReplay implements Disposable {
           completionAuthority: request.completionAuthority,
           replayPolicy: request.replayPolicy,
           result: structuredClone(match.sourceOperation.result!),
-          ...(checkpoint ? {
-            postWorkspaceCheckpointId: checkpoint.checkpointId,
-            workspaceCheckpoint: checkpoint,
-          } : {}),
           ...(artifacts.length > 0 ? { artifacts } : {}),
           replay,
           at: request.at,
@@ -273,8 +235,6 @@ export class WorkflowCausalReplay implements Disposable {
         callKey: replay.sourceCallKey,
       },
       artifacts: artifacts.length,
-      ...(checkpoint ? { workspaceCheckpoint: checkpoint } : {}),
-      workspaceRestored,
     };
   }
 
@@ -442,9 +402,6 @@ export class WorkflowCausalReplay implements Disposable {
       || call.completionAuthority !== request.completionAuthority || operation.result === undefined) {
       throw new WorkflowCausalReplayError(`Completed operation ${operation.path} is not this replay hit`);
     }
-    const checkpoint = call.postWorkspaceCheckpointId
-      ? this.target.readWorkspaceCheckpoint(call.postWorkspaceCheckpointId)
-      : undefined;
     return {
       kind: "hit",
       operation,
@@ -458,8 +415,6 @@ export class WorkflowCausalReplay implements Disposable {
         callKey: call.replay.sourceCallKey,
       },
       artifacts: this.target.listOperationArtifacts(operation.operationId).length,
-      ...(checkpoint ? { workspaceCheckpoint: checkpoint } : {}),
-      workspaceRestored: false,
     };
   }
 

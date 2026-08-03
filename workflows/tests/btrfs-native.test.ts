@@ -31,7 +31,7 @@ import type {
   WorkflowSubvolumeObjectRecord,
 } from "../src/persistence/run-database-types.js";
 import type { JsonObject } from "../src/types.js";
-import { stableHash } from "../src/utils/hashes.js";
+import { sha256, stableHash } from "../src/utils/hashes.js";
 import {
   createWorkflowProjectBindingInput,
   inspectWorkflowBtrfsProject,
@@ -39,6 +39,9 @@ import {
   type WorkflowBtrfsProjectCatalog,
 } from "../src/workspaces/btrfs-project-storage.js";
 import { projectRoot } from "../src/persistence/paths.js";
+import {
+  BtrfsProposalLiveApplyBackend,
+} from "../src/proposals/live-apply-backend.js";
 
 const execute = promisify(execFile);
 const helper = new BtrfsNativeHelper();
@@ -80,18 +83,147 @@ describe("native Btrfs authority helper", () => {
     await fs.promises.rm(root, { recursive: true, force: true });
   });
 
+  it("binds the native state reader source and binary in a build manifest", async () => {
+    const repository = path.resolve(import.meta.dirname, "..");
+    const nativeRoot = path.join(repository, "dist", "native");
+    const manifest = JSON.parse(await fs.promises.readFile(
+      path.join(nativeRoot, "btrfs-helper.json"),
+      "utf8",
+    )) as {
+      format: string;
+      sourceSha256: string;
+      helper: string;
+      helperSha256: string;
+    };
+    expect(manifest).toMatchObject({
+      format: "pi-workflow-btrfs-native-helper",
+      helper: "workflow-btrfs-helper",
+      bootstrap: {
+        maximumEntries: 100_000,
+        destinationInodes: "fresh-read-write-copy",
+        finalState: "read-only-subvolume",
+      },
+    });
+    expect(sha256(await fs.promises.readFile(
+      path.join(repository, "native", "workflow-btrfs-helper.c"),
+    ))).toBe(manifest.sourceSha256);
+    expect(sha256(await fs.promises.readFile(
+      path.join(nativeRoot, manifest.helper),
+    ))).toBe(manifest.helperSha256);
+  });
+
+  it("inspects and atomically renames host paths without immutable-root authority", async () => {
+    const before = await helper.inspectHostPath({
+      rootPath: project,
+      semanticPath: "src/value",
+    });
+    expect(before).toMatchObject({
+      kind: "file",
+      sha256: sha256(Buffer.from("project\n")),
+    });
+    await fs.promises.writeFile(path.join(project, "src", "stage"), "final\n");
+    await helper.renameWithinHost({
+      rootPath: project,
+      parentRelative: "src",
+      fromName: "stage",
+      toName: "value",
+      mode: "exchange",
+    });
+    expect(await fs.promises.readFile(
+      path.join(project, "src", "value"),
+      "utf8",
+    )).toBe("final\n");
+    expect(await fs.promises.readFile(
+      path.join(project, "src", "stage"),
+      "utf8",
+    )).toBe("project\n");
+    await helper.renameWithinHost({
+      rootPath: project,
+      parentRelative: "src",
+      fromName: "stage",
+      toName: "value",
+      mode: "exchange",
+    });
+    await fs.promises.rm(path.join(project, "src", "stage"));
+  });
+
+  it("publishes exact F and preserves a third live state", async () => {
+    const finalSource = path.join(root, "live-final-source");
+    await btrfs("subvolume", "create", finalSource);
+    subvolumes.push(finalSource);
+    await fs.promises.mkdir(path.join(finalSource, "src"));
+    await fs.promises.writeFile(
+      path.join(finalSource, "src", "value"),
+      "accepted final\n",
+    );
+    const finalObjectId = `obj_${"9".repeat(32)}`;
+    const finalSnapshot = await helper.snapshot({
+      sourcePath: finalSource,
+      parentPath: trees,
+      name: finalObjectId,
+      readOnly: true,
+      expectedSource: await helper.inspect(finalSource),
+    });
+    const finalRoot = path.join(trees, finalObjectId);
+    subvolumes.push(finalRoot);
+    const backend = new BtrfsProposalLiveApplyBackend({
+      projectRoot: project,
+      finalRoot,
+      finalAuthority: btrfsPhysicalAuthority(finalSnapshot),
+      helper,
+    });
+    const signal = new AbortController().signal;
+    const before = await backend.inspectLive("src/value", signal);
+    const final = await backend.inspectFinal("src/value", signal);
+    const entry = {
+      path: "src/value",
+      changeId: `change_${"8".repeat(32)}`,
+      operation: "replace" as const,
+      beforeStateHash: before.stateHash,
+      proposalStateHash: final.stateHash,
+      entryHash: stableHash({
+        path: "src/value",
+        before: before.stateHash,
+        final: final.stateHash,
+      }),
+    };
+    expect((await backend.publish(
+      entry,
+      before,
+      final,
+      signal,
+    )).stateHash).toBe(final.stateHash);
+    expect(await fs.promises.readFile(
+      path.join(project, "src", "value"),
+      "utf8",
+    )).toBe("accepted final\n");
+
+    await fs.promises.writeFile(
+      path.join(project, "src", "value"),
+      "conflicting user edit\n",
+    );
+    const conflict = await backend.publish(entry, before, final, signal);
+    expect(conflict.stateHash).not.toBe(before.stateHash);
+    expect(conflict.stateHash).not.toBe(final.stateHash);
+    expect(await fs.promises.readFile(
+      path.join(project, "src", "value"),
+      "utf8",
+    )).toBe("conflicting user edit\n");
+    await fs.promises.writeFile(path.join(project, "src", "value"), "project\n");
+  });
+
   it("inspects exact roots and derives bounded physical authority", async () => {
     const inspected = await helper.inspect(source);
     const authority = btrfsPhysicalAuthority(inspected);
 
     expect(inspected).toMatchObject({
-      format: "pi-workflow-btrfs-inspection-v1",
+      format: "pi-workflow-btrfs-inspection",
       parentUuid: ZERO_BTRFS_UUID,
       receivedUuid: ZERO_BTRFS_UUID,
       readOnly: false,
     });
     expect(authority).toEqual({
-      format: "pi-workflow-btrfs-physical-authority-v1",
+      format: "pi-workflow-btrfs-physical-authority",
       filesystemUuid: inspected.filesystemUuid,
       metadataUuid: inspected.metadataUuid,
       subvolumeUuid: inspected.subvolumeUuid,
@@ -106,6 +238,316 @@ describe("native Btrfs authority helper", () => {
       operation: "inspect",
       errno: 22,
     } satisfies Partial<BtrfsNativeHelperError>);
+  });
+
+  it("inspects bounded canonical state only through immutable authority", async () => {
+    const fixture = path.join(source, "state-fixture");
+    const largeContent = Buffer.alloc(128 * 1024 + 73);
+    for (let index = 0; index < largeContent.length; index++) {
+      largeContent[index] = index % 251;
+    }
+    await fs.promises.mkdir(fixture, { mode: 0o700 });
+    await fs.promises.mkdir(path.join(source, ".git"), { mode: 0o700 });
+    await fs.promises.writeFile(
+      path.join(source, ".git", "config"),
+      "private\n",
+      { mode: 0o600 },
+    );
+    await fs.promises.writeFile(path.join(fixture, "dense"), "dense bytes\n", {
+      mode: 0o600,
+    });
+    await execute("setfattr", [
+      "-n",
+      "user.z",
+      "-v",
+      "last",
+      path.join(fixture, "dense"),
+    ]);
+    await execute("setfattr", [
+      "-n",
+      "user.a",
+      "-v",
+      "first",
+      path.join(fixture, "dense"),
+    ]);
+    await fs.promises.writeFile(path.join(fixture, "empty"), "");
+    await fs.promises.writeFile(path.join(fixture, "large"), largeContent);
+    await fs.promises.writeFile(path.join(fixture, "nocow"), "");
+    await execute("chattr", ["+C", path.join(fixture, "nocow")]);
+    await fs.promises.writeFile(path.join(fixture, "many-xattrs"), "");
+    for (let index = 0; index < 65; index++) {
+      await execute("setfattr", [
+        "-n",
+        `user.attribute-${String(index).padStart(2, "0")}`,
+        "-v",
+        String(index),
+        path.join(fixture, "many-xattrs"),
+      ]);
+    }
+    const oversized = await fs.promises.open(
+      path.join(fixture, "oversized"),
+      "w",
+      0o600,
+    );
+    try {
+      await oversized.truncate(512 * 1024 * 1024 + 1);
+    } finally {
+      await oversized.close();
+    }
+    const sparse = await fs.promises.open(
+      path.join(fixture, "sparse"),
+      "w",
+      0o600,
+    );
+    try {
+      await sparse.write(Buffer.from("x"), 0, 1, 1024 * 1024);
+    } finally {
+      await sparse.close();
+    }
+    await fs.promises.symlink("dense", path.join(fixture, "link"));
+    await fs.promises.link(
+      path.join(fixture, "dense"),
+      path.join(fixture, "hardlink"),
+    );
+    await execute("mkfifo", [path.join(fixture, "fifo")]);
+    await fs.promises.symlink(
+      "state-fixture",
+      path.join(source, "state-fixture-link"),
+    );
+
+    const sourceInspection = await helper.inspect(source);
+    const snapshotName = "obj_00000000000000000000000000000003";
+    const snapshotPath = path.join(trees, snapshotName);
+    const snapshot = await helper.snapshot({
+      sourcePath: source,
+      parentPath: trees,
+      name: snapshotName,
+      readOnly: true,
+      expectedSource: sourceInspection,
+    });
+    subvolumes.push(snapshotPath);
+    const authority = btrfsPhysicalAuthority(snapshot);
+
+    await expect(helper.inspectImmutableRoot({
+      rootPath: snapshotPath,
+      expectedRoot: authority,
+    })).resolves.toMatchObject({
+      format: "pi-workflow-btrfs-path-state",
+      kind: "directory",
+      inodeFlags: "0",
+      projectId: "0",
+      xattrVisibility: "caller",
+      xattrs: [],
+    });
+    await expect(helper.inspectImmutableRootIdentity({
+      rootPath: snapshotPath,
+      expectedRoot: authority,
+    })).resolves.toMatchObject({
+      format: "pi-workflow-btrfs-path-identity",
+      kind: "directory",
+      inode: "256",
+      subvolumeId: snapshot.subvolumeId,
+    });
+    const dense = await helper.inspectImmutablePath({
+      rootPath: snapshotPath,
+      expectedRoot: authority,
+      semanticPath: "state-fixture/dense",
+    });
+    expect(dense).toMatchObject({
+      format: "pi-workflow-btrfs-path-state",
+      kind: "file",
+      mode: 0o600,
+      uid: String(process.getuid?.() ?? 0),
+      gid: String(process.getgid?.() ?? 0),
+      linkCount: "2",
+      statxAttributes: "0",
+      inodeFlags: "0",
+      fsxFlags: "0",
+      projectId: "0",
+      extentSizeHint: "0",
+      cowExtentSizeHint: "0",
+      xattrVisibility: "caller",
+      xattrs: [
+        {
+          nameBase64: Buffer.from("user.a").toString("base64"),
+          valueBase64: Buffer.from("first").toString("base64"),
+        },
+        {
+          nameBase64: Buffer.from("user.z").toString("base64"),
+          valueBase64: Buffer.from("last").toString("base64"),
+        },
+      ],
+      bytes: "12",
+      sha256: sha256("dense bytes\n"),
+      sparse: false,
+    });
+    if (dense.kind !== "file") throw new Error("expected file state");
+    expect(dense.xattrs).toEqual([
+      {
+        nameBase64: Buffer.from("user.a").toString("base64"),
+        valueBase64: Buffer.from("first").toString("base64"),
+      },
+      {
+        nameBase64: Buffer.from("user.z").toString("base64"),
+        valueBase64: Buffer.from("last").toString("base64"),
+      },
+    ]);
+    const denseIdentity = await helper.inspectImmutablePathIdentity({
+      rootPath: snapshotPath,
+      expectedRoot: authority,
+      semanticPath: "state-fixture/dense",
+    });
+    expect(denseIdentity).toMatchObject({
+      format: "pi-workflow-btrfs-path-identity",
+      kind: "file",
+      inode: String((await fs.promises.lstat(
+        path.join(snapshotPath, "state-fixture", "dense"),
+        { bigint: true },
+      )).ino),
+      subvolumeId: snapshot.subvolumeId,
+    });
+    await expect(helper.inspectImmutablePath({
+      rootPath: snapshotPath,
+      expectedRoot: authority,
+      semanticPath: "state-fixture/empty",
+    })).resolves.toMatchObject({
+      kind: "file",
+      bytes: "0",
+      sha256: sha256(""),
+      sparse: false,
+    });
+    await expect(helper.inspectImmutablePath({
+      rootPath: snapshotPath,
+      expectedRoot: authority,
+      semanticPath: "state-fixture/large",
+    })).resolves.toMatchObject({
+      kind: "file",
+      bytes: String(largeContent.length),
+      sha256: sha256(largeContent),
+      sparse: false,
+    });
+    await expect(helper.inspectImmutablePath({
+      rootPath: snapshotPath,
+      expectedRoot: authority,
+      semanticPath: "state-fixture/sparse",
+    })).resolves.toMatchObject({
+      kind: "file",
+      bytes: "1048577",
+      sparse: true,
+    });
+    await expect(helper.inspectImmutablePath({
+      rootPath: snapshotPath,
+      expectedRoot: authority,
+      semanticPath: "state-fixture/nocow",
+    })).resolves.toMatchObject({
+      kind: "file",
+      inodeFlags: String(0x0080_0000),
+    });
+    await expect(helper.inspectImmutablePath({
+      rootPath: snapshotPath,
+      expectedRoot: authority,
+      semanticPath: "state-fixture/many-xattrs",
+    })).rejects.toMatchObject({
+      operation: "state",
+      errno: 7,
+    });
+    await expect(helper.inspectImmutablePath({
+      rootPath: snapshotPath,
+      expectedRoot: authority,
+      semanticPath: "state-fixture/oversized",
+    })).rejects.toMatchObject({
+      operation: "state",
+      errno: 27,
+    });
+    await expect(helper.inspectImmutablePath({
+      rootPath: snapshotPath,
+      expectedRoot: authority,
+      semanticPath: "state-fixture/link",
+    })).resolves.toMatchObject({
+      kind: "symlink",
+      mode: 0o777,
+      linkCount: "1",
+      targetBase64: Buffer.from("dense").toString("base64"),
+    });
+    await expect(helper.inspectImmutablePath({
+      rootPath: snapshotPath,
+      expectedRoot: authority,
+      semanticPath: "state-fixture/missing",
+    })).resolves.toEqual({
+      format: "pi-workflow-btrfs-path-state",
+      kind: "absent",
+    });
+    await expect(helper.inspectImmutablePathIdentity({
+      rootPath: snapshotPath,
+      expectedRoot: authority,
+      semanticPath: "state-fixture/missing",
+    })).resolves.toEqual({
+      format: "pi-workflow-btrfs-path-identity",
+      kind: "absent",
+    });
+
+    await expect(helper.inspectImmutablePath({
+      rootPath: snapshotPath,
+      expectedRoot: authority,
+      semanticPath: "state-fixture/fifo",
+    })).resolves.toMatchObject({
+      kind: "unsupported",
+      fileType: "fifo",
+      rdevMajor: "0",
+      rdevMinor: "0",
+    });
+    await expect(helper.inspectImmutablePath({
+      rootPath: snapshotPath,
+      expectedRoot: authority,
+      semanticPath: "state-fixture-link/dense",
+    })).rejects.toMatchObject({
+      operation: "state",
+      errno: 40,
+    });
+    await expect(helper.inspectImmutablePath({
+      rootPath: snapshotPath,
+      expectedRoot: authority,
+      semanticPath: ".git/config",
+    })).resolves.toMatchObject({
+      format: "pi-workflow-btrfs-path-state",
+      kind: "file",
+      bytes: "8",
+      sha256: sha256("private\n"),
+    });
+    await expect(helper.inspectImmutablePath({
+      rootPath: source,
+      expectedRoot: btrfsPhysicalAuthority(sourceInspection),
+      semanticPath: "value",
+    })).rejects.toThrow("must be read-only");
+  }, 15_000);
+
+  it("classifies a nested Btrfs subvolume without traversing it", async () => {
+    const nestedRoot = path.join(root, "nested-state-root");
+    const nestedChild = path.join(nestedRoot, "nested");
+    await btrfs("subvolume", "create", nestedRoot);
+    subvolumes.push(nestedRoot);
+    await btrfs("subvolume", "create", nestedChild);
+    subvolumes.push(nestedChild);
+    await btrfs("property", "set", "-ts", nestedRoot, "ro", "true");
+    const authority = btrfsPhysicalAuthority(
+      await helper.inspect(nestedRoot),
+    );
+
+    await expect(helper.inspectImmutablePath({
+      rootPath: nestedRoot,
+      expectedRoot: authority,
+      semanticPath: "nested",
+    })).resolves.toMatchObject({
+      kind: "unsupported",
+      fileType: "subvolume",
+    });
+    await expect(helper.inspectImmutablePathIdentity({
+      rootPath: nestedRoot,
+      expectedRoot: authority,
+      semanticPath: "nested",
+    })).resolves.toMatchObject({
+      kind: "unsupported",
+    });
   });
 
   it("creates and recovers exact read-only and writable snapshots", async () => {
@@ -402,7 +844,7 @@ describe("native Btrfs authority helper", () => {
       runId: "flow_btrfs_project_test",
       canonicalRoot: project,
       cwdRelative: "src",
-      bootstrapVersion: "pi-workflow-btrfs-project-v1",
+      bootstrapFormat: "pi-workflow-btrfs-project",
       launchActionId: actionId,
       launchObjectId: objectId,
       gitPointer: {
@@ -534,7 +976,7 @@ class MemorySubvolumeCatalog implements WorkflowSubvolumeObjectCatalog {
     const existing = this.objects.get(action.objectId);
     if (existing) return existing;
     const authority = {
-      format: "pi-workflow-btrfs-physical-authority-v1" as const,
+      format: "pi-workflow-btrfs-physical-authority" as const,
       filesystemUuid: input.inspection.filesystemUuid,
       metadataUuid: input.inspection.metadataUuid,
       subvolumeUuid: input.inspection.subvolumeUuid,
@@ -615,7 +1057,7 @@ class MemoryProjectCatalog
       ...(input.gitPointer ? { gitPointer: input.gitPointer } : {}),
       storageFilesystemUuid: input.storageFilesystemUuid,
       storageMetadataUuid: input.storageMetadataUuid,
-      bootstrapVersion: input.bootstrapVersion,
+      bootstrapFormat: input.bootstrapFormat,
       launchActionId: input.launchActionId,
       launchObjectId: input.launchObjectId,
     });

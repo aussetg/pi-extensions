@@ -28,7 +28,7 @@ interface WorkflowDescriptorBase {
 export interface WorkflowAgentDescriptor extends WorkflowDescriptorBase {
   kind: "agent-task";
   output: JsonSchema;
-  workspace: "snapshot" | "candidate";
+  workspace: "snapshot" | "proposal";
   network: "none" | "research";
   instructions?: string;
 }
@@ -36,7 +36,7 @@ export interface WorkflowAgentDescriptor extends WorkflowDescriptorBase {
 export interface WorkflowCommandDescriptor extends WorkflowDescriptorBase {
   kind: "command-task";
   output: "summary" | "text" | "json";
-  effect: "read-only" | "temporary" | "candidate";
+  effect: "read-only" | "temporary";
   allowFailure: boolean;
 }
 

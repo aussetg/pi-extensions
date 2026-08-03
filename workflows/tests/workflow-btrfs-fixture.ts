@@ -25,7 +25,7 @@ export function workflowTestProjectBinding(
 ): RegisterWorkflowProjectBindingInput {
   const suffix = stableHash({ runId, root }).slice(7, 39);
   const liveAuthority = {
-    format: "pi-workflow-btrfs-physical-authority-v1" as const,
+    format: "pi-workflow-btrfs-physical-authority" as const,
     filesystemUuid: FILESYSTEM_UUID,
     metadataUuid: METADATA_UUID,
     subvolumeUuid: uuidFromHash(stableHash({ runId, root, kind: "live" })),
@@ -44,7 +44,7 @@ export function workflowTestProjectBinding(
     liveAuthority,
     storageFilesystemUuid: FILESYSTEM_UUID,
     storageMetadataUuid: METADATA_UUID,
-    bootstrapVersion: "pi-workflow-btrfs-project-v1",
+    bootstrapFormat: "pi-workflow-btrfs-project",
     launchActionId: `subvol_action_${suffix}`,
     launchObjectId: `obj_${suffix}`,
     admittedAt,
@@ -152,7 +152,7 @@ export function publishWorkflowTestObject(
     actionId: input.actionId,
     snapshotIoctlErrno: 0,
     inspection: {
-      format: "pi-workflow-btrfs-inspection-v1",
+      format: "pi-workflow-btrfs-inspection",
       filesystemUuid: input.sourceAuthority.filesystemUuid,
       metadataUuid: input.sourceAuthority.metadataUuid,
       subvolumeId: String(
@@ -223,6 +223,7 @@ async function removeEntry(
       throw error;
     }
   }
+  await fs.promises.chmod(target, status.mode | 0o700);
   for (const entry of await fs.promises.readdir(target)) {
     await removeEntry(path.join(target, entry), helper);
   }

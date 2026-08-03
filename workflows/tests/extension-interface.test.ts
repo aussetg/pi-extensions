@@ -14,7 +14,7 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map(root => fs.promises.rm(root, { recursive: true, force: true })));
 });
 
-describe("workflow extension cutover", () => {
+describe("workflow extension interface", () => {
   it("keeps the discovered entry to one lazy session bootstrap", () => {
     const tools: any[] = [];
     const commands: string[] = [];

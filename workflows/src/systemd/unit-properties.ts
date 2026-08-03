@@ -21,6 +21,155 @@ export interface UnitResourcePolicy {
 
 const GIB = 1024 ** 3;
 
+export const PROPOSAL_WRITER_SYSTEMD_POLICY = Object.freeze({
+  user: 2_000,
+  group: 2_000,
+  memoryMaxBytes: 4 * GIB,
+  tasksMax: 512,
+  cpuQuotaPercent: 400,
+  timeoutStopMs: 2_000,
+  workspaceDestination: "/workspace",
+});
+
+export const PROPOSAL_PUBLISHER_SYSTEMD_POLICY = Object.freeze({
+  user: 2_000,
+  group: 2_000,
+  memoryMaxBytes: 512 * 1024 * 1024,
+  tasksMax: 4,
+  runtimeMaxMs: 120_000,
+  timeoutStopMs: 5_000,
+  rootFilesystem: "empty-private-root-with-static-publisher",
+  proposalDestination: "/proposal",
+  candidateDestination: "/candidate",
+});
+
+/** Closed publisher property set mirrored by the reviewed system-manager runner. */
+export function proposalPublisherUnitPropertyAssignments():
+readonly string[] {
+  const policy = PROPOSAL_PUBLISHER_SYSTEMD_POLICY;
+  return Object.freeze([
+    "Type=exec",
+    "CollectMode=inactive-or-failed",
+    `User=${policy.user}`,
+    `Group=${policy.group}`,
+    "SupplementaryGroups=",
+    "Delegate=no",
+    "KillMode=control-group",
+    `TimeoutStopSec=${policy.timeoutStopMs}ms`,
+    `RuntimeMaxSec=${policy.runtimeMaxMs}ms`,
+    `MemoryMax=${policy.memoryMaxBytes}`,
+    "MemorySwapMax=0",
+    "MemoryZSwapMax=0",
+    `TasksMax=${policy.tasksMax}`,
+    "UMask=0077",
+    "NoNewPrivileges=yes",
+    "CapabilityBoundingSet=",
+    "AmbientCapabilities=",
+    "PrivatePIDs=yes",
+    "PrivateNetwork=yes",
+    "PrivateIPC=yes",
+    "PrivateDevices=yes",
+    "PrivateTmp=yes",
+    "ProtectSystem=strict",
+    "InaccessiblePaths=/usr",
+    "ProtectHome=yes",
+    "ProtectControlGroups=yes",
+    "ProtectKernelTunables=yes",
+    "ProtectKernelModules=yes",
+    "ProtectKernelLogs=yes",
+    "ProtectClock=yes",
+    "ProtectHostname=yes",
+    "ProtectProc=invisible",
+    "ProcSubset=pid",
+    "RestrictNamespaces=yes",
+    "RestrictRealtime=yes",
+    "LockPersonality=yes",
+    "MemoryDenyWriteExecute=yes",
+    "KeyringMode=private",
+    "RemoveIPC=yes",
+  ]);
+}
+
+/**
+ * Closed property set submitted to the system manager by the reviewed writer
+ * launcher. This is deliberately separate from user-manager workflow units:
+ * a user service must never be able to impersonate the writer role.
+ */
+export function proposalWriterUnitPropertyAssignments(): readonly string[] {
+  const policy = PROPOSAL_WRITER_SYSTEMD_POLICY;
+  return Object.freeze([
+    "Type=exec",
+    "ExitType=cgroup",
+    "CollectMode=inactive-or-failed",
+    `User=${policy.user}`,
+    `Group=${policy.group}`,
+    "SupplementaryGroups=",
+    "Delegate=no",
+    "KillMode=control-group",
+    `TimeoutStopSec=${policy.timeoutStopMs}ms`,
+    `MemoryMax=${policy.memoryMaxBytes}`,
+    "MemorySwapMax=0",
+    "MemoryZSwapMax=0",
+    `TasksMax=${policy.tasksMax}`,
+    `CPUQuota=${policy.cpuQuotaPercent}%`,
+    "UMask=0077",
+    "NoNewPrivileges=yes",
+    "CapabilityBoundingSet=",
+    "AmbientCapabilities=",
+    "PrivatePIDs=yes",
+    "PrivateNetwork=yes",
+    "PrivateIPC=yes",
+    "PrivateDevices=yes",
+    "PrivateTmp=yes",
+    "ProtectSystem=strict",
+    "ProtectHome=yes",
+    "ProtectControlGroups=yes",
+    "ProtectKernelTunables=yes",
+    "ProtectKernelModules=yes",
+    "ProtectKernelLogs=yes",
+    "ProtectClock=yes",
+    "ProtectHostname=yes",
+    "RestrictNamespaces=yes",
+    "RestrictSUIDSGID=yes",
+    "LockPersonality=yes",
+    "MemoryDenyWriteExecute=yes",
+    "KeyringMode=private",
+    "RemoveIPC=yes",
+  ]);
+}
+
+/** Read-only provider properties used by the mount-revalidation probe. */
+export function proposalProviderUnitPropertyAssignments(input: {
+  uid: number;
+  gid: number;
+}): readonly string[] {
+  integer(input.uid, "provider UID", 1, 0xffff_ffff);
+  integer(input.gid, "provider GID", 1, 0xffff_ffff);
+  return Object.freeze([
+    "Type=exec",
+    "CollectMode=inactive-or-failed",
+    `User=${input.uid}`,
+    `Group=${input.gid}`,
+    "SupplementaryGroups=",
+    "Delegate=no",
+    "KillMode=control-group",
+    "NoNewPrivileges=yes",
+    "CapabilityBoundingSet=",
+    "AmbientCapabilities=",
+    "PrivatePIDs=yes",
+    "PrivateIPC=yes",
+    "PrivateDevices=yes",
+    "PrivateTmp=yes",
+    "ProtectSystem=strict",
+    "ProtectHome=read-only",
+    "ProtectControlGroups=yes",
+    "RestrictNamespaces=yes",
+    "RestrictSUIDSGID=yes",
+    "LockPersonality=yes",
+    "KeyringMode=private",
+  ]);
+}
+
 /**
  * Machine policy for every transient workflow service. These are host policy,
  * not workflow semantics or replay identity.
@@ -37,6 +186,12 @@ export const WORKFLOW_UNIT_POLICIES: Readonly<Record<WorkflowUnitKind, Readonly<
 export interface UnitPropertyOptions {
   policy?: UnitResourcePolicy;
   cpuAffinity?: readonly number[];
+  sandbox?: {
+    network: "host" | "private";
+    inaccessiblePaths?: readonly string[];
+    readOnlyPaths?: readonly string[];
+    readWritePaths?: readonly string[];
+  };
 }
 
 export function unitResourcePolicy(
@@ -78,6 +233,45 @@ export function unitPropertyAssignments(
   if (kind === "coordinator") assignments.push("Restart=on-failure", "RestartSec=250ms");
   if (options.cpuAffinity !== undefined) {
     assignments.push(`CPUAffinity=${normalizeCpuAffinity(options.cpuAffinity).join(" ")}`);
+  }
+  if (options.sandbox) {
+    assignments.push(
+      "UMask=0077",
+      "NoNewPrivileges=yes",
+      "CapabilityBoundingSet=",
+      "AmbientCapabilities=",
+      "PrivatePIDs=yes",
+      "PrivateIPC=yes",
+      "PrivateDevices=yes",
+      "PrivateTmp=yes",
+      "ProtectSystem=strict",
+      "ProtectHome=read-only",
+      "ProtectControlGroups=yes",
+      "ProtectKernelTunables=yes",
+      "ProtectKernelModules=yes",
+      "ProtectKernelLogs=yes",
+      "ProtectClock=yes",
+      "ProtectHostname=yes",
+      "RestrictNamespaces=yes",
+      "RestrictSUIDSGID=yes",
+      "RestrictRealtime=yes",
+      "LockPersonality=yes",
+      "KeyringMode=private",
+      "RemoveIPC=yes",
+      `PrivateNetwork=${options.sandbox.network === "private" ? "yes" : "no"}`,
+      ...nativePathAssignments(
+        "InaccessiblePaths",
+        options.sandbox.inaccessiblePaths,
+      ),
+      ...nativePathAssignments(
+        "ReadOnlyPaths",
+        options.sandbox.readOnlyPaths,
+      ),
+      ...nativePathAssignments(
+        "ReadWritePaths",
+        options.sandbox.readWritePaths,
+      ),
+    );
   }
   return Object.freeze(assignments);
 }
@@ -125,4 +319,29 @@ function integer(value: number, name: string, minimum: number, maximum: number):
   if (!Number.isSafeInteger(value) || value < minimum || value > maximum) {
     throw new Error(`${name} must be an integer from ${minimum} through ${maximum}`);
   }
+}
+
+function nativePathAssignments(
+  property: "InaccessiblePaths" | "ReadOnlyPaths" | "ReadWritePaths",
+  values: readonly string[] | undefined,
+): string[] {
+  if (!values) return [];
+  if (
+    !Array.isArray(values)
+    || values.length > 64
+  ) {
+    throw new Error(`${property} has too many paths`);
+  }
+  return [...new Set(values)].sort().map(value => {
+    if (
+      typeof value !== "string"
+      || !value.startsWith("/")
+      || value !== value.replace(/\/+/gu, "/")
+      || /[\u0000-\u0020\u007f]/u.test(value)
+      || value.split("/").some(part => part === "." || part === "..")
+    ) {
+      throw new Error(`${property} contains an unsafe path`);
+    }
+    return `${property}=${value}`;
+  });
 }

@@ -22,6 +22,21 @@ export const AGENT_PROTOCOL_TOOL_NAMES: readonly string[] = [
   "web_search",
   "web_fetch",
   "workspace_command",
+  "changes_list",
+  "changes_stat",
+  "changes_read",
+  "changes_diff",
+  "changes_promote",
+  "changes_publish_artifact",
+  "changes_discard",
+  "changes_defer",
+  "clarification_request",
+  "changes_finalize",
+  "producer_handoff",
+  "clarification_answer",
+  "proposal_acknowledge",
+  "proposal_reject",
+  "proposal_revise",
 ] satisfies readonly AgentProtocolToolName[];
 
 export interface AgentProtocolErrorBody {

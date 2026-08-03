@@ -6,7 +6,10 @@ import { sdkAgentWorkerDescriptor } from "../src/agents/sdk-descriptor.js";
 import { sandboxedCommandExecutorDescriptor } from "../src/commands/executor-descriptor.js";
 import { HostMeasurementEnvironmentProvider } from "../src/measurements/environment.js";
 import { WorkflowRunCatalog } from "../src/persistence/run-catalog.js";
-import { WorkflowRunDatabaseReader } from "../src/persistence/run-database.js";
+import {
+  WorkflowRunDatabase,
+  WorkflowRunDatabaseReader,
+} from "../src/persistence/run-database.js";
 import {
   readWorkflowInvocationSnapshot,
   type WorkflowLaunchAuthority,
@@ -19,8 +22,14 @@ import {
   DEFAULT_WORKFLOW_SAFETY_CONFIGURATION,
   materializeWorkflowRun,
 } from "../src/runtime/workflow-run-materializer.js";
+import {
+  executePreparedWorkflowRun,
+} from "../src/runtime/prepared-workflow-run.js";
 import { stableHash } from "../src/utils/hashes.js";
 import { stableJson } from "../src/utils/stable-json.js";
+import {
+  normalizeWorkflowProposalRunContext,
+} from "../src/proposals/run-context.js";
 import {
   createWorkflowTestSubvolume,
   removeWorkflowTestTree,
@@ -132,6 +141,140 @@ describe("workflow launch pipeline", () => {
     expect((await fs.promises.readdir(catalog.root))
       .filter(name => name.startsWith(".launch-"))).toEqual([]);
   });
+
+  it("materializes coding from managed accepted Q when the host project is an ordinary directory", async () => {
+    const root = await fs.promises.mkdtemp(
+      path.join(os.homedir(), ".wf-proposal-launch-"),
+    );
+    roots.push(root);
+    const project = path.join(root, "ordinary-project");
+    const cwd = path.join(project, "src");
+    const agentDir = path.join(root, "agent");
+    await Promise.all([
+      fs.promises.mkdir(cwd, { recursive: true }),
+      fs.promises.mkdir(path.join(project, ".git"), {
+        recursive: true,
+      }),
+    ]);
+    await Promise.all([
+      fs.promises.writeFile(
+        path.join(cwd, "index.ts"),
+        "export const value = 1;\n",
+      ),
+      fs.promises.writeFile(
+        path.join(project, "package.json"),
+        JSON.stringify({
+          name: "proposal-launch-fixture",
+          scripts: {
+            test: "true",
+            typecheck: "true",
+          },
+        }) + "\n",
+      ),
+    ]);
+    const registry = new WorkflowRegistry();
+    await registry.refresh(project, {
+      builtinDir: path.resolve("src/builtins"),
+      userDir: path.join(root, "empty-user"),
+      includeProject: false,
+    });
+    const definition = registry.resolve("builtin:coding");
+    const priorAgentDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    let template;
+    try {
+      template = await prepareWorkflowLaunchTemplate({
+        definition,
+        input: { objective: "Update the exported value." },
+        authority: "user",
+        cwd,
+        projectTrusted: false,
+        availableModels: ["test/model"],
+        defaultModel: "test/model",
+        thinking: "off",
+        agentExecutor: sdkAgentWorkerDescriptor(),
+        commandExecutor: sandboxedCommandExecutorDescriptor(),
+        measurementEnvironment:
+          new HostMeasurementEnvironmentProvider().describe(),
+      });
+    } finally {
+      if (priorAgentDir === undefined) {
+        delete process.env.PI_CODING_AGENT_DIR;
+      } else {
+        process.env.PI_CODING_AGENT_DIR = priorAgentDir;
+      }
+    }
+    const catalog = new WorkflowRunCatalog(path.join(root, "runs"));
+    const materialized = await materializeWorkflowRun({
+      catalog,
+      template,
+      cwd,
+      origin: {
+        kind: "interactive",
+        authority: "user",
+        mode: "async",
+        sessionId: "session-proposal-launch",
+      },
+      safety: DEFAULT_WORKFLOW_SAFETY_CONFIGURATION,
+      proposalAgentDir: agentDir,
+      createdAt: "2026-08-02T12:00:00.000Z",
+    });
+    const proposal = normalizeWorkflowProposalRunContext(JSON.parse(
+      await fs.promises.readFile(
+        path.join(
+          materialized.paths.context,
+          "proposal-project.json",
+        ),
+        "utf8",
+      ),
+    ));
+    expect(proposal).toMatchObject({
+      hostProjectRoot: project,
+      hostProjectCwd: cwd,
+      storageRoot: expect.stringContaining(
+        `${path.sep}workflow-projects${path.sep}`,
+      ),
+    });
+    const reader = WorkflowRunDatabaseReader.open(
+      materialized.paths.database,
+    );
+    try {
+      const binding = reader.readProjectBinding()!;
+      expect(binding.canonicalRoot).toBe(
+        path.join(proposal.storageRoot, "trees", proposal.acceptedObjectId),
+      );
+      expect(binding.canonicalRoot).not.toBe(project);
+      expect(await fs.promises.readFile(
+        path.join(
+          materialized.paths.trees,
+          binding.launchObjectId,
+          "src/index.ts",
+        ),
+        "utf8",
+      )).toBe("export const value = 1;\n");
+    } finally {
+      reader.close();
+    }
+    const database = WorkflowRunDatabase.open(materialized.paths.database);
+    try {
+      const outcome = await executePreparedWorkflowRun(
+        materialized.paths.root,
+        database,
+        new AbortController().signal,
+      );
+      expect(outcome).toMatchObject({
+        status: "failed",
+        failure: {
+          category: "effect",
+          summary: expect.stringMatching(
+            /reviewed privileged boundary/iu,
+          ),
+        },
+      });
+    } finally {
+      database.close();
+    }
+  }, 30_000);
 
   it("removes all temporary evidence when materialization is rejected", async () => {
     const fixture = await launchFixture();

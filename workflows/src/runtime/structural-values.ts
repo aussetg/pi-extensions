@@ -72,7 +72,7 @@ export class WorkflowStructuralValueCodec {
       if (identity.kind === "artifact") {
         return { type: "artifact", digest: this.products.artifactRecord(value).digest };
       }
-      // Candidate authority is deliberately unavailable in read-only structured lanes.
+      // Mutable workspace authority is deliberately unavailable in structured lanes.
       this.products.attachableArtifact(value);
       return {
         type: "product",

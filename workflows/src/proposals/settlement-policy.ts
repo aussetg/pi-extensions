@@ -1,0 +1,84 @@
+import { deepFreezeJson } from "../definition/canonical-json.js";
+import type { JsonValue } from "../types.js";
+import { stableHash } from "../utils/hashes.js";
+import {
+  PROPOSAL_HANDOFF_LIMITS,
+  PROPOSAL_HANDOFF_POLICY_HASH,
+} from "./handoff-contract.js";
+import { PROPOSAL_CURATION_POLICY_HASH } from "./curation-contract.js";
+import { PROPOSAL_PROJECTION_POLICY_HASH } from "./projection-policy.js";
+import { PROPOSAL_VERIFICATION_POLICY_HASH } from "./verification-policy.js";
+
+export const PROPOSAL_SETTLEMENT_LIMITS = deepFreezeJson({
+  maximumObjectsPerStore: 4_096,
+  maximumAccountingEntriesPerObject:
+    PROPOSAL_HANDOFF_LIMITS.path.maximumCandidatePaths,
+  maximumAccountingLogicalBytesPerObject:
+    PROPOSAL_HANDOFF_LIMITS.retention.maximumRetainedBytesPerProject,
+  minimumFreeBytesForSettlement: 16 * 1024 * 1024,
+  maximumRetentionRows: 1_024,
+} as unknown as JsonValue) as unknown as {
+  readonly maximumObjectsPerStore: 4_096;
+  readonly maximumAccountingEntriesPerObject: number;
+  readonly maximumAccountingLogicalBytesPerObject: number;
+  readonly minimumFreeBytesForSettlement: number;
+  readonly maximumRetentionRows: 1_024;
+};
+
+/**
+ * Settlement has one final semantic commit and one startup reconciliation path.
+ * Physical cleanup remains deliberately outside this policy.
+ */
+export const PROPOSAL_SETTLEMENT_POLICY = deepFreezeJson({
+  format: "pi-workflow-proposal-settlement-policy",
+  formatVersion: 1,
+  policyHashes: {
+    handoff: PROPOSAL_HANDOFF_POLICY_HASH,
+    curation: PROPOSAL_CURATION_POLICY_HASH,
+    projection: PROPOSAL_PROJECTION_POLICY_HASH,
+    verification: PROPOSAL_VERIFICATION_POLICY_HASH,
+  },
+  commit: {
+    sqliteJournal: "wal",
+    sqliteSynchronous: "full",
+    transaction: "immediate",
+    acceptedLineage: "same-transaction",
+    exactFinalObject: "same-transaction",
+    inventoryAndProtectedArtifacts: "exact-content-addressed-references",
+    producerIntentAndCausalMessages: "exact-append-only-hashes",
+    selectionAndArtifacts: "exact-selection-and-publication-receipts",
+    projectionInspectionVerificationAndAcknowledgement:
+      "exact-current-hashes",
+    processAbsence: "complete-current-selection",
+    workflowOutcome: "success-in-same-transaction",
+    directReducerSettlement: false,
+  },
+  recovery: {
+    source: "sqlite-snapshot-plus-exact-managed-object-scan",
+    everyTransition: true,
+    everyManagedObject: true,
+    repeatedObservation: "content-addressed-idempotent",
+    identityMismatch: "unresolved-never-accepted",
+    sourceStall: "wait-or-remain-unresolved",
+    automaticPopulatedSubvolumeDeletion: false,
+  },
+  retention: {
+    accounting: "bounded-logical-tree-bytes",
+    incompleteAccounting: "visible-and-blocks-new-mutations",
+    age: "classified-time-minus-physical-creation-time",
+    cleanup: "manual-separate-verified-effect",
+    onLimit: PROPOSAL_HANDOFF_LIMITS.retention.onLimit,
+  },
+  storage: {
+    observation: "statfs-managed-object-store",
+    settlementReserveBytes:
+      PROPOSAL_SETTLEMENT_LIMITS.minimumFreeBytesForSettlement,
+    exhaustion: "rollback-or-reject-without-semantic-advance",
+  },
+  limits: PROPOSAL_SETTLEMENT_LIMITS,
+  productionAdmission: false,
+} as unknown as JsonValue);
+
+export const PROPOSAL_SETTLEMENT_POLICY_HASH = stableHash(
+  PROPOSAL_SETTLEMENT_POLICY,
+);

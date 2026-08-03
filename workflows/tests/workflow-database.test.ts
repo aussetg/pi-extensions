@@ -189,7 +189,7 @@ describe("workflow run database", () => {
       liveAuthorityHash: project.liveAuthorityHash,
       storageFilesystemUuid: project.storageFilesystemUuid,
       storageMetadataUuid: project.storageMetadataUuid,
-      bootstrapVersion: project.bootstrapVersion,
+      bootstrapFormat: project.bootstrapFormat,
       launchActionId: project.launchActionId,
       launchObjectId: project.launchObjectId,
     }));
@@ -208,7 +208,7 @@ describe("workflow run database", () => {
       liveAuthority: sourceAuthority,
       storageFilesystemUuid: project.storageFilesystemUuid,
       storageMetadataUuid: project.storageMetadataUuid,
-      bootstrapVersion: project.bootstrapVersion,
+      bootstrapFormat: project.bootstrapFormat,
       launchActionId: project.launchActionId,
       launchObjectId: project.launchObjectId,
       admittedAt: later(1),
@@ -1877,7 +1877,7 @@ function createDatabase(options: {
           storageFilesystemUuid:
             options.project.liveAuthority.filesystemUuid,
           storageMetadataUuid: options.project.liveAuthority.metadataUuid,
-          bootstrapVersion: "pi-workflow-btrfs-project-v1",
+          bootstrapFormat: "pi-workflow-btrfs-project",
           launchActionId: options.project.launchActionId,
           launchObjectId: options.project.launchObjectId,
           admittedAt: "2026-01-01T00:00:00.000Z",
@@ -2202,7 +2202,7 @@ function hash(value: string): string { return sha256(value); }
 
 function btrfsAuthority(subvolumeUuid: string, readOnly: boolean) {
   return {
-    format: "pi-workflow-btrfs-physical-authority-v1" as const,
+    format: "pi-workflow-btrfs-physical-authority" as const,
     filesystemUuid: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
     metadataUuid: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
     subvolumeUuid,
@@ -2219,7 +2219,7 @@ function btrfsInspection(input: {
 }) {
   return {
     ...btrfsAuthority(input.subvolumeUuid, input.readOnly),
-    format: "pi-workflow-btrfs-inspection-v1" as const,
+    format: "pi-workflow-btrfs-inspection" as const,
     parentUuid: input.parentUuid,
     subvolumeId: "256",
     generation: "10",
@@ -2244,7 +2244,7 @@ function registerBtrfsProject(
     liveAuthority,
     storageFilesystemUuid: liveAuthority.filesystemUuid,
     storageMetadataUuid: liveAuthority.metadataUuid,
-    bootstrapVersion: "pi-workflow-btrfs-project-v1",
+    bootstrapFormat: "pi-workflow-btrfs-project",
     launchActionId,
     launchObjectId,
     admittedAt: later(0),

@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -37,9 +37,38 @@ try {
   await fs.promises.cp(path.join(sourceRoot, "builtins"), path.join(temporary, "src", "builtins"), {
     recursive: true,
   });
-  await compileNativeProgram(
-    path.join(root, "native", "workflow-btrfs-helper.c"),
-    path.join(temporary, "native", "workflow-btrfs-helper"),
+  const helperSource = path.join(
+    root,
+    "native",
+    "workflow-btrfs-helper.c",
+  );
+  const helper = path.join(
+    temporary,
+    "native",
+    "workflow-btrfs-helper",
+  );
+  await compileNativeProgram(helperSource, helper);
+  await fs.promises.writeFile(
+    path.join(temporary, "native", "btrfs-helper.json"),
+    `${JSON.stringify({
+      format: "pi-workflow-btrfs-native-helper",
+      sourceSha256: await sha256File(helperSource),
+      helper: "workflow-btrfs-helper",
+      helperSha256: await sha256File(helper),
+      maximumFileBytes: 512 * 1024 * 1024,
+      maximumXattrsPerObject: 64,
+      maximumXattrBytesPerObject: 256 * 1024,
+      bootstrap: {
+        maximumEntries: 100_000,
+        maximumAggregateBytes: 4 * 1024 * 1024 * 1024,
+        maximumDepth: 128,
+        maximumGitPointerBytes: 8 * 1024,
+        sourceKinds: ["directory", "regular-file", "symbolic-link"],
+        destinationInodes: "fresh-read-write-copy",
+        finalState: "read-only-subvolume",
+      },
+    }, null, 2)}\n`,
+    { encoding: "utf8", mode: 0o600 },
   );
   const sendBroker = path.join(
     temporary,
@@ -60,9 +89,9 @@ try {
     deleteBroker,
   );
   await fs.promises.writeFile(
-    path.join(temporary, "native", "privileged-brokers.json"),
+    path.join(temporary, "native", "proposal-native-brokers.json"),
     `${JSON.stringify({
-      format: "pi-workflow-btrfs-privileged-brokers-v1",
+      format: "pi-workflow-proposal-native-brokers-v1",
       brokers: [
         {
           operation: "send-no-data",
@@ -82,6 +111,257 @@ try {
     }, null, 2)}\n`,
     { encoding: "utf8", mode: 0o600 },
   );
+  const collectorSource = path.join(
+    root,
+    "native",
+    "workflow-proposal-collector.c",
+  );
+  const collector = path.join(
+    temporary,
+    "native",
+    "workflow-proposal-collector",
+  );
+  const inventoryRunnerSource = path.join(
+    root,
+    "native",
+    "workflow-proposal-inventory-runner.c",
+  );
+  const inventoryRunner = path.join(
+    temporary,
+    "native",
+    "workflow-proposal-inventory-runner",
+  );
+  await compileNativeProgram(collectorSource, collector, ["-lcrypto"]);
+  await compileNativeProgram(
+    inventoryRunnerSource,
+    inventoryRunner,
+    ["-lsystemd"],
+  );
+  const parserEntry = path.join(
+    temporary,
+    "src",
+    "agents",
+    "proposal-inventory-parser-entry.js",
+  );
+  await fs.promises.writeFile(
+    path.join(temporary, "native", "proposal-inventory.json"),
+    `${JSON.stringify({
+      format: "pi-workflow-proposal-inventory-native",
+      formatVersion: 1,
+      collectorMechanism: "direct-systemd-dedicated-uid",
+      productionAdmission: false,
+      storage: { uid: 1000, gid: 1000 },
+      collectorIdentity: {
+        uid: 2000,
+        gid: 2000,
+        supplementaryGroups: "primary-only",
+        capabilities: "all-five-empty",
+        noNewPrivileges: true,
+      },
+      runner: {
+        sourceSha256: await sha256File(inventoryRunnerSource),
+        file: "workflow-proposal-inventory-runner",
+        sha256: await sha256File(inventoryRunner),
+        manager: "system",
+      },
+      collector: {
+        sourceSha256: await sha256File(collectorSource),
+        file: "workflow-proposal-collector",
+        sha256: await sha256File(collector),
+      },
+      broker: {
+        sourceSha256: await sha256File(path.join(
+          root,
+          "native",
+          "workflow-btrfs-send-broker.c",
+        )),
+        commonSourceSha256: await sha256File(path.join(
+          root,
+          "native",
+          "workflow-btrfs-broker-common.h",
+        )),
+        file: "workflow-btrfs-send-broker",
+        sha256: await sha256File(sendBroker),
+        operation: "send-no-data-pipe",
+        flags: 9,
+        protocolVersion: 1,
+      },
+      parser: {
+        mechanism: "reviewed-systemd-setpriv-bootstrap",
+        manager: "system",
+        uid: 1000,
+        gid: 1000,
+        supplementaryGroups: "empty",
+        entry: "../src/agents/proposal-inventory-parser-entry.js",
+        entrySha256: await sha256File(parserEntry),
+        stateReader: "workflow-btrfs-helper",
+        stateReaderSha256: await sha256File(helper),
+        setpriv: "/usr/bin/setpriv",
+        setprivSha256: await sha256File("/usr/bin/setpriv"),
+      },
+      bounds: {
+        pipeCapacityBytes: 1024 * 1024,
+        maximumStreamBytes: 256 * 1024 * 1024,
+        deadlineMilliseconds: 120000,
+      },
+    }, null, 2)}\n`,
+    { encoding: "utf8", mode: 0o600 },
+  );
+  const publisherSource = path.join(
+    root,
+    "native",
+    "workflow-proposal-publisher.c",
+  );
+  const publisher = path.join(
+    temporary,
+    "native",
+    "workflow-proposal-publisher",
+  );
+  const publisherRunnerSource = path.join(
+    root,
+    "native",
+    "workflow-proposal-publisher-runner.c",
+  );
+  const publisherRunner = path.join(
+    temporary,
+    "native",
+    "workflow-proposal-publisher-runner",
+  );
+  await compileNativeProgram(publisherSource, publisher, ["-static-pie"]);
+  await compileNativeProgram(
+    publisherRunnerSource,
+    publisherRunner,
+    ["-lsystemd"],
+  );
+  const idmapSource = path.join(
+    root,
+    "native",
+    "workflow-idmap-mount.c",
+  );
+  const idmapHelper = path.join(
+    temporary,
+    "native",
+    "workflow-idmap-mount",
+  );
+  await compileNativeProgram(idmapSource, idmapHelper);
+  const writerLauncherSource = path.join(
+    root,
+    "native",
+    "workflow-writer-launcher.c",
+  );
+  const writerLauncher = path.join(
+    temporary,
+    "native",
+    "workflow-writer-launcher",
+  );
+  await compileNativeProgram(
+    writerLauncherSource,
+    writerLauncher,
+    ["-lsystemd"],
+  );
+  const writerSupervisor = path.join(
+    temporary,
+    "src",
+    "agents",
+    "writer-supervisor-entry.js",
+  );
+  await fs.promises.writeFile(
+    path.join(temporary, "native", "proposal-writer.json"),
+    `${JSON.stringify({
+      format: "pi-workflow-proposal-writer-native",
+      productionAdmission: false,
+      writer: {
+        uid: 2000,
+        gid: 2000,
+        supplementaryGroups: "primary-only",
+      },
+      storage: { uid: 1000, gid: 1000 },
+      idmap: {
+        sourceSha256: await sha256File(idmapSource),
+        file: "workflow-idmap-mount",
+        sha256: await sha256File(idmapHelper),
+        writer: "1000:2000:1-read-write",
+        provider: "1000:1000:1-read-only",
+      },
+      launcher: {
+        sourceSha256: await sha256File(writerLauncherSource),
+        file: "workflow-writer-launcher",
+        sha256: await sha256File(writerLauncher),
+        manager: "system",
+        control: "anonymous-stdin-stdout-pipes",
+      },
+      supervisor: {
+        file: "../src/agents/writer-supervisor-entry.js",
+        sha256: await sha256File(writerSupervisor),
+        nodeFlags: ["--jitless", "--no-expose-wasm"],
+      },
+    }, null, 2)}\n`,
+    { encoding: "utf8", mode: 0o600 },
+  );
+  const projectionPolicyModule = await import(pathToFileURL(path.join(
+    temporary,
+    "src",
+    "proposals",
+    "projection-policy.js",
+  )).href);
+  await fs.promises.writeFile(
+    path.join(temporary, "native", "proposal-projection.json"),
+    `${JSON.stringify({
+      format: "pi-workflow-proposal-projection-native",
+      formatVersion: 1,
+      projectionPolicyHash:
+        projectionPolicyModule.PROPOSAL_PROJECTION_POLICY_HASH,
+      productionAdmission: false,
+      identity: {
+        uid: 2000,
+        gid: 2000,
+        supplementaryGroups: "primary-only",
+        capabilities: "all-five-empty",
+        noNewPrivileges: true,
+      },
+      views: {
+        helper: "workflow-idmap-mount",
+        helperSourceSha256: await sha256File(idmapSource),
+        helperSha256: await sha256File(idmapHelper),
+        proposal: "storage-1000-to-publisher-2000-read-only",
+        candidate: "storage-1000-to-publisher-2000-read-write",
+      },
+      runner: {
+        sourceSha256: await sha256File(publisherRunnerSource),
+        file: "workflow-proposal-publisher-runner",
+        sha256: await sha256File(publisherRunner),
+        manager: "system",
+        proposalMount: "/proposal",
+        candidateMount: "/candidate",
+      },
+      publisher: {
+        sourceSha256: await sha256File(publisherSource),
+        file: "workflow-proposal-publisher",
+        sha256: await sha256File(publisher),
+        protocol: "canonical-fd-plan-v1",
+        linkage: "static-pie",
+        rootFilesystem: "empty-private-root",
+        lookup: [
+          "RESOLVE_BENEATH",
+          "RESOLVE_NO_XDEV",
+          "RESOLVE_NO_MAGICLINKS",
+          "RESOLVE_NO_SYMLINKS",
+        ],
+        regularFileCopy: "read-write-fresh-inode",
+        reflinks: false,
+      },
+      limits: {
+        entries: 10_000,
+        planBytes: 16 * 1024 * 1024,
+        nativeReceiptBytes: 32 * 1024 * 1024,
+        fileBytes: 512 * 1024 * 1024,
+        aggregateBytes: 4 * 1024 * 1024 * 1024,
+        symlinkBytes: 4_096,
+        runtimeMilliseconds: 120_000,
+      },
+    }, null, 2)}\n`,
+    { encoding: "utf8", mode: 0o600 },
+  );
   await fs.promises.writeFile(
     path.join(temporary, "runtime.json"),
     `${JSON.stringify({ version: runtimeVersion })}\n`,
@@ -95,7 +375,7 @@ try {
   throw error;
 }
 
-async function compileNativeProgram(sourcePath, targetPath) {
+async function compileNativeProgram(sourcePath, targetPath, libraries = []) {
   await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
   const argv = [
     "-std=c17",
@@ -113,6 +393,7 @@ async function compileNativeProgram(sourcePath, targetPath) {
     "-o",
     targetPath,
     sourcePath,
+    ...libraries,
   ];
   await new Promise((resolve, reject) => {
     const child = spawn("/usr/bin/cc", argv, {

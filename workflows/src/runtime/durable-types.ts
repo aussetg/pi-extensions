@@ -90,7 +90,7 @@ export interface ArtifactRef {
 }
 
 export interface WorkspaceRef {
-  kind: "snapshot" | "candidate";
+  kind: "snapshot" | "candidate" | "proposal";
   workspaceId: string;
   objectId: string;
   authorityHash: string;
@@ -151,7 +151,22 @@ export type AgentMediatedToolName =
   | "delete_file"
   | "web_search"
   | "web_fetch"
-  | "workspace_command";
+  | "workspace_command"
+  | "changes_list"
+  | "changes_stat"
+  | "changes_read"
+  | "changes_diff"
+  | "changes_promote"
+  | "changes_publish_artifact"
+  | "changes_discard"
+  | "changes_defer"
+  | "clarification_request"
+  | "changes_finalize"
+  | "producer_handoff"
+  | "clarification_answer"
+  | "proposal_acknowledge"
+  | "proposal_reject"
+  | "proposal_revise";
 export type AgentProtocolToolName = AgentTerminalToolName | AgentMediatedToolName;
 
 /** Minimal durable agent-session shape used by the restart supervisor. */

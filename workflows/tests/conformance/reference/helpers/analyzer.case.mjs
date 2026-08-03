@@ -19,21 +19,6 @@ test("accepts a named effectful helper as the exact map callback", () => {
   );
 });
 
-test("propagates candidate context through direct local helper calls", () => {
-  const analysis = analyzeHelpers(`
-    async function run(flow) {
-      async function implement(workspace) {
-        return await flow.agent(writer, { workspace, prompt: "write" });
-      }
-      return await flow.candidate(async workspace => await implement(workspace));
-    }
-  `);
-  assert.deepEqual(
-    analysis.functions.find((fn) => fn.name === "implement").contexts,
-    ["candidate"],
-  );
-});
-
 test("accepts directly called helpers in native loops", () => {
   const analysis = analyzeHelpers(`
     async function run(flow) {
@@ -83,7 +68,7 @@ test("rejects effectful helper escape and dynamic dispatch", () => {
   `), /may not escape or use dynamic dispatch/);
 });
 
-test("rejects human/apply effects reachable from concurrent callbacks", () => {
+test("rejects human effects reachable from concurrent callbacks", () => {
   assert.throws(() => analyzeHelpers(`
     async function run(flow, args) {
       async function ask(item) { return await flow.ask({ prompt: item, response: Answer }); }

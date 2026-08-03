@@ -14,6 +14,39 @@ import type {
   WorkflowPresentationGroupStatus,
   WorkflowPresentationItemStatus,
 } from "../runtime/presentation-contract.js";
+import type {
+  AnyProposalMessageRecord,
+  ProposalCommandAttempt,
+  ProposalCommandAttemptResult,
+  ProposalMessageDelivery,
+  ProposalObservedInventory,
+  ProposalPhysicalObservation,
+  ProposalProtectedSet,
+  ProposalRecoveryRecord,
+  ProposalSelectionRevision,
+  ProposalSourceCheckpointReference,
+  ProposalTransitionReservation,
+  ProposalTransitionState,
+} from "../proposals/handoff-types.js";
+import type {
+  AppendProposalCurationToolReceiptInput,
+  ProposalCurationToolReceipt,
+} from "../proposals/curation-contract.js";
+import type { ProposalPublishedArtifacts } from "../proposals/projection.js";
+import type {
+  WorkflowProposalAcceptedObjectObservation,
+  WorkflowProposalAcceptedObjectRecovery,
+  WorkflowProposalPhysicalAccounting,
+  WorkflowProposalStorageObservation,
+  WorkflowProposalWorkflowSettlementRecord,
+} from "../proposals/settlement.js";
+import type {
+  WorkflowProposalLiveApplicationRecord,
+} from "../proposals/live-apply.js";
+
+export type {
+  WorkflowProposalLiveApplicationRecord,
+} from "../proposals/live-apply.js";
 
 export type WorkflowRunStatus =
   | "queued"
@@ -351,7 +384,7 @@ export interface WorkflowCoordinatorTelemetryRecord {
 }
 
 export interface WorkflowBtrfsPhysicalAuthorityRecord {
-  format: "pi-workflow-btrfs-physical-authority-v1";
+  format: "pi-workflow-btrfs-physical-authority";
   filesystemUuid: string;
   metadataUuid: string;
   subvolumeUuid: string;
@@ -364,7 +397,7 @@ export type WorkflowBtrfsSubvolumeInspectionRecord = Omit<
   WorkflowBtrfsPhysicalAuthorityRecord,
   "format"
 > & {
-  format: "pi-workflow-btrfs-inspection-v1";
+  format: "pi-workflow-btrfs-inspection";
   subvolumeId: string;
   generation: string;
   changeTransaction: string;
@@ -457,7 +490,9 @@ export interface WorkflowProjectBindingRecord {
   gitPointer?: WorkflowProjectGitPointerRecord;
   storageFilesystemUuid: string;
   storageMetadataUuid: string;
-  bootstrapVersion: "pi-workflow-btrfs-project-v1";
+  bootstrapFormat:
+    | "pi-workflow-btrfs-project"
+    | "pi-workflow-proposal-source";
   launchActionId: string;
   launchObjectId: string;
   bindingHash: string;
@@ -692,6 +727,225 @@ export interface WorkflowCandidateApplyRecord {
   verificationBindingHash: string;
   authorityHash: string;
   appliedAt: string;
+}
+
+/** Initial immutable Q and policy binding for one managed project. */
+export interface WorkflowManagedProjectRecord {
+  format: "pi-workflow-managed-project";
+  formatVersion: 1;
+  projectId: string;
+  initialSource: ProposalSourceCheckpointReference;
+  policyHash: string;
+  registeredAt: string;
+  projectHash: string;
+}
+
+/** Current accepted pointer. History is retained at every revision. */
+export interface WorkflowAcceptedLineageRecord {
+  format: "pi-workflow-accepted-lineage";
+  formatVersion: 1;
+  projectId: string;
+  revision: number;
+  acceptedObjectId: string;
+  acceptedObjectReceiptHash: string;
+  acceptedAuthorityHash: string;
+  lineageHash: string;
+  sourceTransitionId: string | null;
+  policyHash: string;
+  acceptedAt: string;
+  recordHash: string;
+}
+
+export type WorkflowProposalArtifactKind =
+  | "observed-inventory"
+  | "protected-set";
+
+/** Verified content-addressed body kept outside SQLite. */
+export interface WorkflowProposalArtifactRecord {
+  digest: string;
+  kind: WorkflowProposalArtifactKind;
+  mediaType: "application/json";
+  bytes: number;
+  bodyName: string;
+  contentHash: string;
+  recordHash: string;
+  createdAt: string;
+  verifiedAt: string;
+}
+
+export interface WorkflowProposalArtifactOrphanRecord {
+  bodyName: string;
+  digest: string;
+  bytes: number;
+}
+
+export interface WorkflowProposalInventoryArtifacts {
+  inventory: WorkflowProposalArtifactRecord;
+  protectedSet: WorkflowProposalArtifactRecord;
+}
+
+/** Bounded SQLite projection of one immutable inventory entry. */
+export interface WorkflowProposalInventoryIndexRecord {
+  ordinal: number;
+  changeId: string;
+  path: string;
+  operation: "create" | "delete" | "replace";
+  beforeKind:
+    | "absent"
+    | "directory"
+    | "file"
+    | "symlink"
+    | "unsupported";
+  afterKind: WorkflowProposalInventoryIndexRecord["beforeKind"];
+  protected: boolean;
+  protectionReasons: string[];
+  dependencyCount: number;
+  changeHash: string;
+}
+
+export interface WorkflowProposalInventoryPage {
+  entries: WorkflowProposalInventoryIndexRecord[];
+  nextOrdinal?: number;
+}
+
+export interface WorkflowProposalSelectionDecisionIndexRecord {
+  selectionRevision: number;
+  ordinal: number;
+  kind: "project" | "artifact";
+  decisionId: string;
+  action:
+    | "promote"
+    | "discard"
+    | "defer"
+    | "protected"
+    | "publish-artifact";
+  scope: "exact" | "prefix";
+  path: string;
+  changeCount: number;
+  decisionHash: string;
+}
+
+export interface WorkflowProposalCommandApplication {
+  state: ProposalTransitionState;
+  attempt: ProposalCommandAttemptResult;
+  replayedAttempt: boolean;
+}
+
+export interface WorkflowProposalCommandInput {
+  attempt: ProposalCommandAttempt;
+  inventoryArtifacts?: WorkflowProposalInventoryArtifacts;
+}
+
+export interface WorkflowProposalCurationToolApplication {
+  receipt: ProposalCurationToolReceipt;
+  replayed: boolean;
+}
+
+export interface WorkflowProposalCurationToolInput {
+  receipt: AppendProposalCurationToolReceiptInput;
+}
+
+export interface WorkflowProposalMessageDeliveryRecord {
+  transitionId: string;
+  delivery: ProposalMessageDelivery;
+}
+
+export type WorkflowProposalRetentionClassification =
+  | "accepted"
+  | "active-proposal"
+  | "retained-rejected"
+  | "unresolved"
+  | "orphaned";
+
+export interface WorkflowProposalRetentionRecord {
+  classificationId: string;
+  transitionId: string | null;
+  objectId: string;
+  role: "Q" | "W" | "P" | "C" | "F" | null;
+  classification: WorkflowProposalRetentionClassification;
+  exists: boolean;
+  readOnly: boolean | null;
+  createdAt: string;
+  ageMilliseconds: number;
+  logicalBytes: string | null;
+  sizeComplete: boolean;
+  recoveryHash: string | null;
+  classificationHash: string;
+  classifiedAt: string;
+}
+
+export interface WorkflowProposalStartupObservation {
+  transitions: Array<{
+    transitionId: string;
+    objects: ProposalPhysicalObservation[];
+  }>;
+  orphanedObjects: ProposalPhysicalObservation[];
+  acceptedObjects?: WorkflowProposalAcceptedObjectObservation[];
+  accounting?: WorkflowProposalPhysicalAccounting[];
+  storage?: WorkflowProposalStorageObservation;
+}
+
+export interface WorkflowProposalStartupReconciliation {
+  recoveries: ProposalRecoveryRecord[];
+  acceptedRecoveries: WorkflowProposalAcceptedObjectRecovery[];
+  retention: WorkflowProposalRetentionRecord[];
+}
+
+export interface WorkflowProposalDatabaseSnapshot {
+  managedProjects: WorkflowManagedProjectRecord[];
+  acceptedLineages: WorkflowAcceptedLineageRecord[];
+  transitions: ProposalTransitionState[];
+  liveApplications: WorkflowProposalLiveApplicationRecord[];
+}
+
+export interface WorkflowProposalSettlementInput {
+  attempt: ProposalCommandAttempt;
+  physicalObjects: ProposalPhysicalObservation[];
+  acceptedSource: WorkflowProposalAcceptedObjectObservation;
+  storage: WorkflowProposalStorageObservation;
+  publishedArtifacts: ProposalPublishedArtifacts;
+}
+
+export interface WorkflowProposalSettlementApplication {
+  application: WorkflowProposalCommandApplication;
+  workflowSettlement: WorkflowProposalWorkflowSettlementRecord;
+}
+
+export interface WorkflowProposalInventoryArtifactInput {
+  inventory: ProposalObservedInventory;
+  protectedSet: ProposalProtectedSet;
+  createdAt: string;
+}
+
+export interface WorkflowProposalMessagePage {
+  messages: AnyProposalMessageRecord[];
+  deliveries: ProposalMessageDelivery[];
+}
+
+export interface WorkflowProposalTransitionSummary {
+  reservation: ProposalTransitionReservation;
+  status: ProposalTransitionState["status"];
+  revision: number;
+  stateHash: string;
+  inventoryHash: string | null;
+  protectedSetHash: string | null;
+  currentSelection: ProposalSelectionRevision | null;
+}
+
+export interface WorkflowProposalLiveApplicationInput {
+  transitionId: string;
+  acceptedLineageHash: string;
+  finalObjectId: string;
+  finalObjectReceiptHash: string;
+  selectionId: string;
+  manifestHash: string;
+  changedPaths: string[];
+  createdAt: string;
+}
+
+export interface WorkflowProposalLiveApplicationUpdate {
+  expectedRecordHash: string;
+  record: WorkflowProposalLiveApplicationRecord;
 }
 
 export interface ClaimWorkflowOperationInput {

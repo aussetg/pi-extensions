@@ -1,23 +1,20 @@
-import fs from "node:fs";
 import vm from "node:vm";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createWorkflowControlRealm } from "./control-realm.js";
 
-const RUNTIME_API_HASH = "sha256:d8d58fc073dfc2db44cfb042f2640906de2ed27e347c607a93392232f334aedc";
+const RUNTIME_API_HASH = "sha256:1d4d5bdef7be0b4c4e8d4c3525f3b7bf0fc66a97fe9ea08b216426da7c1048b6";
 const WIRE_BYTES = 4 * 1024 * 1024;
 const WIRE_DEPTH = 48;
 const WIRE_NODES = 50_000;
 const SOURCE_BYTES = WIRE_BYTES;
 const ASYNC_METHODS = Object.freeze([
-  "parallel", "map", "unroll", "item", "agent", "command", "ask", "measure", "candidate", "verify", "accept",
-  "reject", "recordExperiment", "apply",
+  "parallel", "map", "unroll", "item", "agent", "command", "ask",
 ]);
-const SYNC_METHODS = Object.freeze(["metrics"]);
 const DESCRIPTOR_KINDS = new Set(["agent-task", "command-task"]);
 const PRODUCT_KINDS = new Set([
-  "artifact", "agent-result", "command-result", "candidate", "accepted-candidate", "verification", "measurement",
+  "artifact", "agent-result", "command-result",
 ]);
-const REFERENCE_KINDS = new Set(["launch-snapshot", "candidate-workspace", "metric-set"]);
+const REFERENCE_KINDS = new Set(["launch-snapshot"]);
 const HASH = /^sha256:[a-f0-9]{64}$/u;
 const ID = /^[a-z][a-z0-9-]{0,127}$/u;
 
@@ -29,7 +26,6 @@ let nextCallback = 1;
 let nextRequest = 1;
 let configuration;
 let controlRealm;
-let syncBuffer = "";
 let phase = "awaiting-initialize";
 let finished = false;
 
@@ -94,7 +90,8 @@ function parseInitialize(value) {
     const site = requireRecord(value, `workflow operation site ${index}`);
     assertExactKeys(site, ["sourceSite", "method"], `workflow operation site ${index}`);
     if (typeof site.sourceSite !== "string" || !ID.test(site.sourceSite)
-      || typeof site.method !== "string" || (!ASYNC_METHODS.includes(site.method) && !SYNC_METHODS.includes(site.method))) {
+      || typeof site.method !== "string"
+      || !ASYNC_METHODS.includes(site.method)) {
       throw new Error(`Workflow operation site ${index} is invalid`);
     }
     return { sourceSite: site.sourceSite, method: site.method };
@@ -178,10 +175,7 @@ function startControl() {
   }));
   controlRealm = createWorkflowControlRealm(context, {
     asyncMethods: ASYNC_METHODS,
-    syncMethods: SYNC_METHODS,
     hostCall: bridgeHostCall,
-    hostSyncCall: bridgeHostSyncCall,
-    metricCall: bridgeMetricCall,
     metadata,
     descriptors,
     operationSites: configuration.operationSites,
@@ -278,47 +272,6 @@ async function bridgeHostCall(method, args) {
   try {
     if (!ASYNC_METHODS.includes(method) || !Array.isArray(args)) throw new Error("Invalid workflow host call");
     return await callHost(method, args);
-  } catch (error) {
-    throw controlRealm.createError(serializeError(error));
-  }
-}
-
-function bridgeHostSyncCall(method, args) {
-  try {
-    if (!SYNC_METHODS.includes(method) || !Array.isArray(args)) throw new Error("Invalid workflow synchronous call");
-    const invocationId = currentInvocation();
-    const requestId = `request-${nextRequest++}`;
-    send({ type: "sync-call", requestId, invocationId, method, args: encodeWire(args) });
-    const response = parseSyncResponse(readSyncResponse());
-    if (response.requestId !== requestId) throw new Error("Workflow synchronous response id changed");
-    if (response.error !== undefined) throw deserializeError(response.error);
-    return decodeWire(response.value);
-  } catch (error) {
-    throw controlRealm.createError(serializeError(error));
-  }
-}
-
-function bridgeMetricCall(referenceId, method, args) {
-  try {
-    if (typeof referenceId !== "string" || !ID.test(referenceId)
-      || !["policy", "summary", "reachedTarget", "evaluate"].includes(method)
-      || !Array.isArray(args)) {
-      throw new Error("Invalid workflow metric-set call");
-    }
-    const invocationId = currentInvocation();
-    const requestId = `request-${nextRequest++}`;
-    send({
-      type: "metric-call",
-      requestId,
-      invocationId,
-      referenceId,
-      method,
-      args: encodeWire(args),
-    });
-    const response = parseMetricResponse(readSyncResponse());
-    if (response.requestId !== requestId) throw new Error("Workflow metric response id changed");
-    if (response.error !== undefined) throw deserializeError(response.error);
-    return decodeWire(response.value);
   } catch (error) {
     throw controlRealm.createError(serializeError(error));
   }
@@ -495,43 +448,6 @@ function authorityIdentity(value, kinds, label) {
     throw new Error(`Workflow ${label} identity is invalid`);
   }
   return identity;
-}
-
-function parseSyncResponse(value) {
-  const message = requireRecord(value, "workflow synchronous response");
-  if (message.type !== "sync-response") throw new Error("Workflow synchronous response type is invalid");
-  assertOutcomeKeys(message, ["type", "requestId"], "workflow synchronous response");
-  const base = { type: "sync-response", requestId: requireId(message.requestId, "synchronous request") };
-  return Object.prototype.hasOwnProperty.call(message, "error")
-    ? { ...base, error: parseSerializedError(message.error) }
-    : { ...base, value: requireWire(message.value) };
-}
-
-function parseMetricResponse(value) {
-  const message = requireRecord(value, "workflow metric response");
-  if (message.type !== "metric-response") throw new Error("Workflow metric response type is invalid");
-  assertOutcomeKeys(message, ["type", "requestId"], "workflow metric response");
-  const base = { type: "metric-response", requestId: requireId(message.requestId, "metric request") };
-  return Object.prototype.hasOwnProperty.call(message, "error")
-    ? { ...base, error: parseSerializedError(message.error) }
-    : { ...base, value: requireWire(message.value) };
-}
-
-function readSyncResponse() {
-  while (true) {
-    const newline = syncBuffer.indexOf("\n");
-    if (newline >= 0) {
-      const line = syncBuffer.slice(0, newline);
-      syncBuffer = syncBuffer.slice(newline + 1);
-      if (line.length === 0) continue;
-      return JSON.parse(line);
-    }
-    const buffer = Buffer.allocUnsafe(64 * 1024);
-    const bytes = fs.readSync(4, buffer, 0, buffer.length, null);
-    if (bytes === 0) throw new Error("Workflow synchronous response pipe closed");
-    syncBuffer += buffer.toString("utf8", 0, bytes);
-    if (Buffer.byteLength(syncBuffer) > WIRE_BYTES) throw new Error("Workflow synchronous response exceeds its limit");
-  }
 }
 
 function currentInvocation() {

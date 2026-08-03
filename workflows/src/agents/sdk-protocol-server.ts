@@ -3,16 +3,26 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { Ajv, type ValidateFunction } from "ajv";
+import type {
+  ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
 import type { WorkflowArtifactStore } from "../artifacts/store.js";
 import type { WorkflowArtifactRecord } from "../persistence/run-database-types.js";
 import type { WorkflowRunDatabase } from "../persistence/run-database.js";
 import { DEFINITION_LIMITS } from "../definition/limits.js";
 import type { JsonObject, JsonSchema, JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
-import { stableJson } from "../utils/stable-json.js";
+import {
+  stableJson,
+  toStableJsonValue,
+} from "../utils/stable-json.js";
 import type { AgentEvent, AgentEventSink, AgentProtocolHandle } from "./executor.js";
-import type { AgentMediatedToolExecutor, AgentProtocolWorkspaceAuthority } from "./mediation.js";
-import { assertMediatedWorkspace, validateMediatedPayload } from "./mediation.js";
+import {
+  assertMediatedWorkspace,
+  validateMediatedPayload,
+  type AgentMediatedToolExecutor,
+  type AgentProtocolWorkspaceAuthority,
+} from "./mediation.js";
 import {
   AGENT_PROTOCOL_TOOL_NAMES,
   AGENT_SDK_PROTOCOL_MAX_LINE_BYTES,
@@ -38,11 +48,21 @@ export interface AgentProtocolBinding {
   outputSchema: JsonSchema;
   workspace: AgentProtocolWorkspaceAuthority;
   network: "none" | "research";
+  additionalTools?: ToolDefinition[];
+  beforeFinish?: () => void | Promise<void>;
   signal?: AbortSignal;
 }
 
+interface AuthorizedAdditionalTool {
+  definition: ToolDefinition;
+  validate: ValidateFunction;
+}
+
 interface AuthorizedExecution {
-  binding: Omit<AgentProtocolBinding, "signal">;
+  binding: Omit<
+    AgentProtocolBinding,
+    "signal" | "additionalTools" | "beforeFinish"
+  >;
   executionToken: string;
   outputRoot: string;
   validateFinish: ValidateFunction;
@@ -54,6 +74,8 @@ interface AuthorizedExecution {
   publishedArtifacts: number;
   publishedArtifactBytes: number;
   maximumPublishedArtifactBytes: number;
+  additionalTools: Map<string, AuthorizedAdditionalTool>;
+  beforeFinish?: () => void | Promise<void>;
   detach?: () => void;
 }
 
@@ -120,6 +142,37 @@ export class AgentProtocolServer implements AsyncDisposable {
     await assertMediatedWorkspace(binding.workspace);
     const contract = buildFinishWorkContract(binding.outputSchema);
     const ajv = new Ajv({ strict: false, allErrors: true, validateFormats: false });
+    const additionalTools = new Map<string, AuthorizedAdditionalTool>();
+    for (const definition of binding.additionalTools ?? []) {
+      if (
+        additionalTools.has(definition.name)
+        || !AGENT_PROTOCOL_TOOL_NAMES.includes(definition.name)
+        || [
+          "finish_work",
+          "report_progress",
+          "log_result",
+          "publish_artifact",
+          "read",
+          "grep",
+          "find",
+          "ls",
+          "edit",
+          "write",
+          "delete_file",
+          "web_search",
+          "web_fetch",
+          "workspace_command",
+        ].includes(definition.name)
+      ) {
+        throw new Error(
+          `Invalid additional agent tool ${definition.name}`,
+        );
+      }
+      additionalTools.set(definition.name, {
+        definition,
+        validate: ajv.compile(definition.parameters),
+      });
+    }
     const state = await this.bindingState(binding.executionId);
     const receipts = await this.receipts(binding.executionId);
     const published = this.publishedFromReceipts(receipts);
@@ -151,7 +204,12 @@ export class AgentProtocolServer implements AsyncDisposable {
     }
     const prior = this.authorized.get(binding.executionId);
     if (prior) throw new Error(`Workflow agent execution ${binding.executionId} is already authorized`);
-    const { signal: _signal, ...publicBinding } = binding;
+    const {
+      signal: _signal,
+      additionalTools: _additionalTools,
+      beforeFinish: _beforeFinish,
+      ...publicBinding
+    } = binding;
     this.authorized.set(binding.executionId, {
       binding: publicBinding,
       executionToken: state.executionToken,
@@ -165,6 +223,10 @@ export class AgentProtocolServer implements AsyncDisposable {
       publishedArtifacts: published.length,
       publishedArtifactBytes,
       maximumPublishedArtifactBytes,
+      additionalTools,
+      ...(binding.beforeFinish
+        ? { beforeFinish: binding.beforeFinish }
+        : {}),
       ...(detach ? { detach } : {}),
     });
     return { socketPath: this.socketPath, executionToken: state.executionToken };
@@ -308,6 +370,7 @@ export class AgentProtocolServer implements AsyncDisposable {
     authorized.abort.signal.throwIfAborted();
     let response: JsonValue;
     if (message.toolName === "finish_work") {
+      await authorized.beforeFinish?.();
       if (!authorized.validateFinish(message.payload)) {
         throw protocolFailure("finish-schema", `finish_work output is invalid: ${new Ajv().errorsText(authorized.validateFinish.errors)}`);
       }
@@ -323,6 +386,13 @@ export class AgentProtocolServer implements AsyncDisposable {
       response = await this.publish(authorized, message.payload);
     } else if (message.toolName === "report_progress" || message.toolName === "log_result") {
       response = { committed: true };
+    } else if (authorized.additionalTools.has(message.toolName)) {
+      response = await this.additional(
+        authorized,
+        message.toolName,
+        message.toolCallId,
+        message.payload,
+      );
     } else {
       response = await this.mediated(authorized, message.toolName, message.toolCallId, message.payload);
     }
@@ -407,8 +477,8 @@ export class AgentProtocolServer implements AsyncDisposable {
       throw protocolFailure("authority", `${toolName} requires research authority`);
     }
     if (["edit", "write", "delete_file"].includes(toolName)
-      && authorized.binding.workspace.mode !== "candidate") {
-      throw protocolFailure("authority", `${toolName} requires candidate authority`);
+      && authorized.binding.workspace.mode !== "proposal") {
+      throw protocolFailure("authority", `${toolName} requires mutable workspace authority`);
     }
     validateMediatedPayload(toolName, payload);
     return await this.options.mediatedTools.execute({
@@ -421,6 +491,37 @@ export class AgentProtocolServer implements AsyncDisposable {
       safety: this.database.readRun().safety,
       signal: authorized.abort.signal,
     });
+  }
+
+  private async additional(
+    authorized: AuthorizedExecution,
+    toolName: AgentMediatedToolName,
+    toolCallId: string,
+    payload: JsonValue,
+  ): Promise<JsonValue> {
+    const tool = authorized.additionalTools.get(toolName);
+    if (!tool) {
+      throw protocolFailure(
+        "authority",
+        `${toolName} lacks additional tool authority`,
+      );
+    }
+    if (!tool.validate(payload)) {
+      throw protocolFailure(
+        "tool-schema",
+        `${toolName} input is invalid: ${
+          new Ajv().errorsText(tool.validate.errors)
+        }`,
+      );
+    }
+    authorized.abort.signal.throwIfAborted();
+    return toStableJsonValue(await tool.definition.execute(
+      toolCallId,
+      payload as never,
+      authorized.abort.signal,
+      undefined,
+      undefined as never,
+    ));
   }
 
   private async bindingState(executionId: string): Promise<{ executionToken: string; outputRoot: string }> {

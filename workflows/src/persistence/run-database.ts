@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { Ajv } from "ajv";
@@ -69,9 +70,80 @@ import {
 } from "./run-database-codec.js";
 import { DatabaseSync } from "./sqlite.js";
 import {
+  WORKFLOW_PROPOSAL_DATABASE_FORMAT,
+  WORKFLOW_PROPOSAL_DATABASE_FORMAT_VERSION,
+  WORKFLOW_PROPOSAL_DATABASE_SQL,
   WORKFLOW_RUN_DATABASE_BUSY_TIMEOUT_MS,
   WORKFLOW_RUN_DATABASE_SQL,
 } from "./run-database-schema.js";
+import {
+  PROPOSAL_HANDOFF_LIMITS,
+  PROPOSAL_HANDOFF_POLICY_HASH,
+  assertProposalPath,
+  normalizeProposalCommandAttempt,
+  normalizeProposalMessage,
+  normalizeProposalMessageDelivery,
+  normalizeProposalObservedInventory,
+  normalizeProposalProtectedSet,
+  normalizeProposalRecoveryRecord,
+  normalizeProposalTransitionReservation,
+} from "../proposals/handoff-contract.js";
+import {
+  PROPOSAL_CURATION_LIMITS,
+  PROPOSAL_CURATION_POLICY_HASH,
+  createProposalCurationBinding,
+  createProposalCurationToolReceipt,
+  normalizeProposalCurationDecision,
+  normalizeProposalCurationToolReceipt,
+  proposalCurationToolRequestHash,
+  type ProposalCurationToolReceipt,
+} from "../proposals/curation-contract.js";
+import type { ProposalPublishedArtifacts } from "../proposals/projection.js";
+import {
+  createWorkflowProposalAcceptedObjectRecovery,
+  createWorkflowProposalWorkflowSettlement,
+  normalizePublishedArtifactsForSettlement,
+  normalizeWorkflowProposalAcceptedObjectObservation,
+  normalizeWorkflowProposalAcceptedObjectRecovery,
+  normalizeWorkflowProposalPhysicalAccounting,
+  normalizeWorkflowProposalStorageObservation,
+  normalizeWorkflowProposalWorkflowSettlement,
+  type WorkflowProposalAcceptedObjectObservation,
+  type WorkflowProposalAcceptedObjectRecovery,
+  type WorkflowProposalPhysicalAccounting,
+  type WorkflowProposalStorageObservation,
+  type WorkflowProposalWorkflowSettlementRecord,
+} from "../proposals/settlement.js";
+import {
+  PROPOSAL_SETTLEMENT_POLICY_HASH,
+} from "../proposals/settlement-policy.js";
+import {
+  PROPOSAL_LIVE_APPLY_POLICY_HASH,
+  advanceProposalLiveApplication,
+  createProposalLiveApplication,
+  normalizeProposalLiveApplication,
+  resumeProposalLiveApplication,
+  type WorkflowProposalLiveApplicationRecord,
+} from "../proposals/live-apply.js";
+import {
+  classifyProposalRecovery,
+  createProposalTransitionState,
+  normalizeProposalTransitionState,
+  reduceProposalTransition,
+} from "../proposals/handoff-state-machine.js";
+import type {
+  AnyProposalMessageRecord,
+  ProposalCommandAttempt,
+  ProposalCommandAttemptResult,
+  ProposalMessageDelivery,
+  ProposalObservedInventory,
+  ProposalPhysicalObjectBinding,
+  ProposalPhysicalObservation,
+  ProposalProtectedSet,
+  ProposalRecoveryRecord,
+  ProposalTransitionReservation,
+  ProposalTransitionState,
+} from "../proposals/handoff-types.js";
 import type {
   ClaimWorkflowOperationInput,
   CompleteWorkflowCallInput,
@@ -125,6 +197,30 @@ import type {
   WorkflowWorkspaceMutationRecord,
   WorkflowWorkspaceCheckpointRecord,
 } from "./run-database-types.js";
+import type {
+  WorkflowAcceptedLineageRecord,
+  WorkflowManagedProjectRecord,
+  WorkflowProposalArtifactRecord,
+  WorkflowProposalArtifactOrphanRecord,
+  WorkflowProposalCommandApplication,
+  WorkflowProposalCommandInput,
+  WorkflowProposalCurationToolApplication,
+  WorkflowProposalCurationToolInput,
+  WorkflowProposalDatabaseSnapshot,
+  WorkflowProposalInventoryArtifactInput,
+  WorkflowProposalInventoryArtifacts,
+  WorkflowProposalInventoryPage,
+  WorkflowProposalMessageDeliveryRecord,
+  WorkflowProposalRetentionRecord,
+  WorkflowProposalSelectionDecisionIndexRecord,
+  WorkflowProposalSettlementApplication,
+  WorkflowProposalSettlementInput,
+  WorkflowProposalStartupObservation,
+  WorkflowProposalStartupReconciliation,
+  WorkflowProposalTransitionSummary,
+  WorkflowProposalLiveApplicationInput,
+  WorkflowProposalLiveApplicationUpdate,
+} from "./run-database-types.js";
 
 export type * from "./run-database-types.js";
 
@@ -139,7 +235,8 @@ const BTRFS_ACTION_ID = /^subvol_action_[a-f0-9]{32}$/u;
 const BTRFS_PROJECT_ID = /^project_[a-f0-9]{32}$/u;
 const WORKSPACE_MUTATION_ID = /^mutation_[a-f0-9]{32}$/u;
 const ZERO_BTRFS_UUID = "00000000-0000-0000-0000-000000000000";
-const BTRFS_PROJECT_BOOTSTRAP_VERSION = "pi-workflow-btrfs-project-v1";
+const BTRFS_PROJECT_BOOTSTRAP_FORMAT = "pi-workflow-btrfs-project";
+const BTRFS_PROPOSAL_SOURCE_FORMAT = "pi-workflow-proposal-source";
 const MAX_GIT_POINTER_BYTES = 8 * 1024;
 const SUBVOLUME_OBJECT_LIMIT = 4_096;
 const SUBVOLUME_ACTION_LIMIT = SUBVOLUME_OBJECT_LIMIT * 2;
@@ -297,7 +394,9 @@ export interface RegisterWorkflowProjectBindingInput {
   gitPointer?: WorkflowProjectGitPointerRecord;
   storageFilesystemUuid: string;
   storageMetadataUuid: string;
-  bootstrapVersion: "pi-workflow-btrfs-project-v1";
+  bootstrapFormat:
+    | "pi-workflow-btrfs-project"
+    | "pi-workflow-proposal-source";
   launchActionId: string;
   launchObjectId: string;
   admittedAt: string;
@@ -469,7 +568,7 @@ export function workflowSubvolumeObjectBindingHash(input: {
   assertHash(input.authorityHash, "Btrfs object authority hash");
   assertSubvolumeObjectId(input.storageName);
   return stableHash({
-    format: "pi-workflow-subvolume-object-binding-v1",
+    format: "pi-workflow-subvolume-object-binding",
     runId: input.runId,
     objectId: input.objectId,
     role: input.role,
@@ -487,7 +586,7 @@ export function workflowHostProjectId(input: {
   assertCanonicalAbsolutePath(input.canonicalRoot, "Btrfs project root");
   assertBtrfsPhysicalAuthority(input.liveAuthority);
   return `project_${stableHash({
-    format: "pi-workflow-host-project-v1",
+    format: "pi-workflow-host-project",
     canonicalRoot: input.canonicalRoot,
     filesystemUuid: input.liveAuthority.filesystemUuid,
     metadataUuid: input.liveAuthority.metadataUuid,
@@ -504,7 +603,9 @@ export function workflowProjectBindingHash(input: {
   gitPointer?: WorkflowProjectGitPointerRecord;
   storageFilesystemUuid: string;
   storageMetadataUuid: string;
-  bootstrapVersion: "pi-workflow-btrfs-project-v1";
+  bootstrapFormat:
+    | "pi-workflow-btrfs-project"
+    | "pi-workflow-proposal-source";
   launchActionId: string;
   launchObjectId: string;
 }): string {
@@ -516,13 +617,16 @@ export function workflowProjectBindingHash(input: {
   if (input.gitPointer) assertProjectGitPointer(input.gitPointer, input.canonicalRoot);
   assertBtrfsUuid(input.storageFilesystemUuid, "Btrfs project storage filesystem UUID", false);
   assertBtrfsUuid(input.storageMetadataUuid, "Btrfs project storage metadata UUID", false);
-  if (input.bootstrapVersion !== BTRFS_PROJECT_BOOTSTRAP_VERSION) {
-    throw new TypeError("Invalid Btrfs project bootstrap version");
+  if (
+    input.bootstrapFormat !== BTRFS_PROJECT_BOOTSTRAP_FORMAT
+    && input.bootstrapFormat !== BTRFS_PROPOSAL_SOURCE_FORMAT
+  ) {
+    throw new TypeError("Invalid Btrfs project bootstrap format");
   }
   assertSubvolumeActionId(input.launchActionId);
   assertSubvolumeObjectId(input.launchObjectId);
   return stableHash({
-    format: "pi-workflow-project-binding-v1",
+    format: "pi-workflow-project-binding",
     runId: input.runId,
     projectId: input.projectId,
     canonicalRoot: input.canonicalRoot,
@@ -531,7 +635,7 @@ export function workflowProjectBindingHash(input: {
     gitPointer: input.gitPointer ?? null,
     storageFilesystemUuid: input.storageFilesystemUuid,
     storageMetadataUuid: input.storageMetadataUuid,
-    bootstrapVersion: input.bootstrapVersion,
+    bootstrapFormat: input.bootstrapFormat,
     launchActionId: input.launchActionId,
     launchObjectId: input.launchObjectId,
   });
@@ -550,7 +654,7 @@ export function workflowWorkspaceMutationHead(input: {
   assertHash(input.beforeFingerprintHash, "workflow mutation before fingerprint");
   assertHash(input.afterFingerprintHash, "workflow mutation after fingerprint");
   return stableHash({
-    format: "pi-workflow-mutation-head-v1",
+    format: "pi-workflow-mutation-head",
     mutationId: input.mutationId,
     parentHead: input.parentHead,
     requestHash: input.requestHash,
@@ -2111,7 +2215,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       try {
         database.exec(WORKFLOW_RUN_DATABASE_SQL);
         insertInitialRun(database, options, origin, rootScopeId);
-        insertInitialProjectBinding(database, options.projectBinding);
+        insertProjectBinding(database, options.projectBinding);
         insertInitialRootScope(database, options, rootScopeId);
         insertInitialResources(database, options);
         insertEvent(database, {
@@ -3301,57 +3405,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       if (objectCount !== 0 || actionCount !== 0) {
         throw state("Btrfs project binding must precede subvolume actions");
       }
-      const liveAuthorityHash = stableHash(input.liveAuthority);
-      const bindingHash = workflowProjectBindingHash({
-        runId: input.runId,
-        projectId: input.projectId,
-        canonicalRoot: input.canonicalRoot,
-        cwdRelative: input.cwdRelative,
-        liveAuthorityHash,
-        ...(input.gitPointer ? { gitPointer: input.gitPointer } : {}),
-        storageFilesystemUuid: input.storageFilesystemUuid,
-        storageMetadataUuid: input.storageMetadataUuid,
-        bootstrapVersion: input.bootstrapVersion,
-        launchActionId: input.launchActionId,
-        launchObjectId: input.launchObjectId,
-      });
-      this.database.prepare(`
-        INSERT INTO project_bindings(
-          singleton, run_id, project_id, canonical_root, cwd_relative,
-          live_filesystem_uuid, live_metadata_uuid, live_subvolume_uuid,
-          live_parent_uuid, live_received_uuid, live_read_only, live_authority_hash,
-          git_pointer_base64, git_pointer_hash, git_dir,
-          storage_filesystem_uuid, storage_metadata_uuid, bootstrap_version,
-          launch_action_id, launch_object_id, binding_hash, admitted_at
-        ) VALUES (
-          1, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?, 0, ?,
-          ?, ?, ?,
-          ?, ?, ?,
-          ?, ?, ?, ?
-        )
-      `).run(
-        input.runId,
-        input.projectId,
-        input.canonicalRoot,
-        input.cwdRelative,
-        input.liveAuthority.filesystemUuid,
-        input.liveAuthority.metadataUuid,
-        input.liveAuthority.subvolumeUuid,
-        input.liveAuthority.parentUuid,
-        input.liveAuthority.receivedUuid,
-        liveAuthorityHash,
-        input.gitPointer?.bytesBase64 ?? null,
-        input.gitPointer?.hash ?? null,
-        input.gitPointer?.gitDir ?? null,
-        input.storageFilesystemUuid,
-        input.storageMetadataUuid,
-        input.bootstrapVersion,
-        input.launchActionId,
-        input.launchObjectId,
-        bindingHash,
-        input.admittedAt,
-      );
+      insertProjectBinding(this.database, input);
       this.database.exec("COMMIT");
     } catch (error) {
       try { this.database.exec("ROLLBACK"); } catch { /* preserve original error */ }
@@ -5458,6 +5512,4910 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
   }
 }
 
+export type WorkflowProposalDatabaseFaultPoint =
+  | "after-managed-project"
+  | "after-transition-reservation"
+  | "after-artifact-registration"
+  | "after-command-attempt"
+  | "after-state-records"
+  | "after-inventory-index"
+  | "after-lineage-advance"
+  | "after-workflow-settlement"
+  | "after-live-application"
+  | "after-message-delivery"
+  | "after-curation-tool"
+  | "after-recovery"
+  | "before-commit";
+
+export interface WorkflowProposalDatabaseOpenOptions {
+  busyTimeoutMs?: number;
+  faultInjector?: (point: WorkflowProposalDatabaseFaultPoint) => void;
+}
+
+export interface CreateWorkflowProposalDatabaseOptions
+  extends WorkflowProposalDatabaseOpenOptions {
+  createdAt?: string;
+}
+
+export interface RegisterWorkflowManagedProjectInput {
+  projectId: string;
+  initialSource: ProposalTransitionReservation["source"];
+  registeredAt: string;
+}
+
+export interface ListWorkflowProposalInventoryOptions {
+  afterOrdinal?: number;
+  limit?: number;
+  prefix?: string;
+  operation?: "create" | "delete" | "replace";
+  protected?: boolean;
+}
+
+export class WorkflowProposalDatabaseFormatError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "WorkflowProposalDatabaseFormatError";
+  }
+}
+
+export class WorkflowProposalStorageExhaustedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WorkflowProposalStorageExhaustedError";
+  }
+}
+
+type ProposalStateRecordFamily =
+  | "status-transition"
+  | "object-receipt"
+  | "message"
+  | "selection"
+  | "selection-objects"
+  | "publication-manifest"
+  | "publication-receipt"
+  | "final-inspection"
+  | "verification"
+  | "process-absence"
+  | "acknowledgement"
+  | "failure"
+  | "committed-command";
+
+export class WorkflowProposalDatabaseStateError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WorkflowProposalDatabaseStateError";
+  }
+}
+
+export class WorkflowProposalMutationPausedError
+extends WorkflowProposalDatabaseStateError {
+  constructor(message: string) {
+    super(message);
+    this.name = "WorkflowProposalMutationPausedError";
+  }
+}
+
+export class WorkflowProposalDatabaseCorruptionError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "WorkflowProposalDatabaseCorruptionError";
+  }
+}
+
+/**
+ * The clean proposal semantic spine.
+ *
+ * This store intentionally does not open or migrate WorkflowRunDatabase
+ * files. It persists only managed accepted lineage and the executable
+ * proposal state machine. Large O/H bodies are content-addressed files; only
+ * bounded pagination indexes enter SQLite.
+ */
+export class WorkflowProposalDatabase implements Disposable {
+  readonly databasePath: string;
+  readonly artifactRoot: string;
+  private closed = false;
+
+  private constructor(
+    private readonly proposalDatabase: DatabaseSync,
+    databasePath: string,
+    private readonly options: WorkflowProposalDatabaseOpenOptions,
+  ) {
+    this.databasePath = path.resolve(databasePath);
+    this.artifactRoot = `${this.databasePath}.artifacts`;
+  }
+
+  static create(
+    databasePathInput: string,
+    options: CreateWorkflowProposalDatabaseOptions = {},
+  ): WorkflowProposalDatabase {
+    const databasePath = path.resolve(databasePathInput);
+    const createdAt = options.createdAt ?? new Date().toISOString();
+    assertIsoDate(createdAt, "proposal database creation time");
+    let placeholder: number | undefined;
+    let database: DatabaseSync | undefined;
+    let ownsPath = false;
+    try {
+      placeholder = fs.openSync(databasePath, "wx", 0o600);
+      ownsPath = true;
+      fs.closeSync(placeholder);
+      placeholder = undefined;
+      const opened = openProposalConnection(
+        databasePath,
+        false,
+        options,
+        true,
+      );
+      database = opened;
+      configureNewConnection(opened);
+      opened.exec("BEGIN IMMEDIATE");
+      try {
+        opened.exec(WORKFLOW_PROPOSAL_DATABASE_SQL);
+        opened.prepare(`
+          INSERT INTO proposal_database_metadata(
+            singleton, format, format_version, policy_hash,
+            curation_policy_hash, settlement_policy_hash,
+            live_apply_policy_hash, created_at
+          ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          WORKFLOW_PROPOSAL_DATABASE_FORMAT,
+          WORKFLOW_PROPOSAL_DATABASE_FORMAT_VERSION,
+          PROPOSAL_HANDOFF_POLICY_HASH,
+          PROPOSAL_CURATION_POLICY_HASH,
+          PROPOSAL_SETTLEMENT_POLICY_HASH,
+          PROPOSAL_LIVE_APPLY_POLICY_HASH,
+          createdAt,
+        );
+        opened.exec("COMMIT");
+      } catch (error) {
+        try { opened.exec("ROLLBACK"); } catch { /* preserve original */ }
+        throw error;
+      }
+      const result = new WorkflowProposalDatabase(opened, databasePath, options);
+      result.assertFormat();
+      return result;
+    } catch (error) {
+      if (placeholder !== undefined) fs.closeSync(placeholder);
+      database?.close();
+      if (ownsPath) removeDatabaseFiles(databasePath);
+      throw error;
+    }
+  }
+
+  static open(
+    databasePathInput: string,
+    options: WorkflowProposalDatabaseOpenOptions = {},
+  ): WorkflowProposalDatabase {
+    const databasePath = checkedProposalDatabasePath(databasePathInput);
+    const database = openProposalConnection(databasePath, false, options);
+    const result = new WorkflowProposalDatabase(database, databasePath, options);
+    try {
+      result.assertFormat();
+      return result;
+    } catch (error) {
+      result.close();
+      throw error;
+    }
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.proposalDatabase.close();
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
+  }
+
+  registerManagedProject(
+    input: RegisterWorkflowManagedProjectInput,
+  ): WorkflowManagedProjectRecord {
+    this.assertOpen();
+    assertProposalDatabaseProjectId(input.projectId);
+    assertIsoDate(input.registeredAt, "managed-project registration time");
+    const initialSource = normalizeProposalDatabaseSource(input.initialSource);
+    const project = createManagedProjectRecord({
+      projectId: input.projectId,
+      initialSource,
+      registeredAt: input.registeredAt,
+    });
+    const accepted = createInitialAcceptedLineage(project);
+    return this.proposalTransaction(() => {
+      const existing = this.readManagedProject(project.projectId);
+      if (existing) {
+        if (stableJson(existing) !== stableJson(project)) {
+          throw proposalState(
+            `Managed project ${project.projectId} changed identity`,
+          );
+        }
+        return existing;
+      }
+      this.proposalDatabase.prepare(`
+        INSERT INTO managed_projects(
+          project_id, policy_hash, initial_object_id, project_hash,
+          record_json, registered_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+      `).run(
+        project.projectId,
+        project.policyHash,
+        project.initialSource.objectId,
+        project.projectHash,
+        proposalJson(project),
+        project.registeredAt,
+      );
+      insertAcceptedLineage(this.proposalDatabase, accepted, true);
+      this.fault("after-managed-project");
+      return project;
+    });
+  }
+
+  readManagedProject(projectId: string): WorkflowManagedProjectRecord | undefined {
+    this.assertOpen();
+    assertProposalDatabaseProjectId(projectId);
+    const row = this.proposalDatabase.prepare(
+      "SELECT * FROM managed_projects WHERE project_id = ?",
+    ).get(projectId) as SqlRow | undefined;
+    return row ? managedProjectFromProposalRow(row) : undefined;
+  }
+
+  listManagedProjects(): WorkflowManagedProjectRecord[] {
+    this.assertOpen();
+    return (this.proposalDatabase.prepare(
+      "SELECT * FROM managed_projects ORDER BY registered_at, project_id",
+    ).all() as SqlRow[]).map(managedProjectFromProposalRow);
+  }
+
+  readAcceptedLineage(
+    projectId: string,
+  ): WorkflowAcceptedLineageRecord | undefined {
+    this.assertOpen();
+    assertProposalDatabaseProjectId(projectId);
+    const row = this.proposalDatabase.prepare(
+      "SELECT * FROM accepted_lineages WHERE project_id = ?",
+    ).get(projectId) as SqlRow | undefined;
+    return row ? acceptedLineageFromProposalRow(row) : undefined;
+  }
+
+  listAcceptedLineageHistory(
+    projectId: string,
+  ): WorkflowAcceptedLineageRecord[] {
+    this.assertOpen();
+    assertProposalDatabaseProjectId(projectId);
+    return (this.proposalDatabase.prepare(`
+      SELECT * FROM accepted_lineage_history
+      WHERE project_id = ? ORDER BY revision
+    `).all(projectId) as SqlRow[]).map(acceptedLineageFromProposalRow);
+  }
+
+  reserveProposalTransition(
+    input: ProposalTransitionReservation,
+  ): ProposalTransitionState {
+    this.assertOpen();
+    const reservation = normalizeProposalTransitionReservation(input);
+    if (reservation.policyHash !== PROPOSAL_HANDOFF_POLICY_HASH) {
+      throw proposalState("Proposal reservation uses another policy");
+    }
+    const initial = createProposalTransitionState(reservation);
+    return this.proposalTransaction(() => {
+      const existing = this.readProposalTransition(reservation.transitionId);
+      if (existing) {
+        if (stableJson(existing.reservation) !== stableJson(reservation)) {
+          throw proposalState(
+            `Proposal transition ${reservation.transitionId} changed reservation identity`,
+          );
+        }
+        return existing;
+      }
+      const project = this.readManagedProject(reservation.projectId);
+      const accepted = this.readAcceptedLineage(reservation.projectId);
+      if (!project || !accepted) {
+        throw proposalState(
+          `Proposal project ${reservation.projectId} is not managed`,
+        );
+      }
+      assertReservationSourceIsCurrent(reservation, accepted);
+      this.assertProposalMutationLane(accepted);
+      const active = this.proposalDatabase.prepare(`
+        SELECT transition_id, status FROM proposal_transitions
+        WHERE project_id = ? AND status IN (
+          'preparing', 'proposal-ready', 'curating', 'physical-ready'
+        ) LIMIT 1
+      `).get(reservation.projectId) as SqlRow | undefined;
+      if (active) {
+        throw new WorkflowProposalMutationPausedError(
+          `Mutation epoch ${requiredString(active, "transition_id")} is ${
+            requiredString(active, "status")
+          }; project mutation is serialized`,
+        );
+      }
+      this.assertProposalStorageAdmission(
+        reservation.projectId,
+        reservation.reservedAt,
+      );
+      this.proposalDatabase.prepare(`
+        INSERT INTO proposal_transitions(
+          transition_id, project_id, status, semantic_revision, policy_hash,
+          reservation_hash, reservation_json, state_hash,
+          reserved_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        reservation.transitionId,
+        reservation.projectId,
+        initial.status,
+        initial.revision,
+        reservation.policyHash,
+        reservation.reservationHash,
+        proposalJson(reservation),
+        initial.stateHash,
+        reservation.reservedAt,
+        reservation.reservedAt,
+      );
+      insertProposalObjectBinding(
+        this.proposalDatabase,
+        reservation.writableObject,
+        reservation.reservedAt,
+      );
+      insertProposalObjectBinding(
+        this.proposalDatabase,
+        reservation.proposalObject,
+        reservation.reservedAt,
+      );
+      insertProposalStateRecord(
+        this.proposalDatabase,
+        reservation.transitionId,
+        "status-transition",
+        0,
+        initial.transitions[0]!,
+        initial.transitions[0]!.transitionHash,
+        reservation.reservedAt,
+      );
+      this.fault("after-transition-reservation");
+      return initial;
+    });
+  }
+
+  readProposalTransition(
+    transitionId: string,
+  ): ProposalTransitionState | undefined {
+    this.assertOpen();
+    assertProposalDatabaseTransitionId(transitionId);
+    const row = this.proposalDatabase.prepare(
+      "SELECT * FROM proposal_transitions WHERE transition_id = ?",
+    ).get(transitionId) as SqlRow | undefined;
+    return row ? this.proposalStateFromRow(row) : undefined;
+  }
+
+  listProposalTransitions(options: {
+    projectId?: string;
+    limit?: number;
+  } = {}): ProposalTransitionState[] {
+    this.assertOpen();
+    const limit = proposalPageLimit(options.limit);
+    if (options.projectId) {
+      assertProposalDatabaseProjectId(options.projectId);
+      return (this.proposalDatabase.prepare(`
+        SELECT * FROM proposal_transitions
+        WHERE project_id = ?
+        ORDER BY reserved_at, transition_id LIMIT ?
+      `).all(options.projectId, limit) as SqlRow[])
+        .map(row => this.proposalStateFromRow(row));
+    }
+    return (this.proposalDatabase.prepare(`
+      SELECT * FROM proposal_transitions
+      ORDER BY reserved_at, transition_id LIMIT ?
+    `).all(limit) as SqlRow[]).map(row => this.proposalStateFromRow(row));
+  }
+
+  readProposalTransitionSummary(
+    transitionId: string,
+  ): WorkflowProposalTransitionSummary | undefined {
+    const state = this.readProposalTransition(transitionId);
+    if (!state) return undefined;
+    return {
+      reservation: state.reservation,
+      status: state.status,
+      revision: state.revision,
+      stateHash: state.stateHash,
+      inventoryHash: state.inventory?.inventoryHash ?? null,
+      protectedSetHash: state.protectedSet?.protectedSetHash ?? null,
+      currentSelection: state.selections.at(-1) ?? null,
+    };
+  }
+
+  stageProposalInventoryArtifacts(
+    input: WorkflowProposalInventoryArtifactInput,
+  ): WorkflowProposalInventoryArtifacts {
+    this.assertOpen();
+    assertIsoDate(input.createdAt, "proposal inventory artifact time");
+    const inventory = normalizeProposalObservedInventory(input.inventory);
+    const protectedSet = normalizeProposalProtectedSet(
+      input.protectedSet,
+      inventory,
+    );
+    const inventoryArtifact = this.writeProposalArtifact(
+      "observed-inventory",
+      inventory,
+      input.createdAt,
+    );
+    const protectedArtifact = this.writeProposalArtifact(
+      "protected-set",
+      protectedSet,
+      input.createdAt,
+    );
+    return this.proposalTransaction(() => {
+      this.insertProposalArtifact(inventoryArtifact);
+      this.insertProposalArtifact(protectedArtifact);
+      this.fault("after-artifact-registration");
+      return {
+        inventory: inventoryArtifact,
+        protectedSet: protectedArtifact,
+      };
+    });
+  }
+
+  applyProposalCommand(
+    input: WorkflowProposalCommandInput,
+  ): WorkflowProposalCommandApplication {
+    this.assertOpen();
+    const attempt = normalizeProposalCommandAttempt(input.attempt);
+    if (attempt.command.kind === "settle") {
+      throw proposalState(
+        "Proposal settlement requires the atomic settlement boundary",
+      );
+    }
+    return this.proposalTransaction(() => {
+      const current = this.readProposalTransition(
+        attempt.command.transitionId,
+      );
+      if (!current) {
+        throw proposalState(
+          `Unknown proposal transition ${attempt.command.transitionId}`,
+        );
+      }
+      const reduced = reduceProposalTransition(current, attempt);
+      if (
+        reduced.attempt.outcome === "applied"
+        && !reduced.replayedAttempt
+        && attempt.command.kind === "record-inventory"
+      ) {
+        this.assertInventoryArtifacts(
+          attempt.command.payload.inventory,
+          attempt.command.payload.protectedSet,
+          input.inventoryArtifacts,
+        );
+      } else if (
+        input.inventoryArtifacts
+        && attempt.command.kind !== "record-inventory"
+      ) {
+        throw new TypeError(
+          "Proposal inventory artifacts accompany a non-inventory command",
+        );
+      }
+      if (!reduced.replayedAttempt) {
+        this.persistProposalReduction(
+          current,
+          reduced.state,
+          attempt,
+          reduced.attempt,
+          input.inventoryArtifacts,
+        );
+      }
+      return reduced;
+    });
+  }
+
+  settleProposalTransition(
+    input: WorkflowProposalSettlementInput,
+  ): WorkflowProposalSettlementApplication {
+    this.assertOpen();
+    const attempt = normalizeProposalCommandAttempt(input.attempt);
+    if (attempt.command.kind !== "settle") {
+      throw new TypeError("Atomic proposal settlement requires a settle command");
+    }
+    const storage = normalizeWorkflowProposalStorageObservation(input.storage);
+    if (storage.exhausted) {
+      throw new WorkflowProposalStorageExhaustedError(
+        `Proposal settlement reserve is unavailable: ${storage.availableBytes} bytes`,
+      );
+    }
+    if (storage.observedAt > attempt.attemptedAt) {
+      throw new TypeError(
+        "Proposal settlement predates its storage observation",
+      );
+    }
+    return this.proposalTransaction(() => {
+      const current = this.readProposalTransition(
+        attempt.command.transitionId,
+      );
+      if (!current) {
+        throw proposalState(
+          `Unknown proposal transition ${attempt.command.transitionId}`,
+        );
+      }
+      const acceptedSource =
+        normalizeWorkflowProposalAcceptedObjectObservation(
+          input.acceptedSource,
+        );
+      const acceptedLineage = this.readAcceptedLineage(
+        current.reservation.projectId,
+      );
+      if (
+        !acceptedLineage
+        || acceptedSource.projectId !== acceptedLineage.projectId
+        || acceptedSource.objectId !== acceptedLineage.acceptedObjectId
+        || !acceptedSource.exists
+        || acceptedSource.readOnly !== true
+        || acceptedSource.receiptHash
+          !== acceptedLineage.acceptedObjectReceiptHash
+        || acceptedSource.authorityHash
+          !== acceptedLineage.acceptedAuthorityHash
+      ) {
+        throw proposalState(
+          "Atomic settlement source Q is missing or changed identity",
+        );
+      }
+      const existing = this.readProposalWorkflowSettlement(
+        current.reservation.transitionId,
+      );
+      if (existing) {
+        const prior = this.listProposalCommandAttempts(
+          current.reservation.transitionId,
+          { kind: "settle", limit: 1_024 },
+        ).find(entry =>
+          entry.attempt.command.commandId === attempt.command.commandId);
+        if (
+          !prior
+          || prior.attempt.command.commandHash !== attempt.command.commandHash
+          || prior.attempt.attemptId !== attempt.attemptId
+        ) {
+          throw proposalState(
+            "Successful proposal settlement cannot be replayed with changed identity",
+          );
+        }
+        return {
+          application: {
+            state: current,
+            attempt: prior.result,
+            replayedAttempt: true,
+          },
+          workflowSettlement: existing,
+        };
+      }
+      const recovery = classifyProposalRecovery({
+        state: current,
+        physicalObjects: input.physicalObjects,
+        classifiedAt: attempt.attemptedAt,
+      });
+      if (recovery.classification !== "resume-settlement") {
+        throw proposalState(
+          `Atomic settlement physical precondition is ${recovery.classification}`,
+        );
+      }
+      const publishedArtifacts = normalizePublishedArtifactsForSettlement(
+        input.publishedArtifacts,
+        current,
+      );
+      const acceptedBefore = this.readAcceptedLineage(
+        current.reservation.projectId,
+      );
+      if (!acceptedBefore) {
+        throw proposalCorrupt("Proposal settlement lost prior accepted lineage");
+      }
+      const reduced = reduceProposalTransition(current, attempt);
+      if (
+        reduced.replayedAttempt
+        || reduced.attempt.outcome !== "applied"
+        || reduced.state.status !== "accepted"
+        || !reduced.state.settlement
+      ) {
+        throw proposalState(
+          `Atomic proposal settlement was ${reduced.attempt.outcome}`,
+        );
+      }
+      this.persistProposalReduction(
+        current,
+        reduced.state,
+        attempt,
+        reduced.attempt,
+        undefined,
+      );
+      const workflowSettlement = this.createWorkflowSettlementRecord({
+        previous: current,
+        accepted: reduced.state,
+        acceptedBefore,
+        publishedArtifacts,
+      });
+      this.insertProposalPublishedArtifacts(
+        publishedArtifacts,
+        workflowSettlement.settledAt,
+      );
+      this.insertProposalWorkflowSettlement(workflowSettlement);
+      this.insertProposalStorageObservation(storage);
+      this.fault("after-workflow-settlement");
+      return {
+        application: reduced,
+        workflowSettlement,
+      };
+    });
+  }
+
+  readProposalWorkflowSettlement(
+    transitionId: string,
+  ): WorkflowProposalWorkflowSettlementRecord | undefined {
+    this.assertOpen();
+    assertProposalDatabaseTransitionId(transitionId);
+    const row = this.proposalDatabase.prepare(`
+      SELECT * FROM proposal_workflow_settlements WHERE transition_id = ?
+    `).get(transitionId) as SqlRow | undefined;
+    if (!row) return undefined;
+    const record = normalizeWorkflowProposalWorkflowSettlement(
+      parseProposalRowJson(
+        row,
+        "record_json",
+        "successful proposal settlement",
+      ),
+    );
+    if (
+      record.workflowSettlementId
+        !== requiredString(row, "workflow_settlement_id")
+      || record.projectId !== requiredString(row, "project_id")
+      || record.acceptedObjectId
+        !== requiredString(row, "accepted_object_id")
+      || record.settlementHash !== requiredString(row, "settlement_hash")
+      || record.settledAt !== requiredString(row, "settled_at")
+    ) {
+      throw proposalCorrupt(
+        `Successful proposal settlement ${transitionId} differs from its index`,
+      );
+    }
+    const state = this.readProposalTransition(transitionId);
+    if (
+      !state
+      || state.status !== "accepted"
+      || state.stateHash !== record.acceptedStateHash
+      || state.settlement?.settlementHash
+        !== record.proposalSettlementHash
+      || state.settlement?.acceptedObjectId !== record.acceptedObjectId
+      || state.inventory?.inventoryHash !== record.inventoryHash
+      || state.protectedSet?.protectedSetHash !== record.protectedSetHash
+      || state.selections.at(-1)?.selectionHash !== record.selectionHash
+      || state.verifications.find(entry =>
+        entry.selectionId === record.selectionId)?.profileHash
+          !== record.verificationProfileHash
+      || state.acknowledgements.find(entry =>
+        entry.acknowledgementHash === record.acknowledgementHash)
+          ?.disposition !== "acknowledge"
+    ) {
+      throw proposalCorrupt(
+        `Successful proposal settlement ${transitionId} lost exact evidence`,
+      );
+    }
+    return record;
+  }
+
+  readProposalPublishedArtifacts(
+    transitionId: string,
+  ): ProposalPublishedArtifacts | undefined {
+    this.assertOpen();
+    assertProposalDatabaseTransitionId(transitionId);
+    const row = this.proposalDatabase.prepare(`
+      SELECT * FROM proposal_published_artifacts WHERE transition_id = ?
+    `).get(transitionId) as SqlRow | undefined;
+    if (!row) return undefined;
+    const state = this.readProposalTransition(transitionId);
+    if (!state) {
+      throw proposalCorrupt(
+        `Published artifacts ${transitionId} lost their transition`,
+      );
+    }
+    const record = normalizePublishedArtifactsForSettlement(
+      parseProposalRowJson(
+        row,
+        "record_json",
+        "settled published artifacts",
+      ) as ProposalPublishedArtifacts,
+      state,
+    );
+    if (
+      record.selectionId !== requiredString(row, "selection_id")
+      || record.publicationHash !== requiredString(row, "publication_hash")
+      || requiredString(row, "settled_at")
+        !== state.settlement?.settledAt
+    ) {
+      throw proposalCorrupt(
+        `Published artifacts ${transitionId} differ from their index`,
+      );
+    }
+    return record;
+  }
+
+  ensureProposalLiveApplication(
+    input: WorkflowProposalLiveApplicationInput,
+  ): WorkflowProposalLiveApplicationRecord {
+    this.assertOpen();
+    assertProposalDatabaseTransitionId(input.transitionId);
+    const state = this.readProposalTransition(input.transitionId);
+    if (!state || state.status !== "accepted" || !state.settlement) {
+      throw proposalState(
+        "Live application requires one accepted proposal transition",
+      );
+    }
+    const workflowSettlement = this.readProposalWorkflowSettlement(
+      input.transitionId,
+    );
+    const accepted = this.readAcceptedLineage(
+      state.reservation.projectId,
+    );
+    const selection = state.selections.at(-1);
+    const manifest = selection
+      ? state.publicationManifests.find(entry =>
+          entry.selectionId === selection.selectionId)
+      : undefined;
+    const finalReceipt = state.objectReceipts.find(entry =>
+      entry.objectId === input.finalObjectId);
+    if (
+      !workflowSettlement
+      || !accepted
+      || accepted.sourceTransitionId !== input.transitionId
+      || accepted.lineageHash !== input.acceptedLineageHash
+      || accepted.acceptedObjectId !== input.finalObjectId
+      || accepted.acceptedObjectReceiptHash
+        !== input.finalObjectReceiptHash
+      || workflowSettlement.acceptedObjectId !== input.finalObjectId
+      || !selection
+      || selection.selectionId !== input.selectionId
+      || !manifest
+      || manifest.manifestHash !== input.manifestHash
+      || !finalReceipt
+      || finalReceipt.role !== "F"
+      || !finalReceipt.readOnly
+      || finalReceipt.receiptHash !== input.finalObjectReceiptHash
+      || stableJson(manifest.entries.map(entry => entry.path).sort(
+        compareProposalUtf8,
+      )) !== stableJson([...input.changedPaths].sort(compareProposalUtf8))
+    ) {
+      throw proposalState(
+        "Live application changed accepted selection or lineage authority",
+      );
+    }
+    const proposed = createProposalLiveApplication({
+      projectId: state.reservation.projectId,
+      transitionId: input.transitionId,
+      acceptedLineageHash: input.acceptedLineageHash,
+      sourceObjectId: state.reservation.source.objectId,
+      finalObjectId: input.finalObjectId,
+      finalObjectReceiptHash: input.finalObjectReceiptHash,
+      selectionId: input.selectionId,
+      manifestHash: input.manifestHash,
+      changedPaths: input.changedPaths,
+      createdAt: input.createdAt,
+    });
+    return this.proposalTransaction(() => {
+      const existing = this.readProposalLiveApplication(input.transitionId);
+      if (existing) {
+        if (
+          stableJson(liveApplicationIdentity(existing))
+            !== stableJson(liveApplicationIdentity(proposed))
+        ) {
+          throw proposalState(
+            "Live application changed immutable accepted authority",
+          );
+        }
+        return existing;
+      }
+      this.proposalDatabase.prepare(`
+        INSERT INTO proposal_live_applications(
+          application_id, project_id, transition_id,
+          accepted_lineage_hash, final_object_id, selection_id,
+          manifest_hash, status, semantic_revision, record_hash,
+          record_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        proposed.applicationId,
+        proposed.projectId,
+        proposed.transitionId,
+        proposed.acceptedLineageHash,
+        proposed.finalObjectId,
+        proposed.selectionId,
+        proposed.manifestHash,
+        proposed.status,
+        proposed.revision,
+        proposed.recordHash,
+        proposalJson(proposed),
+        proposed.createdAt,
+        proposed.updatedAt,
+      );
+      this.insertProposalLiveApplicationHistory(proposed);
+      this.fault("after-live-application");
+      return proposed;
+    });
+  }
+
+  readProposalLiveApplication(
+    transitionId: string,
+  ): WorkflowProposalLiveApplicationRecord | undefined {
+    this.assertOpen();
+    assertProposalDatabaseTransitionId(transitionId);
+    const row = this.proposalDatabase.prepare(`
+      SELECT * FROM proposal_live_applications WHERE transition_id = ?
+    `).get(transitionId) as SqlRow | undefined;
+    return row ? proposalLiveApplicationFromRow(row) : undefined;
+  }
+
+  readProjectProposalLiveApplication(
+    projectId: string,
+  ): WorkflowProposalLiveApplicationRecord | undefined {
+    this.assertOpen();
+    assertProposalDatabaseProjectId(projectId);
+    const row = this.proposalDatabase.prepare(`
+      SELECT * FROM proposal_live_applications
+      WHERE project_id = ? ORDER BY created_at DESC, application_id DESC
+      LIMIT 1
+    `).get(projectId) as SqlRow | undefined;
+    return row ? proposalLiveApplicationFromRow(row) : undefined;
+  }
+
+  listProposalLiveApplications(
+    projectId?: string,
+  ): WorkflowProposalLiveApplicationRecord[] {
+    this.assertOpen();
+    if (projectId) assertProposalDatabaseProjectId(projectId);
+    const rows = projectId
+      ? this.proposalDatabase.prepare(`
+          SELECT * FROM proposal_live_applications
+          WHERE project_id = ? ORDER BY created_at, application_id
+        `).all(projectId)
+      : this.proposalDatabase.prepare(`
+          SELECT * FROM proposal_live_applications
+          ORDER BY created_at, application_id
+        `).all();
+    return (rows as SqlRow[]).map(proposalLiveApplicationFromRow);
+  }
+
+  updateProposalLiveApplication(
+    input: WorkflowProposalLiveApplicationUpdate,
+  ): WorkflowProposalLiveApplicationRecord {
+    this.assertOpen();
+    assertHash(input.expectedRecordHash, "live-application expected hash");
+    const next = normalizeProposalLiveApplication(input.record);
+    return this.proposalTransaction(() => {
+      const current = this.readProposalLiveApplication(next.transitionId);
+      if (!current) {
+        throw proposalState(
+          `Unknown proposal live application ${next.applicationId}`,
+        );
+      }
+      if (current.recordHash === next.recordHash) return current;
+      if (
+        current.recordHash !== input.expectedRecordHash
+        || current.applicationId !== next.applicationId
+        || next.revision !== current.revision + 1
+        || stableJson(liveApplicationIdentity(current))
+          !== stableJson(liveApplicationIdentity(next))
+      ) {
+        throw proposalState(
+          "Proposal live application lost compare-and-swap authority",
+        );
+      }
+      if (
+        current.status === "applied"
+        || (current.status === "pending" && next.status === "pending")
+      ) {
+        throw proposalState(
+          `Proposal live application cannot move ${current.status} → ${next.status}`,
+        );
+      }
+      assertOneProposalChange(this.proposalDatabase.prepare(`
+        UPDATE proposal_live_applications
+        SET status = ?, semantic_revision = ?, record_hash = ?,
+          record_json = ?, updated_at = ?
+        WHERE application_id = ? AND semantic_revision = ?
+          AND record_hash = ?
+      `).run(
+        next.status,
+        next.revision,
+        next.recordHash,
+        proposalJson(next),
+        next.updatedAt,
+        current.applicationId,
+        current.revision,
+        current.recordHash,
+      ), "proposal live application");
+      this.insertProposalLiveApplicationHistory(next);
+      this.fault("after-live-application");
+      return next;
+    });
+  }
+
+  settleProposalLiveApplication(input: {
+    transitionId: string;
+    expectedRecordHash: string;
+    status: "applied" | "conflicted";
+    appliedPaths: string[];
+    conflicts?: Array<{
+      path: string;
+      beforeStateHash: string;
+      observedStateHash: string;
+      finalStateHash: string;
+    }>;
+    receiptHash: string;
+    updatedAt: string;
+  }): WorkflowProposalLiveApplicationRecord {
+    const current = this.readProposalLiveApplication(input.transitionId);
+    if (!current) {
+      throw proposalState(
+        `Unknown proposal live application for ${input.transitionId}`,
+      );
+    }
+    const next = advanceProposalLiveApplication({
+      current,
+      status: input.status,
+      appliedPaths: input.appliedPaths,
+      ...(input.conflicts ? { conflicts: input.conflicts } : {}),
+      receiptHash: input.receiptHash,
+      updatedAt: input.updatedAt,
+    });
+    return this.updateProposalLiveApplication({
+      expectedRecordHash: input.expectedRecordHash,
+      record: next,
+    });
+  }
+
+  resumeProposalLiveApplication(input: {
+    transitionId: string;
+    expectedRecordHash: string;
+    updatedAt: string;
+  }): WorkflowProposalLiveApplicationRecord {
+    const current = this.readProposalLiveApplication(input.transitionId);
+    if (!current) {
+      throw proposalState(
+        `Unknown proposal live application for ${input.transitionId}`,
+      );
+    }
+    const next = resumeProposalLiveApplication({
+      current,
+      updatedAt: input.updatedAt,
+    });
+    if (next.recordHash === current.recordHash) return current;
+    return this.updateProposalLiveApplication({
+      expectedRecordHash: input.expectedRecordHash,
+      record: next,
+    });
+  }
+
+  listProposalInventory(
+    transitionId: string,
+    options: ListWorkflowProposalInventoryOptions = {},
+  ): WorkflowProposalInventoryPage {
+    this.assertOpen();
+    assertProposalDatabaseTransitionId(transitionId);
+    const transition = this.proposalDatabase.prepare(`
+      SELECT inventory_artifact_digest
+      FROM proposal_transitions WHERE transition_id = ?
+    `).get(transitionId) as SqlRow | undefined;
+    if (!transition) {
+      throw proposalState(`Unknown proposal transition ${transitionId}`);
+    }
+    if (!optionalString(transition, "inventory_artifact_digest")) {
+      return { entries: [] };
+    }
+    const after = options.afterOrdinal ?? -1;
+    if (!Number.isSafeInteger(after) || after < -1) {
+      throw new TypeError("Invalid proposal inventory cursor");
+    }
+    const limit = proposalInventoryPageLimit(options.limit);
+    if (options.prefix !== undefined) {
+      if (options.prefix !== "") {
+        // Prefix filters may name an exact path or a directory prefix.
+        const trimmed = options.prefix.endsWith("/")
+          ? options.prefix.slice(0, -1)
+          : options.prefix;
+        if (trimmed) assertProposalDatabasePath(trimmed);
+      }
+    }
+    const clauses = ["transition_id = ?", "ordinal > ?"];
+    const parameters: unknown[] = [transitionId, after];
+    if (options.prefix !== undefined && options.prefix !== "") {
+      const prefix = options.prefix.endsWith("/")
+        ? options.prefix.slice(0, -1)
+        : options.prefix;
+      clauses.push("(path = ? OR path LIKE ? ESCAPE '\\')");
+      parameters.push(prefix, `${escapeProposalLike(prefix)}/%`);
+    }
+    if (options.operation) {
+      clauses.push("operation = ?");
+      parameters.push(options.operation);
+    }
+    if (options.protected !== undefined) {
+      clauses.push("protected = ?");
+      parameters.push(options.protected ? 1 : 0);
+    }
+    parameters.push(limit + 1);
+    const rows = this.proposalDatabase.prepare(`
+      SELECT * FROM proposal_inventory_index
+      WHERE ${clauses.join(" AND ")}
+      ORDER BY ordinal LIMIT ?
+    `).all(...parameters) as SqlRow[];
+    const more = rows.length > limit;
+    const selected = more ? rows.slice(0, limit) : rows;
+    const entries = selected.map(proposalInventoryIndexFromRow);
+    return {
+      entries,
+      ...(more && entries.length
+        ? { nextOrdinal: entries.at(-1)!.ordinal }
+        : {}),
+    };
+  }
+
+  listProposalSelectionDecisions(
+    transitionId: string,
+    selectionRevision: number,
+    options: { afterOrdinal?: number; limit?: number } = {},
+  ): WorkflowProposalSelectionDecisionIndexRecord[] {
+    this.assertOpen();
+    assertProposalDatabaseTransitionId(transitionId);
+    if (!Number.isSafeInteger(selectionRevision) || selectionRevision < 1) {
+      throw new TypeError("Invalid proposal selection revision");
+    }
+    const transition = this.proposalDatabase.prepare(`
+      SELECT transition_id FROM proposal_transitions WHERE transition_id = ?
+    `).get(transitionId) as SqlRow | undefined;
+    if (!transition) {
+      throw proposalState(`Unknown proposal transition ${transitionId}`);
+    }
+    const selection = this.proposalDatabase.prepare(`
+      SELECT 1 AS value FROM proposal_state_records
+      WHERE transition_id = ? AND family = 'selection' AND ordinal = ?
+    `).get(transitionId, selectionRevision - 1) as SqlRow | undefined;
+    if (!selection) {
+      return [];
+    }
+    const after = options.afterOrdinal ?? -1;
+    if (!Number.isSafeInteger(after) || after < -1) {
+      throw new TypeError("Invalid proposal selection-decision cursor");
+    }
+    const limit = proposalPageLimit(options.limit);
+    return (this.proposalDatabase.prepare(`
+      SELECT * FROM proposal_selection_decisions
+      WHERE transition_id = ? AND selection_revision = ? AND ordinal > ?
+      ORDER BY ordinal LIMIT ?
+    `).all(transitionId, selectionRevision, after, limit) as SqlRow[])
+      .map(proposalSelectionDecisionFromRow);
+  }
+
+  appendProposalCurationToolReceipt(
+    input: WorkflowProposalCurationToolInput,
+  ): WorkflowProposalCurationToolApplication {
+    this.assertOpen();
+    const proposed = input.receipt;
+    assertProposalDatabaseTransitionId(proposed.transitionId);
+    return this.proposalTransaction(() => {
+      const existingRow = this.proposalDatabase.prepare(`
+        SELECT * FROM proposal_curation_tool_receipts
+        WHERE tool_call_id = ?
+      `).get(proposed.toolCallId) as SqlRow | undefined;
+      const expectedRequestHash = proposalCurationToolRequestHash({
+        bindingHash: proposed.bindingHash,
+        toolCallId: proposed.toolCallId,
+        toolName: proposed.toolName,
+        request: proposed.request,
+      });
+      if (existingRow) {
+        const existing = proposalCurationToolReceiptFromRow(existingRow);
+        if (
+          existing.transitionId !== proposed.transitionId
+          || existing.bindingHash !== proposed.bindingHash
+          || existing.toolName !== proposed.toolName
+          || existing.actorSessionId !== proposed.actorSessionId
+          || existing.actorTurnId !== proposed.actorTurnId
+          || existing.requestHash !== expectedRequestHash
+        ) {
+          throw proposalState(
+            `Proposal curation tool call ${proposed.toolCallId} changed identity`,
+          );
+        }
+        return { receipt: existing, replayed: true };
+      }
+
+      const state = this.readProposalTransition(proposed.transitionId);
+      if (!state?.inventory || !state.protectedSet) {
+        throw proposalState(
+          "Proposal curation requires complete durable O and H",
+        );
+      }
+      const handoff = state.messages.find(
+        message => message.kind === "producer-handoff",
+      );
+      const handoffDelivered = handoff
+        && this.listProposalMessageDeliveries(proposed.transitionId).some(
+          delivery =>
+            delivery.messageId === handoff.messageId
+            && delivery.recipientRole === "receiver"
+            && delivery.recipientSessionId === proposed.actorSessionId
+            && delivery.status === "delivered",
+        );
+      if (!handoffDelivered) {
+        throw proposalState(
+          "Proposal curation requires delivered durable producer intent",
+        );
+      }
+      if (!["proposal-ready", "curating", "physical-ready"].includes(
+        state.status,
+      )) {
+        throw proposalState(
+          `Proposal ${proposed.transitionId} cannot be curated while ${state.status}`,
+        );
+      }
+      const current = state.selections.at(-1) ?? null;
+      const binding = createProposalCurationBinding({
+        transitionId: state.reservation.transitionId,
+        proposalObjectId: state.reservation.proposalObject.objectId,
+        inventoryHash: state.inventory.inventoryHash,
+        protectedSetHash: state.protectedSet.protectedSetHash,
+        receiverSessionId: proposed.actorSessionId,
+        targetSelectionRevision: (current?.revision ?? 0) + 1,
+        parentSelectionId: current?.selectionId ?? null,
+      });
+      if (
+        proposed.actorRole !== "receiver"
+        || proposed.transitionId !== binding.transitionId
+        || proposed.inventoryHash !== binding.inventoryHash
+        || proposed.protectedSetHash !== binding.protectedSetHash
+        || proposed.targetSelectionRevision
+          !== binding.targetSelectionRevision
+        || proposed.parentSelectionId !== binding.parentSelectionId
+        || proposed.bindingHash !== binding.bindingHash
+      ) {
+        throw proposalState(
+          "Proposal curation tool call uses stale or mismatched authority",
+        );
+      }
+      const revisionOwnerRow = this.proposalDatabase.prepare(`
+        SELECT actor_session_id, binding_hash
+        FROM proposal_curation_tool_receipts
+        WHERE transition_id = ? AND target_selection_revision = ?
+        ORDER BY sequence LIMIT 1
+      `).get(
+        binding.transitionId,
+        binding.targetSelectionRevision,
+      ) as SqlRow | undefined;
+      if (
+        revisionOwnerRow
+        && (
+          requiredString(revisionOwnerRow, "actor_session_id")
+            !== binding.receiverSessionId
+          || requiredString(revisionOwnerRow, "binding_hash")
+            !== binding.bindingHash
+        )
+      ) {
+        throw proposalState(
+          "Proposal selection revision already belongs to another receiver session",
+        );
+      }
+      const count = requiredNumber(this.proposalDatabase.prepare(`
+        SELECT COUNT(*) AS value
+        FROM proposal_curation_tool_receipts
+        WHERE transition_id = ? AND target_selection_revision = ?
+      `).get(
+        binding.transitionId,
+        binding.targetSelectionRevision,
+      ) as SqlRow, "value");
+      if (count >= PROPOSAL_CURATION_LIMITS.toolReceiptsPerRevision) {
+        throw proposalState("Proposal curation tool receipt limit is exhausted");
+      }
+      if (["changes.read", "changes.diff"].includes(proposed.toolName)) {
+        const reads = requiredNumber(this.proposalDatabase.prepare(`
+          SELECT COUNT(*) AS value
+          FROM proposal_curation_tool_receipts
+          WHERE transition_id = ? AND target_selection_revision = ?
+            AND actor_session_id = ? AND actor_turn_id = ?
+            AND tool_name IN ('changes.read', 'changes.diff')
+        `).get(
+          binding.transitionId,
+          binding.targetSelectionRevision,
+          binding.receiverSessionId,
+          proposed.actorTurnId,
+        ) as SqlRow, "value");
+        if (
+          reads
+            >= PROPOSAL_HANDOFF_LIMITS.read.maximumCallsPerReceiverTurn
+        ) {
+          throw proposalState(
+            "Proposal receiver read-call limit is exhausted for this turn",
+          );
+        }
+      }
+      const sequenceRow = this.proposalDatabase.prepare(`
+        SELECT COALESCE(MAX(sequence), -1) + 1 AS value
+        FROM proposal_curation_tool_receipts
+        WHERE transition_id = ? AND target_selection_revision = ?
+      `).get(
+        binding.transitionId,
+        binding.targetSelectionRevision,
+      ) as SqlRow;
+      const sequence = requiredNumber(sequenceRow, "value");
+      const receipt = createProposalCurationToolReceipt({
+        ...proposed,
+        sequence,
+      });
+      normalizeProposalCurationToolReceipt(receipt, binding);
+      this.assertProposalCurationDecisions(state, receipt);
+      this.proposalDatabase.prepare(`
+        INSERT INTO proposal_curation_tool_receipts(
+          transition_id, target_selection_revision, sequence,
+          tool_call_id, actor_session_id, actor_turn_id, tool_name,
+          binding_hash, request_hash, response_hash, receipt_hash,
+          receipt_json, recorded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        receipt.transitionId,
+        receipt.targetSelectionRevision,
+        receipt.sequence,
+        receipt.toolCallId,
+        receipt.actorSessionId,
+        receipt.actorTurnId,
+        receipt.toolName,
+        receipt.bindingHash,
+        receipt.requestHash,
+        receipt.responseHash,
+        receipt.receiptHash,
+        proposalJson(receipt),
+        receipt.recordedAt,
+      );
+      for (const decision of receipt.decisions) {
+        this.proposalDatabase.prepare(`
+          INSERT INTO proposal_curation_decisions(
+            decision_id, transition_id, target_selection_revision,
+            receipt_sequence, tool_call_id, decision_kind, action,
+            scope, path, change_ids_json, decision_hash,
+            decision_json, recorded_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          decision.decisionId,
+          receipt.transitionId,
+          receipt.targetSelectionRevision,
+          receipt.sequence,
+          receipt.toolCallId,
+          decision.kind,
+          decision.action,
+          decision.scope,
+          decision.path,
+          proposalJson(decision.changeIds),
+          decision.decisionHash,
+          proposalJson(decision),
+          receipt.recordedAt,
+        );
+      }
+      this.fault("after-curation-tool");
+      return { receipt, replayed: false };
+    });
+  }
+
+  readProposalCurationToolReceipt(
+    transitionId: string,
+    toolCallId: string,
+  ): ProposalCurationToolReceipt | undefined {
+    this.assertOpen();
+    assertProposalDatabaseTransitionId(transitionId);
+    const row = this.proposalDatabase.prepare(`
+      SELECT * FROM proposal_curation_tool_receipts
+      WHERE transition_id = ? AND tool_call_id = ?
+    `).get(transitionId, toolCallId) as SqlRow | undefined;
+    return row ? proposalCurationToolReceiptFromRow(row) : undefined;
+  }
+
+  listProposalCurationToolReceipts(
+    transitionId: string,
+    options: { targetSelectionRevision?: number } = {},
+  ): ProposalCurationToolReceipt[] {
+    this.assertOpen();
+    assertProposalDatabaseTransitionId(transitionId);
+    if (
+      options.targetSelectionRevision !== undefined
+      && (
+        !Number.isSafeInteger(options.targetSelectionRevision)
+        || options.targetSelectionRevision < 1
+      )
+    ) {
+      throw new TypeError("Invalid proposal curation selection revision");
+    }
+    const rows = options.targetSelectionRevision === undefined
+      ? this.proposalDatabase.prepare(`
+          SELECT * FROM proposal_curation_tool_receipts
+          WHERE transition_id = ?
+          ORDER BY target_selection_revision, sequence
+        `).all(transitionId)
+      : this.proposalDatabase.prepare(`
+          SELECT * FROM proposal_curation_tool_receipts
+          WHERE transition_id = ? AND target_selection_revision = ?
+          ORDER BY sequence
+        `).all(transitionId, options.targetSelectionRevision);
+    if (
+      (rows as SqlRow[]).length
+        > PROPOSAL_CURATION_LIMITS.toolReceiptsPerRevision
+          * Math.max(
+            1,
+            (this.readProposalTransition(transitionId)?.selections.length ?? 0)
+              + 1,
+          )
+    ) {
+      throw proposalCorrupt(
+        `Proposal ${transitionId} has too many curation receipts`,
+      );
+    }
+    return (rows as SqlRow[]).map(proposalCurationToolReceiptFromRow);
+  }
+
+  recordProposalMessageDelivery(
+    input: WorkflowProposalMessageDeliveryRecord,
+  ): ProposalMessageDelivery {
+    this.assertOpen();
+    assertProposalDatabaseTransitionId(input.transitionId);
+    const delivery = normalizeProposalMessageDelivery(input.delivery);
+    return this.proposalTransaction(() => {
+      const message = this.readStoredProposalMessage(
+        input.transitionId,
+        delivery.messageId,
+      );
+      if (!message) {
+        throw proposalState(
+          `Proposal delivery names uncommitted message ${delivery.messageId}`,
+        );
+      }
+      const row = this.proposalDatabase.prepare(`
+        SELECT * FROM proposal_message_deliveries WHERE delivery_id = ?
+      `).get(delivery.deliveryId) as SqlRow | undefined;
+      if (row) {
+        if (requiredString(row, "transition_id") !== input.transitionId) {
+          throw proposalCorrupt(
+            `Proposal delivery ${delivery.deliveryId} changed transition`,
+          );
+        }
+        const existing = proposalMessageDeliveryFromRow(row);
+        if (existing.deliveryHash !== delivery.deliveryHash) {
+          throw proposalCorrupt(
+            `Proposal delivery ${delivery.deliveryId} changed identity`,
+          );
+        }
+        return existing;
+      } else {
+        const previousRow = this.proposalDatabase.prepare(`
+          SELECT * FROM proposal_message_deliveries
+          WHERE transition_id = ? AND attempt_id = ?
+          ORDER BY recorded_at DESC, delivery_id DESC LIMIT 1
+        `).get(
+          input.transitionId,
+          delivery.attemptId,
+        ) as SqlRow | undefined;
+        const previous = previousRow
+          ? proposalMessageDeliveryFromRow(previousRow)
+          : undefined;
+        if (!previous && delivery.status !== "pending") {
+          throw proposalState(
+            "Proposal delivery must commit pending before external delivery",
+          );
+        }
+        if (previous) {
+          assertDeliveryTransition(previous, delivery);
+          if (
+            previous.status !== "pending"
+            || delivery.status === "pending"
+            || delivery.recordedAt < previous.recordedAt
+          ) {
+            throw proposalState(
+              `Proposal delivery attempt ${delivery.attemptId} is already terminal`,
+            );
+          }
+        }
+        this.proposalDatabase.prepare(`
+          INSERT INTO proposal_message_deliveries(
+            delivery_id, transition_id, message_id, recipient_role,
+            recipient_session_id, attempt_id, status, delivery_hash,
+            delivery_json, recorded_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          delivery.deliveryId,
+          input.transitionId,
+          delivery.messageId,
+          delivery.recipientRole,
+          delivery.recipientSessionId,
+          delivery.attemptId,
+          delivery.status,
+          delivery.deliveryHash,
+          proposalJson(delivery),
+          delivery.recordedAt,
+        );
+      }
+      this.fault("after-message-delivery");
+      return delivery;
+    });
+  }
+
+  listProposalMessageDeliveries(
+    transitionId: string,
+  ): ProposalMessageDelivery[] {
+    this.assertOpen();
+    assertProposalDatabaseTransitionId(transitionId);
+    const transition = this.proposalDatabase.prepare(`
+      SELECT transition_id FROM proposal_transitions WHERE transition_id = ?
+    `).get(transitionId) as SqlRow | undefined;
+    if (!transition) {
+      throw proposalState(`Unknown proposal transition ${transitionId}`);
+    }
+    const deliveries = (this.proposalDatabase.prepare(`
+      SELECT * FROM proposal_message_deliveries
+      WHERE transition_id = ? ORDER BY recorded_at, delivery_id
+    `).all(transitionId) as SqlRow[]).map(proposalMessageDeliveryFromRow);
+    if (deliveries.some(delivery =>
+      !this.readStoredProposalMessage(transitionId, delivery.messageId))) {
+      throw proposalCorrupt(
+        `Proposal ${transitionId} has a delivery without a message`,
+      );
+    }
+    return deliveries;
+  }
+
+  listProposalCommandAttempts(
+    transitionId: string,
+    options: { kind?: ProposalCommandAttempt["command"]["kind"]; limit?: number } = {},
+  ): Array<{ attempt: ProposalCommandAttempt; result: ProposalCommandAttemptResult }> {
+    this.assertOpen();
+    assertProposalDatabaseTransitionId(transitionId);
+    if (!this.proposalDatabase.prepare(`
+      SELECT 1 AS value FROM proposal_transitions WHERE transition_id = ?
+    `).get(transitionId)) {
+      throw proposalState(`Unknown proposal transition ${transitionId}`);
+    }
+    const limit = proposalPageLimit(options.limit);
+    const rows = options.kind
+      ? this.proposalDatabase.prepare(`
+          SELECT * FROM proposal_command_attempts
+          WHERE transition_id = ? AND kind = ?
+          ORDER BY ordinal LIMIT ?
+        `).all(transitionId, options.kind, limit)
+      : this.proposalDatabase.prepare(`
+          SELECT * FROM proposal_command_attempts
+          WHERE transition_id = ? ORDER BY ordinal LIMIT ?
+        `).all(transitionId, limit);
+    return (rows as SqlRow[]).map(proposalCommandAttemptFromRow);
+  }
+
+  snapshotProposalDatabase(): WorkflowProposalDatabaseSnapshot {
+    this.assertOpen();
+    return {
+      managedProjects: this.listManagedProjects(),
+      acceptedLineages: this.listManagedProjects().map(project => {
+        const lineage = this.readAcceptedLineage(project.projectId);
+        if (!lineage) {
+          throw proposalCorrupt(
+            `Managed project ${project.projectId} lost accepted lineage`,
+          );
+        }
+        return lineage;
+      }),
+      transitions: this.readAllProposalTransitions(),
+      liveApplications: this.listProposalLiveApplications(),
+    };
+  }
+
+  reconcileProposalStartup(
+    observation: WorkflowProposalStartupObservation,
+    classifiedAt: string,
+  ): WorkflowProposalStartupReconciliation {
+    this.assertOpen();
+    assertIsoDate(classifiedAt, "proposal startup reconciliation time");
+    const states = this.readAllProposalTransitions();
+    const acceptedLineages = this.listManagedProjects().map(project => {
+      const lineage = this.readAcceptedLineage(project.projectId);
+      if (!lineage) {
+        throw proposalCorrupt(
+          `Managed project ${project.projectId} lost accepted lineage`,
+        );
+      }
+      return lineage;
+    });
+    const stateById = new Map(
+      states.map(state => [state.reservation.transitionId, state]),
+    );
+    const groups = new Map<string, WorkflowProposalStartupObservation["transitions"][number]>();
+    const seenObjectIds = new Set<string>();
+    for (const group of observation.transitions) {
+      assertProposalDatabaseTransitionId(group.transitionId);
+      if (groups.has(group.transitionId)) {
+        throw new TypeError(
+          `Duplicate proposal observation group ${group.transitionId}`,
+        );
+      }
+      for (const object of group.objects) {
+        if (object.transitionId !== group.transitionId) {
+          throw new TypeError(
+            "Proposal physical observation changed transition identity",
+          );
+        }
+        if (seenObjectIds.has(object.objectId)) {
+          throw new TypeError(
+            `Duplicate proposal physical observation ${object.objectId}`,
+          );
+        }
+        seenObjectIds.add(object.objectId);
+      }
+      groups.set(group.transitionId, group);
+    }
+    for (const object of observation.orphanedObjects) {
+      if (!object.exists) {
+        throw new TypeError(
+          `Orphan observation ${object.objectId} must name an existing object`,
+        );
+      }
+      if (stateById.has(object.transitionId)) {
+        throw new TypeError(
+          `Known transition observation ${object.objectId} must stay in its transition group`,
+        );
+      }
+      if (seenObjectIds.has(object.objectId)) {
+        throw new TypeError(
+          `Duplicate proposal physical observation ${object.objectId}`,
+        );
+      }
+      seenObjectIds.add(object.objectId);
+    }
+    const acceptedObservationByProject = new Map(
+      (observation.acceptedObjects ?? []).map(entry => {
+        const normalized =
+          normalizeWorkflowProposalAcceptedObjectObservation(entry);
+        return [normalized.projectId, normalized] as const;
+      }),
+    );
+    if (
+      acceptedObservationByProject.size
+        !== (observation.acceptedObjects ?? []).length
+    ) {
+      throw new TypeError("Duplicate accepted object observation");
+    }
+    for (const [projectId, acceptedObject] of acceptedObservationByProject) {
+      if (!acceptedLineages.some(entry => entry.projectId === projectId)) {
+        throw new TypeError(
+          `Accepted object observation names unknown project ${projectId}`,
+        );
+      }
+      seenObjectIds.add(acceptedObject.objectId);
+    }
+    const accounting = (observation.accounting ?? []).map(
+      normalizeWorkflowProposalPhysicalAccounting,
+    );
+    const accountingByObject = new Map(
+      accounting.map(entry => [entry.objectId, entry]),
+    );
+    if (accountingByObject.size !== accounting.length) {
+      throw new TypeError("Duplicate proposal physical accounting");
+    }
+    for (const objectId of accountingByObject.keys()) {
+      if (!seenObjectIds.has(objectId)) {
+        throw new TypeError(
+          `Proposal accounting names unobserved object ${objectId}`,
+        );
+      }
+    }
+    const storage = observation.storage
+      ? normalizeWorkflowProposalStorageObservation(observation.storage)
+      : undefined;
+    for (const transitionId of groups.keys()) {
+      if (!stateById.has(transitionId)) {
+        throw new TypeError(
+          `Unknown transition observation ${transitionId} belongs in orphanedObjects`,
+        );
+      }
+    }
+
+    const recoveries = states.map(state => classifyProposalRecovery({
+      state,
+      physicalObjects: groups.get(
+        state.reservation.transitionId,
+      )?.objects ?? [],
+      classifiedAt,
+    }));
+    if (observation.orphanedObjects.length) {
+      recoveries.push(classifyProposalRecovery({
+        state: null,
+        physicalObjects: observation.orphanedObjects,
+        classifiedAt,
+      }));
+    }
+    const acceptedRecoveries = acceptedLineages.map(lineage => {
+      const acceptedObservation = acceptedObservationByProject.get(
+        lineage.projectId,
+      ) ?? {
+        projectId: lineage.projectId,
+        objectId: lineage.acceptedObjectId,
+        exists: false,
+        readOnly: null,
+        receiptHash: null,
+        authorityHash: null,
+      };
+      const exact = acceptedObservation.objectId
+          === lineage.acceptedObjectId
+        && acceptedObservation.exists
+        && acceptedObservation.readOnly === true
+        && acceptedObservation.receiptHash
+          === lineage.acceptedObjectReceiptHash
+        && acceptedObservation.authorityHash
+          === lineage.acceptedAuthorityHash;
+      return createWorkflowProposalAcceptedObjectRecovery({
+        projectId: lineage.projectId,
+        objectId: lineage.acceptedObjectId,
+        lineageHash: lineage.lineageHash,
+        observation: acceptedObservation,
+        classification: exact ? "accepted" : "unresolved",
+        classifiedAt,
+      });
+    });
+    const retention = createProposalRetentionRecords({
+      states,
+      recoveries,
+      acceptedLineages,
+      acceptedRecoveries,
+      acceptedObservationByProject,
+      groups,
+      orphanedObjects: observation.orphanedObjects,
+      accountingByObject,
+      classifiedAt,
+    });
+    return this.proposalTransaction(() => {
+      for (const recovery of recoveries) {
+        this.insertProposalRecovery(recovery);
+      }
+      for (const recovery of acceptedRecoveries) {
+        this.insertProposalAcceptedObjectRecovery(recovery);
+      }
+      for (const record of retention) {
+        this.insertProposalRetention(record);
+      }
+      if (storage) this.insertProposalStorageObservation(storage);
+      this.fault("after-recovery");
+      return { recoveries, acceptedRecoveries, retention };
+    });
+  }
+
+  listProposalRecoveries(
+    transitionId?: string,
+  ): ProposalRecoveryRecord[] {
+    this.assertOpen();
+    if (transitionId !== undefined) {
+      assertProposalDatabaseTransitionId(transitionId);
+    }
+    const rows = transitionId === undefined
+      ? this.proposalDatabase.prepare(`
+          SELECT * FROM proposal_recoveries
+          ORDER BY classified_at, recovery_hash
+        `).all()
+      : this.proposalDatabase.prepare(`
+          SELECT * FROM proposal_recoveries
+          WHERE transition_id = ?
+          ORDER BY classified_at, recovery_hash
+        `).all(transitionId);
+    return (rows as SqlRow[]).map(row =>
+      normalizeProposalRecoveryRecord(parseProposalRowJson(
+        row,
+        "recovery_json",
+        "proposal recovery",
+      )));
+  }
+
+  listProposalAcceptedObjectRecoveries(
+    projectId?: string,
+  ): WorkflowProposalAcceptedObjectRecovery[] {
+    this.assertOpen();
+    if (projectId !== undefined) assertProposalDatabaseProjectId(projectId);
+    const rows = projectId === undefined
+      ? this.proposalDatabase.prepare(`
+          SELECT recovery_json FROM proposal_accepted_object_recoveries
+          ORDER BY classified_at, recovery_hash
+        `).all()
+      : this.proposalDatabase.prepare(`
+          SELECT recovery_json FROM proposal_accepted_object_recoveries
+          WHERE project_id = ? ORDER BY classified_at, recovery_hash
+        `).all(projectId);
+    return (rows as SqlRow[]).map(row =>
+      normalizeWorkflowProposalAcceptedObjectRecovery(parseProposalRowJson(
+        row,
+        "recovery_json",
+        "accepted object recovery",
+      )));
+  }
+
+  listProposalRetention(
+    options: {
+      classification?: WorkflowProposalRetentionRecord["classification"];
+      limit?: number;
+      latestOnly?: boolean;
+    } = {},
+  ): WorkflowProposalRetentionRecord[] {
+    this.assertOpen();
+    const limit = proposalPageLimit(options.limit);
+    const rows = options.classification
+      ? this.proposalDatabase.prepare(`
+          SELECT * FROM proposal_retention_classifications
+          WHERE classification = ?
+          ORDER BY classified_at DESC, classification_id DESC
+        `).all(options.classification)
+      : this.proposalDatabase.prepare(`
+          SELECT * FROM proposal_retention_classifications
+          ORDER BY classified_at DESC, classification_id DESC
+        `).all();
+    const records = (rows as SqlRow[]).map(proposalRetentionFromRow);
+    const latest = new Map<string, WorkflowProposalRetentionRecord>();
+    for (const record of records) {
+      if (!latest.has(record.objectId)) latest.set(record.objectId, record);
+    }
+    const selected = options.latestOnly === false
+      ? records
+      : [...latest.values()];
+    return selected
+      .sort((left, right) =>
+        left.classifiedAt.localeCompare(right.classifiedAt)
+        || left.objectId.localeCompare(right.objectId))
+      .slice(0, limit);
+  }
+
+  readLatestProposalStorageObservation():
+  WorkflowProposalStorageObservation | undefined {
+    this.assertOpen();
+    const row = this.proposalDatabase.prepare(`
+      SELECT observation_json FROM proposal_storage_observations
+      ORDER BY observed_at DESC, observation_hash DESC LIMIT 1
+    `).get() as SqlRow | undefined;
+    return row
+      ? normalizeWorkflowProposalStorageObservation(parseProposalRowJson(
+          row,
+          "observation_json",
+          "proposal storage observation",
+        ))
+      : undefined;
+  }
+
+  listUnreferencedProposalArtifacts(): WorkflowProposalArtifactRecord[] {
+    this.assertOpen();
+    return (this.proposalDatabase.prepare(`
+      SELECT artifact.* FROM proposal_artifacts artifact
+      LEFT JOIN proposal_inventories inventory_body
+        ON inventory_body.inventory_artifact_digest = artifact.digest
+      LEFT JOIN proposal_inventories protected_body
+        ON protected_body.protected_artifact_digest = artifact.digest
+      WHERE inventory_body.transition_id IS NULL
+        AND protected_body.transition_id IS NULL
+      ORDER BY artifact.created_at, artifact.digest
+    `).all() as SqlRow[]).map(proposalArtifactFromRow);
+  }
+
+  listOrphanedProposalArtifactBodies(): WorkflowProposalArtifactOrphanRecord[] {
+    this.assertOpen();
+    let names: string[];
+    try {
+      names = fs.readdirSync(this.artifactRoot);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    }
+    const registered = new Set(
+      (this.proposalDatabase.prepare(
+        "SELECT body_name FROM proposal_artifacts",
+      ).all() as SqlRow[]).map(row => requiredString(row, "body_name")),
+    );
+    const result: WorkflowProposalArtifactOrphanRecord[] = [];
+    for (const bodyName of names.sort()) {
+      if (registered.has(bodyName)) continue;
+      const target = path.join(this.artifactRoot, bodyName);
+      const stat = fs.lstatSync(target);
+      if (
+        !stat.isFile()
+        || stat.isSymbolicLink()
+        || (stat.mode & 0o077) !== 0
+      ) {
+        throw proposalCorrupt(
+          `Orphaned proposal artifact body ${bodyName} is unsafe`,
+        );
+      }
+      const descriptor = fs.openSync(
+        target,
+        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
+      );
+      let body: Buffer;
+      try {
+        body = fs.readFileSync(descriptor);
+      } finally {
+        fs.closeSync(descriptor);
+      }
+      if (body.length !== stat.size) {
+        throw proposalCorrupt(
+          `Orphaned proposal artifact body ${bodyName} changed while read`,
+        );
+      }
+      result.push({
+        bodyName,
+        digest: sha256(body),
+        bytes: body.length,
+      });
+    }
+    return result;
+  }
+
+  validateProposalIntegrity(): void {
+    this.assertOpen();
+    this.assertFormat();
+    const quick = this.proposalDatabase.prepare(
+      "PRAGMA quick_check",
+    ).get() as SqlRow | undefined;
+    if (!quick || Object.values(quick)[0] !== "ok") {
+      throw proposalCorrupt("Proposal SQLite quick_check failed");
+    }
+    if (this.proposalDatabase.prepare("PRAGMA foreign_key_check").all().length) {
+      throw proposalCorrupt("Proposal database has broken foreign keys");
+    }
+    for (const project of this.listManagedProjects()) {
+      const lineage = this.readAcceptedLineage(project.projectId);
+      const history = this.listAcceptedLineageHistory(project.projectId);
+      if (
+        !lineage
+        || history.length !== lineage.revision + 1
+        || stableJson(history.at(-1)) !== stableJson(lineage)
+        || history[0]?.acceptedObjectId !== project.initialSource.objectId
+      ) {
+        throw proposalCorrupt(
+          `Managed project ${project.projectId} has invalid accepted lineage`,
+        );
+      }
+      for (let revision = 1; revision < history.length; revision++) {
+        const prior = history[revision - 1]!;
+        const current = history[revision]!;
+        const transitionId = current.sourceTransitionId;
+        const transition = transitionId
+          ? this.readProposalTransition(transitionId)
+          : undefined;
+        const settlement = transition?.settlement;
+        if (!transitionId || !settlement) {
+          throw proposalCorrupt(
+            `Accepted lineage ${project.projectId}/${revision} lost settlement`,
+          );
+        }
+        const expected = createAcceptedLineageRecord({
+          projectId: project.projectId,
+          revision,
+          acceptedObjectId: current.acceptedObjectId,
+          acceptedObjectReceiptHash: current.acceptedObjectReceiptHash,
+          acceptedAuthorityHash: current.acceptedAuthorityHash,
+          priorLineageHash: prior.lineageHash,
+          sourceTransitionId: transitionId,
+          settlementHash: settlement.settlementHash,
+          acceptedAt: current.acceptedAt,
+        });
+        if (proposalJson(expected) !== proposalJson(current)) {
+          throw proposalCorrupt(
+            `Accepted lineage ${project.projectId}/${revision} changed chain identity`,
+          );
+        }
+      }
+    }
+    for (const state of this.readAllProposalTransitions()) {
+      if (state.status === "accepted") {
+        const accepted = this.readAcceptedLineage(
+          state.reservation.projectId,
+        );
+        const historical = this.listAcceptedLineageHistory(
+          state.reservation.projectId,
+        ).find(entry =>
+          entry.sourceTransitionId === state.reservation.transitionId);
+        if (
+          !accepted
+          || !historical
+          || historical.acceptedObjectId
+            !== state.settlement?.acceptedObjectId
+          || !this.readProposalWorkflowSettlement(
+            state.reservation.transitionId,
+          )
+          || !this.readProposalPublishedArtifacts(
+            state.reservation.transitionId,
+          )
+        ) {
+          throw proposalCorrupt(
+            `Accepted proposal ${state.reservation.transitionId} is absent from lineage`,
+          );
+        }
+      }
+    }
+    for (const row of this.proposalDatabase.prepare(
+      "SELECT * FROM proposal_artifacts ORDER BY digest",
+    ).all() as SqlRow[]) {
+      const artifact = proposalArtifactFromRow(row);
+      this.readProposalArtifact(artifact);
+    }
+    const deliveryRows = this.proposalDatabase.prepare(`
+      SELECT * FROM proposal_message_deliveries
+      ORDER BY transition_id, attempt_id, recorded_at, delivery_id
+    `).all() as SqlRow[];
+    const lastDeliveryByAttempt = new Map<string, ProposalMessageDelivery>();
+    for (const row of deliveryRows) {
+      const transitionId = requiredString(row, "transition_id");
+      const delivery = proposalMessageDeliveryFromRow(row);
+      if (!this.readStoredProposalMessage(transitionId, delivery.messageId)) {
+        throw proposalCorrupt(
+          `Proposal delivery ${delivery.deliveryId} lost its message`,
+        );
+      }
+      const key = `${transitionId}:${delivery.attemptId}`;
+      const previous = lastDeliveryByAttempt.get(key);
+      if (previous) {
+        try {
+          assertDeliveryTransition(previous, delivery);
+        } catch (error) {
+          throw proposalCorrupt(
+            `Proposal delivery attempt ${delivery.attemptId} changed identity`,
+            error,
+          );
+        }
+        if (
+          previous.status !== "pending"
+          || delivery.status === "pending"
+          || delivery.recordedAt < previous.recordedAt
+        ) {
+          throw proposalCorrupt(
+            `Proposal delivery attempt ${delivery.attemptId} has an invalid history`,
+          );
+        }
+      } else if (delivery.status !== "pending") {
+        throw proposalCorrupt(
+          `Proposal delivery attempt ${delivery.attemptId} lacks pending intent`,
+        );
+      }
+      lastDeliveryByAttempt.set(key, delivery);
+    }
+    const curationDecisionRows = this.proposalDatabase.prepare(`
+      SELECT * FROM proposal_curation_decisions
+      ORDER BY transition_id, target_selection_revision, receipt_sequence
+    `).all() as SqlRow[];
+    const decisionsByToolCall = new Map(
+      curationDecisionRows.map(row => {
+        const decision = proposalCurationDecisionFromRow(row);
+        return [decision.toolCallId, decision] as const;
+      }),
+    );
+    if (decisionsByToolCall.size !== curationDecisionRows.length) {
+      throw proposalCorrupt("Proposal curation decision tool identity is not unique");
+    }
+    const curationRows = this.proposalDatabase.prepare(`
+      SELECT * FROM proposal_curation_tool_receipts
+      ORDER BY transition_id, target_selection_revision, sequence
+    `).all() as SqlRow[];
+    const nextSequence = new Map<string, number>();
+    const activeByRevision = new Map<string, Map<string, string>>();
+    let embeddedDecisionCount = 0;
+    for (const row of curationRows) {
+      const receipt = proposalCurationToolReceiptFromRow(row);
+      const state = this.readProposalTransition(receipt.transitionId);
+      if (!state?.inventory || !state.protectedSet) {
+        throw proposalCorrupt(
+          `Proposal curation receipt ${receipt.receiptHash} lost O or H`,
+        );
+      }
+      const parent = receipt.targetSelectionRevision === 1
+        ? null
+        : state.selections[receipt.targetSelectionRevision - 2];
+      if (
+        receipt.targetSelectionRevision > state.selections.length + 1
+        || receipt.parentSelectionId !== (parent?.selectionId ?? null)
+      ) {
+        throw proposalCorrupt(
+          `Proposal curation receipt ${receipt.receiptHash} has stale revision ancestry`,
+        );
+      }
+      const binding = createProposalCurationBinding({
+        transitionId: state.reservation.transitionId,
+        proposalObjectId: state.reservation.proposalObject.objectId,
+        inventoryHash: state.inventory.inventoryHash,
+        protectedSetHash: state.protectedSet.protectedSetHash,
+        receiverSessionId: receipt.actorSessionId,
+        targetSelectionRevision: receipt.targetSelectionRevision,
+        parentSelectionId: receipt.parentSelectionId,
+      });
+      try {
+        normalizeProposalCurationToolReceipt(receipt, binding);
+      } catch (error) {
+        throw proposalCorrupt(
+          `Proposal curation receipt ${receipt.receiptHash} changed binding`,
+          error,
+        );
+      }
+      const key =
+        `${receipt.transitionId}:${receipt.targetSelectionRevision}`;
+      const expectedSequence = nextSequence.get(key) ?? 0;
+      if (receipt.sequence !== expectedSequence) {
+        throw proposalCorrupt(
+          `Proposal curation receipt sequence ${key} is not contiguous`,
+        );
+      }
+      nextSequence.set(key, expectedSequence + 1);
+      const active = activeByRevision.get(key) ?? new Map<string, string>();
+      activeByRevision.set(key, active);
+      for (const decision of receipt.decisions) {
+        embeddedDecisionCount++;
+        const indexed = decisionsByToolCall.get(receipt.toolCallId);
+        if (!indexed || proposalJson(indexed) !== proposalJson(decision)) {
+          throw proposalCorrupt(
+            `Proposal curation decision ${decision.decisionId} lost its index`,
+          );
+        }
+        const expectedPrior = [...new Set(decision.changeIds.flatMap(
+          changeId => {
+            const prior = active.get(changeId);
+            return prior ? [prior] : [];
+          },
+        ))].sort((left, right) =>
+          Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8")));
+        if (
+          proposalJson(expectedPrior)
+            !== proposalJson(decision.priorDecisionIds)
+        ) {
+          throw proposalCorrupt(
+            `Proposal curation decision ${decision.decisionId} changed ancestry`,
+          );
+        }
+        for (const changeId of decision.changeIds) {
+          active.set(changeId, decision.decisionId);
+        }
+      }
+    }
+    if (embeddedDecisionCount !== curationDecisionRows.length) {
+      throw proposalCorrupt("Proposal curation decision index has extra rows");
+    }
+  }
+
+  private proposalStateFromRow(row: SqlRow): ProposalTransitionState {
+    const transitionId = requiredString(row, "transition_id");
+    try {
+      const reservation = normalizeProposalTransitionReservation(
+        parseProposalRowJson(
+          row,
+          "reservation_json",
+          "proposal reservation",
+        ),
+      );
+      const inventoryRow = this.proposalDatabase.prepare(`
+        SELECT * FROM proposal_inventories WHERE transition_id = ?
+      `).get(transitionId) as SqlRow | undefined;
+      let inventory: ProposalObservedInventory | null = null;
+      let protectedSet: ProposalProtectedSet | null = null;
+      if (inventoryRow) {
+        const inventoryArtifact = this.requireProposalArtifact(
+          requiredString(inventoryRow, "inventory_artifact_digest"),
+          "observed-inventory",
+        );
+        const protectedArtifact = this.requireProposalArtifact(
+          requiredString(inventoryRow, "protected_artifact_digest"),
+          "protected-set",
+        );
+        inventory = normalizeProposalObservedInventory(
+          this.readProposalArtifact(inventoryArtifact),
+        );
+        protectedSet = normalizeProposalProtectedSet(
+          this.readProposalArtifact(protectedArtifact),
+          inventory,
+        );
+        if (
+          inventory.inventoryHash
+            !== requiredString(inventoryRow, "inventory_hash")
+          || protectedSet.protectedSetHash
+            !== requiredString(inventoryRow, "protected_set_hash")
+          || inventory.entries.length
+            !== requiredNumber(inventoryRow, "entry_count")
+          || protectedSet.entries.length
+            !== requiredNumber(inventoryRow, "protected_count")
+        ) {
+          throw proposalCorrupt(
+            `Proposal inventory ${transitionId} differs from its artifact`,
+          );
+        }
+        this.assertStoredProposalInventoryIndex(inventory, protectedSet);
+      }
+      const records = <T>(family: ProposalStateRecordFamily): T[] =>
+        this.readProposalStateRecords<T>(transitionId, family);
+      const settlementRow = this.proposalDatabase.prepare(`
+        SELECT * FROM proposal_settlements WHERE transition_id = ?
+      `).get(transitionId) as SqlRow | undefined;
+      const attempts = (this.proposalDatabase.prepare(`
+        SELECT * FROM proposal_command_attempts
+        WHERE transition_id = ? ORDER BY ordinal
+      `).all(transitionId) as SqlRow[]).map(
+        attemptRow => proposalCommandAttemptFromRow(attemptRow).result,
+      );
+      const state = normalizeProposalTransitionState({
+        format: "pi-workflow-proposal-state-machine",
+        formatVersion: 1,
+        reservation,
+        status: requiredString(row, "status"),
+        revision: requiredNumber(row, "semantic_revision"),
+        transitions: records("status-transition"),
+        objectReceipts: records("object-receipt"),
+        inventory,
+        protectedSet,
+        messages: records("message"),
+        selections: records("selection"),
+        selectionObjects: records("selection-objects"),
+        publicationManifests: records("publication-manifest"),
+        publicationReceipts: records("publication-receipt"),
+        finalInspections: records("final-inspection"),
+        verifications: records("verification"),
+        processAbsenceEvidence: records("process-absence"),
+        acknowledgements: records("acknowledgement"),
+        failures: records("failure"),
+        settlement: settlementRow
+          ? parseProposalRowJson(
+              settlementRow,
+              "settlement_json",
+              "proposal settlement",
+            )
+          : null,
+        committedCommands: records("committed-command"),
+        attempts,
+        stateHash: requiredString(row, "state_hash"),
+      });
+      if (
+        state.reservation.transitionId !== transitionId
+        || state.reservation.projectId !== requiredString(row, "project_id")
+        || state.reservation.policyHash !== requiredString(row, "policy_hash")
+        || state.reservation.reservationHash
+          !== requiredString(row, "reservation_hash")
+        || state.inventory
+          && state.inventory.inventoryHash
+            !== requiredString(inventoryRow!, "inventory_hash")
+      ) {
+        throw proposalCorrupt(
+          `Proposal transition ${transitionId} changed stored identity`,
+        );
+      }
+      this.assertStoredObjectBindings(state);
+      this.assertStoredProposalSelectionIndex(state);
+      return state;
+    } catch (error) {
+      if (error instanceof WorkflowProposalDatabaseCorruptionError) throw error;
+      throw proposalCorrupt(
+        `Proposal transition ${transitionId} is corrupt`,
+        error,
+      );
+    }
+  }
+
+  private readAllProposalTransitions(): ProposalTransitionState[] {
+    return (this.proposalDatabase.prepare(`
+      SELECT * FROM proposal_transitions
+      ORDER BY reserved_at, transition_id
+    `).all() as SqlRow[]).map(row => this.proposalStateFromRow(row));
+  }
+
+  private persistProposalReduction(
+    previous: ProposalTransitionState,
+    next: ProposalTransitionState,
+    attempt: ProposalCommandAttempt,
+    result: ProposalCommandAttemptResult,
+    inventoryArtifacts: WorkflowProposalInventoryArtifacts | undefined,
+  ): void {
+    const transitionId = previous.reservation.transitionId;
+    assertProposalStateAppendOnly(previous, next);
+    this.appendProposalStateRecords(
+      transitionId,
+      "status-transition",
+      previous.transitions,
+      next.transitions,
+      attempt.attemptedAt,
+    );
+    this.appendProposalStateRecords(
+      transitionId,
+      "object-receipt",
+      previous.objectReceipts,
+      next.objectReceipts,
+      attempt.attemptedAt,
+    );
+    for (const receipt of next.objectReceipts.slice(
+      previous.objectReceipts.length,
+    )) {
+      assertOneProposalChange(this.proposalDatabase.prepare(`
+        UPDATE proposal_object_bindings
+        SET receipt_hash = ?, receipt_json = ?, receipted_at = ?
+        WHERE object_id = ? AND transition_id = ? AND receipt_hash IS NULL
+      `).run(
+        receipt.receiptHash,
+        proposalJson(receipt),
+        receipt.createdAt,
+        receipt.objectId,
+        transitionId,
+      ), "proposal physical object receipt");
+    }
+    this.appendProposalStateRecords(
+      transitionId,
+      "message",
+      previous.messages,
+      next.messages,
+      attempt.attemptedAt,
+    );
+    this.appendProposalStateRecords(
+      transitionId,
+      "selection",
+      previous.selections,
+      next.selections,
+      attempt.attemptedAt,
+    );
+    this.appendProposalStateRecords(
+      transitionId,
+      "selection-objects",
+      previous.selectionObjects,
+      next.selectionObjects,
+      attempt.attemptedAt,
+    );
+    for (let index = previous.selections.length; index < next.selections.length; index++) {
+      const selection = next.selections[index]!;
+      const objects = next.selectionObjects[index]!;
+      insertProposalObjectBinding(
+        this.proposalDatabase,
+        objects.candidateObject,
+        selection.createdAt,
+      );
+      insertProposalObjectBinding(
+        this.proposalDatabase,
+        objects.finalObject,
+        selection.createdAt,
+      );
+      insertProposalSelectionDecisionIndex(
+        this.proposalDatabase,
+        selection,
+      );
+    }
+    this.appendProposalStateRecords(
+      transitionId,
+      "publication-manifest",
+      previous.publicationManifests,
+      next.publicationManifests,
+      attempt.attemptedAt,
+    );
+    this.appendProposalStateRecords(
+      transitionId,
+      "publication-receipt",
+      previous.publicationReceipts,
+      next.publicationReceipts,
+      attempt.attemptedAt,
+    );
+    this.appendProposalStateRecords(
+      transitionId,
+      "final-inspection",
+      previous.finalInspections,
+      next.finalInspections,
+      attempt.attemptedAt,
+    );
+    this.appendProposalStateRecords(
+      transitionId,
+      "verification",
+      previous.verifications,
+      next.verifications,
+      attempt.attemptedAt,
+    );
+    this.appendProposalStateRecords(
+      transitionId,
+      "process-absence",
+      previous.processAbsenceEvidence,
+      next.processAbsenceEvidence,
+      attempt.attemptedAt,
+    );
+    this.appendProposalStateRecords(
+      transitionId,
+      "acknowledgement",
+      previous.acknowledgements,
+      next.acknowledgements,
+      attempt.attemptedAt,
+    );
+    this.appendProposalStateRecords(
+      transitionId,
+      "failure",
+      previous.failures,
+      next.failures,
+      attempt.attemptedAt,
+    );
+    this.appendProposalStateRecords(
+      transitionId,
+      "committed-command",
+      previous.committedCommands,
+      next.committedCommands,
+      attempt.attemptedAt,
+    );
+    this.fault("after-state-records");
+
+    if (!previous.inventory && next.inventory && next.protectedSet) {
+      this.persistProposalInventory(
+        next.inventory,
+        next.protectedSet,
+        inventoryArtifacts,
+      );
+      this.fault("after-inventory-index");
+    }
+    if (!previous.settlement && next.settlement) {
+      this.proposalDatabase.prepare(`
+        INSERT INTO proposal_settlements(
+          settlement_id, transition_id, project_id, settlement_hash,
+          settlement_json, settled_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+      `).run(
+        next.settlement.settlementId,
+        transitionId,
+        next.settlement.projectId,
+        next.settlement.settlementHash,
+        proposalJson(next.settlement),
+        next.settlement.settledAt,
+      );
+    }
+    if (next.attempts.length !== previous.attempts.length + 1) {
+      throw proposalCorrupt(
+        "Proposal reducer did not append exactly one delivered attempt",
+      );
+    }
+    const ordinal = previous.attempts.length;
+    this.proposalDatabase.prepare(`
+      INSERT INTO proposal_command_attempts(
+        attempt_id, transition_id, ordinal, command_id, command_hash, kind,
+        attempt_json, result_json, outcome, failure_class,
+        observed_revision, result_revision, attempted_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      attempt.attemptId,
+      transitionId,
+      ordinal,
+      attempt.command.commandId,
+      attempt.command.commandHash,
+      attempt.command.kind,
+      proposalJson(attempt),
+      proposalJson(result),
+      result.outcome,
+      result.failureClass,
+      result.observedRevision,
+      result.resultRevision,
+      attempt.attemptedAt,
+    );
+    this.fault("after-command-attempt");
+
+    const currentHead = this.proposalDatabase.prepare(`
+      SELECT inventory_artifact_digest, protected_artifact_digest
+      FROM proposal_transitions WHERE transition_id = ?
+    `).get(transitionId) as SqlRow;
+    const inventoryDigest = next.inventory
+      ? inventoryArtifacts?.inventory.digest
+        ?? optionalString(currentHead, "inventory_artifact_digest")
+      : undefined;
+    const protectedDigest = next.protectedSet
+      ? inventoryArtifacts?.protectedSet.digest
+        ?? optionalString(currentHead, "protected_artifact_digest")
+      : undefined;
+    if (
+      next.inventory
+      && (!inventoryDigest || !protectedDigest)
+    ) {
+      throw proposalCorrupt(
+        "Proposal transition lost immutable inventory artifact bindings",
+      );
+    }
+    assertOneProposalChange(this.proposalDatabase.prepare(`
+      UPDATE proposal_transitions
+      SET status = ?, semantic_revision = ?, state_hash = ?,
+        inventory_artifact_digest = ?, protected_artifact_digest = ?,
+        updated_at = ?
+      WHERE transition_id = ? AND state_hash = ? AND semantic_revision = ?
+    `).run(
+      next.status,
+      next.revision,
+      next.stateHash,
+      inventoryDigest ?? null,
+      protectedDigest ?? null,
+      attempt.attemptedAt,
+      transitionId,
+      previous.stateHash,
+      previous.revision,
+    ), "proposal transition head");
+
+    if (next.status === "accepted" && previous.status !== "accepted") {
+      this.advanceAcceptedLineage(next);
+      this.fault("after-lineage-advance");
+    }
+    const stored = this.readProposalTransition(transitionId);
+    if (!stored || stableJson(stored) !== stableJson(next)) {
+      throw proposalCorrupt(
+        `Proposal transition ${transitionId} did not persist exact reducer output`,
+      );
+    }
+  }
+
+  private appendProposalStateRecords<T>(
+    transitionId: string,
+    family: ProposalStateRecordFamily,
+    previous: readonly T[],
+    next: readonly T[],
+    recordedAt: string,
+  ): void {
+    assertAppendOnlyArray(previous, next, `proposal ${family}`);
+    for (let ordinal = previous.length; ordinal < next.length; ordinal++) {
+      const record = next[ordinal]!;
+      insertProposalStateRecord(
+        this.proposalDatabase,
+        transitionId,
+        family,
+        ordinal,
+        record,
+        proposalStateRecordIdentity(family, record),
+        recordedAt,
+      );
+    }
+  }
+
+  private persistProposalInventory(
+    inventory: ProposalObservedInventory,
+    protectedSet: ProposalProtectedSet,
+    artifacts: WorkflowProposalInventoryArtifacts | undefined,
+  ): void {
+    this.assertInventoryArtifacts(inventory, protectedSet, artifacts);
+    const exact = artifacts!;
+    this.proposalDatabase.prepare(`
+      INSERT INTO proposal_inventories(
+        transition_id, inventory_hash, protected_set_hash,
+        inventory_artifact_digest, protected_artifact_digest,
+        entry_count, protected_count, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      inventory.transitionId,
+      inventory.inventoryHash,
+      protectedSet.protectedSetHash,
+      exact.inventory.digest,
+      exact.protectedSet.digest,
+      inventory.entries.length,
+      protectedSet.entries.length,
+      inventory.createdAt,
+    );
+    const protectedByChange = new Map(
+      protectedSet.entries.map(entry => [entry.changeId, entry]),
+    );
+    for (let ordinal = 0; ordinal < inventory.entries.length; ordinal++) {
+      const entry = inventory.entries[ordinal]!;
+      const protection = protectedByChange.get(entry.changeId);
+      this.proposalDatabase.prepare(`
+        INSERT INTO proposal_inventory_index(
+          transition_id, ordinal, change_id, path, operation,
+          before_kind, after_kind, protected, protection_reasons_json,
+          dependency_count, change_hash
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        inventory.transitionId,
+        ordinal,
+        entry.changeId,
+        entry.path,
+        entry.operation,
+        entry.before.kind,
+        entry.after.kind,
+        protection ? 1 : 0,
+        proposalJson(protection?.reasons ?? []),
+        entry.dependencyPaths.length,
+        entry.changeHash,
+      );
+    }
+  }
+
+  private assertInventoryArtifacts(
+    inventoryInput: ProposalObservedInventory,
+    protectedInput: ProposalProtectedSet,
+    artifacts: WorkflowProposalInventoryArtifacts | undefined,
+  ): void {
+    if (!artifacts) {
+      throw proposalState(
+        "Complete O/H must exist as verified immutable artifacts before its semantic write",
+      );
+    }
+    const inventory = normalizeProposalObservedInventory(inventoryInput);
+    const protectedSet = normalizeProposalProtectedSet(
+      protectedInput,
+      inventory,
+    );
+    const storedInventory = this.requireProposalArtifact(
+      artifacts.inventory.digest,
+      "observed-inventory",
+    );
+    const storedProtected = this.requireProposalArtifact(
+      artifacts.protectedSet.digest,
+      "protected-set",
+    );
+    if (
+      stableJson(storedInventory) !== stableJson(artifacts.inventory)
+      || stableJson(storedProtected) !== stableJson(artifacts.protectedSet)
+      || stableJson(this.readProposalArtifact(storedInventory))
+        !== stableJson(inventory)
+      || stableJson(this.readProposalArtifact(storedProtected))
+        !== stableJson(protectedSet)
+    ) {
+      throw proposalState(
+        "Proposal inventory artifacts do not bind exact canonical O/H",
+      );
+    }
+  }
+
+  private createWorkflowSettlementRecord(input: {
+    previous: ProposalTransitionState;
+    accepted: ProposalTransitionState;
+    acceptedBefore: WorkflowAcceptedLineageRecord;
+    publishedArtifacts: ProposalPublishedArtifacts;
+  }): WorkflowProposalWorkflowSettlementRecord {
+    const { previous, accepted } = input;
+    const settlement = accepted.settlement;
+    const inventory = accepted.inventory;
+    const protectedSet = accepted.protectedSet;
+    const selection = accepted.selections.at(-1);
+    const publication = selection
+      ? accepted.publicationReceipts.find(entry =>
+          entry.selectionId === selection.selectionId)
+      : undefined;
+    const inspection = selection
+      ? accepted.finalInspections.find(entry =>
+          entry.selectionId === selection.selectionId)
+      : undefined;
+    const verification = selection
+      ? accepted.verifications.find(entry =>
+          entry.selectionId === selection.selectionId)
+      : undefined;
+    const processAbsence = selection
+      ? accepted.processAbsenceEvidence.find(entry =>
+          entry.selectionId === selection.selectionId)
+      : undefined;
+    const acknowledgement = selection
+      ? [...accepted.acknowledgements].reverse().find(entry =>
+          entry.selectionId === selection.selectionId
+          && entry.disposition === "acknowledge")
+      : undefined;
+    const producer = accepted.messages.find(entry =>
+      entry.kind === "producer-handoff");
+    const artifactRow = this.proposalDatabase.prepare(`
+      SELECT inventory_artifact_digest, protected_artifact_digest
+      FROM proposal_transitions WHERE transition_id = ?
+    `).get(accepted.reservation.transitionId) as SqlRow | undefined;
+    if (
+      !settlement
+      || !inventory
+      || !protectedSet
+      || !selection
+      || !publication
+      || !inspection
+      || !verification
+      || !processAbsence
+      || !acknowledgement
+      || !producer
+      || !artifactRow
+    ) {
+      throw proposalCorrupt(
+        "Successful workflow settlement lacks exact current evidence",
+      );
+    }
+    const messageHashes = accepted.messages.map(entry => entry.messageHash)
+      .sort();
+    const messageDeliveryHashes = this.listProposalMessageDeliveries(
+      accepted.reservation.transitionId,
+    ).map(entry => entry.deliveryHash).sort();
+    const curationReceiptHashes = this.listProposalCurationToolReceipts(
+      accepted.reservation.transitionId,
+      { targetSelectionRevision: selection.revision },
+    ).map(entry => entry.receiptHash).sort();
+    return createWorkflowProposalWorkflowSettlement({
+      transitionId: accepted.reservation.transitionId,
+      projectId: accepted.reservation.projectId,
+      priorStateHash: previous.stateHash,
+      acceptedStateHash: accepted.stateHash,
+      priorAcceptedLineageHash: input.acceptedBefore.lineageHash,
+      proposalSettlementHash: settlement.settlementHash,
+      acceptedObjectId: settlement.acceptedObjectId,
+      acceptedObjectReceiptHash: settlement.acceptedObjectReceiptHash,
+      inventoryHash: inventory.inventoryHash,
+      protectedSetHash: protectedSet.protectedSetHash,
+      inventoryArtifactDigest: requiredString(
+        artifactRow,
+        "inventory_artifact_digest",
+      ),
+      protectedArtifactDigest: requiredString(
+        artifactRow,
+        "protected_artifact_digest",
+      ),
+      producerMessageId: producer.messageId,
+      messageHashes,
+      messageDeliveryHashes,
+      curationReceiptHashes,
+      selectionId: selection.selectionId,
+      selectionRevision: selection.revision,
+      selectionHash: selection.selectionHash,
+      artifactSelectionHashes: selection.artifactSelections
+        .map(entry => entry.selectionHash)
+        .sort(),
+      publishedArtifactsHash: input.publishedArtifacts.publicationHash,
+      manifestHash: settlement.manifestHash,
+      publicationReceiptHash: publication.receiptHash,
+      finalInspectionHash: inspection.inspectionHash,
+      verificationResultHash: verification.resultHash,
+      verificationProfileHash: verification.profileHash,
+      processAbsenceHash: processAbsence.processAbsenceHash,
+      acknowledgementHash: acknowledgement.acknowledgementHash,
+      settledAt: settlement.settledAt,
+    });
+  }
+
+  private insertProposalPublishedArtifacts(
+    record: ProposalPublishedArtifacts,
+    settledAt: string,
+  ): void {
+    this.proposalDatabase.prepare(`
+      INSERT INTO proposal_published_artifacts(
+        transition_id, selection_id, publication_hash, record_json, settled_at
+      ) VALUES (?, ?, ?, ?, ?)
+    `).run(
+      record.transitionId,
+      record.selectionId,
+      record.publicationHash,
+      proposalJson(record),
+      settledAt,
+    );
+  }
+
+  private insertProposalWorkflowSettlement(
+    record: WorkflowProposalWorkflowSettlementRecord,
+  ): void {
+    this.proposalDatabase.prepare(`
+      INSERT INTO proposal_workflow_settlements(
+        workflow_settlement_id, transition_id, project_id,
+        accepted_object_id, settlement_hash, record_json, settled_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      record.workflowSettlementId,
+      record.transitionId,
+      record.projectId,
+      record.acceptedObjectId,
+      record.settlementHash,
+      proposalJson(record),
+      record.settledAt,
+    );
+  }
+
+  private insertProposalStorageObservation(
+    observationInput: WorkflowProposalStorageObservation,
+  ): void {
+    const observation = normalizeWorkflowProposalStorageObservation(
+      observationInput,
+    );
+    const existing = this.proposalDatabase.prepare(`
+      SELECT observation_json FROM proposal_storage_observations
+      WHERE observation_hash = ?
+    `).get(observation.observationHash) as SqlRow | undefined;
+    if (existing) {
+      if (
+        requiredString(existing, "observation_json")
+          !== proposalJson(observation)
+      ) {
+        throw proposalCorrupt(
+          `Storage observation ${observation.observationHash} changed`,
+        );
+      }
+      return;
+    }
+    this.proposalDatabase.prepare(`
+      INSERT INTO proposal_storage_observations(
+        observation_hash, capacity_bytes, available_bytes, exhausted,
+        observation_json, observed_at
+      ) VALUES (?, ?, ?, ?, ?, ?)
+    `).run(
+      observation.observationHash,
+      observation.capacityBytes,
+      observation.availableBytes,
+      observation.exhausted ? 1 : 0,
+      proposalJson(observation),
+      observation.observedAt,
+    );
+  }
+
+  private insertProposalLiveApplicationHistory(
+    recordInput: WorkflowProposalLiveApplicationRecord,
+  ): void {
+    const record = normalizeProposalLiveApplication(recordInput);
+    const existing = this.proposalDatabase.prepare(`
+      SELECT record_json FROM proposal_live_application_history
+      WHERE application_id = ? AND semantic_revision = ?
+    `).get(record.applicationId, record.revision) as SqlRow | undefined;
+    if (existing) {
+      if (
+        requiredString(existing, "record_json") !== proposalJson(record)
+      ) {
+        throw proposalCorrupt(
+          `Proposal live application ${record.applicationId} revision changed`,
+        );
+      }
+      return;
+    }
+    this.proposalDatabase.prepare(`
+      INSERT INTO proposal_live_application_history(
+        application_id, semantic_revision, status, record_hash,
+        record_json, recorded_at
+      ) VALUES (?, ?, ?, ?, ?, ?)
+    `).run(
+      record.applicationId,
+      record.revision,
+      record.status,
+      record.recordHash,
+      proposalJson(record),
+      record.updatedAt,
+    );
+  }
+
+  private assertProposalMutationLane(
+    accepted: WorkflowAcceptedLineageRecord,
+  ): void {
+    if (accepted.sourceTransitionId === null) return;
+    const application = this.readProposalLiveApplication(
+      accepted.sourceTransitionId,
+    );
+    if (
+      !application
+      || application.status !== "applied"
+      || application.projectId !== accepted.projectId
+      || application.acceptedLineageHash !== accepted.lineageHash
+      || application.finalObjectId !== accepted.acceptedObjectId
+    ) {
+      throw new WorkflowProposalMutationPausedError(
+        application?.status === "conflicted"
+          ? "Accepted state has a live-apply conflict; mutation is paused"
+          : "Accepted state is not live-applied; mutation is paused",
+      );
+    }
+  }
+
+  private assertProposalStorageAdmission(
+    projectId: string,
+    at: string,
+  ): void {
+    const storage = this.readLatestProposalStorageObservation();
+    if (storage?.exhausted) {
+      throw new WorkflowProposalStorageExhaustedError(
+        "Proposal storage is exhausted; refusing a new mutation epoch",
+      );
+    }
+    const projectTransitions = new Set(
+      this.listProposalTransitions({ projectId, limit: 1_024 }).map(
+        state => state.reservation.transitionId,
+      ),
+    );
+    const current = this.listProposalRetention({
+      latestOnly: true,
+      limit: 1_024,
+    });
+    const relevant = current.filter(entry =>
+      entry.transitionId === null
+      || projectTransitions.has(entry.transitionId));
+    const retained = relevant.filter(entry =>
+      entry.classification !== "accepted");
+    if (retained.some(entry =>
+      !entry.sizeComplete || entry.logicalBytes === null)) {
+      throw new WorkflowProposalStorageExhaustedError(
+        "Proposal retention accounting is incomplete",
+      );
+    }
+    const proposalCount = retained.filter(entry =>
+      entry.role === "P").length;
+    const rejectedFinalCount = retained.filter(entry =>
+      entry.role === "F"
+      && entry.classification === "retained-rejected").length;
+    const orphanCount = retained.filter(entry =>
+      entry.classification === "orphaned").length;
+    const retainedBytes = retained.reduce(
+      (sum, entry) => sum + BigInt(entry.logicalBytes!),
+      0n,
+    );
+    const maximumAgeMilliseconds =
+      PROPOSAL_HANDOFF_LIMITS.retention.maximumAgeDays * 86_400_000;
+    const atMilliseconds = Date.parse(at);
+    const tooOld = retained.some(entry =>
+      atMilliseconds - Date.parse(entry.createdAt)
+        > maximumAgeMilliseconds);
+    if (
+      proposalCount
+        >= PROPOSAL_HANDOFF_LIMITS.retention.maximumProposalsPerProject
+      || rejectedFinalCount
+        >= PROPOSAL_HANDOFF_LIMITS.retention
+          .maximumRejectedFinalsPerProject
+      || orphanCount
+        >= PROPOSAL_HANDOFF_LIMITS.retention.maximumOrphansPerProject
+      || retainedBytes
+        >= BigInt(
+          PROPOSAL_HANDOFF_LIMITS.retention.maximumRetainedBytesPerProject,
+        )
+      || tooOld
+    ) {
+      throw new WorkflowProposalStorageExhaustedError(
+        "Proposal retention limit blocks a new mutation epoch",
+      );
+    }
+  }
+
+  private advanceAcceptedLineage(state: ProposalTransitionState): void {
+    const settlement = state.settlement;
+    if (!settlement || state.status !== "accepted") {
+      throw proposalCorrupt("Accepted-lineage advance lacks settlement");
+    }
+    const current = this.readAcceptedLineage(state.reservation.projectId);
+    if (!current) {
+      throw proposalCorrupt("Proposal settlement lost accepted lineage");
+    }
+    assertReservationSourceIsCurrent(state.reservation, current);
+    const finalReceipt = state.objectReceipts.find(
+      receipt => receipt.objectId === settlement.acceptedObjectId,
+    );
+    if (
+      !finalReceipt
+      || !finalReceipt.readOnly
+      || finalReceipt.receiptHash !== settlement.acceptedObjectReceiptHash
+    ) {
+      throw proposalCorrupt(
+        "Proposal settlement cannot advance to unverified physical F",
+      );
+    }
+    const next = createAcceptedLineageRecord({
+      projectId: current.projectId,
+      revision: current.revision + 1,
+      acceptedObjectId: finalReceipt.objectId,
+      acceptedObjectReceiptHash: finalReceipt.receiptHash,
+      acceptedAuthorityHash: finalReceipt.authorityHash,
+      priorLineageHash: current.lineageHash,
+      sourceTransitionId: state.reservation.transitionId,
+      settlementHash: settlement.settlementHash,
+      acceptedAt: settlement.settledAt,
+    });
+    assertOneProposalChange(this.proposalDatabase.prepare(`
+      UPDATE accepted_lineages
+      SET revision = ?, accepted_object_id = ?,
+        accepted_object_receipt_hash = ?, accepted_authority_hash = ?,
+        lineage_hash = ?, source_transition_id = ?, policy_hash = ?,
+        accepted_at = ?, record_hash = ?, record_json = ?
+      WHERE project_id = ? AND revision = ? AND lineage_hash = ?
+        AND accepted_object_id = ?
+    `).run(
+      next.revision,
+      next.acceptedObjectId,
+      next.acceptedObjectReceiptHash,
+      next.acceptedAuthorityHash,
+      next.lineageHash,
+      next.sourceTransitionId,
+      next.policyHash,
+      next.acceptedAt,
+      next.recordHash,
+      proposalJson(next),
+      current.projectId,
+      current.revision,
+      current.lineageHash,
+      current.acceptedObjectId,
+    ), "accepted proposal lineage");
+    insertAcceptedLineage(this.proposalDatabase, next, false);
+  }
+
+  private writeProposalArtifact(
+    kind: WorkflowProposalArtifactRecord["kind"],
+    value: ProposalObservedInventory | ProposalProtectedSet,
+    createdAt: string,
+  ): WorkflowProposalArtifactRecord {
+    ensureProposalArtifactRoot(this.artifactRoot);
+    const body = Buffer.from(proposalJson(value), "utf8");
+    const maximum = 72 * 1024 * 1024;
+    if (body.length < 1 || body.length > maximum) {
+      throw new TypeError(
+        `Proposal ${kind} artifact exceeds ${maximum} bytes`,
+      );
+    }
+    const digest = sha256(body);
+    const bodyName = `${digest.slice(7)}.json`;
+    const target = path.join(this.artifactRoot, bodyName);
+    publishProposalArtifactBody(target, body);
+    const recordBody = {
+      digest,
+      kind,
+      mediaType: "application/json" as const,
+      bytes: body.length,
+      bodyName,
+      contentHash: digest,
+      createdAt,
+      verifiedAt: createdAt,
+    };
+    return {
+      ...recordBody,
+      recordHash: stableHash({
+        format: "pi-workflow-proposal-artifact",
+        ...recordBody,
+      }),
+    };
+  }
+
+  private insertProposalArtifact(record: WorkflowProposalArtifactRecord): void {
+    const existing = this.proposalDatabase.prepare(
+      "SELECT * FROM proposal_artifacts WHERE digest = ?",
+    ).get(record.digest) as SqlRow | undefined;
+    if (existing) {
+      if (stableJson(proposalArtifactFromRow(existing)) !== stableJson(record)) {
+        throw proposalState(
+          `Proposal artifact ${record.digest} changed identity`,
+        );
+      }
+      this.readProposalArtifact(record);
+      return;
+    }
+    this.readProposalArtifact(record);
+    this.proposalDatabase.prepare(`
+      INSERT INTO proposal_artifacts(
+        digest, kind, media_type, bytes, body_name, content_hash,
+        record_hash, created_at, verified_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      record.digest,
+      record.kind,
+      record.mediaType,
+      record.bytes,
+      record.bodyName,
+      record.contentHash,
+      record.recordHash,
+      record.createdAt,
+      record.verifiedAt,
+    );
+  }
+
+  private requireProposalArtifact(
+    digest: string,
+    kind: WorkflowProposalArtifactRecord["kind"],
+  ): WorkflowProposalArtifactRecord {
+    const row = this.proposalDatabase.prepare(
+      "SELECT * FROM proposal_artifacts WHERE digest = ?",
+    ).get(digest) as SqlRow | undefined;
+    if (!row) {
+      throw proposalState(
+        `Proposal semantic record precedes verified artifact ${digest}`,
+      );
+    }
+    const artifact = proposalArtifactFromRow(row);
+    if (artifact.kind !== kind) {
+      throw proposalState(
+        `Proposal artifact ${digest} has role ${artifact.kind}, expected ${kind}`,
+      );
+    }
+    return artifact;
+  }
+
+  private readProposalArtifact(
+    artifact: WorkflowProposalArtifactRecord,
+  ): unknown {
+    const target = path.join(this.artifactRoot, artifact.bodyName);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(target);
+    } catch (error) {
+      throw proposalCorrupt(
+        `Proposal artifact ${artifact.digest} is missing`,
+        error,
+      );
+    }
+    if (
+      !stat.isFile()
+      || stat.isSymbolicLink()
+      || (stat.mode & 0o077) !== 0
+      || stat.size !== artifact.bytes
+      || path.basename(target) !== artifact.bodyName
+    ) {
+      throw proposalCorrupt(
+        `Proposal artifact ${artifact.digest} has unsafe physical identity`,
+      );
+    }
+    const descriptor = fs.openSync(
+      target,
+      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
+    );
+    let body: Buffer;
+    try {
+      body = fs.readFileSync(descriptor);
+    } finally {
+      fs.closeSync(descriptor);
+    }
+    if (
+      body.length !== artifact.bytes
+      || sha256(body) !== artifact.digest
+      || artifact.contentHash !== artifact.digest
+    ) {
+      throw proposalCorrupt(
+        `Proposal artifact ${artifact.digest} failed content verification`,
+      );
+    }
+    let value: unknown;
+    try {
+      value = JSON.parse(body.toString("utf8"));
+    } catch (error) {
+      throw proposalCorrupt(
+        `Proposal artifact ${artifact.digest} is invalid JSON`,
+        error,
+      );
+    }
+    if (proposalJson(value) !== body.toString("utf8")) {
+      throw proposalCorrupt(
+        `Proposal artifact ${artifact.digest} is not canonical`,
+      );
+    }
+    return value;
+  }
+
+  private readProposalStateRecords<T>(
+    transitionId: string,
+    family: ProposalStateRecordFamily,
+  ): T[] {
+    return (this.proposalDatabase.prepare(`
+      SELECT * FROM proposal_state_records
+      WHERE transition_id = ? AND family = ? ORDER BY ordinal
+    `).all(transitionId, family) as SqlRow[]).map((row, ordinal) => {
+      if (requiredNumber(row, "ordinal") !== ordinal) {
+        throw proposalCorrupt(
+          `Proposal ${family} record ordinals are not contiguous`,
+        );
+      }
+      const record = parseProposalRowJson(
+        row,
+        "record_json",
+        `proposal ${family} record`,
+      ) as T;
+      if (
+        requiredString(row, "record_hash")
+          !== proposalStateStorageHash(family, record)
+        || requiredString(row, "record_id")
+          !== proposalStateRecordIdentity(family, record)
+      ) {
+        throw proposalCorrupt(
+          `Proposal ${family} record changed identity`,
+        );
+      }
+      return record;
+    });
+  }
+
+  private readStoredProposalMessage(
+    transitionId: string,
+    messageId: string,
+  ): AnyProposalMessageRecord | undefined {
+    const row = this.proposalDatabase.prepare(`
+      SELECT * FROM proposal_state_records
+      WHERE transition_id = ? AND family = 'message' AND record_id = ?
+    `).get(transitionId, messageId) as SqlRow | undefined;
+    if (!row) return undefined;
+    const message = normalizeProposalMessage(parseProposalRowJson(
+      row,
+      "record_json",
+      "proposal message",
+    ));
+    if (
+      message.messageId !== messageId
+      || requiredString(row, "record_hash")
+        !== proposalStateStorageHash("message", message)
+    ) {
+      throw proposalCorrupt(
+        `Proposal message ${messageId} changed stored identity`,
+      );
+    }
+    return message;
+  }
+
+  private assertStoredObjectBindings(state: ProposalTransitionState): void {
+    const expected = proposalStateBindings(state);
+    const rows = this.proposalDatabase.prepare(`
+      SELECT * FROM proposal_object_bindings
+      WHERE transition_id = ?
+      ORDER BY CASE role WHEN 'W' THEN 0 WHEN 'P' THEN 1
+        WHEN 'C' THEN 2 ELSE 3 END, selection_revision
+    `).all(state.reservation.transitionId) as SqlRow[];
+    if (rows.length !== expected.length) {
+      throw proposalCorrupt(
+        `Proposal ${state.reservation.transitionId} object binding count changed`,
+      );
+    }
+    const expectedById = new Map(expected.map(binding => [binding.objectId, binding]));
+    for (const row of rows) {
+      const binding = parseProposalRowJson(
+        row,
+        "binding_json",
+        "proposal object binding",
+      );
+      const objectId = requiredString(row, "object_id");
+      const expectedBinding = expectedById.get(objectId);
+      const indexedSelectionRevision = row.selection_revision === null
+        ? null
+        : requiredNumber(row, "selection_revision");
+      if (
+        !expectedBinding
+        || stableJson(binding) !== stableJson(expectedBinding)
+        || requiredString(row, "transition_id")
+          !== expectedBinding.transitionId
+        || requiredString(row, "role") !== expectedBinding.role
+        || indexedSelectionRevision !== expectedBinding.selectionRevision
+        || (optionalString(row, "selection_id") ?? null)
+          !== expectedBinding.selectionId
+        || requiredString(row, "source_object_id")
+          !== expectedBinding.sourceObjectId
+        || (requiredNumber(row, "expected_read_only") === 1)
+          !== expectedBinding.expectedReadOnly
+        || requiredString(row, "policy_hash") !== expectedBinding.policyHash
+        || requiredString(row, "binding_hash")
+          !== expectedBinding.bindingHash
+      ) {
+        throw proposalCorrupt(
+          `Proposal object binding ${objectId} changed identity`,
+        );
+      }
+      const receipt = state.objectReceipts.find(
+        entry => entry.objectId === objectId,
+      );
+      if (
+        (optionalString(row, "receipt_hash") ?? null)
+          !== (receipt?.receiptHash ?? null)
+        || (receipt
+          ? stableJson(parseProposalRowJson(
+              row,
+              "receipt_json",
+              "proposal object receipt",
+            )) !== stableJson(receipt)
+          : row.receipt_json !== null)
+        || (receipt?.createdAt ?? null)
+          !== (optionalString(row, "receipted_at") ?? null)
+      ) {
+        throw proposalCorrupt(
+          `Proposal object ${objectId} receipt changed identity`,
+        );
+      }
+    }
+  }
+
+  private assertStoredProposalInventoryIndex(
+    inventory: ProposalObservedInventory,
+    protectedSet: ProposalProtectedSet,
+  ): void {
+    const rows = this.proposalDatabase.prepare(`
+      SELECT * FROM proposal_inventory_index
+      WHERE transition_id = ? ORDER BY ordinal
+    `).all(inventory.transitionId) as SqlRow[];
+    if (rows.length !== inventory.entries.length) {
+      throw proposalCorrupt(
+        `Proposal inventory ${inventory.transitionId} index is incomplete`,
+      );
+    }
+    const protectedByChange = new Map(
+      protectedSet.entries.map(entry => [entry.changeId, entry]),
+    );
+    for (let ordinal = 0; ordinal < inventory.entries.length; ordinal++) {
+      const entry = inventory.entries[ordinal]!;
+      const indexed = proposalInventoryIndexFromRow(rows[ordinal]!);
+      const protection = protectedByChange.get(entry.changeId);
+      if (
+        indexed.ordinal !== ordinal
+        || indexed.changeId !== entry.changeId
+        || indexed.path !== entry.path
+        || indexed.operation !== entry.operation
+        || indexed.beforeKind !== entry.before.kind
+        || indexed.afterKind !== entry.after.kind
+        || indexed.protected !== Boolean(protection)
+        || proposalJson(indexed.protectionReasons)
+          !== proposalJson(protection?.reasons ?? [])
+        || indexed.dependencyCount !== entry.dependencyPaths.length
+        || indexed.changeHash !== entry.changeHash
+      ) {
+        throw proposalCorrupt(
+          `Proposal inventory ${inventory.transitionId} index entry ${ordinal} changed`,
+        );
+      }
+    }
+  }
+
+  private assertStoredProposalSelectionIndex(
+    state: ProposalTransitionState,
+  ): void {
+    const rows = this.proposalDatabase.prepare(`
+      SELECT * FROM proposal_selection_decisions
+      WHERE transition_id = ?
+      ORDER BY selection_revision, ordinal
+    `).all(state.reservation.transitionId) as SqlRow[];
+    const expected = state.selections.flatMap(selection => [
+      ...selection.projectDecisions.map(decision => ({
+        selectionRevision: selection.revision,
+        kind: "project" as const,
+        decisionId: decision.decisionId,
+        action: decision.action,
+        scope: decision.scope,
+        path: decision.path,
+        changeCount: decision.changeIds.length,
+        decisionHash: decision.decisionHash,
+      })),
+      ...selection.artifactSelections.map(artifact => ({
+        selectionRevision: selection.revision,
+        kind: "artifact" as const,
+        decisionId: artifact.artifactSelectionId,
+        action: "publish-artifact" as const,
+        scope: artifact.scope,
+        path: artifact.path,
+        changeCount: artifact.changeIds.length,
+        decisionHash: artifact.selectionHash,
+      })),
+    ]);
+    if (rows.length !== expected.length) {
+      throw proposalCorrupt(
+        `Proposal ${state.reservation.transitionId} selection index is incomplete`,
+      );
+    }
+    for (let index = 0; index < expected.length; index++) {
+      const actual = proposalSelectionDecisionFromRow(rows[index]!);
+      const expectedEntry = expected[index]!;
+      const expectedOrdinal = expected.slice(0, index).filter(
+        entry =>
+          entry.selectionRevision === expectedEntry.selectionRevision,
+      ).length;
+      const { ordinal: _ordinal, ...actualBody } = actual;
+      if (
+        actual.ordinal !== expectedOrdinal
+        || proposalJson(actualBody) !== proposalJson(expectedEntry)
+      ) {
+        throw proposalCorrupt(
+          `Proposal ${state.reservation.transitionId} selection index entry ${index} changed`,
+        );
+      }
+    }
+  }
+
+  private assertProposalCurationDecisions(
+    state: ProposalTransitionState,
+    receipt: ProposalCurationToolReceipt,
+  ): void {
+    if (!state.inventory || !state.protectedSet) {
+      throw proposalCorrupt("Proposal curation decision lost O or H");
+    }
+    const changes = new Map(
+      state.inventory.entries.map(entry => [entry.changeId, entry]),
+    );
+    const protectedIds = new Set(
+      state.protectedSet.entries.map(entry => entry.changeId),
+    );
+    const active = new Map<string, string>();
+    const priorRows = this.proposalDatabase.prepare(`
+      SELECT * FROM proposal_curation_decisions
+      WHERE transition_id = ? AND target_selection_revision = ?
+      ORDER BY receipt_sequence
+    `).all(
+      receipt.transitionId,
+      receipt.targetSelectionRevision,
+    ) as SqlRow[];
+    for (const row of priorRows) {
+      const prior = proposalCurationDecisionFromRow(row);
+      for (const changeId of prior.changeIds) {
+        active.set(changeId, prior.decisionId);
+      }
+    }
+    for (const decision of receipt.decisions) {
+      if (decision.toolCallId !== receipt.toolCallId) {
+        throw proposalState(
+          "Proposal curation decision changed tool-call identity",
+        );
+      }
+      const expectedPrior = [...new Set(decision.changeIds.flatMap(changeId => {
+        const prior = active.get(changeId);
+        return prior ? [prior] : [];
+      }))].sort((left, right) =>
+        Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8")));
+      if (proposalJson(expectedPrior) !== proposalJson(decision.priorDecisionIds)) {
+        throw proposalState(
+          "Proposal curation decision changed its append-only ancestry",
+        );
+      }
+      for (const changeId of decision.changeIds) {
+        const change = changes.get(changeId);
+        if (!change) {
+          throw proposalState(
+            `Proposal curation decision names unknown change ${changeId}`,
+          );
+        }
+        if (
+          decision.scope === "exact"
+            ? change.path !== decision.path
+            : change.path !== decision.path
+              && !change.path.startsWith(`${decision.path}/`)
+        ) {
+          throw proposalState(
+            "Proposal curation decision scope changed exact expansion",
+          );
+        }
+        if (protectedIds.has(changeId)) {
+          throw proposalState(
+            "Mechanically protected proposal state cannot receive a receiver decision",
+          );
+        }
+        if (
+          decision.action === "promote"
+          && change.after.kind === "unsupported"
+        ) {
+          throw proposalState(
+            "Unsupported proposal state cannot be promoted",
+          );
+        }
+        if (
+          decision.action === "publish-artifact"
+          && change.after.kind !== "file"
+        ) {
+          throw proposalState(
+            "Only a proposed regular-file state can become an artifact",
+          );
+        }
+        active.set(changeId, decision.decisionId);
+      }
+    }
+  }
+
+  private insertProposalRecovery(recoveryInput: ProposalRecoveryRecord): void {
+    const recovery = normalizeProposalRecoveryRecord(recoveryInput);
+    const existing = this.proposalDatabase.prepare(`
+      SELECT recovery_json FROM proposal_recoveries WHERE recovery_hash = ?
+    `).get(recovery.recoveryHash) as SqlRow | undefined;
+    if (existing) {
+      if (
+        proposalJson(recovery)
+          !== requiredString(existing, "recovery_json")
+      ) {
+        throw proposalCorrupt(
+          `Proposal recovery ${recovery.recoveryHash} changed identity`,
+        );
+      }
+      return;
+    }
+    this.proposalDatabase.prepare(`
+      INSERT INTO proposal_recoveries(
+        recovery_hash, transition_id, classification,
+        recovery_json, classified_at
+      ) VALUES (?, ?, ?, ?, ?)
+    `).run(
+      recovery.recoveryHash,
+      recovery.transitionId,
+      recovery.classification,
+      proposalJson(recovery),
+      recovery.classifiedAt,
+    );
+  }
+
+  private insertProposalAcceptedObjectRecovery(
+    recoveryInput: WorkflowProposalAcceptedObjectRecovery,
+  ): void {
+    const recovery = normalizeWorkflowProposalAcceptedObjectRecovery(
+      recoveryInput,
+    );
+    const existing = this.proposalDatabase.prepare(`
+      SELECT recovery_json FROM proposal_accepted_object_recoveries
+      WHERE recovery_hash = ?
+    `).get(recovery.recoveryHash) as SqlRow | undefined;
+    if (existing) {
+      if (
+        requiredString(existing, "recovery_json") !== proposalJson(recovery)
+      ) {
+        throw proposalCorrupt(
+          `Accepted object recovery ${recovery.recoveryHash} changed identity`,
+        );
+      }
+      return;
+    }
+    this.proposalDatabase.prepare(`
+      INSERT INTO proposal_accepted_object_recoveries(
+        recovery_hash, project_id, object_id, classification,
+        recovery_json, classified_at
+      ) VALUES (?, ?, ?, ?, ?, ?)
+    `).run(
+      recovery.recoveryHash,
+      recovery.projectId,
+      recovery.objectId,
+      recovery.classification,
+      proposalJson(recovery),
+      recovery.classifiedAt,
+    );
+  }
+
+  private insertProposalRetention(
+    record: WorkflowProposalRetentionRecord,
+  ): void {
+    const body = proposalRetentionBody(record);
+    const existing = this.proposalDatabase.prepare(`
+      SELECT record_json FROM proposal_retention_classifications
+      WHERE classification_id = ?
+    `).get(record.classificationId) as SqlRow | undefined;
+    if (existing) {
+      if (requiredString(existing, "record_json") !== proposalJson(body)) {
+        throw proposalCorrupt(
+          `Proposal retention ${record.classificationId} changed identity`,
+        );
+      }
+      return;
+    }
+    this.proposalDatabase.prepare(`
+      INSERT INTO proposal_retention_classifications(
+        classification_id, transition_id, object_id, role, classification,
+        exists_now, read_only, created_at, age_milliseconds, logical_bytes,
+        size_complete, recovery_hash, classification_hash,
+        classified_at, record_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      record.classificationId,
+      record.transitionId,
+      record.objectId,
+      record.role,
+      record.classification,
+      record.exists ? 1 : 0,
+      record.readOnly === null ? null : record.readOnly ? 1 : 0,
+      record.createdAt,
+      record.ageMilliseconds,
+      record.logicalBytes,
+      record.sizeComplete ? 1 : 0,
+      record.recoveryHash,
+      record.classificationHash,
+      record.classifiedAt,
+      proposalJson(body),
+    );
+  }
+
+  private assertFormat(): void {
+    this.assertOpen();
+    let row: SqlRow | undefined;
+    try {
+      row = this.proposalDatabase.prepare(
+        "SELECT * FROM proposal_database_metadata WHERE singleton = 1",
+      ).get() as SqlRow | undefined;
+    } catch (error) {
+      throw new WorkflowProposalDatabaseFormatError(
+        "Refusing database without the proposal-handoff format; rebuild it",
+        { cause: error },
+      );
+    }
+    if (
+      !row
+      || requiredString(row, "format") !== WORKFLOW_PROPOSAL_DATABASE_FORMAT
+      || requiredNumber(row, "format_version")
+        !== WORKFLOW_PROPOSAL_DATABASE_FORMAT_VERSION
+      || requiredString(row, "policy_hash") !== PROPOSAL_HANDOFF_POLICY_HASH
+      || requiredString(row, "curation_policy_hash")
+        !== PROPOSAL_CURATION_POLICY_HASH
+      || requiredString(row, "settlement_policy_hash")
+        !== PROPOSAL_SETTLEMENT_POLICY_HASH
+      || requiredString(row, "live_apply_policy_hash")
+        !== PROPOSAL_LIVE_APPLY_POLICY_HASH
+    ) {
+      throw new WorkflowProposalDatabaseFormatError(
+        "Refusing old or policy-incompatible proposal database; no migration is supported",
+      );
+    }
+    try {
+      assertIsoDate(
+        requiredString(row, "created_at"),
+        "proposal database creation time",
+      );
+    } catch (error) {
+      throw proposalCorrupt("Proposal database metadata is corrupt", error);
+    }
+  }
+
+  private proposalTransaction<T>(body: () => T): T {
+    this.assertOpen();
+    this.proposalDatabase.exec("BEGIN IMMEDIATE");
+    try {
+      const result = body();
+      this.fault("before-commit");
+      this.proposalDatabase.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        this.proposalDatabase.exec("ROLLBACK");
+      } catch {
+        /* preserve original */
+      }
+      if (
+        error instanceof WorkflowProposalDatabaseStateError
+        || error instanceof WorkflowProposalDatabaseCorruptionError
+        || error instanceof WorkflowProposalDatabaseFormatError
+        || error instanceof TypeError
+      ) {
+        throw error;
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      if (/constraint|foreign key|unique/iu.test(message)) {
+        throw proposalState(`Proposal database rejected state: ${message}`);
+      }
+      throw error;
+    }
+  }
+
+  private fault(point: WorkflowProposalDatabaseFaultPoint): void {
+    this.options.faultInjector?.(point);
+  }
+
+  private assertOpen(): void {
+    if (this.closed) {
+      throw new Error("Workflow proposal database connection is closed");
+    }
+  }
+}
+
+function proposalJson(value: unknown): string {
+  return stableJson(value);
+}
+
+function proposalState(message: string): WorkflowProposalDatabaseStateError {
+  return new WorkflowProposalDatabaseStateError(message);
+}
+
+function proposalCorrupt(
+  message: string,
+  cause?: unknown,
+): WorkflowProposalDatabaseCorruptionError {
+  return new WorkflowProposalDatabaseCorruptionError(
+    message,
+    cause === undefined ? undefined : { cause },
+  );
+}
+
+function assertProposalDatabaseProjectId(value: string): void {
+  if (!/^project_[a-f0-9]{32}$/u.test(value)) {
+    throw new TypeError("Invalid managed proposal project id");
+  }
+}
+
+function assertProposalDatabaseTransitionId(value: string): void {
+  if (!/^transition_[a-f0-9]{32}$/u.test(value)) {
+    throw new TypeError("Invalid proposal transition id");
+  }
+}
+
+function assertProposalDatabasePath(value: string): void {
+  assertProposalPath(value, "proposal inventory prefix");
+}
+
+function normalizeProposalDatabaseSource(
+  input: ProposalTransitionReservation["source"],
+): ProposalTransitionReservation["source"] {
+  const value = canonicalJsonValue(input as unknown as JsonValue, {
+    maxBytes: 8 * 1024,
+    maxDepth: 4,
+    maxNodes: 32,
+    maxStringScalars: 8_192,
+  }) as unknown as Record<string, unknown>;
+  const keys = Object.keys(value).sort().join(",");
+  if (
+    keys !== [
+      "acceptedLineageHash",
+      "authorityHash",
+      "objectId",
+      "readOnly",
+      "receiptHash",
+      "role",
+    ].sort().join(",")
+    || value.role !== "Q"
+    || value.readOnly !== true
+    || typeof value.objectId !== "string"
+    || !/^obj_[a-f0-9]{32}$/u.test(value.objectId)
+  ) {
+    throw new TypeError("Managed project source is not exact immutable Q");
+  }
+  if (
+    typeof value.receiptHash !== "string"
+    || typeof value.authorityHash !== "string"
+    || typeof value.acceptedLineageHash !== "string"
+  ) {
+    throw new TypeError("Managed project source lacks exact Q hashes");
+  }
+  assertHash(value.receiptHash, "managed Q receipt hash");
+  assertHash(value.authorityHash, "managed Q authority hash");
+  assertHash(value.acceptedLineageHash, "managed Q lineage hash");
+  return deepFreezeJson(
+    value as unknown as JsonValue,
+  ) as unknown as ProposalTransitionReservation["source"];
+}
+
+function createManagedProjectRecord(input: {
+  projectId: string;
+  initialSource: ProposalTransitionReservation["source"];
+  registeredAt: string;
+}): WorkflowManagedProjectRecord {
+  const body = {
+    format: "pi-workflow-managed-project" as const,
+    formatVersion: 1 as const,
+    projectId: input.projectId,
+    initialSource: input.initialSource,
+    policyHash: PROPOSAL_HANDOFF_POLICY_HASH,
+    registeredAt: input.registeredAt,
+  };
+  return deepFreezeJson({
+    ...body,
+    projectHash: stableHash({
+      format: "pi-workflow-managed-project-record",
+      value: body,
+    }),
+  } as unknown as JsonValue) as unknown as WorkflowManagedProjectRecord;
+}
+
+function normalizeManagedProjectRecord(
+  input: unknown,
+): WorkflowManagedProjectRecord {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw proposalCorrupt("Managed project record is not an object");
+  }
+  const value = input as Record<string, unknown>;
+  if (
+    Object.keys(value).sort().join(",") !== [
+      "format",
+      "formatVersion",
+      "initialSource",
+      "policyHash",
+      "projectHash",
+      "projectId",
+      "registeredAt",
+    ].sort().join(",")
+    || value.format !== "pi-workflow-managed-project"
+    || value.formatVersion !== 1
+    || typeof value.projectId !== "string"
+    || typeof value.registeredAt !== "string"
+    || value.policyHash !== PROPOSAL_HANDOFF_POLICY_HASH
+  ) {
+    throw proposalCorrupt("Managed project record has another format");
+  }
+  assertProposalDatabaseProjectId(value.projectId);
+  assertIsoDate(value.registeredAt, "managed project registration time");
+  const expected = createManagedProjectRecord({
+    projectId: value.projectId,
+    initialSource: normalizeProposalDatabaseSource(
+      value.initialSource as ProposalTransitionReservation["source"],
+    ),
+    registeredAt: value.registeredAt,
+  });
+  if (proposalJson(expected) !== proposalJson(value)) {
+    throw proposalCorrupt("Managed project record changed identity");
+  }
+  return expected;
+}
+
+function managedProjectFromProposalRow(
+  row: SqlRow,
+): WorkflowManagedProjectRecord {
+  const record = normalizeManagedProjectRecord(parseProposalRowJson(
+    row,
+    "record_json",
+    "managed project",
+  ));
+  if (
+    record.projectId !== requiredString(row, "project_id")
+    || record.policyHash !== requiredString(row, "policy_hash")
+    || record.initialSource.objectId
+      !== requiredString(row, "initial_object_id")
+    || record.projectHash !== requiredString(row, "project_hash")
+    || record.registeredAt !== requiredString(row, "registered_at")
+  ) {
+    throw proposalCorrupt(
+      `Managed project ${record.projectId} differs from its index`,
+    );
+  }
+  return record;
+}
+
+function createInitialAcceptedLineage(
+  project: WorkflowManagedProjectRecord,
+): WorkflowAcceptedLineageRecord {
+  const source = project.initialSource;
+  return sealAcceptedLineageRecord({
+    format: "pi-workflow-accepted-lineage",
+    formatVersion: 1,
+    projectId: project.projectId,
+    revision: 0,
+    acceptedObjectId: source.objectId,
+    acceptedObjectReceiptHash: source.receiptHash,
+    acceptedAuthorityHash: source.authorityHash,
+    lineageHash: source.acceptedLineageHash,
+    sourceTransitionId: null,
+    policyHash: project.policyHash,
+    acceptedAt: project.registeredAt,
+  });
+}
+
+function createAcceptedLineageRecord(input: {
+  projectId: string;
+  revision: number;
+  acceptedObjectId: string;
+  acceptedObjectReceiptHash: string;
+  acceptedAuthorityHash: string;
+  priorLineageHash: string;
+  sourceTransitionId: string;
+  settlementHash: string;
+  acceptedAt: string;
+}): WorkflowAcceptedLineageRecord {
+  const lineageHash = stableHash({
+    format: "pi-workflow-accepted-lineage-link",
+    projectId: input.projectId,
+    revision: input.revision,
+    priorLineageHash: input.priorLineageHash,
+    acceptedObjectId: input.acceptedObjectId,
+    acceptedObjectReceiptHash: input.acceptedObjectReceiptHash,
+    acceptedAuthorityHash: input.acceptedAuthorityHash,
+    sourceTransitionId: input.sourceTransitionId,
+    settlementHash: input.settlementHash,
+    policyHash: PROPOSAL_HANDOFF_POLICY_HASH,
+  });
+  return sealAcceptedLineageRecord({
+    format: "pi-workflow-accepted-lineage",
+    formatVersion: 1,
+    projectId: input.projectId,
+    revision: input.revision,
+    acceptedObjectId: input.acceptedObjectId,
+    acceptedObjectReceiptHash: input.acceptedObjectReceiptHash,
+    acceptedAuthorityHash: input.acceptedAuthorityHash,
+    lineageHash,
+    sourceTransitionId: input.sourceTransitionId,
+    policyHash: PROPOSAL_HANDOFF_POLICY_HASH,
+    acceptedAt: input.acceptedAt,
+  });
+}
+
+function sealAcceptedLineageRecord(
+  body: Omit<WorkflowAcceptedLineageRecord, "recordHash">,
+): WorkflowAcceptedLineageRecord {
+  const recordHash = stableHash({
+    format: "pi-workflow-accepted-lineage-record",
+    value: body,
+  });
+  return deepFreezeJson({
+    ...body,
+    recordHash,
+  } as unknown as JsonValue) as unknown as WorkflowAcceptedLineageRecord;
+}
+
+function normalizeAcceptedLineageRecord(
+  input: unknown,
+): WorkflowAcceptedLineageRecord {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw proposalCorrupt("Accepted lineage record is not an object");
+  }
+  const value = input as unknown as WorkflowAcceptedLineageRecord;
+  if (
+    Object.keys(value).sort().join(",") !== [
+      "acceptedAt",
+      "acceptedAuthorityHash",
+      "acceptedObjectId",
+      "acceptedObjectReceiptHash",
+      "format",
+      "formatVersion",
+      "lineageHash",
+      "policyHash",
+      "projectId",
+      "recordHash",
+      "revision",
+      "sourceTransitionId",
+    ].sort().join(",")
+    || value.format !== "pi-workflow-accepted-lineage"
+    || value.formatVersion !== 1
+    || value.policyHash !== PROPOSAL_HANDOFF_POLICY_HASH
+  ) {
+    throw proposalCorrupt("Accepted lineage record has another format");
+  }
+  assertProposalDatabaseProjectId(value.projectId);
+  if (!Number.isSafeInteger(value.revision) || value.revision < 0) {
+    throw proposalCorrupt("Accepted lineage has an invalid revision");
+  }
+  if (!/^obj_[a-f0-9]{32}$/u.test(value.acceptedObjectId)) {
+    throw proposalCorrupt("Accepted lineage has an invalid object id");
+  }
+  assertHash(value.acceptedObjectReceiptHash, "accepted object receipt hash");
+  assertHash(value.acceptedAuthorityHash, "accepted object authority hash");
+  assertHash(value.lineageHash, "accepted lineage hash");
+  assertHash(value.recordHash, "accepted lineage record hash");
+  if (value.sourceTransitionId !== null) {
+    assertProposalDatabaseTransitionId(value.sourceTransitionId);
+  }
+  assertIsoDate(value.acceptedAt, "accepted lineage time");
+  const { recordHash: _recordHash, ...body } = value;
+  if (
+    value.recordHash !== stableHash({
+      format: "pi-workflow-accepted-lineage-record",
+      value: body,
+    })
+  ) {
+    throw proposalCorrupt("Accepted lineage record hash changed");
+  }
+  return deepFreezeJson(
+    structuredClone(value) as unknown as JsonValue,
+  ) as unknown as WorkflowAcceptedLineageRecord;
+}
+
+function acceptedLineageFromProposalRow(
+  row: SqlRow,
+): WorkflowAcceptedLineageRecord {
+  const record = normalizeAcceptedLineageRecord(parseProposalRowJson(
+    row,
+    "record_json",
+    "accepted lineage",
+  ));
+  if (
+    record.projectId !== requiredString(row, "project_id")
+    || record.revision !== requiredNumber(row, "revision")
+    || record.acceptedObjectId
+      !== requiredString(row, "accepted_object_id")
+    || record.lineageHash !== requiredString(row, "lineage_hash")
+    || record.recordHash !== requiredString(row, "record_hash")
+    || record.sourceTransitionId
+      !== (optionalString(row, "source_transition_id") ?? null)
+    || record.acceptedAt !== requiredString(row, "accepted_at")
+  ) {
+    throw proposalCorrupt(
+      `Accepted lineage ${record.projectId}/${record.revision} differs from its index`,
+    );
+  }
+  if ("accepted_object_receipt_hash" in row && (
+    record.acceptedObjectReceiptHash
+      !== requiredString(row, "accepted_object_receipt_hash")
+    || record.acceptedAuthorityHash
+      !== requiredString(row, "accepted_authority_hash")
+    || record.policyHash !== requiredString(row, "policy_hash")
+  )) {
+    throw proposalCorrupt(
+      `Current accepted lineage ${record.projectId} differs from its evidence`,
+    );
+  }
+  return record;
+}
+
+function insertAcceptedLineage(
+  database: DatabaseSync,
+  record: WorkflowAcceptedLineageRecord,
+  insertCurrent: boolean,
+): void {
+  if (insertCurrent) {
+    database.prepare(`
+      INSERT INTO accepted_lineages(
+        project_id, revision, accepted_object_id,
+        accepted_object_receipt_hash, accepted_authority_hash, lineage_hash,
+        source_transition_id, policy_hash, accepted_at, record_hash,
+        record_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      record.projectId,
+      record.revision,
+      record.acceptedObjectId,
+      record.acceptedObjectReceiptHash,
+      record.acceptedAuthorityHash,
+      record.lineageHash,
+      record.sourceTransitionId,
+      record.policyHash,
+      record.acceptedAt,
+      record.recordHash,
+      proposalJson(record),
+    );
+  }
+  database.prepare(`
+    INSERT INTO accepted_lineage_history(
+      project_id, revision, accepted_object_id, lineage_hash,
+      source_transition_id, record_hash, record_json, accepted_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    record.projectId,
+    record.revision,
+    record.acceptedObjectId,
+    record.lineageHash,
+    record.sourceTransitionId,
+    record.recordHash,
+    proposalJson(record),
+    record.acceptedAt,
+  );
+}
+
+function assertReservationSourceIsCurrent(
+  reservation: ProposalTransitionReservation,
+  accepted: WorkflowAcceptedLineageRecord,
+): void {
+  if (
+    reservation.projectId !== accepted.projectId
+    || reservation.source.objectId !== accepted.acceptedObjectId
+    || reservation.source.receiptHash
+      !== accepted.acceptedObjectReceiptHash
+    || reservation.source.authorityHash !== accepted.acceptedAuthorityHash
+    || reservation.source.acceptedLineageHash !== accepted.lineageHash
+    || !reservation.source.readOnly
+    || reservation.policyHash !== accepted.policyHash
+  ) {
+    throw proposalState(
+      `Proposal transition ${reservation.transitionId} uses stale accepted authority`,
+    );
+  }
+}
+
+function insertProposalObjectBinding(
+  database: DatabaseSync,
+  binding: ProposalPhysicalObjectBinding,
+  boundAt: string,
+): void {
+  database.prepare(`
+    INSERT INTO proposal_object_bindings(
+      object_id, transition_id, role, selection_revision, selection_id,
+      source_object_id, expected_read_only, policy_hash, binding_hash,
+      binding_json, bound_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    binding.objectId,
+    binding.transitionId,
+    binding.role,
+    binding.selectionRevision,
+    binding.selectionId,
+    binding.sourceObjectId,
+    binding.expectedReadOnly ? 1 : 0,
+    binding.policyHash,
+    binding.bindingHash,
+    proposalJson(binding),
+    boundAt,
+  );
+}
+
+function insertProposalStateRecord(
+  database: DatabaseSync,
+  transitionId: string,
+  family: ProposalStateRecordFamily,
+  ordinal: number,
+  record: unknown,
+  recordId: string,
+  recordedAt: string,
+): void {
+  database.prepare(`
+    INSERT INTO proposal_state_records(
+      transition_id, family, ordinal, record_id, record_hash,
+      record_json, recorded_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    transitionId,
+    family,
+    ordinal,
+    recordId,
+    proposalStateStorageHash(family, record),
+    proposalJson(record),
+    recordedAt,
+  );
+}
+
+function proposalStateStorageHash(
+  family: ProposalStateRecordFamily,
+  record: unknown,
+): string {
+  return stableHash({
+    format: "pi-workflow-proposal-sqlite-record",
+    family,
+    record,
+  });
+}
+
+function proposalStateRecordIdentity(
+  family: ProposalStateRecordFamily,
+  record: unknown,
+): string {
+  if (!record || typeof record !== "object" || Array.isArray(record)) {
+    throw proposalCorrupt(`Proposal ${family} record is not an object`);
+  }
+  const value = record as Record<string, unknown>;
+  const field: string = {
+    "status-transition": "transitionHash",
+    "object-receipt": "objectId",
+    message: "messageId",
+    selection: "selectionId",
+    "selection-objects": "selectionId",
+    "publication-manifest": "manifestHash",
+    "publication-receipt": "publicationAttemptId",
+    "final-inspection": "inspectionId",
+    verification: "verificationId",
+    "process-absence": "processAbsenceHash",
+    acknowledgement: "acknowledgementId",
+    failure: "failureId",
+    "committed-command": "commandId",
+  }[family]!;
+  const identity = value[field];
+  if (typeof identity !== "string" || identity.length === 0) {
+    throw proposalCorrupt(
+      `Proposal ${family} record has no stable identity`,
+    );
+  }
+  return identity;
+}
+
+function insertProposalSelectionDecisionIndex(
+  database: DatabaseSync,
+  selection: ProposalTransitionState["selections"][number],
+): void {
+  let ordinal = 0;
+  for (const decision of selection.projectDecisions) {
+    database.prepare(`
+      INSERT INTO proposal_selection_decisions(
+        transition_id, selection_revision, ordinal, decision_kind,
+        decision_id, action, scope, path, change_count, decision_hash
+      ) VALUES (?, ?, ?, 'project', ?, ?, ?, ?, ?, ?)
+    `).run(
+      selection.transitionId,
+      selection.revision,
+      ordinal++,
+      decision.decisionId,
+      decision.action,
+      decision.scope,
+      decision.path,
+      decision.changeIds.length,
+      decision.decisionHash,
+    );
+  }
+  for (const artifact of selection.artifactSelections) {
+    database.prepare(`
+      INSERT INTO proposal_selection_decisions(
+        transition_id, selection_revision, ordinal, decision_kind,
+        decision_id, action, scope, path, change_count, decision_hash
+      ) VALUES (?, ?, ?, 'artifact', ?, 'publish-artifact', ?, ?, ?, ?)
+    `).run(
+      selection.transitionId,
+      selection.revision,
+      ordinal++,
+      artifact.artifactSelectionId,
+      artifact.scope,
+      artifact.path,
+      artifact.changeIds.length,
+      artifact.selectionHash,
+    );
+  }
+}
+
+function proposalStateBindings(
+  state: ProposalTransitionState,
+): ProposalPhysicalObjectBinding[] {
+  return [
+    state.reservation.writableObject,
+    state.reservation.proposalObject,
+    ...state.selectionObjects.flatMap(objects => [
+      objects.candidateObject,
+      objects.finalObject,
+    ]),
+  ];
+}
+
+function assertProposalStateAppendOnly(
+  previous: ProposalTransitionState,
+  next: ProposalTransitionState,
+): void {
+  if (
+    proposalJson(previous.reservation) !== proposalJson(next.reservation)
+    || next.revision < previous.revision
+  ) {
+    throw proposalCorrupt("Proposal reducer changed immutable transition identity");
+  }
+  const arrays: Array<[readonly unknown[], readonly unknown[], string]> = [
+    [previous.transitions, next.transitions, "status transitions"],
+    [previous.objectReceipts, next.objectReceipts, "object receipts"],
+    [previous.messages, next.messages, "messages"],
+    [previous.selections, next.selections, "selections"],
+    [previous.selectionObjects, next.selectionObjects, "selection objects"],
+    [
+      previous.publicationManifests,
+      next.publicationManifests,
+      "publication manifests",
+    ],
+    [
+      previous.publicationReceipts,
+      next.publicationReceipts,
+      "publication receipts",
+    ],
+    [previous.finalInspections, next.finalInspections, "final inspections"],
+    [previous.verifications, next.verifications, "verifications"],
+    [
+      previous.processAbsenceEvidence,
+      next.processAbsenceEvidence,
+      "process-absence evidence",
+    ],
+    [previous.acknowledgements, next.acknowledgements, "acknowledgements"],
+    [previous.failures, next.failures, "failures"],
+    [
+      previous.committedCommands,
+      next.committedCommands,
+      "committed commands",
+    ],
+    [previous.attempts, next.attempts, "command attempts"],
+  ];
+  for (const [before, after, label] of arrays) {
+    assertAppendOnlyArray(before, after, `proposal ${label}`);
+  }
+  if (
+    previous.inventory
+    && proposalJson(previous.inventory) !== proposalJson(next.inventory)
+    || previous.protectedSet
+    && proposalJson(previous.protectedSet) !== proposalJson(next.protectedSet)
+    || previous.settlement
+    && proposalJson(previous.settlement) !== proposalJson(next.settlement)
+    || !previous.inventory && Boolean(next.inventory) !== Boolean(next.protectedSet)
+  ) {
+    throw proposalCorrupt("Proposal reducer rewrote immutable singleton evidence");
+  }
+}
+
+function assertAppendOnlyArray(
+  previous: readonly unknown[],
+  next: readonly unknown[],
+  label: string,
+): void {
+  if (
+    next.length < previous.length
+    || previous.some(
+      (entry, index) => proposalJson(entry) !== proposalJson(next[index]),
+    )
+  ) {
+    throw proposalCorrupt(`${label} are not append-only`);
+  }
+}
+
+function proposalArtifactFromRow(
+  row: SqlRow,
+): WorkflowProposalArtifactRecord {
+  const record: WorkflowProposalArtifactRecord = {
+    digest: requiredString(row, "digest"),
+    kind: requiredString(
+      row,
+      "kind",
+    ) as WorkflowProposalArtifactRecord["kind"],
+    mediaType: requiredString(
+      row,
+      "media_type",
+    ) as WorkflowProposalArtifactRecord["mediaType"],
+    bytes: requiredNumber(row, "bytes"),
+    bodyName: requiredString(row, "body_name"),
+    contentHash: requiredString(row, "content_hash"),
+    recordHash: requiredString(row, "record_hash"),
+    createdAt: requiredString(row, "created_at"),
+    verifiedAt: requiredString(row, "verified_at"),
+  };
+  if (
+    !/^sha256:[a-f0-9]{64}$/u.test(record.digest)
+    || !["observed-inventory", "protected-set"].includes(record.kind)
+    || record.mediaType !== "application/json"
+    || record.bytes < 1
+    || record.bodyName !== `${record.digest.slice(7)}.json`
+    || record.contentHash !== record.digest
+    || record.recordHash !== stableHash({
+      format: "pi-workflow-proposal-artifact",
+      digest: record.digest,
+      kind: record.kind,
+      mediaType: record.mediaType,
+      bytes: record.bytes,
+      bodyName: record.bodyName,
+      contentHash: record.contentHash,
+      createdAt: record.createdAt,
+      verifiedAt: record.verifiedAt,
+    })
+  ) {
+    throw proposalCorrupt(
+      `Proposal artifact ${record.digest} changed identity`,
+    );
+  }
+  assertIsoDate(record.createdAt, "proposal artifact creation time");
+  assertIsoDate(record.verifiedAt, "proposal artifact verification time");
+  return Object.freeze(record);
+}
+
+function proposalLiveApplicationFromRow(
+  row: SqlRow,
+): WorkflowProposalLiveApplicationRecord {
+  const value = normalizeProposalLiveApplication(parseProposalRowJson(
+    row,
+    "record_json",
+    "proposal live application",
+  ));
+  if (
+    value.applicationId !== requiredString(row, "application_id")
+    || value.projectId !== requiredString(row, "project_id")
+    || value.transitionId !== requiredString(row, "transition_id")
+    || value.acceptedLineageHash
+      !== requiredString(row, "accepted_lineage_hash")
+    || value.finalObjectId !== requiredString(row, "final_object_id")
+    || value.selectionId !== requiredString(row, "selection_id")
+    || value.manifestHash !== requiredString(row, "manifest_hash")
+    || value.status !== requiredString(row, "status")
+    || value.revision !== requiredNumber(row, "semantic_revision")
+    || value.recordHash !== requiredString(row, "record_hash")
+    || value.createdAt !== requiredString(row, "created_at")
+    || value.updatedAt !== requiredString(row, "updated_at")
+  ) {
+    throw proposalCorrupt(
+      `Proposal live application ${value.applicationId} differs from its index`,
+    );
+  }
+  return value;
+}
+
+function liveApplicationIdentity(
+  value: WorkflowProposalLiveApplicationRecord,
+): unknown {
+  return {
+    format: value.format,
+    formatVersion: value.formatVersion,
+    applicationId: value.applicationId,
+    projectId: value.projectId,
+    transitionId: value.transitionId,
+    acceptedLineageHash: value.acceptedLineageHash,
+    sourceObjectId: value.sourceObjectId,
+    finalObjectId: value.finalObjectId,
+    finalObjectReceiptHash: value.finalObjectReceiptHash,
+    selectionId: value.selectionId,
+    manifestHash: value.manifestHash,
+    changedPaths: value.changedPaths,
+  };
+}
+
+function compareProposalUtf8(left: string, right: string): number {
+  return Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8"));
+}
+
+function proposalInventoryIndexFromRow(
+  row: SqlRow,
+): WorkflowProposalInventoryPage["entries"][number] {
+  const reasons = parseProposalRowJson(
+    row,
+    "protection_reasons_json",
+    "proposal protection reasons",
+  );
+  if (
+    !Array.isArray(reasons)
+    || reasons.some(reason => typeof reason !== "string")
+  ) {
+    throw proposalCorrupt("Proposal protection index is invalid");
+  }
+  return {
+    ordinal: requiredNumber(row, "ordinal"),
+    changeId: requiredString(row, "change_id"),
+    path: requiredString(row, "path"),
+    operation: requiredString(
+      row,
+      "operation",
+    ) as WorkflowProposalInventoryPage["entries"][number]["operation"],
+    beforeKind: requiredString(
+      row,
+      "before_kind",
+    ) as WorkflowProposalInventoryPage["entries"][number]["beforeKind"],
+    afterKind: requiredString(
+      row,
+      "after_kind",
+    ) as WorkflowProposalInventoryPage["entries"][number]["afterKind"],
+    protected: requiredNumber(row, "protected") === 1,
+    protectionReasons: reasons as string[],
+    dependencyCount: requiredNumber(row, "dependency_count"),
+    changeHash: requiredString(row, "change_hash"),
+  };
+}
+
+function proposalSelectionDecisionFromRow(
+  row: SqlRow,
+): WorkflowProposalSelectionDecisionIndexRecord {
+  return {
+    selectionRevision: requiredNumber(row, "selection_revision"),
+    ordinal: requiredNumber(row, "ordinal"),
+    kind: requiredString(
+      row,
+      "decision_kind",
+    ) as WorkflowProposalSelectionDecisionIndexRecord["kind"],
+    decisionId: requiredString(row, "decision_id"),
+    action: requiredString(
+      row,
+      "action",
+    ) as WorkflowProposalSelectionDecisionIndexRecord["action"],
+    scope: requiredString(
+      row,
+      "scope",
+    ) as WorkflowProposalSelectionDecisionIndexRecord["scope"],
+    path: requiredString(row, "path"),
+    changeCount: requiredNumber(row, "change_count"),
+    decisionHash: requiredString(row, "decision_hash"),
+  };
+}
+
+function proposalCurationToolReceiptFromRow(
+  row: SqlRow,
+): ProposalCurationToolReceipt {
+  const receipt = normalizeProposalCurationToolReceipt(parseProposalRowJson(
+    row,
+    "receipt_json",
+    "proposal curation tool receipt",
+  ));
+  if (
+    receipt.transitionId !== requiredString(row, "transition_id")
+    || receipt.targetSelectionRevision
+      !== requiredNumber(row, "target_selection_revision")
+    || receipt.sequence !== requiredNumber(row, "sequence")
+    || receipt.toolCallId !== requiredString(row, "tool_call_id")
+    || receipt.actorSessionId !== requiredString(row, "actor_session_id")
+    || receipt.actorTurnId !== requiredString(row, "actor_turn_id")
+    || receipt.toolName !== requiredString(row, "tool_name")
+    || receipt.bindingHash !== requiredString(row, "binding_hash")
+    || receipt.requestHash !== requiredString(row, "request_hash")
+    || receipt.responseHash !== requiredString(row, "response_hash")
+    || receipt.receiptHash !== requiredString(row, "receipt_hash")
+    || receipt.recordedAt !== requiredString(row, "recorded_at")
+  ) {
+    throw proposalCorrupt(
+      `Proposal curation receipt ${receipt.receiptHash} differs from its index`,
+    );
+  }
+  return receipt;
+}
+
+function proposalCurationDecisionFromRow(
+  row: SqlRow,
+): ReturnType<typeof normalizeProposalCurationDecision> {
+  const decision = normalizeProposalCurationDecision(parseProposalRowJson(
+    row,
+    "decision_json",
+    "proposal curation decision",
+  ));
+  const changeIds = parseProposalRowJson(
+    row,
+    "change_ids_json",
+    "proposal curation decision change ids",
+  );
+  if (
+    decision.decisionId !== requiredString(row, "decision_id")
+    || decision.transitionId !== requiredString(row, "transition_id")
+    || decision.targetSelectionRevision
+      !== requiredNumber(row, "target_selection_revision")
+    || decision.toolCallId !== requiredString(row, "tool_call_id")
+    || decision.kind !== requiredString(row, "decision_kind")
+    || decision.action !== requiredString(row, "action")
+    || decision.scope !== requiredString(row, "scope")
+    || decision.path !== requiredString(row, "path")
+    || proposalJson(decision.changeIds) !== proposalJson(changeIds)
+    || decision.decisionHash !== requiredString(row, "decision_hash")
+  ) {
+    throw proposalCorrupt(
+      `Proposal curation decision ${decision.decisionId} differs from its index`,
+    );
+  }
+  return decision;
+}
+
+function proposalMessageDeliveryFromRow(
+  row: SqlRow,
+): ProposalMessageDelivery {
+  const delivery = normalizeProposalMessageDelivery(parseProposalRowJson(
+    row,
+    "delivery_json",
+    "proposal message delivery",
+  ));
+  if (
+    delivery.deliveryId !== requiredString(row, "delivery_id")
+    || delivery.messageId !== requiredString(row, "message_id")
+    || delivery.recipientRole !== requiredString(row, "recipient_role")
+    || delivery.recipientSessionId
+      !== requiredString(row, "recipient_session_id")
+    || delivery.attemptId !== requiredString(row, "attempt_id")
+    || delivery.status !== requiredString(row, "status")
+    || delivery.deliveryHash !== requiredString(row, "delivery_hash")
+    || delivery.recordedAt !== requiredString(row, "recorded_at")
+  ) {
+    throw proposalCorrupt(
+      `Proposal delivery ${delivery.deliveryId} differs from its index`,
+    );
+  }
+  return delivery;
+}
+
+function assertDeliveryTransition(
+  previous: ProposalMessageDelivery,
+  next: ProposalMessageDelivery,
+): void {
+  if (
+    previous.messageId !== next.messageId
+    || previous.recipientRole !== next.recipientRole
+    || previous.recipientSessionId !== next.recipientSessionId
+    || previous.attemptId !== next.attemptId
+  ) {
+    throw proposalState(
+      `Proposal delivery ${previous.deliveryId} changed stable identity`,
+    );
+  }
+}
+
+function proposalCommandAttemptFromRow(row: SqlRow): {
+  attempt: ProposalCommandAttempt;
+  result: ProposalCommandAttemptResult;
+} {
+  const attempt = normalizeProposalCommandAttempt(parseProposalRowJson(
+    row,
+    "attempt_json",
+    "proposal command attempt",
+  ));
+  const result = parseProposalRowJson(
+    row,
+    "result_json",
+    "proposal command result",
+  ) as unknown as ProposalCommandAttemptResult;
+  if (
+    attempt.attemptId !== requiredString(row, "attempt_id")
+    || attempt.command.transitionId !== requiredString(row, "transition_id")
+    || attempt.command.commandId !== requiredString(row, "command_id")
+    || attempt.command.commandHash !== requiredString(row, "command_hash")
+    || attempt.command.kind !== requiredString(row, "kind")
+    || result.attemptId !== attempt.attemptId
+    || result.commandId !== attempt.command.commandId
+    || result.commandHash !== attempt.command.commandHash
+    || result.outcome !== requiredString(row, "outcome")
+    || result.failureClass
+      !== (optionalString(row, "failure_class") ?? null)
+    || result.observedRevision !== requiredNumber(row, "observed_revision")
+    || result.resultRevision !== requiredNumber(row, "result_revision")
+    || result.recordedAt !== requiredString(row, "attempted_at")
+  ) {
+    throw proposalCorrupt(
+      `Proposal command attempt ${attempt.attemptId} differs from its index`,
+    );
+  }
+  return { attempt, result };
+}
+
+function parseProposalRowJson(
+  row: SqlRow,
+  field: string,
+  label: string,
+): unknown {
+  const source = requiredString(row, field);
+  let value: unknown;
+  try {
+    value = JSON.parse(source);
+  } catch (error) {
+    throw proposalCorrupt(`${label} contains invalid JSON`, error);
+  }
+  if (proposalJson(value) !== source) {
+    throw proposalCorrupt(`${label} is not canonical JSON`);
+  }
+  return value;
+}
+
+function proposalRetentionBody(
+  record: WorkflowProposalRetentionRecord,
+): WorkflowProposalRetentionRecord {
+  return { ...record };
+}
+
+function proposalRetentionFromRow(
+  row: SqlRow,
+): WorkflowProposalRetentionRecord {
+  const value = parseProposalRowJson(
+    row,
+    "record_json",
+    "proposal retention classification",
+  ) as WorkflowProposalRetentionRecord;
+  if (
+    value.classificationId !== requiredString(row, "classification_id")
+    || value.transitionId
+      !== (optionalString(row, "transition_id") ?? null)
+    || value.objectId !== requiredString(row, "object_id")
+    || value.role !== (optionalString(row, "role") ?? null)
+    || value.classification !== requiredString(row, "classification")
+    || value.exists !== (requiredNumber(row, "exists_now") === 1)
+    || value.readOnly !== (
+      row.read_only === null
+        ? null
+        : requiredNumber(row, "read_only") === 1
+    )
+    || value.createdAt !== requiredString(row, "created_at")
+    || value.ageMilliseconds !== requiredNumber(row, "age_milliseconds")
+    || value.logicalBytes
+      !== (optionalString(row, "logical_bytes") ?? null)
+    || value.sizeComplete
+      !== (requiredNumber(row, "size_complete") === 1)
+    || value.recoveryHash
+      !== (optionalString(row, "recovery_hash") ?? null)
+    || value.classificationHash
+      !== requiredString(row, "classification_hash")
+    || value.classifiedAt !== requiredString(row, "classified_at")
+  ) {
+    throw proposalCorrupt(
+      `Proposal retention ${value.classificationId} differs from its index`,
+    );
+  }
+  const expectedHash = stableHash({
+    format: "pi-workflow-proposal-retention-classification",
+    transitionId: value.transitionId,
+    objectId: value.objectId,
+    role: value.role,
+    classification: value.classification,
+    exists: value.exists,
+    readOnly: value.readOnly,
+    createdAt: value.createdAt,
+    ageMilliseconds: value.ageMilliseconds,
+    logicalBytes: value.logicalBytes,
+    sizeComplete: value.sizeComplete,
+    recoveryHash: value.recoveryHash,
+    classifiedAt: value.classifiedAt,
+  });
+  if (
+    value.classificationHash !== expectedHash
+    || value.classificationId !== `retention_${expectedHash.slice(7, 39)}`
+  ) {
+    throw proposalCorrupt(
+      `Proposal retention ${value.classificationId} hash changed`,
+    );
+  }
+  return Object.freeze(value);
+}
+
+function createProposalRetentionRecords(input: {
+  states: ProposalTransitionState[];
+  recoveries: ProposalRecoveryRecord[];
+  acceptedLineages: WorkflowAcceptedLineageRecord[];
+  acceptedRecoveries: WorkflowProposalAcceptedObjectRecovery[];
+  acceptedObservationByProject: Map<
+    string,
+    WorkflowProposalAcceptedObjectObservation
+  >;
+  groups: Map<string, WorkflowProposalStartupObservation["transitions"][number]>;
+  orphanedObjects: ProposalPhysicalObservation[];
+  accountingByObject: Map<string, WorkflowProposalPhysicalAccounting>;
+  classifiedAt: string;
+}): WorkflowProposalRetentionRecord[] {
+  const result: WorkflowProposalRetentionRecord[] = [];
+  const recoveryByTransition = new Map(
+    input.recoveries
+      .filter(recovery => recovery.transitionId !== null)
+      .map(recovery => [recovery.transitionId!, recovery]),
+  );
+  for (const state of input.states) {
+    const transitionId = state.reservation.transitionId;
+    const recovery = recoveryByTransition.get(transitionId);
+    if (!recovery) {
+      throw proposalCorrupt(
+        `Proposal transition ${transitionId} lacks startup recovery`,
+      );
+    }
+    const bindingById = new Map(
+      proposalStateBindings(state).map(binding => [binding.objectId, binding]),
+    );
+    for (const observation of input.groups.get(transitionId)?.objects ?? []) {
+      if (!observation.exists) continue;
+      const binding = bindingById.get(observation.objectId);
+      const classification: WorkflowProposalRetentionRecord["classification"] =
+        !binding || recovery.classification === "orphaned-physical-object"
+          ? "orphaned"
+          : recovery.classification === "unresolved-physical-work"
+            ? "unresolved"
+            : observation.readOnly === false
+              && (state.status === "accepted" || state.status === "rejected")
+              ? "unresolved"
+            : state.status === "rejected"
+              ? "retained-rejected"
+              : state.status === "accepted"
+                && state.settlement?.acceptedObjectId === observation.objectId
+                ? "accepted"
+                : "active-proposal";
+      result.push(createProposalRetentionRecord({
+        transitionId,
+        objectId: observation.objectId,
+        role: binding?.role ?? null,
+        classification,
+        observation,
+        accounting: input.accountingByObject.get(observation.objectId),
+        fallbackCreatedAt: proposalObjectCreatedAt(state, observation.objectId),
+        recoveryHash: recovery.recoveryHash,
+        classifiedAt: input.classifiedAt,
+      }));
+    }
+  }
+  const orphanRecovery = input.recoveries.find(
+    recovery => recovery.transitionId === null
+      && recovery.classification === "orphaned-physical-object",
+  );
+  for (const observation of input.orphanedObjects) {
+    result.push(createProposalRetentionRecord({
+      transitionId: null,
+      objectId: observation.objectId,
+      role: null,
+      classification: "orphaned",
+      observation,
+      accounting: input.accountingByObject.get(observation.objectId),
+      fallbackCreatedAt: input.classifiedAt,
+      recoveryHash: orphanRecovery?.recoveryHash ?? null,
+      classifiedAt: input.classifiedAt,
+    }));
+  }
+  const alreadyClassified = new Set(result.map(entry => entry.objectId));
+  const acceptedRecoveryByProject = new Map(
+    input.acceptedRecoveries.map(entry => [entry.projectId, entry]),
+  );
+  for (const lineage of input.acceptedLineages) {
+    if (alreadyClassified.has(lineage.acceptedObjectId)) continue;
+    const observation = input.acceptedObservationByProject.get(
+      lineage.projectId,
+    );
+    if (
+      !observation?.exists
+      || observation.objectId !== lineage.acceptedObjectId
+    ) continue;
+    const recovery = acceptedRecoveryByProject.get(lineage.projectId);
+    if (!recovery) {
+      throw proposalCorrupt(
+        `Accepted lineage ${lineage.projectId} lacks recovery`,
+      );
+    }
+    result.push(createProposalRetentionRecord({
+      transitionId: lineage.sourceTransitionId,
+      objectId: lineage.acceptedObjectId,
+      role: lineage.sourceTransitionId ? "F" : "Q",
+      classification: recovery.classification,
+      observation: {
+        transitionId: lineage.sourceTransitionId
+          ?? `transition_${stableHash({
+            format: "pi-workflow-initial-accepted-transition",
+            projectId: lineage.projectId,
+          }).slice(7, 39)}`,
+        objectId: observation.objectId,
+        bindingHash: stableHash({
+          format: "pi-workflow-accepted-object-binding",
+          projectId: lineage.projectId,
+          objectId: observation.objectId,
+        }),
+        exists: observation.exists,
+        readOnly: observation.readOnly,
+        receiptHash: observation.receiptHash,
+      },
+      accounting: input.accountingByObject.get(observation.objectId),
+      fallbackCreatedAt: lineage.acceptedAt,
+      recoveryHash: null,
+      classifiedAt: input.classifiedAt,
+    }));
+  }
+  return result;
+}
+
+function createProposalRetentionRecord(input: {
+  transitionId: string | null;
+  objectId: string;
+  role: WorkflowProposalRetentionRecord["role"];
+  classification: WorkflowProposalRetentionRecord["classification"];
+  observation: ProposalPhysicalObservation;
+  accounting: WorkflowProposalPhysicalAccounting | undefined;
+  fallbackCreatedAt: string;
+  recoveryHash: string | null;
+  classifiedAt: string;
+}): WorkflowProposalRetentionRecord {
+  const createdAt = input.accounting?.createdAt ?? input.fallbackCreatedAt;
+  const ageMilliseconds = Date.parse(input.classifiedAt) - Date.parse(createdAt);
+  if (!Number.isSafeInteger(ageMilliseconds) || ageMilliseconds < 0) {
+    throw new TypeError("Proposal retention age is invalid");
+  }
+  const hashBody = {
+    format: "pi-workflow-proposal-retention-classification",
+    transitionId: input.transitionId,
+    objectId: input.objectId,
+    role: input.role,
+    classification: input.classification,
+    exists: input.observation.exists,
+    readOnly: input.observation.readOnly,
+    createdAt,
+    ageMilliseconds,
+    logicalBytes: input.accounting?.logicalBytes ?? null,
+    sizeComplete: input.accounting?.sizeComplete ?? false,
+    recoveryHash: input.recoveryHash,
+    classifiedAt: input.classifiedAt,
+  };
+  const classificationHash = stableHash(hashBody);
+  return Object.freeze({
+    classificationId: `retention_${classificationHash.slice(7, 39)}`,
+    transitionId: input.transitionId,
+    objectId: input.objectId,
+    role: input.role,
+    classification: input.classification,
+    exists: input.observation.exists,
+    readOnly: input.observation.readOnly,
+    createdAt,
+    ageMilliseconds,
+    logicalBytes: input.accounting?.logicalBytes ?? null,
+    sizeComplete: input.accounting?.sizeComplete ?? false,
+    recoveryHash: input.recoveryHash,
+    classificationHash,
+    classifiedAt: input.classifiedAt,
+  });
+}
+
+function proposalObjectCreatedAt(
+  state: ProposalTransitionState,
+  objectId: string,
+): string {
+  return state.objectReceipts.find(entry =>
+    entry.objectId === objectId)?.createdAt ?? state.reservation.reservedAt;
+}
+
+function ensureProposalArtifactRoot(root: string): void {
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  const stat = fs.lstatSync(root);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+    throw proposalState("Proposal artifact root is unsafe");
+  }
+  fs.chmodSync(root, 0o700);
+}
+
+function publishProposalArtifactBody(target: string, body: Buffer): void {
+  const before = readExistingProposalArtifactBody(target);
+  if (before) {
+    if (!before.equals(body)) {
+      throw proposalCorrupt(
+        `Proposal artifact target ${path.basename(target)} changed content`,
+      );
+    }
+    return;
+  }
+  const temporary = path.join(
+    path.dirname(target),
+    `.artifact-${crypto.randomUUID()}.tmp`,
+  );
+  const descriptor = fs.openSync(
+    temporary,
+    fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
+    0o600,
+  );
+  try {
+    fs.writeFileSync(descriptor, body);
+    fs.fsyncSync(descriptor);
+  } finally {
+    fs.closeSync(descriptor);
+  }
+  try {
+    try {
+      fs.linkSync(temporary, target);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      const existing = readExistingProposalArtifactBody(target);
+      if (!existing) {
+        throw proposalCorrupt(
+          `Proposal artifact target ${path.basename(target)} disappeared`,
+        );
+      }
+      if (!existing.equals(body)) {
+        throw proposalCorrupt(
+          `Proposal artifact target ${path.basename(target)} collided`,
+        );
+      }
+    }
+    const directory = fs.openSync(
+      path.dirname(target),
+      fs.constants.O_RDONLY | fs.constants.O_DIRECTORY,
+    );
+    try {
+      fs.fsyncSync(directory);
+    } finally {
+      fs.closeSync(directory);
+    }
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+}
+
+function readExistingProposalArtifactBody(target: string): Buffer | undefined {
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  if (
+    !stat.isFile()
+    || stat.isSymbolicLink()
+    || (stat.mode & 0o077) !== 0
+  ) {
+    throw proposalCorrupt(
+      `Proposal artifact target ${path.basename(target)} is unsafe`,
+    );
+  }
+  const descriptor = fs.openSync(
+    target,
+    fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
+  );
+  try {
+    const existing = fs.readFileSync(descriptor);
+    if (existing.length !== stat.size) {
+      throw proposalCorrupt(
+        `Proposal artifact target ${path.basename(target)} changed while read`,
+      );
+    }
+    return existing;
+  } finally {
+    fs.closeSync(descriptor);
+  }
+}
+
+function checkedProposalDatabasePath(input: string): string {
+  const databasePath = path.resolve(input);
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(databasePath);
+  } catch (error) {
+    throw new WorkflowProposalDatabaseFormatError(
+      `Proposal database is unavailable: ${databasePath}`,
+      { cause: error },
+    );
+  }
+  if (
+    !stat.isFile()
+    || stat.isSymbolicLink()
+    || (stat.mode & 0o077) !== 0
+  ) {
+    throw new WorkflowProposalDatabaseFormatError(
+      `Unsafe proposal database: ${databasePath}`,
+    );
+  }
+  return databasePath;
+}
+
+function openProposalConnection(
+  databasePath: string,
+  readOnly: boolean,
+  options: WorkflowProposalDatabaseOpenOptions,
+  creating = false,
+): DatabaseSync {
+  const busyTimeoutMs =
+    options.busyTimeoutMs ?? WORKFLOW_RUN_DATABASE_BUSY_TIMEOUT_MS;
+  if (
+    !Number.isSafeInteger(busyTimeoutMs)
+    || busyTimeoutMs < 1
+    || busyTimeoutMs > 60_000
+  ) {
+    throw new TypeError("Invalid proposal SQLite busy timeout");
+  }
+  const database = new DatabaseSync(databasePath, {
+    readOnly,
+    enableForeignKeyConstraints: true,
+    enableDoubleQuotedStringLiterals: false,
+  });
+  try {
+    database.exec(
+      `PRAGMA foreign_keys = ON; PRAGMA busy_timeout = ${busyTimeoutMs}; PRAGMA synchronous = FULL`,
+    );
+    if (!creating) {
+      const mode = pragmaText(database, "journal_mode").toLowerCase();
+      if (mode !== "wal") {
+        throw new WorkflowProposalDatabaseFormatError(
+          `Proposal database journal mode is ${mode}, expected WAL`,
+        );
+      }
+    }
+    return database;
+  } catch (error) {
+    database.close();
+    throw error;
+  }
+}
+
+function assertOneProposalChange(
+  result: { changes: number | bigint },
+  label: string,
+): void {
+  if (Number(result.changes) !== 1) {
+    throw proposalState(`Failed exact ${label} write`);
+  }
+}
+
+function proposalPageLimit(value = 256): number {
+  if (!Number.isSafeInteger(value) || value < 1 || value > 1_024) {
+    throw new TypeError("Invalid proposal page limit");
+  }
+  return value;
+}
+
+function proposalInventoryPageLimit(value = 128): number {
+  if (!Number.isSafeInteger(value) || value < 1 || value > 256) {
+    throw new TypeError("Invalid proposal inventory page limit");
+  }
+  return value;
+}
+
+function escapeProposalLike(value: string): string {
+  return value.replace(/[\\%_]/gu, character => `\\${character}`);
+}
+
 function insertInitialRun(
   database: DatabaseSync,
   options: CreateWorkflowRunDatabaseOptions,
@@ -5503,7 +10461,7 @@ function insertInitialRun(
         : {}),
       storageFilesystemUuid: options.projectBinding.storageFilesystemUuid,
       storageMetadataUuid: options.projectBinding.storageMetadataUuid,
-      bootstrapVersion: options.projectBinding.bootstrapVersion,
+      bootstrapFormat: options.projectBinding.bootstrapFormat,
       launchActionId: options.projectBinding.launchActionId,
       launchObjectId: options.projectBinding.launchObjectId,
     }),
@@ -5543,11 +10501,10 @@ function insertInitialRun(
   }
 }
 
-function insertInitialProjectBinding(
+function insertProjectBinding(
   database: DatabaseSync,
   input: RegisterWorkflowProjectBindingInput,
 ): void {
-  assertRegisterProjectBindingInput(input);
   const liveAuthorityHash = stableHash(input.liveAuthority);
   const bindingHash = workflowProjectBindingHash({
     runId: input.runId,
@@ -5558,7 +10515,7 @@ function insertInitialProjectBinding(
     ...(input.gitPointer ? { gitPointer: input.gitPointer } : {}),
     storageFilesystemUuid: input.storageFilesystemUuid,
     storageMetadataUuid: input.storageMetadataUuid,
-    bootstrapVersion: input.bootstrapVersion,
+    bootstrapFormat: input.bootstrapFormat,
     launchActionId: input.launchActionId,
     launchObjectId: input.launchObjectId,
   });
@@ -5568,11 +10525,11 @@ function insertInitialProjectBinding(
       live_filesystem_uuid, live_metadata_uuid, live_subvolume_uuid,
       live_parent_uuid, live_received_uuid, live_read_only, live_authority_hash,
       git_pointer_base64, git_pointer_hash, git_dir,
-      storage_filesystem_uuid, storage_metadata_uuid, bootstrap_version,
+      storage_filesystem_uuid, storage_metadata_uuid, bootstrap_format,
       launch_action_id, launch_object_id, binding_hash, admitted_at
     ) VALUES (
       1, ?, ?, ?, ?,
-      ?, ?, ?, ?, ?, 0, ?,
+      ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?,
       ?, ?, ?,
       ?, ?, ?, ?
@@ -5587,13 +10544,14 @@ function insertInitialProjectBinding(
     input.liveAuthority.subvolumeUuid,
     input.liveAuthority.parentUuid,
     input.liveAuthority.receivedUuid,
+    input.liveAuthority.readOnly ? 1 : 0,
     liveAuthorityHash,
     input.gitPointer?.bytesBase64 ?? null,
     input.gitPointer?.hash ?? null,
     input.gitPointer?.gitDir ?? null,
     input.storageFilesystemUuid,
     input.storageMetadataUuid,
-    input.bootstrapVersion,
+    input.bootstrapFormat,
     input.launchActionId,
     input.launchObjectId,
     bindingHash,
@@ -6056,7 +11014,7 @@ function projectBindingFromRow(row: SqlRow): WorkflowProjectBindingRecord {
     canonicalRoot: requiredString(row, "canonical_root"),
     cwdRelative: requiredString(row, "cwd_relative"),
     liveAuthority: {
-      format: "pi-workflow-btrfs-physical-authority-v1",
+      format: "pi-workflow-btrfs-physical-authority",
       filesystemUuid: requiredString(row, "live_filesystem_uuid"),
       metadataUuid: requiredString(row, "live_metadata_uuid"),
       subvolumeUuid: requiredString(row, "live_subvolume_uuid"),
@@ -6074,10 +11032,10 @@ function projectBindingFromRow(row: SqlRow): WorkflowProjectBindingRecord {
     } : {}),
     storageFilesystemUuid: requiredString(row, "storage_filesystem_uuid"),
     storageMetadataUuid: requiredString(row, "storage_metadata_uuid"),
-    bootstrapVersion: requiredString(
+    bootstrapFormat: requiredString(
       row,
-      "bootstrap_version",
-    ) as WorkflowProjectBindingRecord["bootstrapVersion"],
+      "bootstrap_format",
+    ) as WorkflowProjectBindingRecord["bootstrapFormat"],
     launchActionId: requiredString(row, "launch_action_id"),
     launchObjectId: requiredString(row, "launch_object_id"),
     bindingHash: requiredString(row, "binding_hash"),
@@ -6097,7 +11055,7 @@ function subvolumeActionFromRow(row: SqlRow): WorkflowSubvolumeActionRecord {
       ? { sourceObjectId: optionalString(row, "source_object_id")! }
       : {}),
     sourceAuthority: {
-      format: "pi-workflow-btrfs-physical-authority-v1",
+      format: "pi-workflow-btrfs-physical-authority",
       filesystemUuid: requiredString(row, "source_filesystem_uuid"),
       metadataUuid: requiredString(row, "source_metadata_uuid"),
       subvolumeUuid: requiredString(row, "source_subvolume_uuid"),
@@ -6131,7 +11089,7 @@ function subvolumeActionFromRow(row: SqlRow): WorkflowSubvolumeActionRecord {
 
 function subvolumeObjectFromRow(row: SqlRow): WorkflowSubvolumeObjectRecord {
   const authority: WorkflowBtrfsPhysicalAuthorityRecord = {
-    format: "pi-workflow-btrfs-physical-authority-v1",
+    format: "pi-workflow-btrfs-physical-authority",
     filesystemUuid: requiredString(row, "filesystem_uuid"),
     metadataUuid: requiredString(row, "metadata_uuid"),
     subvolumeUuid: requiredString(row, "subvolume_uuid"),
@@ -6141,7 +11099,7 @@ function subvolumeObjectFromRow(row: SqlRow): WorkflowSubvolumeObjectRecord {
   };
   const inspection: WorkflowBtrfsSubvolumeInspectionRecord = {
     ...authority,
-    format: "pi-workflow-btrfs-inspection-v1",
+    format: "pi-workflow-btrfs-inspection",
     subvolumeId: requiredString(row, "subvolume_id"),
     generation: requiredString(row, "generation"),
     changeTransaction: requiredString(row, "change_transaction"),
@@ -7301,8 +12259,13 @@ function assertRegisterProjectBindingInput(
   assertCanonicalAbsolutePath(input.canonicalRoot, "Btrfs project root");
   assertProjectCwd(input.cwdRelative);
   assertBtrfsPhysicalAuthority(input.liveAuthority);
-  if (input.liveAuthority.readOnly) {
-    throw new TypeError("Btrfs live project must be writable");
+  if (
+    input.liveAuthority.readOnly
+      !== (input.bootstrapFormat === BTRFS_PROPOSAL_SOURCE_FORMAT)
+  ) {
+    throw new TypeError(
+      "Btrfs project source mutability differs from its bootstrap format",
+    );
   }
   if (input.projectId !== workflowHostProjectId({
     canonicalRoot: input.canonicalRoot,
@@ -7327,8 +12290,11 @@ function assertRegisterProjectBindingInput(
     || input.storageMetadataUuid !== input.liveAuthority.metadataUuid) {
     throw new TypeError("Btrfs project storage authority differs from its live project");
   }
-  if (input.bootstrapVersion !== BTRFS_PROJECT_BOOTSTRAP_VERSION) {
-    throw new TypeError("Invalid Btrfs project bootstrap version");
+  if (
+    input.bootstrapFormat !== BTRFS_PROJECT_BOOTSTRAP_FORMAT
+    && input.bootstrapFormat !== BTRFS_PROPOSAL_SOURCE_FORMAT
+  ) {
+    throw new TypeError("Invalid Btrfs project bootstrap format");
   }
   assertSubvolumeActionId(input.launchActionId);
   assertSubvolumeObjectId(input.launchObjectId);
@@ -7345,7 +12311,7 @@ function assertProjectBindingRecord(binding: WorkflowProjectBindingRecord): void
     ...(binding.gitPointer ? { gitPointer: binding.gitPointer } : {}),
     storageFilesystemUuid: binding.storageFilesystemUuid,
     storageMetadataUuid: binding.storageMetadataUuid,
-    bootstrapVersion: binding.bootstrapVersion,
+    bootstrapFormat: binding.bootstrapFormat,
     launchActionId: binding.launchActionId,
     launchObjectId: binding.launchObjectId,
     admittedAt: binding.admittedAt,
@@ -7361,7 +12327,7 @@ function assertProjectBindingRecord(binding: WorkflowProjectBindingRecord): void
       ...(binding.gitPointer ? { gitPointer: binding.gitPointer } : {}),
       storageFilesystemUuid: binding.storageFilesystemUuid,
       storageMetadataUuid: binding.storageMetadataUuid,
-      bootstrapVersion: binding.bootstrapVersion,
+      bootstrapFormat: binding.bootstrapFormat,
       launchActionId: binding.launchActionId,
       launchObjectId: binding.launchObjectId,
     })) {
@@ -7383,7 +12349,7 @@ function assertProjectBindingIdentity(
     ...(input.gitPointer ? { gitPointer: input.gitPointer } : {}),
     storageFilesystemUuid: input.storageFilesystemUuid,
     storageMetadataUuid: input.storageMetadataUuid,
-    bootstrapVersion: input.bootstrapVersion,
+    bootstrapFormat: input.bootstrapFormat,
     launchActionId: input.launchActionId,
     launchObjectId: input.launchObjectId,
   });
@@ -7425,7 +12391,7 @@ function assertBtrfsPhysicalAuthority(
   if (!authority || typeof authority !== "object"
     || Object.keys(authority).sort().join(",")
       !== "filesystemUuid,format,metadataUuid,parentUuid,readOnly,receivedUuid,subvolumeUuid"
-    || authority.format !== "pi-workflow-btrfs-physical-authority-v1"
+    || authority.format !== "pi-workflow-btrfs-physical-authority"
     || !BTRFS_UUID.test(authority.filesystemUuid)
     || !BTRFS_UUID.test(authority.metadataUuid)
     || !BTRFS_UUID.test(authority.subvolumeUuid)
@@ -7445,7 +12411,7 @@ function assertBtrfsInspection(
   if (!inspection || typeof inspection !== "object"
     || Object.keys(inspection).sort().join(",")
       !== "changeTransaction,creationTransaction,filesystemUuid,format,generation,metadataUuid,parentUuid,readOnly,receivedUuid,rootItemFlags,subvolumeId,subvolumeUuid"
-    || inspection.format !== "pi-workflow-btrfs-inspection-v1") {
+    || inspection.format !== "pi-workflow-btrfs-inspection") {
     throw new TypeError("Invalid Btrfs subvolume inspection");
   }
   assertBtrfsPhysicalAuthority(physicalAuthorityFromInspection(inspection));
@@ -7467,7 +12433,7 @@ function physicalAuthorityFromInspection(
   inspection: WorkflowBtrfsSubvolumeInspectionRecord,
 ): WorkflowBtrfsPhysicalAuthorityRecord {
   return {
-    format: "pi-workflow-btrfs-physical-authority-v1",
+    format: "pi-workflow-btrfs-physical-authority",
     filesystemUuid: inspection.filesystemUuid,
     metadataUuid: inspection.metadataUuid,
     subvolumeUuid: inspection.subvolumeUuid,

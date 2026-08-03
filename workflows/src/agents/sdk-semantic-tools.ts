@@ -18,6 +18,16 @@ import {
   WEB_SEARCH_PARAMETERS,
   WORKSPACE_COMMAND_PARAMETERS,
 } from "./sdk-semantic-tool-descriptors.js";
+import {
+  PROPOSAL_CURATION_TOOL_SCHEMAS,
+} from "./proposal-curation-tools.js";
+import {
+  PROPOSAL_VERIFICATION_TOOL_PARAMETERS,
+} from "./proposal-verification-tools.js";
+import {
+  PROPOSAL_VERIFICATION_MODEL_TOOL_BY_DISPOSITION,
+} from "../proposals/verification-policy.js";
+import type { AgentProtocolToolName } from "../runtime/durable-types.js";
 
 /** Exact custom tools used by the isolated SDK worker. */
 export function createSdkSemanticTools(
@@ -40,11 +50,13 @@ export function createSdkSemanticTools(
     }
   }
   if (requested.has("delete_file")) {
-    if (request.workspace.mode !== "candidate") throw new Error("delete_file requires a candidate workspace");
+    if (request.workspace.mode !== "proposal") {
+      throw new Error("delete_file requires a mutable proposal workspace");
+    }
     tools.push(defineTool({
       name: "delete_file",
       label: "Delete File",
-      description: "Durably delete one candidate regular file or symbolic link through the coordinator.",
+      description: "Durably delete one proposal regular file or symbolic link through the coordinator.",
       parameters: DELETE_FILE_PARAMETERS,
       executionMode: "sequential",
       async execute(toolCallId, params) {
@@ -82,6 +94,32 @@ export function createSdkSemanticTools(
       WEB_FETCH_PARAMETERS,
       protocol,
     ));
+  }
+  const proposalSchemas = {
+    ...PROPOSAL_CURATION_TOOL_SCHEMAS,
+    ...Object.fromEntries(
+      Object.values(PROPOSAL_VERIFICATION_MODEL_TOOL_BY_DISPOSITION).map(
+        name => [name, PROPOSAL_VERIFICATION_TOOL_PARAMETERS],
+      ),
+    ),
+  } as Record<string, any>;
+  for (const [name, parameters] of Object.entries(proposalSchemas)) {
+    if (!requested.has(name)) continue;
+    tools.push(defineTool({
+      name,
+      label: proposalToolLabel(name),
+      description:
+        "Execute one coordinator-authorized durable proposal operation.",
+      parameters,
+      executionMode: "sequential",
+      async execute(toolCallId, params) {
+        return toolResult(await protocol.request(
+          name as AgentProtocolToolName,
+          toolCallId,
+          json(params),
+        ));
+      },
+    }));
   }
   return tools;
 }
@@ -139,4 +177,10 @@ function toolResult(value: JsonValue): any {
 
 function bounded(value: string, maximum: number): string {
   return Array.from(value).slice(0, maximum).join("");
+}
+
+function proposalToolLabel(name: string): string {
+  return name.split("_").map(component =>
+    component ? component[0]!.toUpperCase() + component.slice(1) : component
+  ).join(" ");
 }

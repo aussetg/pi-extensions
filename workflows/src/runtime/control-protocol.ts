@@ -17,23 +17,12 @@ export const WORKFLOW_ASYNC_FLOW_METHODS = Object.freeze([
   "agent",
   "command",
   "ask",
-  "measure",
-  "candidate",
-  "verify",
-  "accept",
-  "reject",
-  "recordExperiment",
-  "apply",
 ] as const);
 
-export const WORKFLOW_SYNC_FLOW_METHODS = Object.freeze(["metrics"] as const);
-
 export type WorkflowAsyncFlowMethod = (typeof WORKFLOW_ASYNC_FLOW_METHODS)[number];
-export type WorkflowSyncFlowMethod = (typeof WORKFLOW_SYNC_FLOW_METHODS)[number];
-export type WorkflowFlowMethod = WorkflowAsyncFlowMethod | WorkflowSyncFlowMethod;
+export type WorkflowFlowMethod = WorkflowAsyncFlowMethod;
 
 const ASYNC_METHODS = new Set<string>(WORKFLOW_ASYNC_FLOW_METHODS);
-const SYNC_METHODS = new Set<string>(WORKFLOW_SYNC_FLOW_METHODS);
 
 export type WorkflowWireValue =
   | { type: "undefined" }
@@ -89,21 +78,6 @@ export type WorkflowControlProcessMessage =
       method: WorkflowAsyncFlowMethod;
       args: WorkflowWireValue;
     }
-  | {
-      type: "sync-call";
-      requestId: string;
-      invocationId: string;
-      method: WorkflowSyncFlowMethod;
-      args: WorkflowWireValue;
-    }
-  | {
-      type: "metric-call";
-      requestId: string;
-      invocationId: string;
-      referenceId: string;
-      method: "policy" | "summary" | "reachedTarget" | "evaluate";
-      args: WorkflowWireValue;
-    }
   | ({ type: "callback-result"; invocationId: string } & MessageOutcome)
   | ({ type: "done" } & MessageOutcome);
 
@@ -129,16 +103,6 @@ export type WorkflowHostProcessMessage =
       args: WorkflowWireValue;
     };
 
-export type WorkflowSyncResponseMessage = {
-  type: "sync-response";
-  requestId: string;
-} & MessageOutcome;
-
-export type WorkflowMetricResponseMessage = {
-  type: "metric-response";
-  requestId: string;
-} & MessageOutcome;
-
 export class WorkflowControlProtocolError extends Error {
   constructor(message: string) {
     super(message);
@@ -162,38 +126,6 @@ export function parseWorkflowControlProcessMessage(value: unknown): WorkflowCont
       requestId: requireId(message.requestId, "host request"),
       invocationId: requireId(message.invocationId, "control invocation"),
       method: message.method as WorkflowAsyncFlowMethod,
-      args: requireWire(message.args),
-    };
-  }
-  if (message.type === "sync-call") {
-    assertKeys(message, ["type", "requestId", "invocationId", "method", "args"], "sync-call message");
-    if (typeof message.method !== "string" || !SYNC_METHODS.has(message.method)) {
-      throw new WorkflowControlProtocolError(`Unknown workflow synchronous method ${String(message.method)}`);
-    }
-    return {
-      type: "sync-call",
-      requestId: requireId(message.requestId, "synchronous request"),
-      invocationId: requireId(message.invocationId, "control invocation"),
-      method: message.method as WorkflowSyncFlowMethod,
-      args: requireWire(message.args),
-    };
-  }
-  if (message.type === "metric-call") {
-    assertKeys(
-      message,
-      ["type", "requestId", "invocationId", "referenceId", "method", "args"],
-      "metric-call message",
-    );
-    if (typeof message.method !== "string"
-      || !["policy", "summary", "reachedTarget", "evaluate"].includes(message.method)) {
-      throw new WorkflowControlProtocolError(`Unknown workflow metric-set method ${String(message.method)}`);
-    }
-    return {
-      type: "metric-call",
-      requestId: requireId(message.requestId, "metric request"),
-      invocationId: requireId(message.invocationId, "control invocation"),
-      referenceId: requireId(message.referenceId, "metric reference"),
-      method: message.method as "policy" | "summary" | "reachedTarget" | "evaluate",
       args: requireWire(message.args),
     };
   }

@@ -39,14 +39,6 @@ const WORKFLOW_FLOW_METHODS = Object.freeze([
   "agent",
   "command",
   "ask",
-  "metrics",
-  "measure",
-  "candidate",
-  "verify",
-  "accept",
-  "reject",
-  "recordExperiment",
-  "apply",
 ] as const);
 
 type FlowMethod = WorkflowOperationSite["method"];
@@ -218,6 +210,13 @@ export function analyzeWorkflowSource(
       applySites,
     });
   }
+  if (
+    input.descriptors.some(descriptor =>
+      descriptor.kind === "agent-task"
+      && descriptor.workspace === "proposal")
+  ) {
+    verificationProfiles.add("builtin:coding");
+  }
 
   rejectDescriptorEscape(input, descriptors);
   const loops = collectNativeLoops(input, model, effectful);
@@ -371,7 +370,7 @@ function validateOperationSite(state: ValidateOperationInput): void {
       expectCallArguments(call, 1, 2);
       const descriptor = requireDescriptor(state, args[0], "command-task");
       site.descriptorSourceSite = descriptor.identity.sourceSite;
-      for (const signature of signatures) validateCommandContext(descriptor, signature, call);
+      for (const signature of signatures) validateCommandContext(signature, call);
       break;
     }
     case "ask": {
@@ -472,15 +471,15 @@ function validateAgentContext(
   node: WorkflowAstNode,
 ): void {
   const candidateIndex = lastBoundaryIndex(signature, "candidate");
-  if (descriptor.workspace === "candidate") {
-    if (candidateIndex < 0) {
+  if (descriptor.workspace === "proposal") {
+    if (
+      candidateIndex >= 0
+      || signature.some(entry => entry.kind === "concurrent")
+    ) {
       throw new WorkflowScriptError(
-        `Candidate agent descriptor ${descriptor.binding} may execute only inside a candidate callback`,
+        "Proposal workspace authority must execute once in the root serialized lane",
         location(node),
       );
-    }
-    if (signature.slice(candidateIndex + 1).some((entry) => entry.kind === "concurrent")) {
-      throw new WorkflowScriptError("Candidate workspace authority may not be shared across concurrent lanes", location(node));
     }
   } else if (candidateIndex >= 0) {
     throw new WorkflowScriptError("Agent calls inside candidate callbacks require a candidate descriptor", location(node));
@@ -488,22 +487,11 @@ function validateAgentContext(
 }
 
 function validateCommandContext(
-  descriptor: WorkflowCommandDescriptor,
   signature: ContextSignature,
   node: WorkflowAstNode,
 ): void {
   const candidateIndex = lastBoundaryIndex(signature, "candidate");
-  if (descriptor.effect === "candidate") {
-    if (candidateIndex < 0) {
-      throw new WorkflowScriptError(
-        `Candidate command descriptor ${descriptor.binding} may execute only inside a candidate callback`,
-        location(node),
-      );
-    }
-    if (signature.slice(candidateIndex + 1).some((entry) => entry.kind === "concurrent")) {
-      throw new WorkflowScriptError("Candidate workspace authority may not be shared across concurrent lanes", location(node));
-    }
-  } else if (candidateIndex >= 0) {
+  if (candidateIndex >= 0) {
     throw new WorkflowScriptError("Command calls inside candidate callbacks require a candidate descriptor", location(node));
   }
 }
@@ -1390,11 +1378,12 @@ function deriveCapabilities(
   for (const descriptor of descriptors) {
     if (descriptor.kind === "agent-task") {
       result.add("read-project");
-      if (descriptor.workspace === "candidate") result.add("candidate-write");
+      if (descriptor.workspace === "proposal") {
+        result.add("candidate-write");
+      }
       if (descriptor.network === "research") result.add("mediated-network");
     } else {
       result.add("host-command");
-      if (descriptor.effect === "candidate") result.add("candidate-write");
     }
   }
   for (const operation of operations) {

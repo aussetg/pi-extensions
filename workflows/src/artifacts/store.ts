@@ -61,7 +61,10 @@ interface PutCommon {
 export interface PutWorkflowJsonArtifact extends PutCommon { value: JsonValue }
 export interface PutWorkflowTextArtifact extends PutCommon { text: string }
 export interface PutWorkflowBytesArtifact extends PutCommon { bytes: Uint8Array }
-export interface PutWorkflowFileArtifact extends PutCommon { filePath: string }
+export interface PutWorkflowFileArtifact extends PutCommon {
+  filePath: string;
+  mediaType?: WorkflowArtifactRecord["mediaType"];
+}
 
 export interface StoredWorkflowArtifact {
   record: WorkflowArtifactRecord;
@@ -131,9 +134,17 @@ export class WorkflowArtifactStore {
 
   async putFile(options: PutWorkflowFileArtifact): Promise<StoredWorkflowArtifact> {
     const common = this.normalizeCommon(options);
+    const mediaType = options.mediaType ?? "application/octet-stream";
+    if (![
+      "text/plain; charset=utf-8",
+      "application/json",
+      "application/octet-stream",
+    ].includes(mediaType)) {
+      throw new TypeError("Workflow file artifact media type is invalid");
+    }
     await this.ensureRoot();
     const staged = await this.stageFile(path.resolve(options.filePath), common.maximumBytes);
-    try { return await this.commit(staged, "application/octet-stream", common); }
+    try { return await this.commit(staged, mediaType, common); }
     finally { await fs.promises.rm(staged.path, { force: true }).catch(() => undefined); }
   }
 

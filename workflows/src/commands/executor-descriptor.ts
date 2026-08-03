@@ -7,32 +7,29 @@ export interface CommandExecutableDiagnostic {
 
 export interface HostCommandExecutorDescriptor {
   id: string;
-  sandbox: "bwrap-systemd" | "fake";
+  sandbox: "systemd-native" | "systemd-writer-supervisor" | "fake";
   executables?: {
-    bubblewrap: CommandExecutableDiagnostic;
     systemdRun: CommandExecutableDiagnostic;
     systemctl: CommandExecutableDiagnostic;
   };
 }
 
 export interface SandboxedCommandExecutorOptions {
-  bwrapPath?: string;
   systemdRunPath?: string;
   systemctlPath?: string;
+  systemdScope?: "user" | "system-storage";
 }
 
 /** Executable diagnostics and run-owned safety are evidence, not replay identity. */
 export function sandboxedCommandExecutorDescriptor(
   options: SandboxedCommandExecutorOptions = {},
 ): HostCommandExecutorDescriptor {
-  const bwrap = options.bwrapPath ?? "/usr/bin/bwrap";
   const systemdRun = options.systemdRunPath ?? "/usr/bin/systemd-run";
   const systemctl = options.systemctlPath ?? "/usr/bin/systemctl";
   return Object.freeze({
-    id: "sandboxed-command",
-    sandbox: "bwrap-systemd",
+    id: `systemd-command:${options.systemdScope ?? "user"}`,
+    sandbox: "systemd-native",
     executables: {
-      bubblewrap: executableDiagnostic(bwrap, ["--version"]),
       systemdRun: executableDiagnostic(systemdRun, ["--version"]),
       systemctl: executableDiagnostic(systemctl, ["--version"]),
     },

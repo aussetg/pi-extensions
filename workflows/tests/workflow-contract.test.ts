@@ -5,7 +5,6 @@ import {
   WORKFLOW_DESCRIPTOR_KINDS,
   WORKFLOW_MODULE,
   WORKFLOW_PRODUCT_KINDS,
-  WORKFLOW_PRODUCT_IDENTITY_SCHEMA,
   WORKFLOW_REFERENCE_KINDS,
   WORKFLOW_REFERENCE_IDENTITY_SCHEMA,
   WORKFLOW_RESOURCE_KINDS,
@@ -14,13 +13,20 @@ import {
   WORKFLOW_RUNTIME_API_HASH,
   WORKFLOW_SOURCE_EXTENSION,
 } from "../src/definition/workflow-language.js";
+import type {
+  WorkflowAgentDescriptor,
+} from "../src/definition/workflow-types.js";
+import {
+  workflowAgentReplayPolicy,
+  type WorkflowStaticEffectBinding,
+} from "../src/runtime/effect-adapters.js";
 
 describe("workflow public contract", () => {
   it("pins the exact reviewed language identity", () => {
     expect(WORKFLOW_MODULE).toBe("pi/workflows");
     expect(WORKFLOW_SOURCE_EXTENSION).toBe(".flow.ts");
     expect(WORKFLOW_RUNTIME_API_HASH).toBe(
-      "sha256:d8d58fc073dfc2db44cfb042f2640906de2ed27e347c607a93392232f334aedc",
+      "sha256:1d4d5bdef7be0b4c4e8d4c3525f3b7bf0fc66a97fe9ea08b216426da7c1048b6",
     );
   });
 
@@ -30,12 +36,8 @@ describe("workflow public contract", () => {
       "artifact",
       "agent-result",
       "command-result",
-      "candidate",
-      "accepted-candidate",
-      "verification",
-      "measurement",
     ]);
-    expect(WORKFLOW_REFERENCE_KINDS).toEqual(["launch-snapshot", "candidate-workspace", "metric-set"]);
+    expect(WORKFLOW_REFERENCE_KINDS).toEqual(["launch-snapshot"]);
     expect(WORKFLOW_RESOURCE_KINDS).toEqual(["measurement-profile"]);
     expect(deeplyFrozen(WORKFLOW_RUNTIME_API_DESCRIPTOR)).toBe(true);
   });
@@ -43,7 +45,6 @@ describe("workflow public contract", () => {
   it("pins strict identity schemas for every private authority family", () => {
     const ajv = new Ajv({ strict: true });
     const descriptor = ajv.compile(WORKFLOW_DESCRIPTOR_IDENTITY_SCHEMA);
-    const product = ajv.compile(WORKFLOW_PRODUCT_IDENTITY_SCHEMA);
     const reference = ajv.compile(WORKFLOW_REFERENCE_IDENTITY_SCHEMA);
     const resource = ajv.compile(WORKFLOW_RESOURCE_IDENTITY_SCHEMA);
     const hash = `sha256:${"a".repeat(64)}`;
@@ -59,26 +60,14 @@ describe("workflow public contract", () => {
       definitionHash: hash,
     })).toBe(false);
 
-    expect(product({
-      kind: "verification",
-      authorityId: "product-000001",
-      authorityHash: hash,
-    })).toBe(true);
-    expect(product({
-      kind: "verification",
-      authorityId: "product-000001",
-      authorityHash: hash,
-      forged: true,
-    })).toBe(false);
-
     expect(reference({
-      kind: "candidate-workspace",
-      authorityId: "workspace-000001",
+      kind: "launch-snapshot",
+      authorityId: "launch-000001",
       authorityHash: hash,
     })).toBe(true);
     expect(reference({
-      kind: "candidate",
-      authorityId: "workspace-000001",
+      kind: "metric-set",
+      authorityId: "launch-000001",
       authorityHash: hash,
     })).toBe(false);
 
@@ -96,19 +85,52 @@ describe("workflow public contract", () => {
 
   it("contains only the native-control-flow operation surface", () => {
     const descriptor = WORKFLOW_RUNTIME_API_DESCRIPTOR as Record<string, unknown>;
-    expect(descriptor.structuredOperations).toEqual(["parallel", "map", "candidate"]);
+    expect(descriptor.structuredOperations).toEqual(["parallel", "map"]);
     expect(descriptor.durableOperations).toEqual([
       "agent",
       "command",
       "ask",
-      "measure",
-      "verify",
-      "accept",
-      "reject",
-      "recordExperiment",
-      "apply",
     ]);
-    expect(descriptor.synchronousOperations).toEqual(["metrics"]);
+    expect(descriptor.synchronousOperations).toEqual([]);
+  });
+
+  it("never cross-run replays proposal mutation or receiver settlement", () => {
+    const descriptor = (
+      workspace: WorkflowAgentDescriptor["workspace"],
+    ): WorkflowAgentDescriptor => ({
+      kind: "agent-task",
+      binding: "task",
+      identity: {
+        kind: "agent-task",
+        sourceSite: "descriptor-000001",
+        definitionHash: `sha256:${"a".repeat(64)}`,
+      },
+      profile: "builtin:reviewer",
+      output: {},
+      workspace,
+      network: "none",
+      location: { line: 1, column: 1 },
+    });
+    const binding = (
+      selector: string,
+    ): WorkflowStaticEffectBinding => ({
+      selector,
+      authority: {},
+      hash: `sha256:${"b".repeat(64)}`,
+    });
+
+    expect(workflowAgentReplayPolicy(
+      descriptor("proposal"),
+      binding("builtin:proposal-producer"),
+    )).toBe("never");
+    expect(workflowAgentReplayPolicy(
+      descriptor("snapshot"),
+      binding("builtin:proposal-receiver"),
+    )).toBe("never");
+    expect(workflowAgentReplayPolicy(
+      descriptor("snapshot"),
+      binding("builtin:reviewer"),
+    )).toBe("immutable");
   });
 });
 

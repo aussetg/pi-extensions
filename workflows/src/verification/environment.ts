@@ -20,6 +20,7 @@ export function verificationCommandProfile(
   verificationProfileId: string,
   gate: "tests" | "diagnostics",
   command: VerificationCommandProfile,
+  effect: "read-only" | "temporary" = "read-only",
 ): CommandProfileSnapshot {
   const definition = normalizeCommandProfile({
     name: `verify-${gate}-${command.id}`.slice(0, 64),
@@ -28,7 +29,7 @@ export function verificationCommandProfile(
     ...(command.env ? { env: command.env } : {}),
     timeoutMs: command.timeoutMs,
     outputLimitBytes: 8 * 1024 * 1024,
-    effects: ["read-only"],
+    effects: [effect],
   });
   const hash = stableHash({ namespace: "builtin", definition });
   return {

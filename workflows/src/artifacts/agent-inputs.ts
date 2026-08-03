@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AgentInputBundleHandle } from "../agents/executor.js";
 import { DEFINITION_LIMITS } from "../definition/limits.js";
-import { WORKFLOW_PRODUCT_KINDS } from "../definition/workflow-language.js";
+import { WORKFLOW_INTERNAL_PRODUCT_KINDS } from "../definition/workflow-language.js";
 import type { WorkflowArtifactRecord } from "../persistence/run-database-types.js";
 import type { ArtifactRef } from "../runtime/durable-types.js";
 import { sha256 } from "../utils/hashes.js";
@@ -128,7 +128,7 @@ function assertManifest(value: WorkflowArtifactManifest): void {
   for (const entry of value.entries) {
     if (!entry || typeof entry.path !== "string" || !validManifestPath(entry.path)
       || entry.path <= previous || !entry.artifact || typeof entry.artifact !== "object"
-      || !WORKFLOW_PRODUCT_KINDS.includes(entry.productKind)) {
+      || !WORKFLOW_INTERNAL_PRODUCT_KINDS.includes(entry.productKind)) {
       throw new WorkflowAgentInputError("Workflow artifact manifest order or path is invalid");
     }
     previous = entry.path;

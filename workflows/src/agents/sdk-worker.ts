@@ -1,6 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
+  InMemoryCredentialStore,
+  type Credential,
+} from "@earendil-works/pi-ai";
+import {
   CURRENT_SESSION_VERSION,
   createAgentSession,
   createExtensionRuntime,
@@ -54,6 +58,7 @@ interface WorkerSession {
 export interface SdkAgentWorkerConfig {
   runDir: string;
   agentDir?: string;
+  credentialMode?: "read-only-snapshot";
   resultPath?: string;
   request: AgentExecutionRequest;
 }
@@ -125,8 +130,13 @@ export async function runSdkAgentWorker(
       ? dependencies.openSessionManager(runDir, request)
       : await openPinnedAgentSession(runDir, request);
     if (request.instruction.kind === "resume") rewindRetryableAssistantFailure(sessionManager);
+    const credentials = config.credentialMode === "read-only-snapshot"
+      ? await readOnlyCredentialSnapshot(agentDir, request.route.model)
+      : undefined;
     const modelRuntime = await ModelRuntime.create({
-      authPath: path.join(agentDir, "auth.json"),
+      ...(credentials
+        ? { credentials }
+        : { authPath: path.join(agentDir, "auth.json") }),
       modelsPath: path.join(agentDir, "models.json"),
       // Agent routes are admitted before the worker starts. Refreshing remote
       // catalogs here would make an isolated execution depend on ambient I/O.
@@ -239,6 +249,93 @@ export async function runSdkAgentWorker(
     session?.dispose();
     if (ownProtocol) await protocol.close().catch(() => undefined);
   }
+}
+
+async function readOnlyCredentialSnapshot(
+  agentDir: string,
+  model: string,
+): Promise<InMemoryCredentialStore> {
+  const separator = model.indexOf("/");
+  const provider = separator > 0 ? model.slice(0, separator) : "";
+  if (!/^[a-z][a-z0-9_-]{0,63}$/u.test(provider)) {
+    throw new Error("Pinned model lacks a valid credential provider");
+  }
+  const authPath = path.join(agentDir, "auth.json");
+  const handle = await fs.promises.open(
+    authPath,
+    fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
+  );
+  let source: string;
+  try {
+    const stat = await handle.stat();
+    const expectedUid = process.geteuid?.();
+    if (
+      !stat.isFile()
+      || stat.isSymbolicLink()
+      || stat.nlink !== 1
+      || stat.size < 2
+      || stat.size > 64 * 1024
+      || (expectedUid !== undefined && stat.uid !== expectedUid)
+      || (stat.mode & 0o077) !== 0
+    ) {
+      throw new Error("Read-only provider credential file is unsafe");
+    }
+    source = await handle.readFile("utf8");
+  } finally {
+    await handle.close();
+  }
+  const parsed = JSON.parse(source) as unknown;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Read-only provider credentials are invalid");
+  }
+  const credential = (parsed as Record<string, unknown>)[provider];
+  if (!validCredential(credential)) {
+    throw new Error(`No pinned read-only credential for ${provider}`);
+  }
+  const store = new InMemoryCredentialStore();
+  await store.modify(
+    provider,
+    async () => structuredClone(credential),
+  );
+  return store;
+}
+
+function validCredential(value: unknown): value is Credential {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const credential = value as Record<string, unknown>;
+  if (credential.type === "api_key") {
+    return (
+      (credential.key === undefined
+        || (
+          typeof credential.key === "string"
+          && credential.key.length >= 1
+          && credential.key.length <= 16_384
+          && !/[\u0000\r\n]/u.test(credential.key)
+        ))
+      && (
+        credential.env === undefined
+        || (
+          credential.env !== null
+          && typeof credential.env === "object"
+          && !Array.isArray(credential.env)
+        )
+      )
+    );
+  }
+  return credential.type === "oauth"
+    && typeof credential.access === "string"
+    && credential.access.length >= 1
+    && credential.access.length <= 32_768
+    && !/[\u0000\r\n]/u.test(credential.access)
+    && typeof credential.refresh === "string"
+    && credential.refresh.length >= 1
+    && credential.refresh.length <= 32_768
+    && !/[\u0000\r\n]/u.test(credential.refresh)
+    && typeof credential.expires === "number"
+    && Number.isSafeInteger(credential.expires)
+    && credential.expires > 0;
 }
 
 export async function agentWorkerMain(args: readonly string[]): Promise<number> {
@@ -747,9 +844,9 @@ function buildSystemPrompt(request: AgentExecutionRequest): string {
   const context = request.context.entries.map((entry) => `## ${entry.id} (${entry.path})\n${entry.text}`).join("\n\n");
   return [
     request.profile.instructions,
-    request.workspace.mode === "candidate"
-      ? "You are working in a disposable candidate workspace. Never claim to have edited the live project."
-      : "You are inspecting an immutable project snapshot. Do not attempt to modify it.",
+    request.workspace.mode === "proposal"
+        ? "You are working in a provisional proposal workspace. Never claim to have edited the live project."
+        : "You are inspecting an immutable project snapshot. Do not attempt to modify it.",
     "Use only the active tools and pinned artifact inputs. No ambient extensions, skills, prompts, themes, or context exist.",
     "When an immutable artifact is required, write it below /outputs and call publish_artifact with its relative path.",
     "Assistant final text is evidence only and never completes this task. Call finish_work with the exact requested schema to complete successfully.",

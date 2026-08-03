@@ -21,33 +21,18 @@ import {
 } from "../persistence/run-database.js";
 import type { WorkflowInvocationSnapshot } from "../persistence/workflow-invocation.js";
 import type { JsonSchema, JsonValue } from "../types.js";
-import type { HostCommandExecutor } from "../commands/executor.js";
-import type { MeasurementEnvironmentProvider } from "../measurements/environment.js";
-import { WorkflowMetricSetRuntime } from "../measurements/metric-set.js";
-import {
-  WorkflowExperimentEffectAdapter,
-  WorkflowMeasurementEffectAdapter,
-  type WorkflowMeasurementLaunchWorkspace,
-} from "../measurements/adapter.js";
 import { WorkflowEffectProductFactory } from "../artifacts/products.js";
 import { workflowArtifactManifest } from "../artifacts/manifest.js";
-import { WorkflowCandidateRuntime } from "../candidates/runtime.js";
+import { WorkflowLaunchAuthority } from "./launch-authority.js";
 import {
-  WorkflowAcceptEffectAdapter,
   WorkflowAgentEffectAdapter,
-  WorkflowApplyEffectAdapter,
   WorkflowAskEffectAdapter,
   WorkflowCommandEffectAdapter,
-  WorkflowRejectEffectAdapter,
-  WorkflowVerificationEffectAdapter,
   assertWorkflowStaticEffectResources,
   type WorkflowAgentEffectExecutor,
-  type WorkflowApplyExecutor,
   type WorkflowAskExecutor,
   type WorkflowCommandEffectExecutor,
-  type WorkflowMeasurementAuthorityResolver,
   type WorkflowStaticEffectResources,
-  type WorkflowVerificationExecutor,
 } from "./effect-adapters.js";
 import { WorkflowStructuralValueCodec } from "./structural-values.js";
 import type {
@@ -61,20 +46,11 @@ export interface WorkflowExecutableRuntimeOptions {
   database: WorkflowRunDatabase;
   authority: WorkflowControlAuthorityRegistry;
   products: WorkflowEffectProductFactory;
-  candidates: WorkflowCandidateRuntime;
+  launchAuthority: WorkflowLaunchAuthority;
   resources: WorkflowStaticEffectResources;
   agent?: WorkflowAgentEffectExecutor;
   command?: WorkflowCommandEffectExecutor;
   ask?: WorkflowAskExecutor;
-  verification?: WorkflowVerificationExecutor;
-  apply?: WorkflowApplyExecutor;
-  measurements?: WorkflowMeasurementAuthorityResolver;
-  metrics?: WorkflowMetricSetRuntime;
-  measurement?: {
-    executor: HostCommandExecutor;
-    environment: MeasurementEnvironmentProvider;
-    launchWorkspace: WorkflowMeasurementLaunchWorkspace;
-  };
   replay?: WorkflowCausalReplay;
   signal?: AbortSignal;
   operationAdmissionLimit?: number;
@@ -103,12 +79,8 @@ export class WorkflowExecutableRuntime {
       || options.invocation.definitionHash !== options.resources.definitionHash
       || options.database.readRun().staticResourcesHash !== options.resources.hash
       || options.products.authority !== options.authority
-      || options.candidates.authority !== options.authority) {
+      || options.launchAuthority.authority !== options.authority) {
       throw new Error("Workflow executable runtime authority differs from its run");
-    }
-    if (options.metrics && (options.metrics.database !== options.database
-      || options.metrics.products !== options.products || options.metrics.workflow !== options.workflow)) {
-      throw new Error("Workflow metric runtime authority differs from its executable runtime");
     }
     this.requireExecutors();
   }
@@ -116,10 +88,8 @@ export class WorkflowExecutableRuntime {
   async run(): Promise<WorkflowSemanticRunOutcome> {
     this.presentationOccurrences.clear();
     this.activePresentation = undefined;
-    this.options.metrics?.beginExecution();
     const adapters = this.adapters();
     const engine = new WorkflowSemanticEngine(this.options.database, adapters, {
-      candidate: this.options.candidates,
       structuralValues: new WorkflowStructuralValueCodec(
         this.options.authority,
         this.options.products,
@@ -136,15 +106,12 @@ export class WorkflowExecutableRuntime {
         workflow: this.options.workflow,
         flow: this.hostFlow(semantic),
         args: this.options.invocation.input,
-        snapshot: this.options.candidates.snapshot,
+        snapshot: this.options.launchAuthority.snapshot,
         authority: this.options.authority,
         signal: this.options.signal ?? new AbortController().signal,
         rootContext: engine.currentControlContext(),
         currentContext: () => engine.currentControlContext(),
         runInContext: (context, body) => engine.runInControlContext(context, body),
-        ...(this.options.metrics ? {
-          metricCall: (metricSet, method, args) => this.options.metrics!.call(metricSet, method, args),
-        } : {}),
         ...(this.options.segmentTimeoutMs !== undefined ? { segmentTimeoutMs: this.options.segmentTimeoutMs } : {}),
       });
       validateSchema(this.options.workflow.metadata.output, result, "workflow output");
@@ -202,18 +169,14 @@ export class WorkflowExecutableRuntime {
         const descriptor = this.descriptor(task, sourceSite, "agent-task");
         const invocation = plainRecord(invocationValue, "workflow agent invocation");
         const manifest = workflowArtifactManifest(this.options.products, invocation.artifacts ?? {});
-        const workspace = invocation.workspace;
-        const workspaceIds = workspace ? [this.options.candidates.workspace(workspace).workspaceId] : [];
         return await semantic.effect("agent", {
           sourceSite,
           descriptorSourceSite: descriptor.identity.sourceSite,
           ...(typeof invocation.title === "string" ? { title: invocation.title } : {}),
-          candidateWorkspaceIds: workspaceIds,
           input: {
             descriptorSourceSite: descriptor.identity.sourceSite,
             prompt: invocation.prompt,
             artifacts: manifest,
-            ...(workspace ? { workspace } : {}),
           },
         });
       },
@@ -221,17 +184,13 @@ export class WorkflowExecutableRuntime {
         const descriptor = this.descriptor(task, sourceSite, "command-task");
         const invocation = invocationValue === undefined
           ? {} : plainRecord(invocationValue, "workflow command invocation");
-        const workspace = invocation.workspace;
-        const workspaceIds = workspace ? [this.options.candidates.workspace(workspace).workspaceId] : [];
         return await semantic.effect("command", {
           sourceSite,
           descriptorSourceSite: descriptor.identity.sourceSite,
           ...(typeof invocation.title === "string" ? { title: invocation.title } : {}),
-          candidateWorkspaceIds: workspaceIds,
           input: {
             descriptorSourceSite: descriptor.identity.sourceSite,
             args: invocation.args ?? {},
-            ...(workspace ? { workspace } : {}),
           },
         });
       },
@@ -247,77 +206,6 @@ export class WorkflowExecutableRuntime {
           },
         });
       },
-      metrics: (sourceSite, policy, sampling) => {
-        if (!this.options.metrics) throw new Error("Workflow metric runtime is unavailable");
-        return this.options.metrics.create(sourceSite, policy, sampling);
-      },
-      measure: async (sourceSite, profile, metrics, optionsValue) => {
-        const options = optionsValue === undefined
-          ? {} : plainRecord(optionsValue, "workflow measurement options");
-        return await semantic.effect("measure", {
-          sourceSite,
-          ...(typeof options.title === "string" ? { title: options.title } : {}),
-          input: {
-            operationSite: sourceSite,
-            profile,
-            metrics,
-            ...(options.candidate ? { candidate: options.candidate } : {}),
-          },
-        });
-      },
-      candidate: async (sourceSite, bodyValue, optionsValue) => {
-        if (typeof bodyValue !== "function") throw new TypeError("Workflow candidate body must be a callback");
-        const options = optionsValue === undefined
-          ? {} : plainRecord(optionsValue, "workflow candidate options");
-        return await semantic.candidate({
-          sourceSite,
-          ...(typeof options.title === "string" ? { title: options.title } : {}),
-          body: async workspace => await (bodyValue as (workspace: unknown) => Promise<JsonValue>)(workspace),
-          input: { base: options.base, writes: options.writes },
-        });
-      },
-      verify: async (sourceSite, candidate, profile) => await semantic.effect("verify", {
-        sourceSite,
-        input: { candidate, profile },
-      }),
-      accept: async (sourceSite, candidate, evidenceValue) => {
-        const evidence = plainRecord(evidenceValue, "workflow acceptance evidence");
-        return await semantic.effect("accept", {
-          sourceSite,
-          input: {
-            candidate,
-            verification: evidence.verification,
-            ...(evidence.measurement ? { measurement: evidence.measurement } : {}),
-          },
-        });
-      },
-      reject: async (sourceSite, candidate, evidenceValue) => {
-        const evidence = plainRecord(evidenceValue, "workflow rejection evidence");
-        return await semantic.effect("reject", {
-          sourceSite,
-          input: {
-            candidate,
-            reason: evidence.reason,
-            ...(evidence.verification ? { verification: evidence.verification } : {}),
-            ...(evidence.measurement ? { measurement: evidence.measurement } : {}),
-          },
-        });
-      },
-      recordExperiment: async (sourceSite, requestValue) => {
-        const request = plainRecord(requestValue, "workflow experiment request");
-        return await semantic.effect("record-experiment", {
-          sourceSite,
-          input: {
-            candidate: request.candidate,
-            measurement: request.measurement,
-            learned: request.learned,
-          },
-        });
-      },
-      apply: async (sourceSite, candidate) => await semantic.effect("apply", {
-        sourceSite,
-        input: { candidate },
-      }),
     };
   }
 
@@ -500,7 +388,7 @@ export class WorkflowExecutableRuntime {
     const common = {
       database: this.options.database,
       products: this.options.products,
-      candidates: this.options.candidates,
+      launchAuthority: this.options.launchAuthority,
       workflow: this.options.workflow,
       resources: this.options.resources,
       ...(this.options.now ? { now: this.options.now } : {}),
@@ -509,33 +397,6 @@ export class WorkflowExecutableRuntime {
       ...(this.options.agent ? [new WorkflowAgentEffectAdapter({ ...common, executor: this.options.agent })] : []),
       ...(this.options.command ? [new WorkflowCommandEffectAdapter({ ...common, executor: this.options.command })] : []),
       ...(this.options.ask ? [new WorkflowAskEffectAdapter({ ...common, executor: this.options.ask })] : []),
-      ...(this.options.verification
-        ? [new WorkflowVerificationEffectAdapter({ ...common, executor: this.options.verification })] : []),
-      ...(this.options.measurement && this.options.metrics ? [new WorkflowMeasurementEffectAdapter({
-        ...common,
-        invocation: this.options.invocation,
-        metrics: this.options.metrics,
-        executor: this.options.measurement.executor,
-        environment: this.options.measurement.environment,
-        launchWorkspace: this.options.measurement.launchWorkspace,
-      })] : []),
-      new WorkflowAcceptEffectAdapter({
-        ...common,
-        ...((this.options.metrics ?? this.options.measurements)
-          ? { measurements: this.options.metrics ?? this.options.measurements } : {}),
-      }),
-      new WorkflowRejectEffectAdapter({
-        ...common,
-        ...((this.options.metrics ?? this.options.measurements)
-          ? { measurements: this.options.metrics ?? this.options.measurements } : {}),
-      }),
-      ...(this.options.metrics ? [new WorkflowExperimentEffectAdapter({
-        database: this.options.database,
-        products: this.options.products,
-        candidates: this.options.candidates,
-        metrics: this.options.metrics,
-      })] : []),
-      ...(this.options.apply ? [new WorkflowApplyEffectAdapter({ ...common, executor: this.options.apply })] : []),
     ];
   }
 
@@ -545,11 +406,6 @@ export class WorkflowExecutableRuntime {
       ["agent", Boolean(this.options.agent)],
       ["command", Boolean(this.options.command)],
       ["ask", Boolean(this.options.ask)],
-      ["verify", Boolean(this.options.verification)],
-      ["apply", Boolean(this.options.apply)],
-      ["metrics", Boolean(this.options.metrics)],
-      ["measure", Boolean(this.options.measurement && this.options.metrics)],
-      ["recordExperiment", Boolean(this.options.metrics)],
     ] as const) {
       if (methods.has(method) && !available) throw new Error(`Workflow ${method} executor is unavailable`);
     }

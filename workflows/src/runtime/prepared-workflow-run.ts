@@ -1,6 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
-import { SdkAgentWorkerExecutor } from "../agents/sdk-executor.js";
+import {
+  ProposalSystemdSdkCycleExecutor,
+  SdkAgentWorkerExecutor,
+} from "../agents/sdk-executor.js";
 import { WorkflowAgentTelemetrySink } from "../agents/telemetry.js";
 import { AgentProtocolServer } from "../agents/sdk-protocol-server.js";
 import { HostAgentMediatedToolExecutor } from "../agents/host-mediator.js";
@@ -8,30 +11,44 @@ import { KagiWebMediator } from "../agents/kagi-mediator.js";
 import { WorkflowArtifactStore } from "../artifacts/store.js";
 import { WorkflowEffectProductFactory } from "../artifacts/products.js";
 import {
-  EMPTY_WORKSPACE_MUTATION_HEAD,
-  WorkflowBtrfsCandidateDriver,
-  WorkflowCandidateRuntime,
-} from "../candidates/runtime.js";
+  WorkflowLaunchAuthority,
+} from "./launch-authority.js";
 import { SandboxedCommandExecutor } from "../commands/executor.js";
 import { parseWorkflow } from "../definition/workflow-frontend.js";
-import { HostMeasurementEnvironmentProvider } from "../measurements/environment.js";
-import { WorkflowMetricSetRuntime } from "../measurements/metric-set.js";
 import { WorkflowRunDatabase } from "../persistence/run-database.js";
 import { readWorkflowInvocationSnapshot } from "../persistence/workflow-invocation.js";
 import { stableJson } from "../utils/stable-json.js";
 import { WorkflowBtrfsProjectStorage } from "../workspaces/btrfs-project-storage.js";
-import { WorkflowWorkspaceMutationStore } from "../workspaces/mutations.js";
 import { WorkflowCausalReplay } from "./causal-replay.js";
 import { WorkflowControlAuthorityRegistry } from "./control-authority.js";
 import { assertWorkflowStaticEffectResources, type WorkflowStaticEffectResources } from "./effect-adapters.js";
 import { WorkflowExecutableRuntime } from "./executable-runtime.js";
 import {
   WorkflowProductionAgentExecutor,
-  WorkflowProductionApplyExecutor,
   WorkflowProductionAskExecutor,
   WorkflowProductionCommandExecutor,
-  WorkflowProductionVerificationExecutor,
 } from "./production-effects.js";
+import {
+  normalizeWorkflowProposalRunContext,
+  type WorkflowProposalRunContext,
+} from "../proposals/run-context.js";
+import {
+  openWorkflowProposalProject,
+  type WorkflowProposalProjectContext,
+} from "../proposals/project-service.js";
+import {
+  WorkflowProposalCodingLifecycle,
+} from "../proposals/coding-lifecycle.js";
+import {
+  WorkflowProposalCodingPhysicalBoundary,
+} from "../proposals/coding-physical.js";
+import {
+  isProposalNativeWorkflow,
+} from "../proposals/workflow-kinds.js";
+import {
+  WORKFLOW_PROPOSAL_STORAGE_GID,
+  WORKFLOW_PROPOSAL_STORAGE_UID,
+} from "../systemd/proposal-writer.js";
 
 export interface WorkflowReplayBinding {
   sourceRunId: string;
@@ -49,10 +66,15 @@ export async function executePreparedWorkflowRun(
   if (path.resolve(database.databasePath) !== path.join(runDir, "run.sqlite")) {
     throw new Error("Prepared workflow runtime and database directories differ");
   }
-  const [snapshot, resources, replayBinding] = await Promise.all([
+  const [snapshot, resources, replayBinding, proposalRunContext] = await Promise.all([
     readWorkflowInvocationSnapshot(runDir),
     readCanonical<WorkflowStaticEffectResources>(path.join(runDir, "context", "static-resources.json")),
     readOptional<WorkflowReplayBinding>(path.join(runDir, "context", "replay.json")),
+    readOptional<WorkflowProposalRunContext>(
+      path.join(runDir, "context", "proposal-project.json"),
+    ).then(value => value
+      ? normalizeWorkflowProposalRunContext(value)
+      : undefined),
   ]);
   if (replayBinding && Object.keys(replayBinding).sort().join(",") !== "fresh,sourceRunDir,sourceRunId") {
     throw new Error("Prepared workflow replay binding has unexpected fields");
@@ -76,30 +98,73 @@ export async function executePreparedWorkflowRun(
   const authority = new WorkflowControlAuthorityRegistry(`${run.runId}:${snapshot.definitionHash}`);
   const artifacts = new WorkflowArtifactStore(runDir, database);
   const products = new WorkflowEffectProductFactory(authority, artifacts);
-  const mutations = new WorkflowWorkspaceMutationStore(
-    runDir,
-    database,
-    projectStorage.objects,
-  );
-  await mutations.reconcile(signal);
-  const candidateDriver = new WorkflowBtrfsCandidateDriver(
-    runDir,
-    database,
-    artifacts,
-    mutations,
-    projectStorage.objects,
-  );
-  const candidates = new WorkflowCandidateRuntime(database, authority, candidateDriver);
+  let proposalProject: WorkflowProposalProjectContext | undefined;
+  let proposalLifecycle: WorkflowProposalCodingLifecycle | undefined;
+  let proposalPhysical: WorkflowProposalCodingPhysicalBoundary | undefined;
+  if (proposalRunContext) {
+    if (!isProposalNativeWorkflow(snapshot.workflowId)) {
+      throw new Error("Only proposal-native workflows may carry proposal run authority");
+    }
+    const agentDir = path.dirname(path.dirname(
+      proposalRunContext.storageRoot,
+    ));
+    proposalProject = await openWorkflowProposalProject({
+      projectRoot: proposalRunContext.hostProjectRoot,
+      projectCwd: proposalRunContext.hostProjectCwd,
+      agentDir,
+      signal: signal ?? new AbortController().signal,
+    });
+    const lineage = proposalProject.database.readAcceptedLineage(
+      proposalProject.projectId,
+    );
+    if (
+      proposalProject.projectId !== proposalRunContext.projectId
+      || proposalProject.storageRoot !== proposalRunContext.storageRoot
+      || proposalProject.database.databasePath
+        !== proposalRunContext.databasePath
+      || !lineage
+      || lineage.acceptedObjectId
+        !== proposalRunContext.acceptedObjectId
+      || lineage.acceptedObjectReceiptHash
+        !== proposalRunContext.acceptedObjectReceiptHash
+      || lineage.acceptedAuthorityHash
+        !== proposalRunContext.acceptedAuthorityHash
+      || lineage.lineageHash !== proposalRunContext.acceptedLineageHash
+    ) {
+      proposalProject.database.close();
+      proposalProject = undefined;
+      throw new Error("Prepared proposal run source is no longer current");
+    }
+    const objective = snapshot.input.objective;
+    if (typeof objective !== "string" || !objective) {
+      throw new Error("Proposal workflow objective is invalid");
+    }
+    proposalPhysical = new WorkflowProposalCodingPhysicalBoundary({
+      runDir,
+      runDatabase: database,
+      artifacts,
+      resources,
+      safety: run.safety,
+      project: proposalProject,
+    });
+    proposalLifecycle = new WorkflowProposalCodingLifecycle({
+      runId: run.runId,
+      objective,
+      project: proposalProject,
+      physical: proposalPhysical,
+    });
+  } else if (isProposalNativeWorkflow(snapshot.workflowId)) {
+    throw new Error("Proposal-native workflow lacks prepared proposal authority");
+  }
+  const launchAuthority = new WorkflowLaunchAuthority(database, authority);
   const commandExecutor = new SandboxedCommandExecutor();
-  const environment = new HostMeasurementEnvironmentProvider();
-  const metrics = workflow.operations.some(operation => operation.method === "metrics")
-    ? new WorkflowMetricSetRuntime(database, products, workflow)
-    : undefined;
   const webKey = process.env.PI_WORKFLOW_KAGI_API_KEY ?? process.env.KAGI_API_KEY;
   const mediated = new HostAgentMediatedToolExecutor({
     ...(webKey ? { web: new KagiWebMediator({ apiKey: webKey }) } : {}),
     maximumCommandOutputBytes: 8 * 1024 * 1024,
-    mutations,
+    ...(proposalPhysical
+      ? { proposalWriter: () => proposalPhysical!.writer() }
+      : {}),
   });
   const telemetry = new WorkflowAgentTelemetrySink(database);
   const protocol = new AgentProtocolServer(runDir, database, artifacts, {
@@ -107,36 +172,167 @@ export async function executePreparedWorkflowRun(
     eventSink: telemetry,
   });
   await protocol.start();
+  if (
+    proposalPhysical
+    && (process.geteuid?.() ?? -1) === 0
+  ) {
+    await fs.promises.chown(
+      protocol.socketPath,
+      WORKFLOW_PROPOSAL_STORAGE_UID,
+      WORKFLOW_PROPOSAL_STORAGE_GID,
+    );
+  }
+  const sdkExecutor = proposalPhysical
+    ? new SdkAgentWorkerExecutor({
+        agentDir: proposalProject!.agentDir,
+        cycleExecutor: new ProposalSystemdSdkCycleExecutor({
+          agentDir: proposalProject!.agentDir,
+          writerPlan: () => proposalPhysical!.writerPlan(),
+        }),
+      })
+    : new SdkAgentWorkerExecutor();
   const agent = new WorkflowProductionAgentExecutor(
-    new SdkAgentWorkerExecutor(),
+    sdkExecutor,
     protocol,
     {
       root: projectRoot,
       cwd: projectCwd,
       objectId: launch.launch.objectId,
       authorityHash: launch.launch.bindingHash,
-      mutationHead: EMPTY_WORKSPACE_MUTATION_HEAD,
+      mutationHead: launch.launch.bindingHash,
     },
     telemetry,
+    proposalLifecycle
+      ? {
+          resolveWorkspace: async (request, fallback) =>
+            request.descriptor.workspace === "proposal"
+              ? (await proposalLifecycle!.prepareProducer(
+                  request.signal,
+                )).workspace
+              : fallback,
+          additionalTools: async request => {
+            if (
+              request.binding.selector
+                === "builtin:proposal-producer"
+            ) {
+              return await proposalLifecycle!.producerTools(
+                request.signal,
+              );
+            }
+            if (
+              request.binding.selector
+                === "builtin:proposal-receiver"
+            ) {
+              return await proposalLifecycle!.receiverTools(
+                request.signal,
+              );
+            }
+            return [];
+          },
+          augmentPrompt: async (request, prompt) =>
+            request.binding.selector === "builtin:proposal-receiver"
+              ? `${prompt}\n\n# Durable proposal authority\n${
+                  await proposalLifecycle!.receiverPrompt(request.signal)
+                }`
+              : prompt,
+          beforeFinish: async request => {
+            const state = proposalLifecycle!.state();
+            if (
+              request.binding.selector
+                === "builtin:proposal-producer"
+              && !proposalLifecycle!.producerHandoffCommitted()
+            ) {
+              throw new Error(
+                "Commit producer_handoff before finish_work",
+              );
+            }
+            if (
+              request.binding.selector
+                === "builtin:proposal-receiver"
+              && state.status !== "accepted"
+              && state.status !== "rejected"
+            ) {
+              throw new Error(
+                "Commit one exact proposal disposition before finish_work",
+              );
+            }
+          },
+          afterFinish: async (request, finish) => {
+            if (
+              request.binding.selector
+                === "builtin:proposal-producer"
+            ) {
+              const state = await proposalLifecycle!.completeProducer(
+                request.signal,
+              );
+              if (!state.inventory || !state.protectedSet) {
+                throw new Error(
+                  "Proposal producer finished before durable O/H",
+                );
+              }
+            }
+            if (
+              request.binding.selector
+                === "builtin:proposal-receiver"
+            ) {
+              const state = proposalLifecycle!.state();
+              if (
+                state.status !== "accepted"
+                && state.status !== "rejected"
+              ) {
+                throw new Error(
+                  "Proposal receiver finished before disposition",
+                );
+              }
+              const value = finish.value;
+              if (
+                !value
+                || typeof value !== "object"
+                || Array.isArray(value)
+              ) {
+                throw new Error(
+                  "Proposal receiver finish result is invalid",
+                );
+              }
+              if (state.status === "rejected") {
+                if (value.status !== "rejected") {
+                  throw new Error(
+                    "Proposal receiver result differs from rejection",
+                  );
+                }
+              } else {
+                const application = proposalProject!.database
+                  .readProposalLiveApplication(
+                    state.reservation.transitionId,
+                  );
+                if (
+                  !application
+                  || (
+                    application.status !== "applied"
+                    && application.status !== "conflicted"
+                  )
+                  || value.status !== application.status
+                  || stableJson(value.changedPaths)
+                    !== stableJson(
+                      application.changedPaths.slice(0, 256),
+                    )
+                ) {
+                  throw new Error(
+                    "Proposal receiver result differs from durable live application",
+                  );
+                }
+              }
+            }
+          },
+        }
+      : {},
   );
   const command = new WorkflowProductionCommandExecutor(
     runDir,
     commandExecutor,
     { root: projectRoot, cwd: projectCwd },
   );
-  const verification = new WorkflowProductionVerificationExecutor(
-    runDir,
-    commandExecutor,
-    agent,
-    products,
-    snapshot,
-  );
   const ask = new WorkflowProductionAskExecutor(database);
-  const apply = new WorkflowProductionApplyExecutor(
-    database,
-    runDir,
-    launch.binding.canonicalRoot,
-  );
   let replay: WorkflowCausalReplay | undefined;
   try {
     if (replayBinding && !replayBinding.fresh) {
@@ -155,32 +351,18 @@ export async function executePreparedWorkflowRun(
       database,
       authority,
       products,
-      candidates,
+      launchAuthority,
       resources,
       ...(workflow.operations.some(operation => operation.method === "agent") ? { agent } : {}),
       ...(workflow.operations.some(operation => operation.method === "command") ? { command } : {}),
       ...(workflow.operations.some(operation => operation.method === "ask") ? { ask } : {}),
-      ...(workflow.operations.some(operation => operation.method === "verify") ? { verification } : {}),
-      ...(workflow.operations.some(operation => operation.method === "apply") ? { apply } : {}),
-      ...(metrics ? { metrics } : {}),
-      ...(workflow.operations.some(operation => operation.method === "measure") && metrics ? {
-        measurement: {
-          executor: commandExecutor,
-          environment,
-          launchWorkspace: {
-            root: projectRoot,
-            cwd: projectCwd,
-            objectId: launch.launch.objectId,
-            authorityHash: launch.launch.bindingHash,
-          },
-        },
-      } : {}),
       ...(replay ? { replay } : {}),
       ...(signal ? { signal } : {}),
     }).run();
   } finally {
     replay?.close();
     await protocol.close();
+    proposalProject?.database.close();
   }
 }
 

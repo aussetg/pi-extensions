@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "workflow-btrfs-broker-common.h"
+#include <time.h>
 
 #define SOURCE_FD 3
 #define TARGET_FD 4
@@ -11,52 +12,76 @@
 #define MAXIMUM_STREAM_BYTES (1024ULL * 1024ULL * 1024ULL)
 #define MINIMUM_DEADLINE_MS 100ULL
 #define MAXIMUM_DEADLINE_MS 300000ULL
+#define MINIMUM_PIPE_BYTES 4096ULL
+#define MAXIMUM_PIPE_BYTES (1024ULL * 1024ULL)
 
-static int validate_output(uint64_t expected_device,
-			   uint64_t expected_inode)
+static int validate_output(uint64_t expected_capacity,
+			   uint64_t *device,
+			   uint64_t *inode)
 {
 	struct stat status;
 	if (fstat(OUTPUT_FD, &status) < 0)
 		return errno;
-	if (!S_ISREG(status.st_mode) || status.st_nlink != 1 ||
-	    (status.st_mode & 0077) != 0 || status.st_size != 0 ||
-	    (uint64_t)status.st_dev != expected_device ||
-	    (uint64_t)status.st_ino != expected_inode)
+	if (!S_ISFIFO(status.st_mode) || status.st_nlink != 1 ||
+	    status.st_uid != 1000 || status.st_gid != 1000 ||
+	    (status.st_mode & 0777) != 0600)
 		return ESTALE;
 	const int flags = fcntl(OUTPUT_FD, F_GETFL);
 	if (flags < 0)
 		return errno;
-	if ((flags & O_ACCMODE) == O_RDONLY || (flags & O_APPEND))
+	if ((flags & O_ACCMODE) != O_WRONLY ||
+	    !(flags & O_NONBLOCK) || (flags & O_APPEND))
 		return EINVAL;
-	const off_t offset = lseek(OUTPUT_FD, 0, SEEK_CUR);
-	if (offset < 0)
+	const int capacity = fcntl(OUTPUT_FD, F_GETPIPE_SZ);
+	if (capacity < 0)
 		return errno;
-	return offset == 0 ? 0 : EINVAL;
+	if ((uint64_t)capacity != expected_capacity)
+		return ESTALE;
+	*device = (uint64_t)status.st_dev;
+	*inode = (uint64_t)status.st_ino;
+	return 0;
 }
 
-static int limit_output(uint64_t maximum_stream_bytes)
+static uint64_t monotonic_nanoseconds(void)
 {
-	struct rlimit limit = {
-		.rlim_cur = (rlim_t)maximum_stream_bytes,
-		.rlim_max = (rlim_t)maximum_stream_bytes,
-	};
-	if ((uint64_t)limit.rlim_cur != maximum_stream_bytes)
-		return EOVERFLOW;
-	struct sigaction action = {0};
-	action.sa_handler = SIG_IGN;
-	if (sigemptyset(&action.sa_mask) < 0)
-		return errno;
-	if (sigaction(SIGXFSZ, &action, NULL) < 0)
-		return errno;
-	if (setrlimit(RLIMIT_FSIZE, &limit) < 0)
-		return errno;
-	return 0;
+	struct timespec value;
+	if (clock_gettime(CLOCK_MONOTONIC, &value) < 0)
+		return 0;
+	return (uint64_t)value.tv_sec * UINT64_C(1000000000) +
+	       (uint64_t)value.tv_nsec;
+}
+
+static void print_result(bool ok, int error, uint64_t duration,
+			 uint64_t maximum_stream_bytes,
+			 uint64_t pipe_capacity,
+			 uint64_t pipe_device,
+			 uint64_t pipe_inode,
+			 const struct broker_subvolume *source,
+			 const struct broker_subvolume *target)
+{
+	(void)dprintf(
+		STDOUT_FILENO,
+		"{\"ok\":%s,\"operation\":\"send-no-data-pipe\","
+		"\"errno\":%d,\"flags\":%" PRIu64 ","
+		"\"protocolVersion\":%u,\"durationNanoseconds\":\"%" PRIu64
+		"\",\"maximumStreamBytes\":\"%" PRIu64
+		"\",\"pipeCapacity\":\"%" PRIu64
+		"\",\"pipeDevice\":\"%" PRIu64
+		"\",\"pipeInode\":\"%" PRIu64
+		"\",\"sourceRootId\":\"%" PRIu64
+		"\",\"targetRootId\":\"%" PRIu64 "\"}\n",
+		ok ? "true" : "false", error,
+		(uint64_t)SEND_FLAGS, SEND_PROTOCOL_VERSION,
+		duration, maximum_stream_bytes, pipe_capacity,
+		pipe_device, pipe_inode,
+		(uint64_t)source->subvolume.treeid,
+		(uint64_t)target->subvolume.treeid);
 }
 
 int main(int argc, char **argv)
 {
-	const char *operation = "send-no-data";
-	if (argc != 12 || strcmp(argv[1], operation) != 0 ||
+	const char *operation = "send-no-data-pipe";
+	if (argc != 11 || strcmp(argv[1], operation) != 0 ||
 	    fcntl(SOURCE_FD, F_GETFD) < 0 ||
 	    fcntl(TARGET_FD, F_GETFD) < 0 ||
 	    fcntl(OUTPUT_FD, F_GETFD) < 0) {
@@ -72,8 +97,7 @@ int main(int argc, char **argv)
 	uint8_t target_parent_uuid[BTRFS_UUID_SIZE];
 	uint64_t maximum_stream_bytes;
 	uint64_t deadline_ms;
-	uint64_t output_device;
-	uint64_t output_inode;
+	uint64_t pipe_capacity;
 	if (!broker_parse_uuid(argv[2], filesystem_uuid) ||
 	    !broker_parse_uuid(argv[3], metadata_uuid) ||
 	    !broker_parse_uuid(argv[4], source_uuid) ||
@@ -84,8 +108,8 @@ int main(int argc, char **argv)
 			      MAXIMUM_STREAM_BYTES, &maximum_stream_bytes) ||
 	    !broker_parse_u64(argv[9], MINIMUM_DEADLINE_MS,
 			      MAXIMUM_DEADLINE_MS, &deadline_ms) ||
-	    !broker_parse_u64(argv[10], 1, UINT64_MAX, &output_device) ||
-	    !broker_parse_u64(argv[11], 1, UINT64_MAX, &output_inode) ||
+	    !broker_parse_u64(argv[10], MINIMUM_PIPE_BYTES,
+			      MAXIMUM_PIPE_BYTES, &pipe_capacity) ||
 	    memcmp(source_uuid, target_uuid, BTRFS_UUID_SIZE) == 0) {
 		broker_print_error(operation, EINVAL);
 		return 1;
@@ -96,9 +120,17 @@ int main(int argc, char **argv)
 		broker_print_error(operation, error);
 		return 1;
 	}
-	error = validate_output(output_device, output_inode);
-	if (!error)
-		error = limit_output(maximum_stream_bytes);
+	struct sigaction pipe_action = {0};
+	pipe_action.sa_handler = SIG_IGN;
+	if (sigemptyset(&pipe_action.sa_mask) < 0 ||
+	    sigaction(SIGPIPE, &pipe_action, NULL) < 0) {
+		broker_print_error(operation, errno);
+		return 1;
+	}
+	uint64_t pipe_device = 0;
+	uint64_t pipe_inode = 0;
+	error = validate_output(
+		pipe_capacity, &pipe_device, &pipe_inode);
 	if (error) {
 		broker_print_error(operation, error);
 		return 1;
@@ -130,40 +162,19 @@ int main(int argc, char **argv)
 	arguments.parent_root = source.subvolume.treeid;
 	arguments.flags = SEND_FLAGS;
 	arguments.version = SEND_PROTOCOL_VERSION;
+	const uint64_t started = monotonic_nanoseconds();
 	if (ioctl(TARGET_FD, BTRFS_IOC_SEND, &arguments) < 0)
 		error = errno;
+	const uint64_t completed = monotonic_nanoseconds();
 	if (broker_deadline_expired)
 		error = ETIMEDOUT;
-	if (!error && fdatasync(OUTPUT_FD) < 0)
-		error = errno;
 	const int timer_error = broker_stop_deadline();
 	if (!error && timer_error)
 		error = timer_error;
-	if (error) {
-		broker_print_error(operation, error);
-		return 1;
-	}
-
-	struct stat output;
-	if (fstat(OUTPUT_FD, &output) < 0) {
-		broker_print_error(operation, errno);
-		return 1;
-	}
-	if (output.st_size < 0 ||
-	    (uint64_t)output.st_size > maximum_stream_bytes) {
-		broker_print_error(operation, EFBIG);
-		return 1;
-	}
-	(void)dprintf(
-		STDOUT_FILENO,
-		"{\"ok\":true,\"operation\":\"send-no-data\","
-		"\"flags\":%" PRIu64 ",\"protocolVersion\":%u,"
-		"\"bytes\":\"%" PRIu64 "\","
-		"\"sourceRootId\":\"%" PRIu64 "\","
-		"\"targetRootId\":\"%" PRIu64 "\"}\n",
-		(uint64_t)SEND_FLAGS, SEND_PROTOCOL_VERSION,
-		(uint64_t)output.st_size,
-		(uint64_t)source.subvolume.treeid,
-		(uint64_t)target.subvolume.treeid);
-	return 0;
+	const uint64_t duration =
+		completed >= started ? completed - started : 0;
+	print_result(
+		error == 0, error, duration, maximum_stream_bytes,
+		pipe_capacity, pipe_device, pipe_inode, &source, &target);
+	return error ? 1 : 0;
 }

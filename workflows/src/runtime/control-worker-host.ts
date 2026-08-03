@@ -1,6 +1,5 @@
 import { fork, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import type { Writable } from "node:stream";
 import {
   WORKFLOW_RUNTIME_API_HASH,
   type WorkflowDescriptorIdentity,
@@ -21,13 +20,10 @@ import {
   parseWorkflowReferenceIdentity,
   sameWorkflowWireIdentity,
   WORKFLOW_ASYNC_FLOW_METHODS,
-  WORKFLOW_SYNC_FLOW_METHODS,
   type WorkflowControlProcessMessage,
   type WorkflowFlowMethod,
   type WorkflowHostProcessMessage,
-  type WorkflowMetricResponseMessage,
   type WorkflowSerializedError,
-  type WorkflowSyncResponseMessage,
   type WorkflowWireValue,
 } from "./control-protocol.js";
 
@@ -39,7 +35,6 @@ const INITIALIZATION_TIMEOUT_MS = 5_000;
 const OLD_GENERATION_MB = 64;
 const YOUNG_GENERATION_MB = 16;
 const ASYNC_METHODS = new Set<string>(WORKFLOW_ASYNC_FLOW_METHODS);
-const SYNC_METHODS = new Set<string>(WORKFLOW_SYNC_FLOW_METHODS);
 
 export type WorkflowHostFlow = Partial<Record<
   WorkflowFlowMethod,
@@ -56,7 +51,6 @@ export interface WorkflowControlOptions<TContext> {
   rootContext: TContext;
   currentContext: () => TContext;
   runInContext: <T>(context: TContext, body: () => T) => T;
-  metricCall?: (metricSet: object, method: string, args: unknown[]) => unknown;
   segmentTimeoutMs?: number;
   onControlFailure?: (error: unknown) => void;
   onControlStart?: (pid: number) => void;
@@ -127,7 +121,6 @@ class WorkflowControlProcessBridge<TContext> {
   private readonly hostErrors = new Map<string, unknown>();
   private readonly requestIds = new Set<string>();
   private readonly child: ChildProcess;
-  private readonly syncInput: Writable;
   private readonly snapshot?: WorkflowWireValue;
   private timer?: NodeJS.Timeout;
   private stderr = "";
@@ -152,7 +145,15 @@ class WorkflowControlProcessBridge<TContext> {
       if (this.operationSites.has(site.sourceSite)) {
         throw new WorkflowControlExecutionError(`Duplicate workflow operation site ${site.sourceSite}`);
       }
-      this.operationSites.set(site.sourceSite, site.method);
+      if (!ASYNC_METHODS.has(site.method)) {
+        throw new WorkflowControlExecutionError(
+          `Retired workflow operation ${site.method}`,
+        );
+      }
+      this.operationSites.set(
+        site.sourceSite,
+        site.method as WorkflowFlowMethod,
+      );
     }
     this.snapshot = options.snapshot === undefined ? undefined : this.encode(options.snapshot);
     this.child = fork(fileURLToPath(new URL("./control-worker.js", import.meta.url)), [], {
@@ -161,7 +162,7 @@ class WorkflowControlProcessBridge<TContext> {
         `--max-semi-space-size=${YOUNG_GENERATION_MB}`,
         "--stack-size=4096",
       ],
-      stdio: ["ignore", "ignore", "pipe", "ipc", "pipe"],
+      stdio: ["ignore", "ignore", "pipe", "ipc"],
       serialization: "advanced",
       env: {
         PATH: process.env.PATH ?? "/usr/bin",
@@ -170,12 +171,6 @@ class WorkflowControlProcessBridge<TContext> {
         TZ: "UTC",
       },
     });
-    const syncInput = this.child.stdio[4];
-    if (!syncInput || typeof (syncInput as Writable).write !== "function") {
-      this.child.kill("SIGKILL");
-      throw new WorkflowControlExecutionError("Workflow control process has no synchronous response pipe");
-    }
-    this.syncInput = syncInput as Writable;
     this.invocationContexts.set("root", options.rootContext);
     this.invocationStates.set("root", "waiting");
   }
@@ -234,7 +229,10 @@ class WorkflowControlProcessBridge<TContext> {
         identity: structuredClone(descriptor.identity),
         definition: this.encodePlain(descriptorDefinition(descriptor)),
       })),
-      operationSites: workflow.operations.map(site => ({ sourceSite: site.sourceSite, method: site.method })),
+      operationSites: workflow.operations.map(site => ({
+        sourceSite: site.sourceSite,
+        method: site.method as WorkflowFlowMethod,
+      })),
       args: this.encode(this.options.args),
       ...(this.snapshot ? { snapshot: this.snapshot } : {}),
       segmentTimeoutMs: this.segmentTimeoutMs,
@@ -260,16 +258,6 @@ class WorkflowControlProcessBridge<TContext> {
       if (message.type === "host-call") {
         this.claimRequestId(message.requestId);
         void this.handleHostCall(message);
-        return;
-      }
-      if (message.type === "sync-call") {
-        this.claimRequestId(message.requestId);
-        this.handleSyncCall(message);
-        return;
-      }
-      if (message.type === "metric-call") {
-        this.claimRequestId(message.requestId);
-        this.handleMetricCall(message);
         return;
       }
       if (message.type === "callback-result") {
@@ -314,71 +302,6 @@ class WorkflowControlProcessBridge<TContext> {
       if (this.settled || this.closing) return;
       this.invocationStates.set(invocationId, "runnable");
       this.send({ type: "host-response", requestId, error: this.serializeHostError(error) });
-      this.refreshTimer();
-    }
-  }
-
-  private handleSyncCall(
-    message: Extract<WorkflowControlProcessMessage, { type: "sync-call" }>,
-  ): void {
-    const { requestId, invocationId, method } = message;
-    if (!this.invocationContexts.has(invocationId)) {
-      this.fail(new WorkflowControlExecutionError("Malformed workflow synchronous invocation"));
-      return;
-    }
-    const context = this.invocationContexts.get(invocationId)!;
-    this.invocationStates.set(invocationId, "waiting");
-    this.refreshTimer();
-    try {
-      const callable = this.options.flow[method];
-      if (!SYNC_METHODS.has(method) || typeof callable !== "function") {
-        throw new WorkflowControlExecutionError(`Unavailable workflow synchronous method ${method}`);
-      }
-      const { sourceSite, args } = this.decodeInvocation(message.args, method);
-      const value = this.options.runInContext(context, () => callable(sourceSite, ...args));
-      if (value && typeof (value as PromiseLike<unknown>).then === "function") {
-        throw new WorkflowControlExecutionError(`Workflow flow.${method} must be synchronous`);
-      }
-      this.sendSync({ type: "sync-response", requestId, value: this.encode(value) });
-    } catch (error) {
-      this.sendSync({ type: "sync-response", requestId, error: this.serializeHostError(error) });
-    } finally {
-      this.invocationStates.set(invocationId, "runnable");
-      this.refreshTimer();
-    }
-  }
-
-  private handleMetricCall(
-    message: Extract<WorkflowControlProcessMessage, { type: "metric-call" }>,
-  ): void {
-    const { requestId, invocationId, referenceId, method } = message;
-    if (!this.invocationContexts.has(invocationId)) {
-      this.fail(new WorkflowControlExecutionError("Malformed workflow metric invocation"));
-      return;
-    }
-    const context = this.invocationContexts.get(invocationId)!;
-    this.invocationStates.set(invocationId, "waiting");
-    this.refreshTimer();
-    try {
-      const metricSet = this.referenceValues.get(referenceId);
-      const description = metricSet ? this.options.authority.transport(metricSet) : undefined;
-      if (!metricSet || description?.family !== "reference" || description.identity.kind !== "metric-set") {
-        throw new WorkflowControlExecutionError("Unknown workflow metric-set reference");
-      }
-      if (typeof this.options.metricCall !== "function") {
-        throw new WorkflowControlExecutionError("Workflow metric-set methods are unavailable");
-      }
-      const args = this.decode(message.args);
-      if (!Array.isArray(args)) throw new WorkflowControlExecutionError("Workflow metric-set arguments are invalid");
-      const value = this.options.runInContext(context, () => this.options.metricCall!(metricSet, method, args));
-      if (value && typeof (value as PromiseLike<unknown>).then === "function") {
-        throw new WorkflowControlExecutionError("Workflow metric-set methods must be synchronous");
-      }
-      this.sendMetric({ type: "metric-response", requestId, value: this.encode(value) });
-    } catch (error) {
-      this.sendMetric({ type: "metric-response", requestId, error: this.serializeHostError(error) });
-    } finally {
-      this.invocationStates.set(invocationId, "runnable");
       this.refreshTimer();
     }
   }
@@ -629,7 +552,6 @@ class WorkflowControlProcessBridge<TContext> {
 
   private cleanup(): void {
     if (this.timer) clearTimeout(this.timer);
-    this.syncInput.end();
     if (!this.child.killed) this.child.kill("SIGKILL");
   }
 
@@ -640,22 +562,6 @@ class WorkflowControlProcessBridge<TContext> {
         this.fail(new WorkflowControlExecutionError(`Workflow control IPC failed: ${error.message}`));
       }
     });
-  }
-
-  private sendSync(message: WorkflowSyncResponseMessage): void {
-    const line = `${JSON.stringify(message)}\n`;
-    if (Buffer.byteLength(line) > WIRE_BYTES) throw new WorkflowControlExecutionLimitError(
-      "Workflow synchronous response exceeds its structural limit",
-    );
-    this.syncInput.write(line);
-  }
-
-  private sendMetric(message: WorkflowMetricResponseMessage): void {
-    const line = `${JSON.stringify(message)}\n`;
-    if (Buffer.byteLength(line) > WIRE_BYTES) throw new WorkflowControlExecutionLimitError(
-      "Workflow metric response exceeds its structural limit",
-    );
-    this.syncInput.write(line);
   }
 
   private claimRequestId(requestId: string): void {

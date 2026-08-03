@@ -23,7 +23,8 @@ export interface AgentExecutorDescriptor {
   id: string;
   capabilities: {
     persistentSessions: boolean;
-    candidateWorkspace: boolean;
+    proposalWorkspace?: boolean;
+    candidateWorkspace?: boolean;
     mediatedNetwork: boolean;
     liveProgress: boolean;
     artifactPublication: boolean;
@@ -62,12 +63,16 @@ interface AgentWorkspaceHandleBase {
 
 export type AgentWorkspaceHandle =
   | (AgentWorkspaceHandleBase & {
+      readonly mode: "candidate";
+      readonly workspace: WorkspaceRef & { kind: "candidate" };
+    })
+  | (AgentWorkspaceHandleBase & {
       readonly mode: "read-only";
       readonly workspace: WorkspaceRef & { kind: "snapshot" };
     })
   | (AgentWorkspaceHandleBase & {
-      readonly mode: "candidate";
-      readonly workspace: WorkspaceRef & { kind: "candidate" };
+      readonly mode: "proposal";
+      readonly workspace: WorkspaceRef & { kind: "proposal" };
     });
 
 export interface AgentInputBundleEntry {

@@ -6,7 +6,6 @@ import { getAgentDir, projectRoot, PROJECT_CONFIG_DIR_NAME } from "../persistenc
 import { readBoundedTextFile } from "../persistence/safe-paths.js";
 import type { JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
-import { normalizeCandidateWriteScope } from "../candidates/runtime.js";
 import type { CandidateWriteScope } from "../runtime/durable-types.js";
 import type { VerificationPackageRoot } from "./package-resources.js";
 
@@ -213,7 +212,7 @@ function normalizeDiffPolicy(value: unknown): VerificationDiffPolicy {
   const forbidSecrets = boolean(record.forbidSecrets, "verification diffInspection forbidSecrets", true);
   const paths = record.paths === undefined || record.paths === "all-semantic-project-paths"
     ? "all-semantic-project-paths"
-    : normalizeCandidateWriteScope(record.paths as CandidateWriteScope);
+    : normalizePathScope(record.paths as CandidateWriteScope);
   return { requireChanges, maximumChangedPaths, maximumFileBytes, forbidSecrets, paths };
 }
 
@@ -233,9 +232,55 @@ function normalizeReview(value: unknown): VerificationReviewPolicy {
 function normalizeScratchPaths(value: unknown): string[] {
   if (!Array.isArray(value) || value.length > DEFINITION_LIMITS.candidateScopeRules) throw new Error("Verification scratchPaths is invalid");
   if (value.length === 0) return [];
-  const normalized = normalizeCandidateWriteScope({ allow: value });
+  const normalized = normalizePathScope({ allow: value });
   if (normalized === "all-semantic-project-paths") throw new Error("Verification scratchPaths failed normalization");
   return normalized.allow;
+}
+
+function normalizePathScope(
+  value: CandidateWriteScope | undefined,
+): CandidateWriteScope {
+  if (value === undefined || value === "all-semantic-project-paths") {
+    return "all-semantic-project-paths";
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Verification path scope must be an object");
+  }
+  const allow = normalizePathRules(value.allow, "allow");
+  if (!allow.length) throw new Error("Verification path scope allow list is empty");
+  const deny = value.deny ? normalizePathRules(value.deny, "deny") : undefined;
+  return {
+    allow,
+    ...(deny?.length ? { deny } : {}),
+  };
+}
+
+function normalizePathRules(value: string[], label: string): string[] {
+  if (!Array.isArray(value)) {
+    throw new Error(`Verification path scope ${label} must be an array`);
+  }
+  const rules = value.map(rule => {
+    if (typeof rule !== "string" || !rule || rule.includes("\\")
+      || rule.includes("\0") || rule.startsWith("/")
+      || /[?*\[\]{}]/u.test(rule)) {
+      throw new Error(`Invalid verification path scope rule ${String(rule)}`);
+    }
+    const body = rule.endsWith("/") ? rule.slice(0, -1) : rule;
+    if (!body || body.split("/").some(part => !part || part === "." || part === "..")) {
+      throw new Error(`Invalid verification path scope rule ${rule}`);
+    }
+    return rule;
+  }).sort((left, right) => Buffer.compare(Buffer.from(left), Buffer.from(right)));
+  for (const [index, rule] of rules.entries()) {
+    if (rules.indexOf(rule) !== index) {
+      throw new Error(`Duplicate verification path scope rule ${rule}`);
+    }
+    if (rules.some((other, otherIndex) =>
+      otherIndex !== index && other.endsWith("/") && rule.startsWith(other))) {
+      throw new Error(`Redundant verification path scope rule ${rule}`);
+    }
+  }
+  return rules;
 }
 
 async function discoverBuiltinProfiles(cwd: string): Promise<VerificationProfileDefinition[]> {

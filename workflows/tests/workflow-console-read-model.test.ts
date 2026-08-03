@@ -37,6 +37,22 @@ import {
 } from "../src/ui/workflow-console.js";
 import { stableHash } from "../src/utils/hashes.js";
 import { visibleWidth } from "../src/utils/truncate.js";
+import {
+  WorkflowProposalDatabase,
+} from "../src/persistence/run-database.js";
+import {
+  workflowProposalDatabasePath,
+} from "../src/persistence/paths.js";
+import {
+  workflowManagedHostProjectId,
+} from "../src/workspaces/btrfs-project-storage.js";
+import {
+  createProposalTransitionReservation,
+} from "../src/proposals/handoff-contract.js";
+import {
+  readWorkflowProposalUi,
+  workflowProposalAttention,
+} from "../src/ui/workflow-proposal-read-model.js";
 
 const roots: string[] = [];
 const API = path.resolve("workflow-api.d.ts");
@@ -63,6 +79,65 @@ afterEach(async () => {
 });
 
 describe("workflow console read model", () => {
+  it("projects durable proposal lifecycle state from the separate authority", async () => {
+    const root = await fs.promises.mkdtemp(path.join(
+      os.tmpdir(),
+      "workflow-proposal-ui-",
+    ));
+    roots.push(root);
+    const project = path.join(root, "project");
+    const agentDir = path.join(root, "agent");
+    await fs.promises.mkdir(project, { recursive: true });
+    const projectId = workflowManagedHostProjectId(project);
+    const databasePath = workflowProposalDatabasePath(projectId, agentDir);
+    await fs.promises.mkdir(path.dirname(databasePath), {
+      recursive: true,
+      mode: 0o700,
+    });
+    const database = WorkflowProposalDatabase.create(databasePath, {
+      createdAt: OBSERVED_AT,
+    });
+    const source = {
+      role: "Q" as const,
+      objectId: `obj_${"1".repeat(32)}`,
+      receiptHash: `sha256:${"1".repeat(64)}`,
+      authorityHash: `sha256:${"2".repeat(64)}`,
+      acceptedLineageHash: `sha256:${"3".repeat(64)}`,
+      readOnly: true as const,
+    };
+    database.registerManagedProject({
+      projectId,
+      initialSource: source,
+      registeredAt: OBSERVED_AT,
+    });
+    const transitionId = `transition_${"4".repeat(32)}`;
+    database.reserveProposalTransition(createProposalTransitionReservation({
+      transitionId,
+      projectId,
+      source,
+      producerTaskId: `task:flow_${"5".repeat(32)}`,
+      producerSessionId: "session:ui",
+      reservedAt: OBSERVED_AT,
+    }));
+    database.close();
+
+    const projection = readWorkflowProposalUi(project, agentDir);
+    expect(projection).toHaveLength(1);
+    expect(projection[0]).toMatchObject({
+      projectId,
+      transitionId,
+      state: "proposal-capture",
+      title: "Capturing producer proposal",
+    });
+    expect(workflowProposalAttention(
+      projection[0]!,
+      "builtin:coding",
+    )).toMatchObject({
+      kind: "blocked",
+      workflowId: "builtin:coding",
+    });
+  });
+
   it("reads one bounded current-project snapshot and derives exact attention", async () => {
     const fixture = await fixtureRoot();
     const definition = workflowDefinition(fixture.root, "fixture");

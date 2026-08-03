@@ -51,25 +51,33 @@ describe("workflow draft authoring", () => {
     expect(review).toMatchObject({
       valid: true,
       definitionControlLoad: "passed",
-      capabilities: expect.arrayContaining(["candidate-write", "host-command", "human-input"]),
-      authority: { candidateWrite: true, hostCommand: true, humanInput: true, applySites: 1 },
-      dynamicResources: [
-        expect.objectContaining({ kind: "measurement-profile", inputPath: "/evaluator" }),
-        expect.objectContaining({ kind: "measurement-profile", inputPath: "/evaluator" }),
-      ],
+      capabilities: expect.arrayContaining([
+        "candidate-write",
+        "mediated-network",
+        "read-project",
+      ]),
+      authority: {
+        candidateWrite: true,
+        hostCommand: false,
+        humanInput: false,
+        applySites: 0,
+      },
+      dynamicResources: [],
       operations: {
-        staticSites: expect.any(Number),
+        staticSites: 2,
         concurrentSites: 0,
-        nativeLoops: [expect.objectContaining({ kind: "for", containsEffects: true })],
+        nativeLoops: [],
       },
     });
     expect(review.profiles.map(profile => profile.id)).toEqual([
-      "builtin:implementer", "builtin:researcher", "builtin:reviewer", "builtin:synthesizer",
+      "builtin:proposal-producer",
+      "builtin:proposal-receiver",
+      "builtin:reviewer",
     ]);
     expect(projectWorkflowDraftReview(review)).toMatchObject({
       valid: true,
       definition: { currentExposure: "human" },
-      dynamicResources: [expect.objectContaining({ inputPath: "/evaluator" }), expect.any(Object)],
+      dynamicResources: [],
     });
   }, 30_000);
 
@@ -293,6 +301,14 @@ function executorDescriptor() {
       authority("edit", true), authority("write", true), authority("delete_file", true),
       authority("web_search", false, true), authority("web_fetch", false, true),
       authority("workspace_command", true),
+      authority("producer_handoff"), authority("clarification_answer"),
+      authority("changes_list"), authority("changes_stat"),
+      authority("changes_read"), authority("changes_diff"),
+      authority("changes_promote"), authority("changes_publish_artifact"),
+      authority("changes_discard"), authority("changes_defer"),
+      authority("clarification_request"), authority("changes_finalize"),
+      authority("proposal_acknowledge"), authority("proposal_reject"),
+      authority("proposal_revise"),
     ],
   };
 }

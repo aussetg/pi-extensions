@@ -28,6 +28,10 @@ import {
 import { WorkflowControlAuthorityRegistry } from "../src/runtime/control-authority.js";
 import { evaluateWorkflowControl } from "../src/runtime/control-worker-host.js";
 import { sha256, stableHash } from "../src/utils/hashes.js";
+import {
+  defineTool,
+} from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 
 const roots: string[] = [];
 const closeables = new Set<{ close(): void }>();
@@ -80,28 +84,6 @@ describe("workflow artifacts and products", () => {
       value: { nested: [true, "yes"], answer: 42 },
     });
     expect(duplicate.record).toEqual(first.record);
-    fixture.database.validateIntegrity();
-  });
-
-  it("stores candidate evidence from the bounded mutation ledger", async () => {
-    const fixture = createFixture();
-    const stored = await fixture.store.putJson({
-      kind: "candidate-changes",
-      value: {
-        format: "pi-workflow-candidate-changes-v1",
-        mutationHead: sha256("mutation-head"),
-        paths: [{
-          path: "src/file-00000.ts",
-          launchFingerprintHash: sha256("before"),
-          finalFingerprintHash: sha256("after"),
-        }],
-      },
-    });
-
-    expect(stored.record.bytes).toBeLessThan(1_024);
-    expect(JSON.parse(fs.readFileSync(stored.bodyPath, "utf8")))
-      .not.toHaveProperty("tree");
-    expect(await fixture.store.read(stored.record)).toEqual(stored);
     fixture.database.validateIntegrity();
   });
 
@@ -266,6 +248,140 @@ describe("workflow artifacts and products", () => {
     }
   });
 
+  it("commits coordinator-authorized proposal tools through the agent protocol", async () => {
+    const fixture = createFixture();
+    fixture.database.transitionRun(fixture.database.readRun().revision, {
+      status: "running",
+      at: new Date(BASE_TIME + 1_000).toISOString(),
+    });
+    const operation = fixture.database.claimOperation({
+      expectedRevision: fixture.database.readRun().revision,
+      scopeId: fixture.database.readRun().rootScopeId,
+      cursor: 0,
+      kind: "agent",
+      sourceSite: "proposal-agent-protocol",
+      semanticInputHash: sha256("proposal-agent-protocol"),
+      at: new Date(BASE_TIME + 2_000).toISOString(),
+    }).operation;
+    const executionId = "agent_proposal_protocol";
+    const attempt = fixture.database.insertAttempt(
+      fixture.database.readRun().revision,
+      {
+        attemptId: "attempt_agent_proposal_protocol",
+        runId: fixture.database.readRun().runId,
+        operationId: operation.operationId,
+        number: 1,
+        effect: "agent",
+        executionId,
+        status: "running",
+        usage: {},
+        createdAt: new Date(BASE_TIME + 3_000).toISOString(),
+        updatedAt: new Date(BASE_TIME + 3_000).toISOString(),
+      },
+    );
+    let executions = 0;
+    let finishAllowed = false;
+    const tool = defineTool({
+      name: "producer_handoff",
+      label: "Producer Handoff",
+      description: "Commit one test handoff.",
+      parameters: Type.Object({
+        summary: Type.String({ minLength: 1 }),
+      }, { additionalProperties: false }),
+      async execute(toolCallId, params) {
+        executions++;
+        return {
+          content: [{
+            type: "text" as const,
+            text: `committed ${params.summary}`,
+          }],
+          details: { toolCallId, committed: true },
+        };
+      },
+    });
+    const server = new AgentProtocolServer(
+      fixture.root,
+      fixture.database,
+      fixture.store,
+    );
+    await server.start();
+    let client: AgentProtocolClient | undefined;
+    try {
+      const handle = await server.authorize({
+        executionId,
+        operationId: operation.operationId,
+        attemptId: attempt.attemptId,
+        outputSchema: {
+          type: "object",
+          properties: {},
+          additionalProperties: false,
+        },
+        workspace: {
+          mode: "read-only",
+          root: fixture.root,
+          cwd: fixture.root,
+          workspaceId: "snapshot_proposal",
+          objectId: `obj_${"2".repeat(32)}`,
+          authorityHash: sha256("proposal-workspace"),
+          mutationHead: sha256("proposal-mutations"),
+        },
+        network: "none",
+        additionalTools: [tool],
+        beforeFinish: () => {
+          if (!finishAllowed) {
+            throw new Error("proposal disposition is incomplete");
+          }
+        },
+      });
+      client = await AgentProtocolClient.connect({
+        socketPath: handle.socketPath,
+        executionId,
+        executionToken: handle.executionToken,
+      });
+      const committed = await client.request(
+        "producer_handoff",
+        "tool_proposal_handoff",
+        { summary: "durable" },
+      );
+      expect(committed).toMatchObject({
+        details: {
+          toolCallId: "tool_proposal_handoff",
+          committed: true,
+        },
+      });
+      await expect(client.request(
+        "producer_handoff",
+        "tool_proposal_handoff",
+        { summary: "durable" },
+      )).resolves.toEqual(committed);
+      expect(executions).toBe(1);
+      await expect(client.request(
+        "producer_handoff",
+        "tool_proposal_invalid",
+        {},
+      )).rejects.toMatchObject({ code: "tool-schema" });
+      await expect(client.request(
+        "finish_work",
+        "tool_proposal_finish_early",
+        {},
+      )).rejects.toMatchObject({
+        message: expect.stringMatching(/disposition is incomplete/iu),
+      });
+      finishAllowed = true;
+      await expect(client.request(
+        "finish_work",
+        "tool_proposal_finish",
+        {},
+      )).resolves.toHaveProperty(
+        "finish.toolCallId",
+        "tool_proposal_finish",
+      );
+    } finally {
+      await client?.close();
+      await server.close();
+    }
+  });
+
   it("mints frozen canonical agent products and idempotently restores their authority", async () => {
     const fixture = createFixture();
     const publishedStored = await fixture.store.putText({ kind: "published-evidence", text: "citation" });
@@ -414,11 +530,6 @@ describe("workflow artifacts and products", () => {
     cyclic.push(cyclic);
     expect(() => workflowArtifactManifest(fixture.products, { cyclic })).toThrow("artifact input cyclic/000000 is cyclic");
 
-    const candidate = fixture.authority.product(productIdentity("candidate", "candidate-one"), {
-      output: { ok: true }, changedPaths: [],
-    });
-    expect(() => workflowArtifactManifest(fixture.products, { candidate }))
-      .toThrow("artifact input candidate is not attachable");
     const unbound = fixture.authority.product(productIdentity("agent-result", "agent-unbound"), {
       output: { ok: true }, artifact: (finding as { artifact: object }).artifact, published: [],
     });

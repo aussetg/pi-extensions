@@ -4,7 +4,7 @@ import type { AgentMediatedToolName, SafetyConfiguration } from "../runtime/dura
 import type { JsonValue } from "../types.js";
 
 export interface AgentProtocolWorkspaceAuthority {
-  mode: "read-only" | "candidate";
+  mode: "read-only" | "candidate" | "proposal";
   root: string;
   cwd: string;
   workspaceId: string;
@@ -43,7 +43,11 @@ export interface AgentMediatedToolExecutor {
 }
 
 export async function assertMediatedWorkspace(workspace: AgentProtocolWorkspaceAuthority): Promise<void> {
-  if (workspace.mode !== "read-only" && workspace.mode !== "candidate") throw new TypeError("Invalid mediated workspace mode");
+  if (workspace.mode !== "read-only"
+    && workspace.mode !== "candidate"
+    && workspace.mode !== "proposal") {
+    throw new TypeError("Invalid mediated workspace mode");
+  }
   if (!path.isAbsolute(workspace.root) || !path.isAbsolute(workspace.cwd)) throw new TypeError("Mediated workspace paths must be absolute");
   if (!/^(?:workspace|snapshot)_[a-z0-9_]+$/u.test(workspace.workspaceId)
     || !/^obj_[a-f0-9]{32}$/u.test(workspace.objectId)

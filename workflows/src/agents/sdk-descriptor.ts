@@ -34,7 +34,8 @@ export function sdkAgentWorkerDescriptor(): AgentExecutorDescriptor {
     id: "pi-sdk-worker",
     capabilities: {
       persistentSessions: true,
-      candidateWorkspace: true,
+      proposalWorkspace: true,
+      candidateWorkspace: false,
       mediatedNetwork: true,
       liveProgress: true,
       artifactPublication: true,

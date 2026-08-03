@@ -26,6 +26,13 @@ import type { JsonObject } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
 import {
+  normalizeWorkflowProposalRunContext,
+  type WorkflowProposalRunContext,
+} from "../proposals/run-context.js";
+import {
+  isProposalNativeWorkflow,
+} from "../proposals/workflow-kinds.js";
+import {
   assertWorkflowScheduleId,
   newWorkflowScheduleOccurrenceId,
 } from "./contracts.js";
@@ -889,9 +896,14 @@ async function restorePublishedRun(
   if (!stat.isDirectory() || stat.isSymbolicLink()) {
     throw new Error("Unsafe published workflow schedule run directory");
   }
-  const [snapshot, staticResources] = await Promise.all([
+  const [snapshot, staticResources, proposalContext] = await Promise.all([
     readWorkflowInvocationSnapshot(paths.root),
     readCanonical<JsonObject>(paths.staticResources),
+    readOptionalCanonical<WorkflowProposalRunContext>(
+      path.join(paths.context, "proposal-project.json"),
+    ).then(value => value
+      ? normalizeWorkflowProposalRunContext(value)
+      : undefined),
   ]);
   const reader = WorkflowRunDatabaseReader.open(paths.database);
   try {
@@ -905,7 +917,35 @@ async function restorePublishedRun(
     const expectedContextIdentity = stableHash({
       prepared: stored.template.contextIdentityHash,
       projectId: project.projectId,
+      ...(proposalContext
+        ? { proposalProjectId: proposalContext.projectId }
+        : {}),
     });
+    const projectMatches = proposalContext
+      ? (
+          isProposalNativeWorkflow(snapshot.workflowId)
+          && proposalContext.hostProjectRoot
+            === stored.definition.project.root
+          && path.relative(
+            proposalContext.hostProjectRoot,
+            proposalContext.hostProjectCwd,
+          ).split(path.sep).join("/") === (
+            stored.definition.project.cwd === "."
+              ? ""
+              : stored.definition.project.cwd
+          )
+          && project.bootstrapFormat
+            === "pi-workflow-proposal-source"
+          && project.canonicalRoot === path.join(
+            proposalContext.storageRoot,
+            "trees",
+            proposalContext.acceptedObjectId,
+          )
+        )
+      : (
+          project.canonicalRoot === stored.definition.project.root
+          && project.cwdRelative === stored.definition.project.cwd
+        );
     if (run.runId !== occurrence.runId
       || stableJson(run.origin) !== stableJson(expectedOrigin)
       || run.workflow.snapshotHash !== stored.template.invocation.snapshotHash
@@ -917,8 +957,7 @@ async function restorePublishedRun(
       || stableJson(snapshot) !== stableJson(stored.template.invocation)
       || stableJson(staticResources)
         !== stableJson(stored.template.staticResources)
-      || project.canonicalRoot !== stored.definition.project.root
-      || project.cwdRelative !== stored.definition.project.cwd
+      || !projectMatches
       || run.projectBindingHash !== project.bindingHash) {
       throw new Error("Published workflow schedule run differs from its occurrence authority");
     }
@@ -930,6 +969,19 @@ async function restorePublishedRun(
     return entry;
   } finally {
     reader.close();
+  }
+}
+
+async function readOptionalCanonical<T>(
+  target: string,
+): Promise<T | undefined> {
+  try {
+    return await readCanonical<T>(target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return undefined;
+    }
+    throw error;
   }
 }
 

@@ -20,6 +20,9 @@ import {
   AgentSessionSupervisor,
   FileAgentSupervisionStore,
 } from "../src/agents/supervisor.js";
+import {
+  buildAgentSystemdLaunch,
+} from "../src/agents/sdk-executor.js";
 import type { JsonValue } from "../src/types.js";
 import { sha256, stableHash } from "../src/utils/hashes.js";
 
@@ -30,6 +33,72 @@ afterEach(async () => {
 });
 
 describe("SDK agent worker", () => {
+  it("builds one hardened systemd-native service over host authority paths", async () => {
+    const parent = await fs.promises.mkdtemp(
+      path.join(os.tmpdir(), "workflow-sdk-native-"),
+    );
+    roots.push(parent);
+    const runDir = path.join(
+      parent,
+      `flow_${"a".repeat(32)}`,
+    );
+    const agentDir = path.join(parent, "agent");
+    await Promise.all([
+      fs.promises.mkdir(
+        path.join(runDir, "inputs"),
+        { recursive: true, mode: 0o700 },
+      ),
+      fs.promises.mkdir(agentDir, { mode: 0o700 }),
+    ]);
+    const base = workerRequest(runDir);
+    const request: AgentExecutionRequest = {
+      ...base,
+      protocol: {
+        ...base.protocol,
+        socketPath: path.join(runDir, "agent-protocol.sock"),
+      },
+    };
+    const launch = await buildAgentSystemdLaunch(request, {
+      agentDir,
+    });
+
+    expect(launch.argv.slice(0, 2)).toEqual([
+      "/usr/bin/env",
+      "-i",
+    ]);
+    expect(launch.workingDirectory).toBe(runDir);
+    expect(launch.config).toMatchObject({
+      runDir,
+      agentDir,
+      credentialMode: "read-only-snapshot",
+      resultPath: path.join(
+        runDir,
+        "sessions",
+        request.executionId,
+        "worker-result.json",
+      ),
+      request: {
+        workspace: { root: runDir, cwd: runDir },
+        inputs: { root: path.join(runDir, "inputs") },
+        protocol: {
+          socketPath: path.join(runDir, "agent-protocol.sock"),
+        },
+      },
+    });
+    expect(launch.sandbox).toMatchObject({
+      network: "host",
+      readOnlyPaths: expect.arrayContaining([
+        runDir,
+        path.join(runDir, "inputs"),
+        agentDir,
+      ]),
+      readWritePaths: expect.arrayContaining([
+        path.join(runDir, "sessions", request.executionId),
+        path.join(runDir, "outputs", request.executionId),
+      ]),
+    });
+  });
+
   it("uses the isolated ModelRuntime expected by the current Pi SDK", async () => {
     const parent = await fs.promises.mkdtemp(path.join(os.tmpdir(), "workflow-sdk-worker-"));
     roots.push(parent);
@@ -78,6 +147,78 @@ describe("SDK agent worker", () => {
     expect(captured?.resourceLoader?.getSystemPromptSource()).toBeUndefined();
     expect(captured?.resourceLoader?.getAppendSystemPromptSources()).toEqual([]);
     expect(protocol.events.some(event => event.type === "termination")).toBe(true);
+  });
+
+  it("snapshots one provider credential without writing beside read-only auth", async () => {
+    const parent = await fs.promises.mkdtemp(path.join(os.tmpdir(), "workflow-sdk-credential-"));
+    roots.push(parent);
+    const runDir = path.join(parent, "run-worker");
+    const agentDir = path.join(parent, "agent");
+    await Promise.all([
+      fs.promises.mkdir(runDir, { mode: 0o700 }),
+      fs.promises.mkdir(agentDir, { mode: 0o700 }),
+    ]);
+    const authPath = path.join(agentDir, "auth.json");
+    await fs.promises.writeFile(
+      authPath,
+      JSON.stringify({
+        openai: { type: "api_key", key: "test-provider-key" },
+        unrelated: { type: "api_key", key: "must-not-load" },
+      }),
+      { mode: 0o600 },
+    );
+    await fs.promises.chmod(agentDir, 0o500);
+    const base = workerRequest(runDir);
+    const request = {
+      ...base,
+      route: { ...base.route, model: "openai/gpt-5" },
+    } as AgentExecutionRequest;
+    let credentials:
+      | Awaited<ReturnType<NonNullable<CreateAgentSessionOptions["modelRuntime"]>["listCredentials"]>>
+      | undefined;
+
+    await runSdkAgentWorker({
+      runDir,
+      agentDir,
+      credentialMode: "read-only-snapshot",
+      request,
+    }, {
+      protocol: new FakeProtocol(),
+      resolveModel: () => ({
+        provider: "openai",
+        id: "gpt-5",
+      }) as NonNullable<CreateAgentSessionOptions["model"]>,
+      openSessionManager: () => SessionManager.inMemory(runDir),
+      createSession: async options => {
+        credentials = await options.modelRuntime!.listCredentials();
+        return {
+          extensionsResult: { extensions: [], errors: [] },
+          session: {
+            subscribe: () => () => {},
+            prompt: async () => {},
+            dispose: () => {},
+            getActiveToolNames: () => options.tools!,
+            getAllTools: () => [
+              { name: "read", parameters: {} },
+              ...["finish_work", "report_progress", "log_result", "publish_artifact"]
+                .map(name => ({ name, parameters: {} })),
+            ],
+            model: { provider: "openai", id: "gpt-5" },
+            thinkingLevel: "off",
+            messages: [],
+            agent: { continue: async () => {} },
+          },
+        };
+      },
+    });
+    await fs.promises.chmod(agentDir, 0o700);
+
+    expect(credentials).toEqual([
+      { providerId: "openai", type: "api_key" },
+    ]);
+    await expect(fs.promises.lstat(`${authPath}.lock`)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
   });
 
   it("stores supervision beside the run-relative Pi session", async () => {

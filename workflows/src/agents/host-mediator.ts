@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   createFindTool,
@@ -20,8 +21,10 @@ import type {
   AgentMediatedToolExecutor,
   AgentMediatedToolRequest,
 } from "./mediation.js";
-import type { WorkflowWorkspaceMutationStore } from "../workspaces/mutations.js";
 import { toStableJsonValue } from "../utils/stable-json.js";
+import type {
+  DurableWorkflowProposalWriter,
+} from "../systemd/proposal-writer.js";
 
 export interface AgentWebMediator {
   search(input: { query: string; maxResults: number }, signal: AbortSignal): Promise<JsonValue>;
@@ -31,25 +34,23 @@ export interface AgentWebMediator {
 export interface HostAgentMediatedToolExecutorOptions {
   web?: AgentWebMediator;
   launcher?: SystemdUserUnitLauncher;
-  bwrapPath?: string;
   maximumCommandOutputBytes?: number;
-  mutations?: WorkflowWorkspaceMutationStore;
+  proposalWriter?: () => DurableWorkflowProposalWriter | undefined;
 }
 
 /** Coordinator-side implementation. Raw argv runs in its own networkless unit. */
 export class HostAgentMediatedToolExecutor implements AgentMediatedToolExecutor {
   private readonly web?: AgentWebMediator;
   private readonly launcher: SystemdUserUnitLauncher;
-  private readonly bwrapPath: string;
   private readonly maximumCommandOutputBytes: number;
-  private readonly mutations?: WorkflowWorkspaceMutationStore;
+  private readonly proposalWriter?:
+    () => DurableWorkflowProposalWriter | undefined;
 
   constructor(options: HostAgentMediatedToolExecutorOptions = {}) {
     this.web = options.web;
     this.launcher = options.launcher ?? new SystemdUserUnitLauncher();
-    this.bwrapPath = path.resolve(options.bwrapPath ?? "/usr/bin/bwrap");
     this.maximumCommandOutputBytes = options.maximumCommandOutputBytes ?? 1024 * 1024;
-    this.mutations = options.mutations;
+    this.proposalWriter = options.proposalWriter;
     if (!Number.isSafeInteger(this.maximumCommandOutputBytes)
       || this.maximumCommandOutputBytes < 1_024
       || this.maximumCommandOutputBytes > 8 * 1024 * 1024) {
@@ -59,41 +60,44 @@ export class HostAgentMediatedToolExecutor implements AgentMediatedToolExecutor 
 
   async execute(request: AgentMediatedToolRequest): Promise<JsonValue> {
     request.signal.throwIfAborted();
-    if ([
-      "workspace_command",
-      "read",
-      "grep",
-      "find",
-      "ls",
-      "edit",
-      "write",
-      "delete_file",
-    ].includes(request.toolName)) {
-      if (!this.mutations) {
-        throw new Error(
-          `${request.toolName} requires mediated workspace authority`,
-        );
-      }
-      await this.mutations.validateAuthority(
-        request.workspace,
-        request.signal,
-      );
+    const writer = this.proposalWriter?.();
+    const proposal = writer?.owns(request.workspace) === true;
+    if (proposal) {
+      await writer.validateAuthority(request.workspace, request.signal);
     }
-    if (request.toolName === "workspace_command") return await this.workspaceCommand(request);
-    if (["edit", "write", "delete_file"].includes(request.toolName)) {
-      if (request.workspace.mode !== "candidate" || !this.mutations) {
-        throw new Error(`${request.toolName} requires durable candidate mutation authority`);
-      }
-      return await this.mutations.execute({
-        workspaceId: request.workspace.workspaceId,
+    if (
+      request.toolName === "workspace_command"
+      && proposal
+    ) {
+      return await writer.executeTool({
+        workspace: request.workspace,
         executionId: request.executionId,
         attemptId: request.attemptId,
         toolCallId: request.toolCallId,
-        toolName: request.toolName as "edit" | "write" | "delete_file",
+        toolName: "workspace_command",
         payload: request.payload,
-        cwd: request.workspace.cwd,
         signal: request.signal,
       });
+    }
+    if (request.toolName === "workspace_command") {
+      return await this.workspaceCommand(request);
+    }
+    if (["edit", "write", "delete_file"].includes(request.toolName)) {
+      if (request.workspace.mode !== "proposal") {
+        throw new Error(`${request.toolName} requires mutable proposal authority`);
+      }
+      if (proposal) {
+        return await writer.executeTool({
+          workspace: request.workspace,
+          executionId: request.executionId,
+          attemptId: request.attemptId,
+          toolCallId: request.toolCallId,
+          toolName: request.toolName as "edit" | "write" | "delete_file",
+          payload: request.payload,
+          signal: request.signal,
+        });
+      }
+      throw new Error(`${request.toolName} requires the proposal writer authority`);
     }
     if (["read", "grep", "find", "ls"].includes(request.toolName)) {
       return await this.filesystemRead(request);
@@ -158,6 +162,10 @@ export class HostAgentMediatedToolExecutor implements AgentMediatedToolExecutor 
 
   async cancel(request: AgentMediatedToolCancellation): Promise<void> {
     if (request.toolName !== "workspace_command") return;
+    // Proposal commands are descendants of the one writer cgroup. Handoff or
+    // run cancellation stops that complete cgroup through the physical
+    // lifecycle; this path owns only disposable commands.
+    if (this.proposalWriter?.()) return;
     const grace = unitResourcePolicy("command", request.safety).timeoutStopMs;
     await this.launcher.stop(workflowUnitName("command", workspaceCommandId(request)), grace);
   }
@@ -171,44 +179,33 @@ export class HostAgentMediatedToolExecutor implements AgentMediatedToolExecutor 
       payload.timeoutMs ?? 60_000,
       this.maximumCommandOutputBytes,
     );
-    await Promise.all([
-      fs.promises.access(this.bwrapPath, fs.constants.X_OK),
-      this.launcher.preflight(),
-    ]);
+    await this.launcher.preflight();
     request.signal.throwIfAborted();
     const relativeCwd = path.relative(request.workspace.root, request.workspace.cwd);
-    const cwd = relativeCwd && relativeCwd !== "." ? `/workspace/${relativeCwd.split(path.sep).join("/")}` : "/workspace";
+    const temporaryRoot = await fs.promises.mkdtemp(
+      path.join(os.tmpdir(), "pi-workflow-command-"),
+    );
+    const workspace = path.join(temporaryRoot, "workspace");
+    await fs.promises.cp(request.workspace.root, workspace, {
+      recursive: true,
+      force: false,
+      errorOnExist: true,
+      dereference: false,
+      verbatimSymlinks: true,
+      preserveTimestamps: true,
+      filter: candidate => path.basename(candidate) !== ".git",
+    });
+    const cwd = relativeCwd && relativeCwd !== "."
+      ? path.join(workspace, relativeCwd)
+      : workspace;
     const id = workspaceCommandId(request);
-    const gitMask = fs.existsSync(path.join(request.workspace.root, ".git"))
-      ? ["--ro-bind", "/dev/null", "/workspace/.git"]
-      : [];
-    const bwrap = [
-      this.bwrapPath,
-      "--new-session",
-      "--unshare-pid",
-      "--unshare-uts",
-      "--unshare-ipc",
-      "--unshare-net",
-      "--tmpfs", "/",
-      "--ro-bind", "/usr", "/usr",
-      "--ro-bind", "/bin", "/bin",
-      "--ro-bind", "/sbin", "/sbin",
-      "--ro-bind", "/lib", "/lib",
-      "--ro-bind", "/lib64", "/lib64",
-      "--ro-bind", "/etc", "/etc",
-      "--overlay-src", request.workspace.root,
-      "--tmp-overlay", "/workspace",
-      ...gitMask,
-      "--proc", "/proc",
-      "--dev", "/dev",
-      "--tmpfs", "/tmp",
-      "--chdir", cwd,
-      "--clearenv",
-      "--setenv", "HOME", "/tmp",
-      "--setenv", "PATH", "/usr/local/sbin:/usr/local/bin:/usr/bin:/bin",
-      "--setenv", "LANG", "C.UTF-8",
-      "--setenv", "LC_ALL", "C.UTF-8",
-      "--",
+    const serviceArgv = [
+      "/usr/bin/env",
+      "-i",
+      `HOME=${temporaryRoot}`,
+      "PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/bin",
+      "LANG=C.UTF-8",
+      "LC_ALL=C.UTF-8",
       ...argv,
     ];
     let service!: WorkflowUnitHandle;
@@ -228,19 +225,31 @@ export class HostAgentMediatedToolExecutor implements AgentMediatedToolExecutor 
         void service.stop(limits.resourcePolicy.timeoutStopMs);
       }
     };
-    service = await this.launcher.launch({
-      kind: "command",
-      id,
-      argv: bwrap,
-      workingDirectory: "/",
-      pipe: true,
-      resourcePolicy: limits.resourcePolicy,
-      onSpawn: (handle) => {
-        service = handle;
-        handle.stdout!.on("data", (chunk: Buffer) => append("stdout", Buffer.from(chunk)));
-        handle.stderr!.on("data", (chunk: Buffer) => append("stderr", Buffer.from(chunk)));
-      },
-    });
+    try {
+      service = await this.launcher.launch({
+        kind: "command",
+        id,
+        argv: serviceArgv,
+        workingDirectory: cwd,
+        pipe: true,
+        resourcePolicy: limits.resourcePolicy,
+        sandbox: {
+          network: "private",
+          readWritePaths: [temporaryRoot],
+        },
+        onSpawn: (handle) => {
+          service = handle;
+          handle.stdout!.on("data", (chunk: Buffer) => append("stdout", Buffer.from(chunk)));
+          handle.stderr!.on("data", (chunk: Buffer) => append("stderr", Buffer.from(chunk)));
+        },
+      });
+    } catch (error) {
+      await fs.promises.rm(temporaryRoot, {
+        recursive: true,
+        force: true,
+      });
+      throw error;
+    }
     const abort = () => {
       stopped ??= "cancel";
       void service.stop(limits.resourcePolicy.timeoutStopMs);
@@ -260,6 +269,10 @@ export class HostAgentMediatedToolExecutor implements AgentMediatedToolExecutor 
     } finally {
       clearTimeout(timer);
       request.signal.removeEventListener("abort", abort);
+      await fs.promises.rm(temporaryRoot, {
+        recursive: true,
+        force: true,
+      });
     }
     if (stopped === "cancel") request.signal.throwIfAborted();
     return {
@@ -270,7 +283,7 @@ export class HostAgentMediatedToolExecutor implements AgentMediatedToolExecutor 
       stderr: stderr.toString("utf8"),
       truncated,
       timedOut: stopped === "timeout",
-      network: "unshared",
+      network: "private",
       unit: completion.unit,
       unitCleaned: cleanup.collected,
     } as unknown as JsonValue;

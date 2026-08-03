@@ -14,13 +14,25 @@ export const WORKFLOW_PRODUCT_KINDS = Object.freeze([
   "artifact",
   "agent-result",
   "command-result",
+] as const) as readonly WorkflowProductKind[];
+
+export const WORKFLOW_REFERENCE_KINDS = Object.freeze([
+  "launch-snapshot",
+] as const) as readonly WorkflowReferenceKind[];
+
+/** Internal product identities accepted from durable execution records. */
+export const WORKFLOW_INTERNAL_PRODUCT_KINDS = Object.freeze([
+  "artifact",
+  "agent-result",
+  "command-result",
   "candidate",
   "accepted-candidate",
   "verification",
   "measurement",
 ] as const);
 
-export const WORKFLOW_REFERENCE_KINDS = Object.freeze([
+/** Internal references accepted from durable execution records. */
+export const WORKFLOW_INTERNAL_REFERENCE_KINDS = Object.freeze([
   "launch-snapshot",
   "candidate-workspace",
   "metric-set",
@@ -31,8 +43,18 @@ export const WORKFLOW_RESOURCE_KINDS = Object.freeze([
 ] as const);
 
 export type WorkflowDescriptorKind = (typeof WORKFLOW_DESCRIPTOR_KINDS)[number];
-export type WorkflowProductKind = (typeof WORKFLOW_PRODUCT_KINDS)[number];
-export type WorkflowReferenceKind = (typeof WORKFLOW_REFERENCE_KINDS)[number];
+export type WorkflowProductKind =
+  | "artifact"
+  | "agent-result"
+  | "command-result"
+  | "candidate"
+  | "accepted-candidate"
+  | "verification"
+  | "measurement";
+export type WorkflowReferenceKind =
+  | "launch-snapshot"
+  | "candidate-workspace"
+  | "metric-set";
 export type WorkflowResourceKind = (typeof WORKFLOW_RESOURCE_KINDS)[number];
 
 export interface WorkflowDescriptorIdentity {
@@ -150,20 +172,14 @@ export const WORKFLOW_RUNTIME_API_DESCRIPTOR = deepFreezeJson({
   ],
   descriptorConstructors: ["agent", "command"],
   descriptorKinds: [...WORKFLOW_DESCRIPTOR_KINDS],
-  structuredOperations: ["parallel", "map", "candidate"],
+  structuredOperations: ["parallel", "map"],
   presentationOperations: ["unroll", "item"],
   durableOperations: [
     "agent",
     "command",
     "ask",
-    "measure",
-    "verify",
-    "accept",
-    "reject",
-    "recordExperiment",
-    "apply",
   ],
-  synchronousOperations: ["metrics"],
+  synchronousOperations: [],
   productKinds: [...WORKFLOW_PRODUCT_KINDS],
   referenceKinds: [...WORKFLOW_REFERENCE_KINDS],
   resourceKinds: [...WORKFLOW_RESOURCE_KINDS],
@@ -187,12 +203,6 @@ export const WORKFLOW_RUNTIME_API_DESCRIPTOR = deepFreezeJson({
     methods: ["parallel", "map"],
     errors: ["fail-fast", "collect"],
     directPromiseConcurrency: false,
-  },
-  candidates: {
-    verificationBoundAcceptance: true,
-    acceptedCandidateOwnsEvidence: true,
-    applyRequiresAcceptedCandidate: true,
-    successfulRunAllowsPendingNonemptyCandidate: false,
   },
 } as unknown as JsonValue);
 

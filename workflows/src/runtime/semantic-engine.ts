@@ -27,12 +27,11 @@ import {
 } from "./causal-identity.js";
 import type { WorkflowCausalReplay } from "./causal-replay.js";
 import { SemanticConcurrencyLimiter } from "./semantic-engine-concurrency.js";
-import type { WorkflowReplayWorkspaceTarget } from "../workspaces/replay.js";
 
 const MAX_REVISION_RETRIES = 16;
 const HASH = /^sha256:[a-f0-9]{64}$/u;
 const EFFECT_KINDS = new Set<WorkflowOperationKind>([
-  "agent", "command", "ask", "measure", "verify", "accept", "reject", "record-experiment", "apply",
+  "agent", "command", "ask",
 ]);
 
 export type WorkflowSemanticEngineFaultPoint =
@@ -45,18 +44,16 @@ export type WorkflowSemanticEngineFaultPoint =
   | "after-lane-scope-complete"
   | "after-lane-scope-failure"
   | "after-lane-scope-cancelled"
-  | "after-candidate-frozen"
   | "after-structural-join"
   | "after-root-scope-complete"
   | "after-root-scope-failure";
 
-type WorkflowEffectKind = Exclude<WorkflowOperationKind, "parallel" | "map" | "candidate">;
+type WorkflowEffectKind = Exclude<WorkflowOperationKind, "parallel" | "map">;
 
 export interface WorkflowEffectInvocation {
   sourceSite: string;
   descriptorSourceSite?: string;
   title?: string;
-  candidateWorkspaceIds?: readonly string[];
   input: unknown;
 }
 
@@ -71,44 +68,10 @@ export interface WorkflowMapOptions extends WorkflowStructuredOptions {
   key(item: JsonValue, index: number): string | Promise<string>;
 }
 
-export interface WorkflowCandidateInvocation {
-  sourceSite: string;
-  title?: string;
-  body(workspace: unknown): JsonValue | Promise<JsonValue>;
-  input: unknown;
-}
-
-export interface WorkflowCandidateRuntimeContext {
-  run: WorkflowRunRecord;
-  operation: WorkflowOperationRecord;
-  bodyScope: WorkflowScopeRecord;
-  input: unknown;
-  signal: AbortSignal;
-}
-
-export interface WorkflowCandidateRuntimeValue {
-  result: JsonValue;
-  value: unknown;
-  artifacts?: WorkflowCallArtifactInput[];
-}
-
-export interface WorkflowSemanticCandidateRuntime {
-  semanticInput(context: { run: WorkflowRunRecord; input: unknown; signal: AbortSignal }): JsonValue | Promise<JsonValue>;
-  existing(context: WorkflowCandidateRuntimeContext): WorkflowCandidateRuntimeValue | undefined | Promise<WorkflowCandidateRuntimeValue | undefined>;
-  open(context: WorkflowCandidateRuntimeContext): unknown | Promise<unknown>;
-  freeze(
-    context: WorkflowCandidateRuntimeContext & { output: JsonValue; bodyTerminalKey: string },
-  ): WorkflowCandidateRuntimeValue | Promise<WorkflowCandidateRuntimeValue>;
-  restore(context: WorkflowCandidateRuntimeContext & { result: JsonValue }): unknown;
-  abandon(context: WorkflowCandidateRuntimeContext, failure: JsonObject): void | Promise<void>;
-}
-
 export interface WorkflowEffectIdentity {
   semanticKey: string;
   completionAuthority: Exclude<WorkflowScopeCallRecord["completionAuthority"], "structural-join">;
   replayPolicy: WorkflowScopeCallRecord["replayPolicy"];
-  workspace?: WorkflowReplayWorkspaceTarget;
-  postWorkspaceCheckpointId?: string;
 }
 
 export interface WorkflowEffectAdapterContext {
@@ -148,7 +111,6 @@ export interface WorkflowSequentialFlow {
     body: (item: JsonValue, index: number) => T | Promise<T>,
     options: WorkflowMapOptions,
   ): Promise<T[]>;
-  candidate(invocation: WorkflowCandidateInvocation): Promise<unknown>;
 }
 
 export type WorkflowSemanticRunOutcome<T extends JsonValue = JsonValue> =
@@ -163,7 +125,6 @@ export interface WorkflowSemanticEngineOptions {
   signal?: AbortSignal;
   operationAdmissionLimit?: number;
   now?: () => Date;
-  candidate?: WorkflowSemanticCandidateRuntime;
   structuralValues?: {
     encode(value: unknown): JsonValue;
     decode(value: JsonValue): unknown;
@@ -325,11 +286,6 @@ export class WorkflowSemanticEngine {
         if (this.fatalFault !== undefined) throw this.fatalFault;
         if (this.controller.signal.aborted) throw this.controller.signal.reason;
         const result = canonical(raw) as T;
-        const pending = this.database.listCandidates().filter(candidate =>
-          candidate.state === "pending" && candidate.changedPaths.length > 0);
-        if (pending.length > 0) {
-          throw new Error(`Workflow completed with ${pending.length} undisposed nonempty candidate${pending.length === 1 ? "" : "s"}`);
-        }
         const terminalKey = scope.previousCallKey;
         await this.completeRootScope(scope, terminalKey);
         await this.transitionRun("completed", undefined, terminalKey, result);
@@ -391,8 +347,6 @@ export class WorkflowSemanticEngine {
         body: (item: JsonValue, index: number) => T | Promise<T>,
         options: WorkflowMapOptions,
       ): Promise<T[]> => await this.map(items, body, options),
-      candidate: async (invocation: WorkflowCandidateInvocation): Promise<unknown> =>
-        await this.candidate(invocation),
     });
   }
 
@@ -413,7 +367,6 @@ export class WorkflowSemanticEngine {
     const adapter = this.adapters.get(kind);
     if (!adapter) throw new Error(`No workflow adapter for ${kind}`);
     const run = this.database.readRun();
-    await this.bindCandidateWorkspaceLanes(scope, invocation.candidateWorkspaceIds ?? []);
     const semanticInput = canonical(await adapter.semanticInput({
       run,
       input: invocation.input,
@@ -453,7 +406,6 @@ export class WorkflowSemanticEngine {
         semanticKey: identity.semanticKey,
         completionAuthority: identity.completionAuthority,
         replayPolicy: identity.replayPolicy,
-        ...(identity.workspace ? { workspace: identity.workspace } : {}),
         at: this.timestamp(),
         signal: scope.signal,
       });
@@ -565,138 +517,6 @@ export class WorkflowSemanticEngine {
     );
     if (!Array.isArray(result)) throw new Error("Workflow map produced an invalid result");
     return result as T[];
-  }
-
-  private async candidate(invocation: WorkflowCandidateInvocation): Promise<unknown> {
-    const runtime = this.options.candidate;
-    if (!runtime) throw new Error("Workflow candidate runtime is unavailable");
-    if (!invocation || typeof invocation.body !== "function") {
-      throw new TypeError("Workflow candidate body must be a callback");
-    }
-    const parent = this.scope();
-    if (parent.signal.aborted) throw parent.signal.reason;
-    const semanticInput = canonical(await runtime.semanticInput({
-      run: this.database.readRun(), input: invocation.input, signal: parent.signal,
-    }));
-    const cursor = parent.cursor++;
-    const claimed = await this.claim(parent, cursor, "candidate", invocation, stableHash(semanticInput));
-    const operation = claimed.operation;
-    if (claimed.claimed) await this.fault("after-operation-claim", operation);
-    const semanticKey = stableHash({
-      kind: "workflow-candidate-join",
-      semanticInputHash: operation.semanticInputHash,
-      contextIdentityHash: this.database.readRun().contextIdentityHash,
-    });
-    const policyHash = stableHash({
-      kind: "workflow-candidate-policy",
-      semanticInput,
-    });
-    if (operation.status === "completed" || operation.status === "failed") {
-      const restored = this.restoreCandidateStructure(parent, operation, semanticKey, policyHash);
-      if (restored.failure) throw new WorkflowRecordedStructuralError(operation.path, restored.failure);
-      return runtime.restore({
-        run: this.database.readRun(), operation, bodyScope: restored.bodyScope,
-        input: invocation.input, signal: parent.signal, result: restored.result!,
-      });
-    }
-    if (operation.status !== "running" && operation.status !== "waiting") {
-      throw new WorkflowSemanticDriftError(
-        `Workflow candidate ${operation.path} cannot resume from ${operation.status}`,
-        operation.path,
-      );
-    }
-    const bodyScope = await this.preclaimCandidateBody(parent, operation);
-    const context: WorkflowCandidateRuntimeContext = {
-      run: this.database.readRun(), operation, bodyScope, input: invocation.input, signal: parent.signal,
-    };
-    const existing = await runtime.existing(context);
-    if (existing) {
-      const joinKey = await this.completeCandidateJoin(
-        parent, operation, bodyScope, semanticKey, policyHash, existing,
-      );
-      parent.previousCallKey = joinKey;
-      await this.fault("after-structural-join", operation);
-      return existing.value;
-    }
-    if (bodyScope.status !== "active") {
-      throw new WorkflowSemanticDriftError(
-        `Workflow candidate body ${bodyScope.path} has no frozen authority`,
-        operation.path,
-      );
-    }
-    const workspace = await runtime.open(context);
-    const bodyContext: CursorScope = {
-      record: bodyScope,
-      cursor: 0,
-      previousCallKey: bodyScope.seedKey,
-      signal: parent.signal,
-      branchLineage: [...parent.branchLineage],
-    };
-    this.controlContexts.add(bodyContext);
-    try {
-      const output = canonical(await this.storage.run(bodyContext, async () =>
-        await invocation.body(workspace)));
-      if (this.fatalFault !== undefined) throw this.fatalFault;
-      if (parent.signal.aborted) throw parent.signal.reason;
-      const frozen = await runtime.freeze({
-        ...context,
-        run: this.database.readRun(),
-        output,
-        bodyTerminalKey: bodyContext.previousCallKey,
-      });
-      await this.fault("after-candidate-frozen", operation);
-      const currentBody = this.database.readScope(bodyScope.scopeId)!;
-      if (currentBody.status !== "completed" || currentBody.terminalKey !== bodyContext.previousCallKey) {
-        throw new WorkflowSemanticDriftError("Workflow candidate freeze did not settle its body scope");
-      }
-      const joinKey = await this.completeCandidateJoin(
-        parent, operation, currentBody, semanticKey, policyHash, frozen,
-      );
-      parent.previousCallKey = joinKey;
-      await this.fault("after-structural-join", operation);
-      return frozen.value;
-    } catch (error) {
-      if (isPassthrough(error) || error instanceof WorkflowRunDatabaseAdmissionError) throw error;
-      if (this.fatalFault !== undefined) throw this.fatalFault;
-      if (parent.signal.aborted) throw error;
-      const failure = failureFromError(error);
-      let currentBody = this.database.readScope(bodyScope.scopeId)!;
-      if (currentBody.status === "active") {
-        const terminalKey = failedScopeTerminal(bodyContext.previousCallKey, failure);
-        await this.completeScope(currentBody, "failed", terminalKey, failure);
-        currentBody = this.database.readScope(bodyScope.scopeId)!;
-      }
-      await runtime.abandon({ ...context, run: this.database.readRun(), bodyScope: currentBody }, failure);
-      const lanes = [{
-        laneKey: "candidate",
-        scopeId: currentBody.scopeId,
-        terminalKey: currentBody.terminalKey!,
-        outcome: currentBody.status === "cancelled" ? "cancelled" as const : "failure" as const,
-      }];
-      const structural = structuralFailure("candidate", "candidate", failure);
-      const joinKey = workflowStructuralJoinKey({
-        previousCallKey: parent.previousCallKey,
-        operation: workflowOperationIdentity(operation),
-        semanticKey,
-        policyHash,
-        outputOrder: ["candidate"],
-        lanes,
-        outcome: "failure",
-        failure: structural,
-      });
-      await this.completeFailedStructure(operation, {
-        previousCallKey: parent.previousCallKey,
-        semanticKey,
-        policyHash,
-        outputOrder: ["candidate"],
-        lanes,
-        joinKey,
-        failure: structural,
-      });
-      parent.previousCallKey = joinKey;
-      await this.fault("after-structural-join", operation);
-      throw new WorkflowRecordedStructuralError(operation.path, structural);
-    }
   }
 
   private async runStructure(
@@ -827,38 +647,6 @@ export class WorkflowSemanticEngine {
     return this.decodeStructuralValue(operation.result);
   }
 
-  private restoreCandidateStructure(
-    parent: CursorScope,
-    operation: WorkflowOperationRecord,
-    semanticKey: string,
-    policyHash: string,
-  ): { bodyScope: WorkflowScopeRecord; result?: JsonValue; failure?: JsonObject } {
-    const call = this.database.readScopeCall(operation.operationId);
-    const join = this.database.readStructuralJoin(operation.operationId);
-    const [bodyScope] = this.database.listChildScopes(operation.operationId);
-    if (!call || !join || !bodyScope || join.kind !== "candidate"
-      || call.previousCallKey !== parent.previousCallKey || call.semanticKey !== semanticKey
-      || call.completionAuthority !== "structural-join" || join.policyHash !== policyHash
-      || !equalStrings(join.outputOrder, ["candidate"]) || join.joinKey !== call.callKey
-      || join.lanes.length !== 1 || join.lanes[0]!.scopeId !== bodyScope.scopeId) {
-      throw new WorkflowSemanticDriftError(
-        `Workflow same-run candidate changed identity at ${operation.path}`,
-        operation.path,
-      );
-    }
-    parent.previousCallKey = call.callKey;
-    if (call.outcome === "failure") {
-      if (operation.status !== "failed" || call.replayPolicy !== "never" || !operation.failure) {
-        throw new WorkflowSemanticDriftError(`Workflow failed candidate is corrupt at ${operation.path}`);
-      }
-      return { bodyScope, failure: operation.failure };
-    }
-    if (operation.status !== "completed" || operation.result === undefined) {
-      throw new WorkflowSemanticDriftError(`Workflow completed candidate is corrupt at ${operation.path}`);
-    }
-    return { bodyScope, result: structuredClone(operation.result) };
-  }
-
   private async restoreCommitted(
     scope: CursorScope,
     adapter: WorkflowSemanticEffectAdapter,
@@ -871,7 +659,6 @@ export class WorkflowSemanticEngine {
     if (!call || call.previousCallKey !== scope.previousCallKey || call.semanticKey !== identity.semanticKey
       || call.completionAuthority !== identity.completionAuthority
       || (call.outcome === "success" && call.replayPolicy !== identity.replayPolicy)
-      || (call.outcome === "success" && call.postWorkspaceCheckpointId !== identity.postWorkspaceCheckpointId)
       || (call.outcome === "failure" && (call.replayPolicy !== "never" || call.postWorkspaceCheckpointId !== undefined))) {
       throw new WorkflowSemanticDriftError(
         `Workflow same-run call changed identity at ${operation.path}`,
@@ -926,94 +713,6 @@ export class WorkflowSemanticEngine {
       }
     }
     throw new Error(`Could not preclaim workflow ${kind} lanes`);
-  }
-
-  private async preclaimCandidateBody(
-    parent: CursorScope,
-    operation: WorkflowOperationRecord,
-  ): Promise<WorkflowScopeRecord> {
-    const spec = {
-      kind: "candidate-body" as const,
-      seedKey: workflowLaneSeed({
-        parentPreviousCallKey: parent.previousCallKey,
-        ownerOperationPath: operation.path,
-        ownerKind: "candidate",
-        childKind: "candidate-body",
-      }),
-    };
-    for (let retry = 0; retry < MAX_REVISION_RETRIES; retry++) {
-      try {
-        const result = this.database.createChildScopes(
-          this.database.readRun().revision,
-          operation.operationId,
-          [spec],
-          this.timestamp(),
-        );
-        if (result.created) await this.fault("after-child-scopes-preclaimed", operation);
-        return result.scopes[0]!;
-      } catch (error) {
-        if (error instanceof WorkflowRunDatabaseRevisionConflictError) continue;
-        throw error;
-      }
-    }
-    throw new Error("Could not preclaim workflow candidate body");
-  }
-
-  private async completeCandidateJoin(
-    parent: CursorScope,
-    operation: WorkflowOperationRecord,
-    bodyScope: WorkflowScopeRecord,
-    semanticKey: string,
-    policyHash: string,
-    value: WorkflowCandidateRuntimeValue,
-  ): Promise<string> {
-    return await this.completeSuccessfulStructure(operation, {
-      previousCallKey: parent.previousCallKey,
-      semanticKey,
-      policyHash,
-      outputOrder: ["candidate"],
-      lanes: [{
-        laneKey: "candidate",
-        scopeId: bodyScope.scopeId,
-        terminalKey: bodyScope.terminalKey!,
-        outcome: "success",
-      }],
-      result: value.result,
-      ...(value.artifacts?.length ? { artifacts: value.artifacts } : {}),
-    });
-  }
-
-  private async bindCandidateWorkspaceLanes(
-    scope: CursorScope,
-    workspaceIds: readonly string[],
-  ): Promise<void> {
-    if (!Array.isArray(workspaceIds) || new Set(workspaceIds).size !== workspaceIds.length) {
-      throw new TypeError("Workflow candidate workspace identities must be unique");
-    }
-    for (const workspaceId of workspaceIds) {
-      if (typeof workspaceId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:@/+~-]{0,255}$/u.test(workspaceId)) {
-        throw new TypeError("Workflow candidate workspace identity is invalid");
-      }
-      for (const binding of scope.branchLineage) {
-        let bound = false;
-        for (let retry = 0; retry < MAX_REVISION_RETRIES; retry++) {
-          try {
-            this.database.bindCandidateWorkspaceLane(this.database.readRun().revision, {
-              workspaceId,
-              groupOperationId: binding.groupOperationId,
-              laneKey: binding.laneKey,
-              at: this.timestamp(),
-            });
-            bound = true;
-            break;
-          } catch (error) {
-            if (error instanceof WorkflowRunDatabaseRevisionConflictError) continue;
-            throw error;
-          }
-        }
-        if (!bound) throw new Error(`Could not bind workflow candidate workspace ${workspaceId}`);
-      }
-    }
   }
 
   private async runLanes(
@@ -1183,7 +882,7 @@ export class WorkflowSemanticEngine {
       const completed = this.options.replay.completeStructuralJoin({
         operationId: operation.operationId,
         ...input,
-        kind: operation.kind as "parallel" | "map" | "candidate",
+        kind: operation.kind as "parallel" | "map",
         at: this.timestamp(),
       });
       return completed.joinKey;
@@ -1205,7 +904,7 @@ export class WorkflowSemanticEngine {
           previousCallKey: input.previousCallKey,
           semanticKey: input.semanticKey,
           callKey: joinKey,
-          kind: operation.kind as "parallel" | "map" | "candidate",
+          kind: operation.kind as "parallel" | "map",
           policyHash: input.policyHash,
           joinKey,
           outputOrder: input.outputOrder,
@@ -1257,7 +956,7 @@ export class WorkflowSemanticEngine {
           previousCallKey: input.previousCallKey,
           semanticKey: input.semanticKey,
           callKey: input.joinKey,
-          kind: operation.kind as "parallel" | "map" | "candidate",
+          kind: operation.kind as "parallel" | "map",
           policyHash: input.policyHash,
           joinKey: input.joinKey,
           outputOrder: input.outputOrder,
@@ -1314,9 +1013,6 @@ export class WorkflowSemanticEngine {
           completionAuthority: settlement.completionAuthority,
           replayPolicy: settlement.replayPolicy,
           ...(settlement.outcome === "success" ? { result: settlement.result! } : { failure: settlement.failure! }),
-          ...(settlement.postWorkspaceCheckpointId ? {
-            postWorkspaceCheckpointId: settlement.postWorkspaceCheckpointId,
-          } : {}),
           ...(evidence?.artifacts?.length ? { artifacts: evidence.artifacts } : {}),
           at: this.timestamp(),
         });
@@ -1337,9 +1033,6 @@ export class WorkflowSemanticEngine {
       semanticKey: settlement.semanticKey,
       completionAuthority: settlement.completionAuthority,
       replayPolicy: settlement.outcome === "success" ? settlement.replayPolicy : "never",
-      ...(settlement.outcome === "success" && settlement.postWorkspaceCheckpointId ? {
-        postWorkspaceCheckpointId: settlement.postWorkspaceCheckpointId,
-      } : {}),
     };
     return await this.restoreCommitted(scope, adapter, input, semanticInput, completed, identity);
   }
@@ -1393,9 +1086,6 @@ export class WorkflowSemanticEngine {
           completionAuthority: identity.completionAuthority,
           replayPolicy: identity.replayPolicy,
           ...(terminal.outcome === "success" ? { result: terminal.result } : { failure: terminal.failure }),
-          ...(terminal.outcome === "success" && identity.postWorkspaceCheckpointId ? {
-            postWorkspaceCheckpointId: identity.postWorkspaceCheckpointId,
-          } : {}),
           at: this.timestamp(),
         });
       } catch (error) {
@@ -1536,18 +1226,8 @@ function normalizeIdentity(value: WorkflowEffectIdentity, kind: WorkflowEffectKi
   if (value.completionAuthority !== "finish-work" && value.completionAuthority !== "host-effect") {
     throw new TypeError(`Workflow ${kind} adapter returned an invalid completion authority`);
   }
-  if (!new Set(["immutable", "workspace", "never"]).has(value.replayPolicy)) {
+  if (!new Set(["immutable", "never"]).has(value.replayPolicy)) {
     throw new TypeError(`Workflow ${kind} adapter returned an invalid replay policy`);
-  }
-  if (kind === "apply" && value.replayPolicy !== "never") {
-    throw new TypeError("Workflow apply adapter must use never replay policy");
-  }
-  if (value.replayPolicy === "workspace") {
-    if (!value.workspace || !value.postWorkspaceCheckpointId) {
-      throw new TypeError(`Workflow ${kind} workspace effect lacks replay/checkpoint authority`);
-    }
-  } else if (value.workspace || value.postWorkspaceCheckpointId) {
-    throw new TypeError(`Workflow ${kind} non-workspace effect carries workspace authority`);
   }
   return value;
 }
@@ -1561,8 +1241,6 @@ function assertSettlementIdentity(
   if (settlement.semanticKey !== identity.semanticKey
     || settlement.completionAuthority !== identity.completionAuthority
     || (settlement.outcome === "success" && settlement.replayPolicy !== identity.replayPolicy)
-    || (settlement.outcome === "success"
-      && settlement.postWorkspaceCheckpointId !== identity.postWorkspaceCheckpointId)
     || (settlement.outcome === "failure" && settlement.replayPolicy !== "never")
     || (expectedOutcome !== undefined && settlement.outcome !== expectedOutcome)) {
     throw new WorkflowSemanticDriftError(
@@ -1725,7 +1403,7 @@ function branchError(failure: JsonObject): JsonObject {
 }
 
 function structuralFailure(
-  kind: "parallel" | "map" | "candidate",
+  kind: "parallel" | "map",
   laneKey: string,
   cause: JsonObject,
 ): JsonObject {

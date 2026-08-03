@@ -76,7 +76,7 @@ declare module "pi/workflows" {
   };
 
   export type ProfileSelector = `${"builtin" | "user" | "project"}:${string}`;
-  export type WorkspaceClass = "snapshot" | "candidate";
+  export type WorkspaceClass = "snapshot" | "proposal";
 
   interface TaskDescriptor {
     readonly [taskValue]: unknown;
@@ -106,7 +106,7 @@ declare module "pi/workflows" {
   }): AgentTask<Infer<S>, W>;
 
   export type CommandMode = "summary" | "text" | "json";
-  export type CommandEffect = "read-only" | "temporary" | "candidate";
+  export type CommandEffect = "read-only" | "temporary";
 
   export interface CommandTask<
     Mode extends CommandMode,
@@ -135,10 +135,6 @@ declare module "pi/workflows" {
     readonly [attachableValue]: true;
   }
 
-  export interface WorkspaceCheckpoint extends Artifact<JsonObject> {
-    readonly [opaqueValue]: "artifact";
-  }
-
   interface AttachableProduct {
     readonly [attachableValue]: true;
   }
@@ -150,7 +146,7 @@ declare module "pi/workflows" {
     output: Output;
     artifact: Artifact<Output>;
     published: readonly Artifact[];
-  } & (Workspace extends "candidate" ? { checkpoint: WorkspaceCheckpoint } : {})> & AttachableProduct;
+  }> & AttachableProduct;
 
   export interface CommandSummary extends JsonObject {
     ok: boolean;
@@ -182,22 +178,6 @@ declare module "pi/workflows" {
     readonly [opaqueValue]: "launch-snapshot";
   }
 
-  export interface CandidateWorkspace {
-    readonly [opaqueValue]: "candidate-workspace";
-  }
-
-  export interface Candidate<T extends JsonValue> {
-    readonly [opaqueValue]: "candidate-product";
-    readonly output: T;
-    readonly changedPaths: readonly string[];
-  }
-
-  export interface AcceptedCandidate<T extends JsonValue> {
-    readonly [opaqueValue]: "accepted-candidate-product";
-    readonly output: T;
-    readonly changedPaths: readonly string[];
-  }
-
   export interface BranchError {
     kind: "agent" | "command" | "output" | "control" | "infrastructure";
     summary: string;
@@ -207,132 +187,6 @@ declare module "pi/workflows" {
   export type Result<T, E> =
     | { readonly ok: true; readonly value: T }
     | { readonly ok: false; readonly error: E };
-
-  interface VerificationProduct extends AttachableProduct {
-    readonly [opaqueValue]: "verification-product";
-    readonly receiptId: string;
-    readonly artifact: Artifact;
-  }
-
-  export interface PassedVerification extends VerificationProduct {
-    readonly passed: true;
-    readonly status: "passed";
-  }
-
-  export interface NonPassedVerification extends VerificationProduct {
-    readonly passed: false;
-    readonly status: "failed" | "blocked";
-  }
-
-  export type Verification = PassedVerification | NonPassedVerification;
-
-  export interface Observation extends JsonObject {
-    observationId: string;
-    metricId: string;
-    outputId: string;
-    value: number;
-    samples: number[];
-  }
-
-  export interface MetricSummary extends JsonObject {
-    baseline: number;
-    current: number;
-    best: number;
-    relativeGain: number | null;
-    observationCount: number;
-  }
-
-  export interface MetricTarget extends JsonObject {
-    kind: "value" | "relativeGain" | "absoluteGain";
-    value: number;
-  }
-
-  export interface MetricImprovement extends JsonObject {
-    minimumAbsolute?: number;
-    minimumRelative?: number;
-  }
-
-  export interface MetricBase extends JsonObject {
-    output: string;
-    title?: string;
-    direction: "minimize" | "maximize";
-    unit?: string;
-    format?: "number" | "percent" | "duration" | "bytes";
-    aggregate?: "median" | "mean" | "min" | "max";
-  }
-
-  export interface PrimaryMetricPolicy extends MetricBase {
-    target?: MetricTarget;
-    improvement?: MetricImprovement;
-  }
-
-  export interface GuardrailMetricPolicy extends MetricBase {
-    reference: "baseline" | "best";
-    maximumAbsoluteRegression?: number;
-    maximumRelativeRegression?: number;
-  }
-
-  export interface ObservedMetricPolicy extends MetricBase {
-  }
-
-  export interface MetricPolicySet {
-    primary: PrimaryMetricPolicy;
-    guardrails?: readonly GuardrailMetricPolicy[];
-    observe?: readonly ObservedMetricPolicy[];
-  }
-
-  export interface SamplingPolicy extends JsonObject {
-    warmups: number;
-    samples: number;
-  }
-
-  export interface MetricPolicyEvaluation extends JsonObject {
-    acceptable: boolean;
-    summary: string;
-    violations: string[];
-  }
-
-  export interface MetricSet {
-    readonly [opaqueValue]: "metric-set";
-    readonly primary: {
-      reachedTarget(): boolean;
-    };
-    policy(): MetricPolicySet;
-    summary(): Record<string, MetricSummary>;
-    evaluate(measurement: Measurement): MetricPolicyEvaluation;
-  }
-
-  export interface Measurement extends AttachableProduct {
-    readonly measurementId: string;
-    readonly observations: Record<string, Observation>;
-    readonly diagnostics?: Artifact;
-    readonly artifact: Artifact;
-  }
-
-  export interface Rejection extends JsonObject {
-    receiptId: string;
-    changedPaths: string[];
-    reason: string;
-  }
-
-  export interface ApplyReceipt extends JsonObject {
-    applied: true;
-    receiptId: string;
-    changedPaths: string[];
-  }
-
-  export interface ExperimentMetadata extends JsonObject {
-    hypothesis: string;
-    changeSummary: string;
-    expectedEffect: string;
-    nextFocus: string;
-  }
-
-  export interface ExperimentSummary extends JsonObject {
-    experimentId: string;
-    disposition: "accepted" | "rejected";
-    learned: string;
-  }
 
   export interface UnrollItem {
     readonly key: string;
@@ -352,27 +206,17 @@ declare module "pi/workflows" {
     ): Promise<AgentResult<T, "snapshot">>;
 
     agent<T extends JsonObject>(
-      task: AgentTask<T, "candidate">,
+      task: AgentTask<T, "proposal">,
       invocation: {
-        workspace: CandidateWorkspace;
         prompt: string;
         artifacts?: Readonly<Record<string, ArtifactInput>>;
         title?: string;
       },
-    ): Promise<AgentResult<T, "candidate">>;
+    ): Promise<AgentResult<T, "proposal">>;
 
     command<M extends CommandMode>(
       task: CommandTask<M, "read-only" | "temporary">,
       invocation?: { args?: Readonly<Record<string, string | number | boolean>>; title?: string },
-    ): Promise<CommandResult<M>>;
-
-    command<M extends CommandMode>(
-      task: CommandTask<M, "candidate">,
-      invocation: {
-        workspace: CandidateWorkspace;
-        args?: Readonly<Record<string, string | number | boolean>>;
-        title?: string;
-      },
     ): Promise<CommandResult<M>>;
 
     parallel<const B extends Readonly<Record<string, () => Promise<unknown>>>>(
@@ -422,55 +266,6 @@ declare module "pi/workflows" {
       title?: string;
     }): Promise<Infer<S>>;
 
-    metrics(policy: MetricPolicySet, sampling?: SamplingPolicy): MetricSet;
-
-    measure(
-      profile: ProfileSelector | MeasurementProfileSelector,
-      metrics: MetricSet,
-      options?: { candidate?: Candidate<JsonValue>; title?: string },
-    ): Promise<Measurement>;
-
-    candidate<T extends JsonValue>(
-      body: (workspace: CandidateWorkspace) => Promise<T>,
-      options?: {
-        base?: LaunchSnapshot | AcceptedCandidate<JsonValue>;
-        writes?: readonly string[] | {
-          allow: readonly string[];
-          deny?: readonly string[];
-        };
-        title?: string;
-      },
-    ): Promise<Candidate<T>>;
-
-    verify<T extends JsonValue>(
-      candidate: Candidate<T>,
-      profile: ProfileSelector,
-    ): Promise<Verification>;
-
-    accept<T extends JsonValue>(
-      candidate: Candidate<T>,
-      evidence: {
-        verification: PassedVerification;
-        measurement?: Measurement;
-      },
-    ): Promise<AcceptedCandidate<T>>;
-
-    reject<T extends JsonValue>(
-      candidate: Candidate<T>,
-      evidence: {
-        reason: string;
-        verification?: Verification;
-        measurement?: Measurement;
-      },
-    ): Promise<Rejection>;
-
-    recordExperiment(request: {
-      candidate: Candidate<ExperimentMetadata>;
-      measurement: Measurement;
-      learned: string;
-    }): Promise<ExperimentSummary>;
-
-    apply<T extends JsonValue>(candidate: AcceptedCandidate<T>): Promise<ApplyReceipt>;
   }
 
   export interface WorkflowDefinition<Input extends JsonObject, Output extends JsonValue> {

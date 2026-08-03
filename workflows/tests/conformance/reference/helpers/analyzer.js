@@ -1,7 +1,7 @@
 // Executable oracle for the workflow runtime conformance contract.
 import { parse } from "acorn";
 
-const CONCURRENT_FORBIDDEN = new Set(["ask", "apply"]);
+const CONCURRENT_FORBIDDEN = new Set(["ask"]);
 
 export function analyzeHelpers(source) {
   const ast = parse(source, { ecmaVersion: 2022, sourceType: "module" });
@@ -122,7 +122,6 @@ function markCallbacks(call, method, bindings, result) {
     result.set(fn, values);
   };
   if (method === "map") mark(call.arguments[1], "concurrent");
-  else if (method === "candidate") mark(call.arguments[0], "candidate");
   else if (method === "parallel") {
     const branches = call.arguments[0];
     if (branches?.type !== "ObjectExpression") throw new Error("flow.parallel branches must be a literal object");
@@ -172,7 +171,6 @@ function isExactStructuredCallback(parent, node, parents) {
   if (parent?.type === "CallExpression") {
     const method = flowMethod(parent);
     if (method === "map") return parent.arguments[1] === node;
-    if (method === "candidate") return parent.arguments[0] === node;
   }
   if (parent?.type !== "Property" || parent.value !== node) return false;
   const object = parents.get(parent)?.parent;

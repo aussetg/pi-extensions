@@ -5,8 +5,8 @@ import type {
 } from "../definition/workflow-language.js";
 import {
   WORKFLOW_DESCRIPTOR_KINDS,
-  WORKFLOW_PRODUCT_KINDS,
-  WORKFLOW_REFERENCE_KINDS,
+  WORKFLOW_INTERNAL_PRODUCT_KINDS,
+  WORKFLOW_INTERNAL_REFERENCE_KINDS,
 } from "../definition/workflow-language.js";
 import type { WorkflowDescriptor } from "../definition/workflow-types.js";
 import { stableHash } from "../utils/hashes.js";
@@ -175,7 +175,7 @@ export function assertDescriptorIdentity(value: WorkflowDescriptorIdentity): voi
 }
 
 export function assertProductIdentity(value: WorkflowProductIdentity): void {
-  if (!plainRecord(value) || !WORKFLOW_PRODUCT_KINDS.includes(value.kind as never)
+  if (!plainRecord(value) || !WORKFLOW_INTERNAL_PRODUCT_KINDS.includes(value.kind as never)
     || typeof value.authorityId !== "string" || !AUTHORITY_ID.test(value.authorityId)
     || typeof value.authorityHash !== "string" || !HASH.test(value.authorityHash)
     || !exactKeys(value, ["kind", "authorityId", "authorityHash"])) {
@@ -184,7 +184,7 @@ export function assertProductIdentity(value: WorkflowProductIdentity): void {
 }
 
 export function assertReferenceIdentity(value: WorkflowReferenceIdentity): void {
-  if (!plainRecord(value) || !WORKFLOW_REFERENCE_KINDS.includes(value.kind as never)
+  if (!plainRecord(value) || !WORKFLOW_INTERNAL_REFERENCE_KINDS.includes(value.kind as never)
     || typeof value.authorityId !== "string" || !AUTHORITY_ID.test(value.authorityId)
     || typeof value.authorityHash !== "string" || !HASH.test(value.authorityHash)
     || !exactKeys(value, ["kind", "authorityId", "authorityHash"])) {

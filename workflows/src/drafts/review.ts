@@ -207,7 +207,9 @@ async function validateResources(
     const routeByProfile = new Map(routeSnapshot.routes.map(route => [route.profileId, route]));
     for (const selection of resolved) {
       resolveAgentTools(snapshotAgentProfile(selection.profile), {
-        workspace: selection.workspace,
+        workspace: selection.workspace === "proposal"
+          ? "candidate"
+          : selection.workspace,
         network: selection.network,
       }, options.executorDescriptor);
     }

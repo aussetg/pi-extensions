@@ -43,6 +43,10 @@ import {
   humanizeWorkflowName,
   workflowDisplayName,
 } from "./workflow-run-presentation.js";
+import {
+  readWorkflowProposalUi,
+  workflowProposalAttention,
+} from "./workflow-proposal-read-model.js";
 
 export const WORKFLOW_CONSOLE_READ_LIMITS = Object.freeze({
   catalogEntries: 256,
@@ -91,7 +95,7 @@ export interface WorkflowConsoleReadRequest {
 }
 
 export interface WorkflowConsoleReadIssue {
-  source: "definition" | "run";
+  source: "definition" | "run" | "proposal";
   reference: string;
   summary: string;
 }
@@ -277,7 +281,29 @@ export class WorkflowConsoleReadModel {
       }
     }
 
-    const availableAttention = runs.flatMap(attentionFromRun).sort(compareAttention);
+    let proposalAttention: WorkflowConsoleAttention[] = [];
+    try {
+      const workflowByRunId = new Map(
+        runs.map(run => [run.runId, run.workflowId]),
+      );
+      proposalAttention = readWorkflowProposalUi(canonicalProjectRoot)
+        .map(projection => workflowProposalAttention(
+          projection,
+          projection.runId
+            ? workflowByRunId.get(projection.runId)
+            : undefined,
+        ));
+    } catch (error) {
+      pushIssue(issues, this.limits.issues, {
+        source: "proposal",
+        reference: canonicalProjectRoot,
+        summary: errorText(error),
+      });
+    }
+    const availableAttention = [
+      ...runs.flatMap(attentionFromRun),
+      ...proposalAttention,
+    ].sort(compareAttention);
     const attention: WorkflowConsoleAttention[] = [];
     let attentionBytes = 0;
     for (const item of availableAttention) {
