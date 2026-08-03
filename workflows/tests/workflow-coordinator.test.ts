@@ -12,10 +12,24 @@ import { WorkflowRunCatalog } from "../src/persistence/run-catalog.js";
 import { WorkflowRegistry } from "../src/registry/structured-workflows.js";
 import { prepareWorkflowResources } from "../src/runtime/prepare-resources.js";
 import {
+  PrivilegedProposalCoordinatorService,
+  UserWorkflowCoordinatorService,
   WorkflowCoordinatorAlreadyRunningError,
   WorkflowCoordinatorService,
+  resolveWorkflowCoordinatorTarget,
+  workflowCoordinatorRoute,
 } from "../src/runtime/coordinator-service.js";
-import { coordinatorUnitName } from "../src/runtime/coordinator-identity.js";
+import {
+  assertCoordinatorProcessIdentity,
+  coordinatorUnitName,
+  proposalCoordinatorUnitName,
+} from "../src/runtime/coordinator-identity.js";
+import {
+  encodeWorkflowPrivilegedLaunchRequest,
+  encodeWorkflowPrivilegedLaunchResponse,
+  parseWorkflowPrivilegedLaunchRequest,
+  parseWorkflowPrivilegedLaunchResponse,
+} from "../src/runtime/privileged-launch-contract.js";
 import { WorkflowNamedService } from "../src/runtime/named-workflow-service.js";
 import { WorkflowRunCoordinator } from "../src/runtime/run-coordinator.js";
 import { WorkflowControlClient } from "../src/runtime/workflow-control-client.js";
@@ -37,6 +51,188 @@ afterEach(async () => {
 });
 
 describe("production workflow coordinator", () => {
+  it("uses one exact run-id-only privileged launch protocol", () => {
+    const runId = "flow_0123456789abcdef0123456789abcdef";
+    const request = encodeWorkflowPrivilegedLaunchRequest(runId);
+    expect(Buffer.from(request).toString("ascii"))
+      .toBe(`launch-v1 ${runId}\n`);
+    expect(parseWorkflowPrivilegedLaunchRequest(request)).toEqual({ runId });
+    expect(() => parseWorkflowPrivilegedLaunchRequest(
+      Buffer.from(`launch-v1 ${runId} /tmp/run\n`),
+    )).toThrow("invalid length");
+    expect(() => parseWorkflowPrivilegedLaunchRequest(
+      Buffer.from(`launch-v1 ${runId}\r\n`),
+    )).toThrow("invalid length");
+    expect(() => encodeWorkflowPrivilegedLaunchRequest(
+      "flow_0123456789abcdef",
+    )).toThrow("Invalid exact workflow run id");
+
+    for (const response of [
+      { status: "started" as const },
+      { status: "already-active" as const },
+      { status: "rejected" as const, code: "run-not-admitted" as const },
+    ]) {
+      expect(parseWorkflowPrivilegedLaunchResponse(
+        encodeWorkflowPrivilegedLaunchResponse(response),
+      )).toEqual(response);
+    }
+    expect(() => parseWorkflowPrivilegedLaunchResponse(
+      Buffer.from("error-v1 arbitrary-error\n"),
+    )).toThrow("Invalid privileged launch response");
+  });
+
+  it("routes only the fixed proposal-native set to privilege", () => {
+    for (const workflowId of [
+      "builtin:coding",
+      "builtin:execute-plan",
+      "builtin:goal",
+      "builtin:optimize",
+    ]) {
+      expect(workflowCoordinatorRoute(workflowId))
+        .toBe("privileged-proposal");
+    }
+    for (const workflowId of [
+      "builtin:research",
+      "builtin:package-audit",
+      "user:coding",
+      "project:goal",
+    ]) {
+      expect(workflowCoordinatorRoute(workflowId)).toBe("user");
+    }
+  });
+
+  it("sends no proposal launch authority except the exact run id", async () => {
+    const runId = "flow_0123456789abcdef0123456789abcdef";
+    const unit = proposalCoordinatorUnitName(runId);
+    const exchange = vi.fn(async (request: Uint8Array) => {
+      expect(parseWorkflowPrivilegedLaunchRequest(request)).toEqual({ runId });
+      expect(Buffer.from(request).toString("ascii")).not.toContain("/runs/");
+      return encodeWorkflowPrivilegedLaunchResponse({ status: "started" });
+    });
+    const inspect = vi.fn(async (inspectedRunId: string) => ({
+      unit: proposalCoordinatorUnitName(inspectedRunId),
+      loadState: "loaded",
+      activeState: "active",
+      subState: "running",
+      result: "success",
+    }));
+    const service = new PrivilegedProposalCoordinatorService({
+      transport: { exchange },
+      inspector: { inspect },
+    });
+    const target = {
+      runId,
+      workflowId: "builtin:coding" as const,
+      runDirectory: `/private/caller/path/${runId}`,
+    };
+
+    await expect(service.launch(target)).resolves.toEqual({
+      runId,
+      workflowId: "builtin:coding",
+      route: "privileged-proposal",
+      unit,
+    });
+    await expect(service.inspect(target)).resolves.toMatchObject({
+      runId,
+      route: "privileged-proposal",
+      unit,
+      activeState: "active",
+    });
+    expect(exchange).toHaveBeenCalledOnce();
+    expect(inspect).toHaveBeenCalledWith(runId);
+
+    exchange.mockResolvedValueOnce(
+      encodeWorkflowPrivilegedLaunchResponse({
+        status: "already-active",
+      }),
+    );
+    await expect(service.launch(target))
+      .rejects.toBeInstanceOf(WorkflowCoordinatorAlreadyRunningError);
+
+    exchange.mockResolvedValueOnce(
+      encodeWorkflowPrivilegedLaunchResponse({
+        status: "rejected",
+        code: "run-not-admitted",
+      }),
+    );
+    await expect(service.launch(target))
+      .rejects.toThrow("run-not-admitted");
+  });
+
+  it("routes resolved targets without exposing a backend through callers", async () => {
+    const userRunId = "flow_11111111111111111111111111111111";
+    const proposalRunId = "flow_22222222222222222222222222222222";
+    const user = {
+      route: "user" as const,
+      launch: vi.fn(async target => ({
+        runId: target.runId,
+        workflowId: target.workflowId,
+        route: "user" as const,
+        unit: coordinatorUnitName(target.runId),
+      })),
+      inspect: vi.fn(),
+    };
+    const privileged = {
+      route: "privileged-proposal" as const,
+      launch: vi.fn(async target => ({
+        runId: target.runId,
+        workflowId: target.workflowId,
+        route: "privileged-proposal" as const,
+        unit: proposalCoordinatorUnitName(target.runId),
+      })),
+      inspect: vi.fn(),
+    };
+    const targetResolver = vi.fn(async (runDirectory: string) => {
+      const runId = path.basename(runDirectory);
+      return {
+        runId,
+        workflowId: runId === proposalRunId
+          ? "builtin:coding" as const
+          : "builtin:research" as const,
+        runDirectory,
+      };
+    });
+    const service = new WorkflowCoordinatorService({
+      user,
+      privileged,
+      targetResolver,
+    });
+
+    await service.launch(`/runs/${userRunId}`);
+    await service.launch(`/runs/${proposalRunId}`);
+
+    expect(user.launch).toHaveBeenCalledOnce();
+    expect(privileged.launch).toHaveBeenCalledOnce();
+    expect(privileged.launch.mock.calls[0]![0]).toEqual({
+      runId: proposalRunId,
+      workflowId: "builtin:coding",
+      runDirectory: `/runs/${proposalRunId}`,
+    });
+  });
+
+  it("binds proposal coordinator process identity to its separate unit", () => {
+    const runId = "flow_0123456789abcdef0123456789abcdef";
+    const unit = proposalCoordinatorUnitName(runId);
+    expect(assertCoordinatorProcessIdentity(
+      runId,
+      "builtin:coding",
+      {
+        expectedUnit: unit,
+        invocationId: "a".repeat(32),
+        cgroupText: `0::/system.slice/${unit}\n`,
+      },
+    )).toBe(unit);
+    expect(() => assertCoordinatorProcessIdentity(
+      runId,
+      "builtin:coding",
+      {
+        expectedUnit: coordinatorUnitName(runId),
+        invocationId: "a".repeat(32),
+        cgroupText: `0::/system.slice/${coordinatorUnitName(runId)}\n`,
+      },
+    )).toThrow("expected unit");
+  });
+
   it("executes its exact snapshotted TypeScript and persists the workflow result", async () => {
     const fixture = await createPreparedRun(`
       import { workflow, schema as s } from "pi/workflows";
@@ -76,10 +272,13 @@ describe("production workflow coordinator", () => {
         async run(_flow, args) { return { value: args.value }; },
       });
     `, { value: "systemd" });
-    const service = new WorkflowCoordinatorService();
-    let launched: Awaited<ReturnType<WorkflowCoordinatorService["launch"]>> | undefined;
+    const service = new UserWorkflowCoordinatorService();
+    let launched:
+      | Awaited<ReturnType<UserWorkflowCoordinatorService["launch"]>>
+      | undefined;
     try {
-      launched = await service.launch(fixture.runDir);
+      const target = await resolveWorkflowCoordinatorTarget(fixture.runDir);
+      launched = await service.launch(target);
       expect(launched.unit).toBe(coordinatorUnitName(fixture.runId));
       const completion = await launched.handle.wait();
       expect(completion.outcome).toBe("success");

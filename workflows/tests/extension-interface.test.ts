@@ -84,7 +84,7 @@ describe("workflow extension interface", () => {
 
   it("refuses launch from a session other than the bound primary session", async () => {
     const service = new WorkflowNamedService(fakePi([], [], new Map()) as any, {
-      coordinator: { launcher: {}, launch: vi.fn() } as any,
+      coordinator: { inspect: vi.fn(), launch: vi.fn() } as any,
     });
     service.bindContext(context("primary", process.cwd()) as any);
     await expect(service.invoke({ name: "builtin:research", args: {}, mode: "await" }, "model",

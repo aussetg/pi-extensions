@@ -10,7 +10,7 @@ import {
 } from "../persistence/run-database.js";
 import {
   assertCurrentCoordinatorProcessIdentity,
-  coordinatorUnitName,
+  coordinatorUnitNameForWorkflow,
 } from "./coordinator-identity.js";
 import { COORDINATOR_TELEMETRY_LIMITS } from "./agent-progress-limits.js";
 import { executePreparedWorkflowRun } from "./prepared-workflow-run.js";
@@ -19,7 +19,10 @@ const SETTLED = new Set(["waiting", "paused", "completed", "failed", "stopped"])
 
 export interface WorkflowRunCoordinatorOptions {
   pollIntervalMs?: number;
-  processIdentityCheck?: false | ((runId: string) => void | Promise<void>);
+  processIdentityCheck?: false | ((
+    runId: string,
+    workflowId: string,
+  ) => void | Promise<void>);
   execute?: (database: WorkflowRunDatabase, signal: AbortSignal) => Promise<unknown>;
   inbox?: false | {
     recordRunDirectory(runDirectory: string): Promise<number>;
@@ -42,7 +45,9 @@ export class WorkflowRunCoordinator {
     this.runDir = path.resolve(runDir);
     this.pollIntervalMs = options.pollIntervalMs ?? 100;
     this.identityCheck = options.processIdentityCheck === undefined
-      ? async runId => { await assertCurrentCoordinatorProcessIdentity(runId); }
+      ? async (runId, workflowId) => {
+          await assertCurrentCoordinatorProcessIdentity(runId, workflowId);
+        }
       : options.processIdentityCheck;
     this.execute = options.execute ?? (async (database, signal) =>
       await executePreparedWorkflowRun(this.runDir, database, signal));
@@ -59,8 +64,16 @@ export class WorkflowRunCoordinator {
     try {
       const initial = database.readRun();
       if (path.basename(this.runDir) !== initial.runId) throw new Error("Coordinator run directory and database identity differ");
-      if (this.identityCheck) await this.identityCheck(initial.runId);
-      const coordinator = { unit: coordinatorUnitName(initial.runId), pid: process.pid };
+      if (this.identityCheck) {
+        await this.identityCheck(initial.runId, initial.workflow.id);
+      }
+      const coordinator = {
+        unit: coordinatorUnitNameForWorkflow(
+          initial.runId,
+          initial.workflow.id,
+        ),
+        pid: process.pid,
+      };
       try {
         if (database.startCoordinatorTelemetry({
           ...coordinator,

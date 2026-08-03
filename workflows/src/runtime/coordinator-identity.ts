@@ -1,10 +1,27 @@
 import fs from "node:fs";
+import {
+  isProposalNativeWorkflow,
+} from "../proposals/workflow-kinds.js";
 
 const RUN_ID = /^flow_[a-f0-9]{32}$/;
 
 export function coordinatorUnitName(runId: string): string {
   if (!RUN_ID.test(runId)) throw new TypeError("Invalid coordinator run id");
   return `pi-workflow-coordinator-${runId.slice(5)}.service`;
+}
+
+export function proposalCoordinatorUnitName(runId: string): string {
+  if (!RUN_ID.test(runId)) throw new TypeError("Invalid coordinator run id");
+  return `pi-workflow-proposal-coordinator-${runId.slice(5)}.service`;
+}
+
+export function coordinatorUnitNameForWorkflow(
+  runId: string,
+  workflowId: string,
+): string {
+  return isProposalNativeWorkflow(workflowId)
+    ? proposalCoordinatorUnitName(runId)
+    : coordinatorUnitName(runId);
 }
 
 export interface CoordinatorProcessIdentity {
@@ -20,9 +37,10 @@ export interface CoordinatorProcessIdentity {
  */
 export function assertCoordinatorProcessIdentity(
   runId: string,
+  workflowId: string,
   identity: CoordinatorProcessIdentity,
 ): string {
-  const unit = coordinatorUnitName(runId);
+  const unit = coordinatorUnitNameForWorkflow(runId, workflowId);
   if (identity.expectedUnit !== unit) throw new Error(`Coordinator expected unit is not ${unit}`);
   if (!identity.invocationId || !/^[a-f0-9]{32}$/.test(identity.invocationId)) {
     throw new Error("Coordinator has no valid systemd invocation identity");
@@ -34,9 +52,12 @@ export function assertCoordinatorProcessIdentity(
   return unit;
 }
 
-export async function assertCurrentCoordinatorProcessIdentity(runId: string): Promise<string> {
+export async function assertCurrentCoordinatorProcessIdentity(
+  runId: string,
+  workflowId: string,
+): Promise<string> {
   const cgroupText = await fs.promises.readFile("/proc/self/cgroup", "utf8");
-  return assertCoordinatorProcessIdentity(runId, {
+  return assertCoordinatorProcessIdentity(runId, workflowId, {
     expectedUnit: process.env.PI_WORKFLOW_COORDINATOR_UNIT,
     invocationId: process.env.INVOCATION_ID,
     cgroupText,

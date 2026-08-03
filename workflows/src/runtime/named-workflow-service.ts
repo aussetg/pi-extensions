@@ -16,8 +16,11 @@ import type { WorkflowInspectorPageKind, WorkflowRunProjection } from "../projec
 import { projectRoot } from "../persistence/paths.js";
 import { WorkflowRegistry } from "../registry/structured-workflows.js";
 import type { JsonObject, JsonValue } from "../types.js";
-import { coordinatorUnitName } from "./coordinator-identity.js";
-import { WorkflowCoordinatorAlreadyRunningError, WorkflowCoordinatorService } from "./coordinator-service.js";
+import {
+  WorkflowCoordinatorAlreadyRunningError,
+  WorkflowCoordinatorService,
+  type WorkflowCoordinatorRuntime,
+} from "./coordinator-service.js";
 import type { WorkflowNamedClient, WorkflowNamedResult, WorkflowRunSummary } from "./named-workflow-types.js";
 import { WorkflowControlClient } from "./workflow-control-client.js";
 
@@ -35,7 +38,7 @@ interface WorkflowLaunchBinding {
 export class WorkflowNamedService implements WorkflowNamedClient {
   readonly registry: WorkflowRegistry;
   readonly catalog: WorkflowRunCatalog;
-  readonly coordinator: WorkflowCoordinatorService;
+  readonly coordinator: WorkflowCoordinatorRuntime;
   readonly controls: WorkflowControlClient;
   readonly agentExecutorDescriptor = sdkAgentWorkerDescriptor();
   private readonly commandExecutorDescriptor = sandboxedCommandExecutorDescriptor();
@@ -48,7 +51,7 @@ export class WorkflowNamedService implements WorkflowNamedClient {
   constructor(private readonly pi: ExtensionAPI, options: {
     registry?: WorkflowRegistry;
     catalog?: WorkflowRunCatalog;
-    coordinator?: WorkflowCoordinatorService;
+    coordinator?: WorkflowCoordinatorRuntime;
   } = {}) {
     this.registry = options.registry ?? new WorkflowRegistry();
     this.catalog = options.catalog ?? new WorkflowRunCatalog();
@@ -307,7 +310,9 @@ export class WorkflowNamedService implements WorkflowNamedClient {
         );
       }
       if (SETTLED.has(run.status)) return run;
-      const unit = await this.coordinator.launcher.inspect(coordinatorUnitName(run.runId));
+      const unit = await this.coordinator.inspect(
+        launched.entry.paths.root,
+      );
       if (!["active", "activating", "deactivating", "reloading"].includes(unit.activeState)) {
         try { await this.coordinator.launch(launched.entry.paths.root); }
         catch (error) { if (!(error instanceof WorkflowCoordinatorAlreadyRunningError)) throw error; }
@@ -352,7 +357,9 @@ export class WorkflowNamedService implements WorkflowNamedClient {
         if ((run.status === "queued" || run.status === "running")
           && Date.now() - lastCoordinatorProbe >= COORDINATOR_PROBE_MS) {
           lastCoordinatorProbe = Date.now();
-          const state = await this.coordinator.launcher.inspect(coordinatorUnitName(run.runId));
+          const state = await this.coordinator.inspect(
+            value.entry.paths.root,
+          );
           if (!["active", "activating", "deactivating", "reloading"].includes(state.activeState)) {
             try { await this.coordinator.launch(value.entry.paths.root); }
             catch (error) {

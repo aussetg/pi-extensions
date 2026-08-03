@@ -379,7 +379,7 @@ describe("workflow launch pipeline", () => {
     } as never, {
       registry,
       catalog,
-      coordinator: { launch, launcher: { inspect: vi.fn() } } as never,
+      coordinator: { launch, inspect: vi.fn() } as never,
     });
     const context = {
       cwd: fixture.project,

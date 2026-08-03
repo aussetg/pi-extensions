@@ -4,8 +4,10 @@ import { WorkflowRunCatalog, workflowShortRunIds, type WorkflowRunCatalogEntry }
 import { WorkflowRunDatabase } from "../persistence/run-database.js";
 import type { JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
-import { coordinatorUnitName } from "./coordinator-identity.js";
-import { WorkflowCoordinatorAlreadyRunningError, WorkflowCoordinatorService } from "./coordinator-service.js";
+import {
+  WorkflowCoordinatorAlreadyRunningError,
+  type WorkflowCoordinatorRuntime,
+} from "./coordinator-service.js";
 import type { WorkflowDeletionChallenge, WorkflowHumanChallenge, WorkflowRunSummary } from "./named-workflow-types.js";
 
 const CONTROL_WAIT_TIMEOUT_MS = 10_000;
@@ -13,7 +15,10 @@ const CONTROL_POLL_INTERVAL_MS = 50;
 const CONTROL_WAKE_RETRY_MS = 250;
 
 export class WorkflowControlClient {
-  constructor(readonly catalog: WorkflowRunCatalog, readonly coordinator: WorkflowCoordinatorService) {}
+  constructor(
+    readonly catalog: WorkflowRunCatalog,
+    readonly coordinator: WorkflowCoordinatorRuntime,
+  ) {}
 
   pause(runRef: string, ctx: ExtensionContext) { return this.simple(runRef, "pause", ctx); }
   resume(runRef: string, ctx: ExtensionContext) { return this.simple(runRef, "resume", ctx); }
@@ -106,7 +111,8 @@ export class WorkflowControlClient {
   async deleteRun(runRef: string, challenge: string, ctx: ExtensionContext): Promise<void> {
     const prepared = await this.deletionChallenge(runRef, ctx);
     if (prepared.token !== challenge) throw new Error("Workflow deletion challenge is stale");
-    const state = await this.coordinator.launcher.inspect(coordinatorUnitName(prepared.summary.runId));
+    const entry = await this.catalog.resolve(prepared.summary.runId);
+    const state = await this.coordinator.inspect(entry.paths.root);
     if (["active", "activating", "deactivating", "reloading"].includes(state.activeState)) throw new Error("Workflow coordinator is active");
     await this.catalog.delete(prepared.summary.runId);
   }
