@@ -4,6 +4,7 @@ import {
   WorkflowRunDatabaseReader,
 } from "../persistence/run-database.js";
 import type {
+  WorkflowProjectBindingRecord,
   WorkflowRunRecord,
 } from "../persistence/run-database-types.js";
 import {
@@ -73,6 +74,7 @@ export interface PreparedWorkflowPrivilegedRun {
   run: WorkflowRunRecord;
   runDirectory: string;
   proposalContext: WorkflowProposalRunContext;
+  projectBinding: WorkflowProjectBindingRecord;
   binding: WorkflowPrivilegedRunBinding;
   existing: boolean;
 }
@@ -259,22 +261,25 @@ export async function prepareWorkflowPrivilegedRun(
   options.onStage?.("database-snapshot");
   let reader: WorkflowRunDatabaseReader | undefined;
   let run: WorkflowRunRecord;
+  let projectBinding: WorkflowProjectBindingRecord;
   try {
     reader = WorkflowRunDatabaseReader.open(validationDatabasePath);
     reader.validateIntegrity();
     run = reader.readRun();
-    const projectBinding = reader.readProjectBinding();
+    const storedProjectBinding = reader.readProjectBinding();
     if (
       run.runId !== runId
       || !isProposalNativeWorkflow(run.workflow.id)
-      || !projectBinding
-      || projectBinding.runId !== runId
-      || projectBinding.bootstrapFormat !== "pi-workflow-proposal-source"
-      || projectBinding.bindingHash !== run.projectBindingHash
+      || !storedProjectBinding
+      || storedProjectBinding.runId !== runId
+      || storedProjectBinding.bootstrapFormat
+        !== "pi-workflow-ancestor-source"
+      || storedProjectBinding.bindingHash !== run.projectBindingHash
       || !["queued", "running", "waiting", "paused"].includes(run.status)
     ) {
       throw new Error("Run database is not an admitted proposal workflow");
     }
+    projectBinding = storedProjectBinding;
   } catch (error) {
     throw new WorkflowPrivilegedRunBindingError(
       "run-invalid",
@@ -301,14 +306,13 @@ export async function prepareWorkflowPrivilegedRun(
       invocation.workflowId !== run.workflow.id
       || invocation.snapshotHash !== run.workflow.snapshotHash
       || invocation.definitionHash !== run.workflow.definitionHash
-      || context.storageRoot !== path.join(
-        policy.agentDir,
-        "workflow-projects",
-        context.projectId,
-      )
       || context.databasePath !== path.join(
-        context.storageRoot,
+        runDirectory,
         "proposal.sqlite",
+      )
+      || context.evidenceRoot !== path.join(
+        runDirectory,
+        "proposal-evidence",
       )
       || !contained(policy.userHome, context.hostProjectRoot)
       || !contained(context.hostProjectRoot, context.hostProjectCwd)
@@ -318,7 +322,7 @@ export async function prepareWorkflowPrivilegedRun(
     await Promise.all([
       assertRealStorageDirectory(context.hostProjectRoot, policy),
       assertRealStorageDirectory(context.hostProjectCwd, policy),
-      assertRealStorageDirectory(context.storageRoot, policy),
+      assertRealStorageDirectory(context.evidenceRoot, policy),
       assertControlledProposalDatabase(context.databasePath, policy),
     ]);
     proposalContext = context;
@@ -373,6 +377,7 @@ export async function prepareWorkflowPrivilegedRun(
       run,
       runDirectory,
       proposalContext,
+      projectBinding,
       binding: normalized,
       existing: true,
     };
@@ -391,6 +396,7 @@ export async function prepareWorkflowPrivilegedRun(
     run,
     runDirectory,
     proposalContext,
+    projectBinding,
     binding,
     existing: false,
   };

@@ -33,7 +33,7 @@ import {
   type WorkflowProposalRunContext,
 } from "../proposals/run-context.js";
 import {
-  openWorkflowProposalProject,
+  openWorkflowAncestorProposalProject,
   type WorkflowProposalProjectContext,
 } from "../proposals/project-service.js";
 import {
@@ -49,6 +49,13 @@ import {
   WORKFLOW_PROPOSAL_STORAGE_GID,
   WORKFLOW_PROPOSAL_STORAGE_UID,
 } from "../systemd/proposal-writer.js";
+import {
+  readWorkflowPrivilegedSourceSnapshot,
+} from "./privileged-physical-broker.js";
+import {
+  createWorkflowProjectPrefixView,
+} from "../workspaces/project-prefix-view.js";
+import { BtrfsNativeHelper } from "../workspaces/btrfs-native.js";
 
 export interface WorkflowReplayBinding {
   sourceRunId: string;
@@ -82,19 +89,58 @@ export async function executePreparedWorkflowRun(
   const workflow = parseWorkflow(snapshot.source, { fileName: `${snapshot.name}.flow.ts` });
   assertWorkflowStaticEffectResources(workflow, resources);
   const run = database.readRun();
-  const projectStorage = new WorkflowBtrfsProjectStorage(
-    runDir,
-    run.runId,
-    database,
-  );
-  const launch = await projectStorage.reconcile(signal);
-  if (run.workflow.snapshotHash !== snapshot.snapshotHash || run.staticResourcesHash !== resources.hash
-    || run.projectBindingHash !== launch.binding.bindingHash
-    || run.workflow.definitionHash !== snapshot.definitionHash) {
+  const projectBinding = database.readProjectBinding();
+  if (
+    !projectBinding
+    || run.workflow.snapshotHash !== snapshot.snapshotHash
+    || run.staticResourcesHash !== resources.hash
+    || run.projectBindingHash !== projectBinding.bindingHash
+    || run.workflow.definitionHash !== snapshot.definitionHash
+  ) {
     throw new Error("Prepared workflow authority differs from its run database");
   }
-  const projectRoot = launch.root;
-  const projectCwd = launch.cwd;
+  const proposalSource = proposalRunContext
+    ? await readWorkflowPrivilegedSourceSnapshot(
+        exactBindingRoot(),
+        run.runId,
+      )
+    : undefined;
+  const launch = proposalSource
+    ? undefined
+    : await new WorkflowBtrfsProjectStorage(
+        runDir,
+        run.runId,
+        database,
+      ).reconcile(signal);
+  if (
+    proposalSource
+      ? projectBinding.bootstrapFormat !== "pi-workflow-ancestor-source"
+      : (
+          !launch
+          || launch.binding.bindingHash !== projectBinding.bindingHash
+        )
+  ) {
+    throw new Error("Prepared workflow project source changed authority");
+  }
+  const sourceHelper = proposalSource ? new BtrfsNativeHelper() : undefined;
+  const sourceView = proposalSource
+    ? await createWorkflowProjectPrefixView({
+        runId: run.runId,
+        objectParent: path.dirname(proposalSource.objectRoot),
+        objectId: proposalSource.objectId,
+        projectRelative: proposalSource.projectRelative,
+        cwdRelative: proposalSource.cwdRelative,
+        inspection: proposalSource.snapshot,
+        helperPath: path.join(
+          path.dirname(sourceHelper!.helperPath),
+          "workflow-idmap-mount",
+        ),
+        ...(signal ? { signal } : {}),
+      })
+    : undefined;
+  try {
+  const projectRoot = sourceView?.root ?? launch!.root;
+  const projectCwd = sourceView?.cwd ?? launch!.cwd;
   const authority = new WorkflowControlAuthorityRegistry(`${run.runId}:${snapshot.definitionHash}`);
   const artifacts = new WorkflowArtifactStore(runDir, database);
   const products = new WorkflowEffectProductFactory(authority, artifacts);
@@ -105,13 +151,14 @@ export async function executePreparedWorkflowRun(
     if (!isProposalNativeWorkflow(snapshot.workflowId)) {
       throw new Error("Only proposal-native workflows may carry proposal run authority");
     }
-    const agentDir = path.dirname(path.dirname(
-      proposalRunContext.storageRoot,
-    ));
-    proposalProject = await openWorkflowProposalProject({
-      projectRoot: proposalRunContext.hostProjectRoot,
-      projectCwd: proposalRunContext.hostProjectCwd,
-      agentDir,
+    if (!proposalSource) {
+      throw new Error("Proposal-native workflow lacks privileged source Q");
+    }
+    proposalProject = await openWorkflowAncestorProposalProject({
+      context: proposalRunContext,
+      source: proposalSource,
+      projectView: sourceView,
+      helper: sourceHelper,
       signal: signal ?? new AbortController().signal,
     });
     const lineage = proposalProject.database.readAcceptedLineage(
@@ -119,17 +166,11 @@ export async function executePreparedWorkflowRun(
     );
     if (
       proposalProject.projectId !== proposalRunContext.projectId
-      || proposalProject.storageRoot !== proposalRunContext.storageRoot
       || proposalProject.database.databasePath
         !== proposalRunContext.databasePath
       || !lineage
-      || lineage.acceptedObjectId
-        !== proposalRunContext.acceptedObjectId
-      || lineage.acceptedObjectReceiptHash
-        !== proposalRunContext.acceptedObjectReceiptHash
-      || lineage.acceptedAuthorityHash
-        !== proposalRunContext.acceptedAuthorityHash
-      || lineage.lineageHash !== proposalRunContext.acceptedLineageHash
+      || lineage.acceptedObjectId !== proposalSource.objectId
+      || lineage.acceptedObjectReceiptHash !== proposalSource.receiptHash
     ) {
       proposalProject.database.close();
       proposalProject = undefined;
@@ -197,9 +238,11 @@ export async function executePreparedWorkflowRun(
     {
       root: projectRoot,
       cwd: projectCwd,
-      objectId: launch.launch.objectId,
-      authorityHash: launch.launch.bindingHash,
-      mutationHead: launch.launch.bindingHash,
+      objectId: proposalSource?.objectId ?? launch!.launch.objectId,
+      authorityHash:
+        proposalSource?.receiptHash ?? launch!.launch.bindingHash,
+      mutationHead:
+        proposalSource?.receiptHash ?? launch!.launch.bindingHash,
     },
     telemetry,
     proposalLifecycle
@@ -364,6 +407,9 @@ export async function executePreparedWorkflowRun(
     await protocol.close();
     proposalProject?.database.close();
   }
+  } finally {
+    await sourceView?.close();
+  }
 }
 
 async function readCanonical<T>(file: string): Promise<T> {
@@ -380,4 +426,16 @@ async function readCanonical<T>(file: string): Promise<T> {
 async function readOptional<T>(file: string): Promise<T | undefined> {
   try { return await readCanonical<T>(file); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
+}
+
+function exactBindingRoot(): string {
+  const value = process.env.PI_WORKFLOW_PRIVILEGED_BINDING_ROOT;
+  if (
+    !value
+    || !path.isAbsolute(value)
+    || path.resolve(value) !== value
+  ) {
+    throw new Error("Prepared proposal runtime lacks its binding root");
+  }
+  return value;
 }

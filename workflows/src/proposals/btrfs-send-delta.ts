@@ -180,6 +180,54 @@ export async function normalizeBtrfsSendDelta(
   return result;
 }
 
+/**
+ * Converts physical ancestor-relative changed paths to project-relative
+ * semantic paths. Btrfs send may mention temporary names outside the prefix;
+ * those are admitted only when exact state comparison discarded them.
+ */
+export function confineBtrfsNormalizedDelta(
+  input: BtrfsNormalizedDelta,
+  binding: {
+    evidence: BtrfsNoDataSendStreamEvidence;
+    parserReceipt: BtrfsNoDataSendParserReceipt;
+    projectRelative: string;
+  },
+): BtrfsNormalizedDelta {
+  const delta = validateBtrfsNormalizedDelta(input, binding);
+  const prefix = exactProjectRelative(binding.projectRelative);
+  if (prefix === ".") return delta;
+  const entries = delta.entries.map(entry => {
+    if (entry.path === prefix) {
+      throw new TypeError(
+        "Btrfs proposal changed the project root itself",
+      );
+    }
+    const start = `${prefix}/`;
+    if (!entry.path.startsWith(start)) {
+      throw new TypeError(
+        `Btrfs proposal changed path outside project prefix: ${entry.path}`,
+      );
+    }
+    return {
+      ...entry,
+      path: entry.path.slice(start.length),
+    };
+  });
+  const {
+    deltaHash: _deltaHash,
+    serializedBytes: _serializedBytes,
+    ...priorBody
+  } = delta;
+  const body = { ...priorBody, entries };
+  const serializedBytes = Buffer.byteLength(stableJson(body), "utf8");
+  const result = {
+    ...body,
+    serializedBytes,
+    deltaHash: stableHash({ ...body, serializedBytes }),
+  };
+  return validateBtrfsNormalizedDelta(result, binding);
+}
+
 export function validateBtrfsNormalizedDelta(
   input: unknown,
   binding: {
@@ -298,6 +346,23 @@ function validateParserBinding(
   if (receiptHash !== stableHash(receiptBody)) {
     throw new TypeError("Btrfs parser receipt hash changed");
   }
+}
+
+function exactProjectRelative(value: string): string {
+  if (
+    value !== "."
+    && (
+      !value
+      || value.startsWith("/")
+      || value.includes("\\")
+      || value.includes("//")
+      || value.split("/").some(component =>
+        component === "." || component === "..")
+    )
+  ) {
+    throw new TypeError("Btrfs project prefix is invalid");
+  }
+  return value;
 }
 
 function validateStateReader(

@@ -76,6 +76,7 @@ export class WorkflowProposalProjectionService {
   async project(input: {
     transitionId: string;
     source: WorkflowProposalBtrfsSourceObject & { path: string };
+    projectRelative?: string;
     proposal: {
       binding: ProposalPhysicalObjectBinding;
       receipt: ProposalPhysicalObjectReceipt;
@@ -200,6 +201,7 @@ export class WorkflowProposalProjectionService {
       candidate,
       evidenceDirectory: attemptDirectory,
       completedAt: this.timestamp(),
+      projectRelative: input.projectRelative ?? ".",
       ...(input.signal ? { signal: input.signal } : {}),
     });
     const publicationReceipt = publicationReceiptFromExecution({
@@ -222,7 +224,10 @@ export class WorkflowProposalProjectionService {
       ? await this.publishArtifacts({
           selection,
           inventory: state.inventory!,
-          proposalRoot: input.proposal.path,
+          proposalRoot: semanticRoot(
+            input.proposal.path,
+            input.projectRelative ?? ".",
+          ),
           publishedAt: this.timestamp(),
           signal: input.signal,
         })
@@ -258,10 +263,14 @@ export class WorkflowProposalProjectionService {
       inventory: state.inventory!,
       publicationReceipt,
       boundaryEvidence: execution.boundaryEvidence,
-      source: projectionSourceView(input.source),
+      source: projectionSourceView(
+        input.source,
+        input.projectRelative,
+      ),
       proposal: {
         objectId: input.proposal.binding.objectId,
         path: input.proposal.path,
+        projectRelative: input.projectRelative ?? ".",
         receipt: {
           authority: input.proposal.receipt.authority,
           receiptHash: input.proposal.receipt.receiptHash,
@@ -269,8 +278,11 @@ export class WorkflowProposalProjectionService {
           readOnly: input.proposal.receipt.readOnly,
         },
       },
-      candidate: projectionObjectView(candidate),
-      final: projectionObjectView(final),
+      candidate: projectionObjectView(
+        candidate,
+        input.projectRelative,
+      ),
+      final: projectionObjectView(final, input.projectRelative),
       evidencePath: path.join(attemptDirectory, "final-inspection.json"),
       inspectedAt: this.timestamp(),
       ...(input.signal ? { signal: input.signal } : {}),
@@ -371,6 +383,12 @@ export class WorkflowProposalProjectionService {
   private timestamp(): string {
     return this.now().toISOString();
   }
+}
+
+function semanticRoot(root: string, relative: string): string {
+  return relative === "."
+    ? root
+    : path.join(root, ...relative.split("/"));
 }
 
 async function assertPrivateEvidenceDirectory(directoryInput: string): Promise<void> {

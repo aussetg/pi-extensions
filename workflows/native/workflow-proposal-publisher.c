@@ -28,6 +28,8 @@
 #define PUBLISHER_GID 2000U
 #define PROPOSAL_PATH "/proposal"
 #define CANDIDATE_PATH "/candidate"
+#define PROPOSAL_AUTHORITY_PATH "/proposal-authority"
+#define CANDIDATE_AUTHORITY_PATH "/candidate-authority"
 #define MAXIMUM_ENTRIES 10000U
 #define MAXIMUM_PLAN_BYTES (16U * 1024U * 1024U)
 #define MAXIMUM_FILE_BYTES (UINT64_C(512) * 1024U * 1024U)
@@ -545,10 +547,12 @@ static int inspect_physical(
 		     (uint8_t[BTRFS_UUID_SIZE]){0},
 		     BTRFS_UUID_SIZE) != 0 ||
 	     !!(output->flags & BTRFS_SUBVOL_RDONLY) != expected_read_only ||
-	     !!(mounted.f_flag & ST_RDONLY) != expected_read_only ||
+	     !(mounted.f_flag & ST_RDONLY) ||
 	     output->root.stx_subvol != expected_subvolume_id ||
-	     output->root.stx_uid != PUBLISHER_UID ||
-	     output->root.stx_gid != PUBLISHER_GID))
+	     !((output->root.stx_uid == PUBLISHER_UID &&
+		output->root.stx_gid == PUBLISHER_GID) ||
+	       (output->root.stx_uid == 0 &&
+		output->root.stx_gid == 0))))
 		error = ESTALE;
 	if (!error) {
 		output->mount_id = output->root.stx_mnt_id;
@@ -556,6 +560,32 @@ static int inspect_physical(
 		output->inode = (uint64_t)native.st_ino;
 		return root;
 	}
+	close(root);
+	errno = error;
+	return -1;
+}
+
+static int open_semantic_root(
+	const char *path, const struct physical_authority *authority,
+	bool expected_read_only)
+{
+	const int root = open(
+		path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+	if (root < 0)
+		return -1;
+	struct statx status;
+	struct statvfs filesystem;
+	int error = statx_fd(root, &status);
+	if (!error && fstatvfs(root, &filesystem) < 0)
+		error = errno;
+	if (!error &&
+	    (status.stx_subvol != authority->subvolume.treeid ||
+	     status.stx_uid != PUBLISHER_UID ||
+	     status.stx_gid != PUBLISHER_GID ||
+	     !!(filesystem.f_flag & ST_RDONLY) != expected_read_only))
+		error = ESTALE;
+	if (!error)
+		return root;
 	close(root);
 	errno = error;
 	return -1;
@@ -851,8 +881,7 @@ static int inspect_state(
 	struct statx status;
 	int result = statx_fd(object, &status);
 	if (!result &&
-	    (status.stx_mnt_id != authority->mount_id ||
-	     status.stx_subvol != authority->subvolume.treeid ||
+	    (status.stx_subvol != authority->subvolume.treeid ||
 	     status.stx_uid != PUBLISHER_UID ||
 	     status.stx_gid != PUBLISHER_GID ||
 	     (status.stx_mode & 07000U) != 0 ||
@@ -1513,7 +1542,7 @@ static int publish_entries(
 			entries[index].path, &entries[index].result);
 		if (!result && !same_expected(
 		    &entries[index].result, &entries[index].before))
-			result = ESTALE;
+			result = EBADE;
 		if (!result)
 			failure_action = "preflight-proposal";
 		if (!result)
@@ -1522,7 +1551,7 @@ static int publish_entries(
 				entries[index].path, &entries[index].source);
 		if (!result && !same_expected(
 		    &entries[index].source, &entries[index].after))
-			result = ESTALE;
+			result = EBADE;
 		if (result)
 			return result;
 	}
@@ -1873,19 +1902,21 @@ int main(int argc, char **argv)
 	}
 	failure_stage = "proposal-authority";
 	struct physical_authority proposal_authority;
-	const int proposal = inspect_physical(
-		PROPOSAL_PATH, true, &argv[9], &proposal_authority);
-	if (proposal < 0) {
+	const int proposal_physical = inspect_physical(
+		PROPOSAL_AUTHORITY_PATH, true, &argv[9],
+		&proposal_authority);
+	if (proposal_physical < 0) {
 		send_failure(errno);
 		return 1;
 	}
 	failure_stage = "candidate-authority";
 	struct physical_authority candidate_authority;
-	const int candidate = inspect_physical(
-		CANDIDATE_PATH, false, &argv[14], &candidate_authority);
-	if (candidate < 0) {
+	const int candidate_physical = inspect_physical(
+		CANDIDATE_AUTHORITY_PATH, false, &argv[14],
+		&candidate_authority);
+	if (candidate_physical < 0) {
 		error = errno;
-		close(proposal);
+		close(proposal_physical);
 		send_failure(error);
 		return 1;
 	}
@@ -1897,9 +1928,30 @@ int main(int argc, char **argv)
 		    proposal_authority.metadata_uuid,
 		    candidate_authority.metadata_uuid,
 		    BTRFS_FSID_SIZE) != 0) {
-		close(proposal);
-		close(candidate);
+		close(proposal_physical);
+		close(candidate_physical);
 		send_failure(EXDEV);
+		return 1;
+	}
+	failure_stage = "proposal-project-view";
+	const int proposal = open_semantic_root(
+		PROPOSAL_PATH, &proposal_authority, true);
+	if (proposal < 0) {
+		error = errno;
+		close(proposal_physical);
+		close(candidate_physical);
+		send_failure(error);
+		return 1;
+	}
+	failure_stage = "candidate-project-view";
+	const int candidate = open_semantic_root(
+		CANDIDATE_PATH, &candidate_authority, false);
+	if (candidate < 0) {
+		error = errno;
+		close(proposal);
+		close(proposal_physical);
+		close(candidate_physical);
+		send_failure(error);
 		return 1;
 	}
 	char ready[MAXIMUM_PACKET_BYTES];
@@ -1931,6 +1983,8 @@ int main(int argc, char **argv)
 	    send_packet(ready) != 0) {
 		close(proposal);
 		close(candidate);
+		close(proposal_physical);
+		close(candidate_physical);
 		return 1;
 	}
 	failure_stage = "release";
@@ -1964,10 +2018,18 @@ int main(int argc, char **argv)
 	free(entries);
 	const int proposal_close_error = close(proposal) < 0 ? errno : 0;
 	const int candidate_close_error = close(candidate) < 0 ? errno : 0;
+	const int proposal_physical_close_error =
+		close(proposal_physical) < 0 ? errno : 0;
+	const int candidate_physical_close_error =
+		close(candidate_physical) < 0 ? errno : 0;
 	if (!error && proposal_close_error)
 		error = proposal_close_error;
 	if (!error && candidate_close_error)
 		error = candidate_close_error;
+	if (!error && proposal_physical_close_error)
+		error = proposal_physical_close_error;
+	if (!error && candidate_physical_close_error)
+		error = candidate_physical_close_error;
 	if (error) {
 		send_failure(error);
 		return 1;

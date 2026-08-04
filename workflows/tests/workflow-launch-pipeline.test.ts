@@ -246,8 +246,10 @@ describe("workflow launch pipeline", () => {
     expect(proposal).toMatchObject({
       hostProjectRoot: project,
       hostProjectCwd: cwd,
-      storageRoot: expect.stringContaining(
-        `${path.sep}workflow-projects${path.sep}`,
+      databasePath: path.join(materialized.paths.root, "proposal.sqlite"),
+      evidenceRoot: path.join(
+        materialized.paths.root,
+        "proposal-evidence",
       ),
     });
     const reader = WorkflowRunDatabaseReader.open(
@@ -255,18 +257,10 @@ describe("workflow launch pipeline", () => {
     );
     try {
       const binding = reader.readProjectBinding()!;
-      expect(binding.canonicalRoot).toBe(
-        path.join(proposal.storageRoot, "trees", proposal.acceptedObjectId),
-      );
+      expect(binding.bootstrapFormat).toBe("pi-workflow-ancestor-source");
       expect(binding.canonicalRoot).not.toBe(project);
-      expect(await fs.promises.readFile(
-        path.join(
-          materialized.paths.trees,
-          binding.launchObjectId,
-          "src/index.ts",
-        ),
-        "utf8",
-      )).toBe("export const value = 1;\n");
+      expect(await fs.promises.readdir(materialized.paths.trees))
+        .toEqual([]);
     } finally {
       reader.close();
     }
@@ -352,23 +346,23 @@ describe("workflow launch pipeline", () => {
     );
     await fs.promises.writeFile(executablePath, executable);
     const database = WorkflowRunDatabase.open(materialized.paths.database);
+    const previousBindingRoot =
+      process.env.PI_WORKFLOW_PRIVILEGED_BINDING_ROOT;
+    process.env.PI_WORKFLOW_PRIVILEGED_BINDING_ROOT = bindingRoot;
     try {
-      const outcome = await executePreparedWorkflowRun(
+      await expect(executePreparedWorkflowRun(
         materialized.paths.root,
         database,
         new AbortController().signal,
-      );
-      expect(outcome).toMatchObject({
-        status: "failed",
-        failure: {
-          category: "effect",
-          summary: expect.stringMatching(
-            /reviewed privileged boundary/iu,
-          ),
-        },
-      });
+      )).rejects.toThrow(/source snapshot .* unavailable/iu);
     } finally {
       database.close();
+      if (previousBindingRoot === undefined) {
+        delete process.env.PI_WORKFLOW_PRIVILEGED_BINDING_ROOT;
+      } else {
+        process.env.PI_WORKFLOW_PRIVILEGED_BINDING_ROOT =
+          previousBindingRoot;
+      }
     }
   }, 30_000);
 

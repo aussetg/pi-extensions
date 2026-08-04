@@ -305,12 +305,14 @@ export class WorkflowProposalWriterNativeClient {
     const plan = normalizeProposalWriterLaunchPlan(input.plan);
     await fs.promises.access(this.idmapHelperPath, fs.constants.X_OK);
     const authority = plan.writableAuthority;
+    const nativeOperation = `${operation}-prefix`;
     const response = await runNative(this.idmapHelperPath, [
-      operation,
+      nativeOperation,
       input.role,
       plan.objectParent,
       plan.writableObjectId,
       plan.viewParent,
+      plan.projectRelative,
       authority.filesystemUuid,
       authority.metadataUuid,
       authority.subvolumeUuid,
@@ -338,7 +340,7 @@ export class WorkflowProposalWriterNativeClient {
     if (
       Object.keys(response).sort().join(",") !== expected.sort().join(",")
       || response.ok !== true
-      || response.operation !== operation
+      || response.operation !== nativeOperation
       || response.role !== input.role
       || response.productionAdmission !== false
       || typeof response.readOnly !== "boolean"

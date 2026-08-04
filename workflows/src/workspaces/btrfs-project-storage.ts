@@ -1130,7 +1130,8 @@ export function createWorkflowProjectBindingInput(input: {
   admittedAt: string;
   bootstrapFormat?:
     | "pi-workflow-btrfs-project"
-    | "pi-workflow-proposal-source";
+    | "pi-workflow-proposal-source"
+    | "pi-workflow-ancestor-source";
 }): RegisterWorkflowProjectBindingInput {
   const actionId = input.actionId ?? mintWorkflowSubvolumeActionId();
   const objectId = input.objectId ?? mintWorkflowSubvolumeObjectId();

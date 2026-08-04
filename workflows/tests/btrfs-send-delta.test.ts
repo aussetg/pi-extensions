@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  confineBtrfsNormalizedDelta,
   normalizeBtrfsSendDelta,
   validateBtrfsNormalizedDelta,
   type BtrfsComparablePathState,
@@ -129,6 +130,61 @@ describe("Btrfs send path compaction", () => {
       path: semanticPath,
       operation: "create",
     });
+  });
+
+  it("strips the project prefix after discarding Btrfs temporary paths", async () => {
+    const binding = parserBinding([
+      "lab/project/value.txt",
+      "o257-110661-0",
+    ], 0);
+    const physical = await normalizeBtrfsSendDelta({
+      evidence: binding.evidence,
+      parserReceipt: binding.receipt,
+      stateReader,
+      async readState(side, semanticPath) {
+        if (semanticPath === "o257-110661-0") return state("absent");
+        return side === "source"
+          ? state("file", {
+              bytes: "7",
+              sha256: `sha256:${"1".repeat(64)}`,
+            })
+          : state("file", {
+              bytes: "6",
+              sha256: `sha256:${"2".repeat(64)}`,
+            });
+      },
+    });
+    const confined = confineBtrfsNormalizedDelta(physical, {
+      ...binding,
+      parserReceipt: binding.receipt,
+      projectRelative: "lab/project",
+    });
+    expect(confined.entries.map(entry => entry.path)).toEqual([
+      "value.txt",
+    ]);
+    expect(confined.discardedPathCount).toBe(1);
+  });
+
+  it("rejects exact changed state outside the project prefix", async () => {
+    const binding = parserBinding(["lab/sibling/value.txt"], 0);
+    const physical = await normalizeBtrfsSendDelta({
+      evidence: binding.evidence,
+      parserReceipt: binding.receipt,
+      stateReader,
+      async readState(side) {
+        return side === "source"
+          ? state("absent")
+          : state("file", {
+              bytes: "1",
+              sha256: `sha256:${"3".repeat(64)}`,
+            });
+      },
+    });
+    expect(() => confineBtrfsNormalizedDelta(physical, {
+      ...binding,
+      parserReceipt: binding.receipt,
+      projectRelative: "lab/project",
+    })).toThrow(/outside project prefix/iu);
   });
 
   it("rejects unsorted paths and tampered canonical receipts", async () => {

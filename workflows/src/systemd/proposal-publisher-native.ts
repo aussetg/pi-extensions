@@ -102,6 +102,7 @@ implements ProposalPublisher {
       path: string;
     };
     candidate: WorkflowProposalBtrfsObject;
+    projectRelative?: string;
     evidenceDirectory: string;
     completedAt: string;
     signal?: AbortSignal;
@@ -182,6 +183,7 @@ implements ProposalPublisher {
         objectId: input.proposal.binding.objectId,
         authority: input.proposal.receipt.authority,
         expectedReadOnly: true,
+        projectRelative: input.projectRelative ?? ".",
         signal: input.signal,
       });
       candidateView = await this.createView({
@@ -191,6 +193,7 @@ implements ProposalPublisher {
         objectId: input.candidate.objectId,
         authority: input.candidate.authority,
         expectedReadOnly: false,
+        projectRelative: input.projectRelative ?? ".",
         signal: input.signal,
       });
       const [planStatus, receiptStatus] = await Promise.all([
@@ -223,6 +226,7 @@ implements ProposalPublisher {
         String(receiptStatus.dev),
         String(receiptStatus.ino),
         privateRoot,
+        input.projectRelative ?? ".",
       ], {
         cwd: "/",
         stdio: [
@@ -302,7 +306,14 @@ implements ProposalPublisher {
         || complete.event !== "complete"
         || complete.receiptDurable !== true
       ) {
-        throw new Error("Publisher runner did not complete durably");
+        throw new Error(
+          `Publisher runner did not complete durably: ${
+            stableJson({
+              complete,
+              projectRelative: input.projectRelative ?? ".",
+            })
+          }`,
+        );
       }
       const settlement = await runnerSettlement;
       if (
@@ -449,6 +460,7 @@ implements ProposalPublisher {
     objectId: string;
     authority: WorkflowProposalBtrfsObject["authority"];
     expectedReadOnly: boolean;
+    projectRelative: string;
     signal?: AbortSignal;
   }): Promise<PublisherViewReceipt> {
     const result = await runNative(input.idmap.path, [
@@ -462,8 +474,16 @@ implements ProposalPublisher {
     const receipt = parseViewReceipt(result, input.role);
     if (
       receipt.readOnly !== input.expectedReadOnly
-      || receipt.viewUid !== String(PUBLISHER_UID)
-      || receipt.viewGid !== String(PUBLISHER_UID)
+      || !(
+        (
+          receipt.viewUid === String(PUBLISHER_UID)
+          && receipt.viewGid === String(PUBLISHER_UID)
+        )
+        || (
+          receipt.viewUid === "0"
+          && receipt.viewGid === "0"
+        )
+      )
     ) {
       throw new Error(`Publisher ${input.role} view changed authority`);
     }
@@ -593,7 +613,11 @@ function parseReady(
     || value.candidateDevice !== views.candidate.device
     || value.candidateInode !== views.candidate.inode
   ) {
-    throw new Error("Publisher readiness changed mount or policy authority");
+    throw new Error(
+      `Publisher readiness changed mount or policy authority: ${
+        stableJson({ value, views })
+      }`,
+    );
   }
   for (const field of [
     "proposalMountId",
@@ -780,7 +804,15 @@ async function createPrivatePublisherRoot(target: string): Promise<void> {
   try {
     await ensureRootDirectory(target, 0o755);
     await ensureRootDirectory(path.join(target, "proposal"), 0o755);
+    await ensureRootDirectory(
+      path.join(target, "proposal-authority"),
+      0o755,
+    );
     await ensureRootDirectory(path.join(target, "candidate"), 0o755);
+    await ensureRootDirectory(
+      path.join(target, "candidate-authority"),
+      0o755,
+    );
     await ensureRootDirectory(path.join(target, "empty"), 0o755);
     await ensureRootEmptyFile(path.join(target, "publisher"), 0o555);
   } catch (error) {

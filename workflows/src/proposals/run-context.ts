@@ -2,51 +2,67 @@ import path from "node:path";
 import { PROPOSAL_HANDOFF_POLICY_HASH } from "./handoff-contract.js";
 import { PROPOSAL_LIVE_APPLY_POLICY_HASH } from "./live-apply.js";
 import { stableHash } from "../utils/hashes.js";
-import type { WorkflowProposalProjectContext } from "./project-service.js";
+import { workflowManagedHostProjectId } from "../workspaces/btrfs-project-storage.js";
 
 const HASH = /^sha256:[a-f0-9]{64}$/u;
 const PROJECT_ID = /^project_[a-f0-9]{32}$/u;
-const OBJECT_ID = /^obj_[a-f0-9]{32}$/u;
 
+/**
+ * Small semantic authority published before privileged source capture.
+ *
+ * Q and its physical store are deliberately absent: root derives both from
+ * these host paths and publishes them in the separate source receipt.
+ */
 export interface WorkflowProposalRunContext {
   format: "pi-workflow-proposal-run-context";
-  formatVersion: 1;
+  formatVersion: 2;
   projectId: string;
   hostProjectRoot: string;
   hostProjectCwd: string;
-  storageRoot: string;
   databasePath: string;
-  acceptedObjectId: string;
-  acceptedObjectReceiptHash: string;
-  acceptedAuthorityHash: string;
-  acceptedLineageHash: string;
+  evidenceRoot: string;
   handoffPolicyHash: string;
   liveApplyPolicyHash: string;
   createdAt: string;
   contextHash: string;
 }
 
-export function createWorkflowProposalRunContext(
-  project: WorkflowProposalProjectContext,
-  createdAt: string,
-): WorkflowProposalRunContext {
-  const lineage = project.database.readAcceptedLineage(project.projectId);
-  if (!lineage) throw new Error("Proposal run context lacks accepted lineage");
+export function createWorkflowProposalRunContext(input: {
+  hostProjectRoot: string;
+  hostProjectCwd: string;
+  databasePath: string;
+  evidenceRoot: string;
+  createdAt: string;
+}): WorkflowProposalRunContext {
+  const hostProjectRoot = exactAbsolute(
+    input.hostProjectRoot,
+    "host project root",
+  );
+  const hostProjectCwd = exactAbsolute(
+    input.hostProjectCwd,
+    "host project cwd",
+  );
+  const databasePath = exactAbsolute(input.databasePath, "database path");
+  const evidenceRoot = exactAbsolute(input.evidenceRoot, "evidence root");
+  if (
+    !contained(hostProjectRoot, hostProjectCwd)
+    || path.dirname(databasePath) !== path.dirname(evidenceRoot)
+    || path.basename(databasePath) !== "proposal.sqlite"
+    || path.basename(evidenceRoot) !== "proposal-evidence"
+  ) {
+    throw new TypeError("Proposal run context paths changed binding");
+  }
   const body = {
     format: "pi-workflow-proposal-run-context" as const,
-    formatVersion: 1 as const,
-    projectId: project.projectId,
-    hostProjectRoot: project.projectRoot,
-    hostProjectCwd: project.projectCwd,
-    storageRoot: project.storageRoot,
-    databasePath: project.database.databasePath,
-    acceptedObjectId: lineage.acceptedObjectId,
-    acceptedObjectReceiptHash: lineage.acceptedObjectReceiptHash,
-    acceptedAuthorityHash: lineage.acceptedAuthorityHash,
-    acceptedLineageHash: lineage.lineageHash,
+    formatVersion: 2 as const,
+    projectId: workflowManagedHostProjectId(hostProjectRoot),
+    hostProjectRoot,
+    hostProjectCwd,
+    databasePath,
+    evidenceRoot,
     handoffPolicyHash: PROPOSAL_HANDOFF_POLICY_HASH,
     liveApplyPolicyHash: PROPOSAL_LIVE_APPLY_POLICY_HASH,
-    createdAt: exactTime(createdAt),
+    createdAt: exactTime(input.createdAt),
   };
   return normalizeWorkflowProposalRunContext({
     ...body,
@@ -62,13 +78,10 @@ export function normalizeWorkflowProposalRunContext(
   }
   const value = input as Record<string, unknown>;
   const keys = [
-    "acceptedAuthorityHash",
-    "acceptedLineageHash",
-    "acceptedObjectId",
-    "acceptedObjectReceiptHash",
     "contextHash",
     "createdAt",
     "databasePath",
+    "evidenceRoot",
     "format",
     "formatVersion",
     "handoffPolicyHash",
@@ -76,22 +89,15 @@ export function normalizeWorkflowProposalRunContext(
     "hostProjectRoot",
     "liveApplyPolicyHash",
     "projectId",
-    "storageRoot",
   ];
   if (
     Object.keys(value).sort().join(",") !== keys.sort().join(",")
     || value.format !== "pi-workflow-proposal-run-context"
-    || value.formatVersion !== 1
+    || value.formatVersion !== 2
     || typeof value.projectId !== "string"
     || !PROJECT_ID.test(value.projectId)
-    || typeof value.acceptedObjectId !== "string"
-    || !OBJECT_ID.test(value.acceptedObjectId)
-    || ![
-      value.acceptedObjectReceiptHash,
-      value.acceptedAuthorityHash,
-      value.acceptedLineageHash,
-      value.contextHash,
-    ].every(item => typeof item === "string" && HASH.test(item))
+    || typeof value.contextHash !== "string"
+    || !HASH.test(value.contextHash)
     || value.handoffPolicyHash !== PROPOSAL_HANDOFF_POLICY_HASH
     || value.liveApplyPolicyHash !== PROPOSAL_LIVE_APPLY_POLICY_HASH
   ) {
@@ -105,11 +111,14 @@ export function normalizeWorkflowProposalRunContext(
     value.hostProjectCwd,
     "host project cwd",
   );
-  const storageRoot = exactAbsolute(value.storageRoot, "storage root");
   const databasePath = exactAbsolute(value.databasePath, "database path");
+  const evidenceRoot = exactAbsolute(value.evidenceRoot, "evidence root");
   if (
     !contained(hostProjectRoot, hostProjectCwd)
-    || path.dirname(databasePath) !== storageRoot
+    || value.projectId !== workflowManagedHostProjectId(hostProjectRoot)
+    || path.dirname(databasePath) !== path.dirname(evidenceRoot)
+    || path.basename(databasePath) !== "proposal.sqlite"
+    || path.basename(evidenceRoot) !== "proposal-evidence"
   ) {
     throw new TypeError("Proposal run context paths changed binding");
   }
@@ -119,12 +128,8 @@ export function normalizeWorkflowProposalRunContext(
     projectId: value.projectId,
     hostProjectRoot,
     hostProjectCwd,
-    storageRoot,
     databasePath,
-    acceptedObjectId: value.acceptedObjectId,
-    acceptedObjectReceiptHash: value.acceptedObjectReceiptHash,
-    acceptedAuthorityHash: value.acceptedAuthorityHash,
-    acceptedLineageHash: value.acceptedLineageHash,
+    evidenceRoot,
     handoffPolicyHash: value.handoffPolicyHash,
     liveApplyPolicyHash: value.liveApplyPolicyHash,
     createdAt: exactTime(value.createdAt),

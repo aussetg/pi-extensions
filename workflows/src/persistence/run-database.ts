@@ -237,6 +237,7 @@ const WORKSPACE_MUTATION_ID = /^mutation_[a-f0-9]{32}$/u;
 const ZERO_BTRFS_UUID = "00000000-0000-0000-0000-000000000000";
 const BTRFS_PROJECT_BOOTSTRAP_FORMAT = "pi-workflow-btrfs-project";
 const BTRFS_PROPOSAL_SOURCE_FORMAT = "pi-workflow-proposal-source";
+const BTRFS_ANCESTOR_SOURCE_FORMAT = "pi-workflow-ancestor-source";
 const MAX_GIT_POINTER_BYTES = 8 * 1024;
 const SUBVOLUME_OBJECT_LIMIT = 4_096;
 const SUBVOLUME_ACTION_LIMIT = SUBVOLUME_OBJECT_LIMIT * 2;
@@ -396,7 +397,8 @@ export interface RegisterWorkflowProjectBindingInput {
   storageMetadataUuid: string;
   bootstrapFormat:
     | "pi-workflow-btrfs-project"
-    | "pi-workflow-proposal-source";
+    | "pi-workflow-proposal-source"
+    | "pi-workflow-ancestor-source";
   launchActionId: string;
   launchObjectId: string;
   admittedAt: string;
@@ -605,7 +607,8 @@ export function workflowProjectBindingHash(input: {
   storageMetadataUuid: string;
   bootstrapFormat:
     | "pi-workflow-btrfs-project"
-    | "pi-workflow-proposal-source";
+    | "pi-workflow-proposal-source"
+    | "pi-workflow-ancestor-source";
   launchActionId: string;
   launchObjectId: string;
 }): string {
@@ -620,6 +623,7 @@ export function workflowProjectBindingHash(input: {
   if (
     input.bootstrapFormat !== BTRFS_PROJECT_BOOTSTRAP_FORMAT
     && input.bootstrapFormat !== BTRFS_PROPOSAL_SOURCE_FORMAT
+    && input.bootstrapFormat !== BTRFS_ANCESTOR_SOURCE_FORMAT
   ) {
     throw new TypeError("Invalid Btrfs project bootstrap format");
   }
@@ -12309,6 +12313,7 @@ function assertRegisterProjectBindingInput(
   if (
     input.bootstrapFormat !== BTRFS_PROJECT_BOOTSTRAP_FORMAT
     && input.bootstrapFormat !== BTRFS_PROPOSAL_SOURCE_FORMAT
+    && input.bootstrapFormat !== BTRFS_ANCESTOR_SOURCE_FORMAT
   ) {
     throw new TypeError("Invalid Btrfs project bootstrap format");
   }

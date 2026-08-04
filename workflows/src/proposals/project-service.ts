@@ -17,6 +17,11 @@ import {
 import type {
   WorkflowProposalBtrfsSourceObject,
 } from "../workspaces/btrfs-object-store.js";
+import {
+  WorkflowProposalBtrfsObjectStore,
+  proposalPhysicalAuthority,
+  proposalPhysicalAuthorityHash,
+} from "../workspaces/btrfs-object-store.js";
 import { withWorkflowApplyLock } from "../workspaces/apply-lock.js";
 import { BtrfsNativeHelper } from "../workspaces/btrfs-native.js";
 import {
@@ -29,6 +34,23 @@ import {
   WORKFLOW_PROPOSAL_STORAGE_GID,
   WORKFLOW_PROPOSAL_STORAGE_UID,
 } from "../systemd/proposal-writer.js";
+import type {
+  WorkflowProposalRunContext,
+} from "./run-context.js";
+import {
+  workflowPrivilegedSourceStorageRoot,
+  type WorkflowPrivilegedSourceSnapshot,
+} from "../runtime/privileged-physical-broker.js";
+import { stableHash } from "../utils/hashes.js";
+import { stableJson } from "../utils/stable-json.js";
+import { PROPOSAL_HANDOFF_POLICY_HASH } from "./handoff-contract.js";
+
+export interface WorkflowProposalPhysicalStorage {
+  root: string;
+  treesDir: string;
+  helper: BtrfsNativeHelper;
+  objects: WorkflowProposalBtrfsObjectStore;
+}
 
 export interface WorkflowProposalProjectContext {
   projectId: string;
@@ -36,10 +58,14 @@ export interface WorkflowProposalProjectContext {
   projectRoot: string;
   projectCwd: string;
   storageRoot: string;
+  evidenceRoot: string;
+  projectRelative: string;
+  cwdRelative: string;
   database: WorkflowProposalDatabase;
-  storage: WorkflowManagedBtrfsProjectStorage;
-  managed: WorkflowManagedBtrfsProject;
+  storage: WorkflowProposalPhysicalStorage;
+  managed?: WorkflowManagedBtrfsProject;
   accepted: WorkflowProposalBtrfsSourceObject & {
+    physicalPath: string;
     path: string;
     cwd: string;
   };
@@ -72,6 +98,7 @@ export function createWorkflowProposalLiveApply(
     backend: new BtrfsProposalLiveApplyBackend({
       projectRoot: context.projectRoot,
       finalRoot: context.storage.objects.objectPath(finalObjectId),
+      finalPrefix: context.projectRelative,
       finalAuthority: {
         format: "pi-workflow-btrfs-physical-authority",
         filesystemUuid: finalReceipt.authority.filesystemUuid,
@@ -161,6 +188,9 @@ export async function openWorkflowProposalProject(input: {
         projectRoot,
         projectCwd,
         storageRoot,
+        evidenceRoot: storageRoot,
+        projectRelative: ".",
+        cwdRelative: managed.receipt.sourceBinding.cwdRelative,
         database,
         storage,
         managed,
@@ -181,6 +211,7 @@ async function acceptedSource(input: {
   managed: WorkflowManagedBtrfsProject;
   signal: AbortSignal;
 }): Promise<WorkflowProposalBtrfsSourceObject & {
+  physicalPath: string;
   path: string;
   cwd: string;
 }> {
@@ -203,6 +234,7 @@ async function acceptedSource(input: {
     }
     return {
       ...input.managed.object,
+      physicalPath: input.managed.root,
       path: input.managed.root,
       cwd: path.join(
         input.managed.root,
@@ -243,12 +275,150 @@ async function acceptedSource(input: {
     authorityHash: receipt.authorityHash,
     receiptHash: receipt.receiptHash,
     readOnly: true,
+    physicalPath: objectPath,
     path: objectPath,
     cwd: path.join(
       objectPath,
       relativeCwd === "." ? "" : relativeCwd,
     ),
   };
+}
+
+/**
+ * Opens one per-run proposal epoch from the broker-created ancestor Q.
+ * This path does no source-tree copy or traversal.
+ */
+export async function openWorkflowAncestorProposalProject(input: {
+  context: WorkflowProposalRunContext;
+  source: WorkflowPrivilegedSourceSnapshot;
+  projectView?: { root: string; cwd: string };
+  helper?: BtrfsNativeHelper;
+  signal: AbortSignal;
+}): Promise<WorkflowProposalProjectContext> {
+  input.signal.throwIfAborted();
+  const { context, source } = input;
+  const runRoot = path.dirname(context.databasePath);
+  const storageRoot = workflowPrivilegedSourceStorageRoot(source);
+  const treesDir = path.join(storageRoot, "trees");
+  if (
+    source.runId !== path.basename(runRoot)
+    || source.proposalContextHash !== context.contextHash
+    || source.objectRoot !== path.join(treesDir, source.objectId)
+    || source.projectRoot !== semanticRoot(
+      source.objectRoot,
+      source.projectRelative,
+    )
+    || source.projectCwd !== semanticRoot(
+      source.projectRoot,
+      source.cwdRelative,
+    )
+    || context.projectId
+      !== workflowManagedHostProjectId(context.hostProjectRoot)
+  ) {
+    throw new Error("Ancestor proposal source changed semantic binding");
+  }
+  const [hostProjectRoot, hostProjectCwd] = await Promise.all([
+    exactDirectory(context.hostProjectRoot, "proposal host project"),
+    exactDirectory(context.hostProjectCwd, "proposal host cwd"),
+  ]);
+  await Promise.all([
+    exactControlledDirectory(storageRoot, 0, 0, "ancestor storage root"),
+    exactControlledDirectory(treesDir, 0, 0, "ancestor object parent"),
+    exactControlledDirectory(
+      context.evidenceRoot,
+      WORKFLOW_PROPOSAL_STORAGE_UID,
+      WORKFLOW_PROPOSAL_STORAGE_GID,
+      "proposal evidence root",
+    ),
+  ]);
+  const database = WorkflowProposalDatabase.open(context.databasePath);
+  try {
+    const helper = input.helper ?? new BtrfsNativeHelper();
+    const inspection = await helper.inspect(source.objectRoot, input.signal);
+    if (
+      !inspection.readOnly
+      || stableJson(inspection) !== stableJson(source.snapshot)
+    ) {
+      throw new Error("Ancestor proposal Q changed physical authority");
+    }
+    const authority = proposalPhysicalAuthority(inspection);
+    const authorityHash = proposalPhysicalAuthorityHash(authority);
+    const initialSource = {
+      role: "Q" as const,
+      objectId: source.objectId,
+      receiptHash: source.receiptHash,
+      authorityHash,
+      acceptedLineageHash: stableHash({
+        format: "pi-workflow-initial-accepted-lineage",
+        projectId: context.projectId,
+        objectId: source.objectId,
+        receiptHash: source.receiptHash,
+        authorityHash,
+        policyHash: PROPOSAL_HANDOFF_POLICY_HASH,
+      }),
+      readOnly: true as const,
+    };
+    const project = database.registerManagedProject({
+      projectId: context.projectId,
+      initialSource,
+      registeredAt: source.createdAt,
+    });
+    const lineage = database.readAcceptedLineage(context.projectId);
+    if (
+      !lineage
+      || stableJson(project.initialSource) !== stableJson(initialSource)
+      || lineage.acceptedObjectId !== source.objectId
+      || lineage.acceptedObjectReceiptHash !== source.receiptHash
+      || lineage.acceptedAuthorityHash !== authorityHash
+    ) {
+      throw new Error("Ancestor proposal Q changed accepted lineage");
+    }
+    const objects = new WorkflowProposalBtrfsObjectStore(
+      storageRoot,
+      helper,
+    );
+    const projectView = input.projectView ?? {
+      root: source.projectRoot,
+      cwd: source.projectCwd,
+    };
+    await Promise.all([
+      exactDirectory(projectView.root, "proposal source view"),
+      exactDirectory(projectView.cwd, "proposal source view cwd"),
+    ]);
+    return {
+      projectId: context.projectId,
+      agentDir: path.dirname(path.dirname(path.dirname(
+        context.databasePath,
+      ))),
+      projectRoot: hostProjectRoot,
+      projectCwd: hostProjectCwd,
+      storageRoot,
+      evidenceRoot: context.evidenceRoot,
+      projectRelative: source.projectRelative,
+      cwdRelative: source.cwdRelative,
+      database,
+      storage: {
+        root: storageRoot,
+        treesDir,
+        helper,
+        objects,
+      },
+      accepted: {
+        objectId: source.objectId,
+        role: "Q",
+        authority,
+        authorityHash,
+        receiptHash: source.receiptHash,
+        readOnly: true,
+        physicalPath: source.objectRoot,
+        path: projectView.root,
+        cwd: projectView.cwd,
+      },
+    };
+  } catch (error) {
+    database.close();
+    throw error;
+  }
 }
 
 function openOrCreateDatabase(
@@ -263,6 +433,34 @@ function openOrCreateDatabase(
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     return WorkflowProposalDatabase.open(databasePath);
   }
+}
+
+async function exactControlledDirectory(
+  target: string,
+  uid: number,
+  gid: number,
+  label: string,
+): Promise<void> {
+  const [status, real] = await Promise.all([
+    fs.promises.lstat(target),
+    fs.promises.realpath(target),
+  ]);
+  if (
+    !status.isDirectory()
+    || status.isSymbolicLink()
+    || real !== target
+    || status.uid !== uid
+    || status.gid !== gid
+    || (status.mode & 0o7777) !== 0o700
+  ) {
+    throw new Error(`Unsafe ${label}`);
+  }
+}
+
+function semanticRoot(root: string, relative: string): string {
+  return relative === "."
+    ? root
+    : path.join(root, ...relative.split("/"));
 }
 
 async function controlledDirectory(directory: string): Promise<void> {

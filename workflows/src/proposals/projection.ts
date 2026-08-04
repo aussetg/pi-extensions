@@ -160,6 +160,7 @@ export interface ProposalPublisher {
       path: string;
     };
     candidate: WorkflowProposalBtrfsObject;
+    projectRelative?: string;
     evidenceDirectory: string;
     completedAt: string;
     signal?: AbortSignal;
@@ -235,6 +236,7 @@ export interface ProposalProjectionInspection {
 export interface ProposalProjectionObjectView {
   objectId: string;
   path: string;
+  projectRelative?: string;
   receipt: {
     authority: ProposalPhysicalObjectReceipt["authority"];
     receiptHash: string;
@@ -839,7 +841,7 @@ implements ProposalProjectionInspector {
       await this.helper.inspectImmutablePath({
         rootPath: object.path,
         expectedRoot: objectAuthority(object),
-        semanticPath,
+        semanticPath: prefixed(object.projectRelative ?? ".", semanticPath),
         ...(signal ? { signal } : {}),
       }),
     );
@@ -853,7 +855,7 @@ implements ProposalProjectionInspector {
     return await this.helper.inspectImmutablePathIdentity({
       rootPath: object.path,
       expectedRoot: objectAuthority(object),
-      semanticPath,
+      semanticPath: prefixed(object.projectRelative ?? ".", semanticPath),
       ...(signal ? { signal } : {}),
     });
   }
@@ -862,11 +864,18 @@ implements ProposalProjectionInspector {
     object: ProposalProjectionObjectView,
     signal?: AbortSignal,
   ): Promise<BtrfsImmutablePathState> {
-    return await this.helper.inspectImmutableRoot({
-      rootPath: object.path,
-      expectedRoot: objectAuthority(object),
-      ...(signal ? { signal } : {}),
-    });
+    return (object.projectRelative ?? ".") === "."
+      ? await this.helper.inspectImmutableRoot({
+          rootPath: object.path,
+          expectedRoot: objectAuthority(object),
+          ...(signal ? { signal } : {}),
+        })
+      : await this.helper.inspectImmutablePath({
+          rootPath: object.path,
+          expectedRoot: objectAuthority(object),
+          semanticPath: object.projectRelative!,
+          ...(signal ? { signal } : {}),
+        });
   }
 
   async childSubvolumeCount(
@@ -1399,10 +1408,12 @@ function exactSnapshotLineage(
 
 export function projectionObjectView(
   object: WorkflowProposalBtrfsObject,
+  projectRelative = ".",
 ): ProposalProjectionObjectView {
   return {
     objectId: object.objectId,
     path: object.path,
+    projectRelative,
     receipt: {
       authority: proposalPhysicalAuthority(object.inspection),
       receiptHash: object.receiptHash,
@@ -1414,10 +1425,12 @@ export function projectionObjectView(
 
 export function projectionSourceView(
   source: WorkflowProposalBtrfsSourceObject & { path: string },
+  projectRelative = ".",
 ): ProposalProjectionObjectView {
   return {
     objectId: source.objectId,
     path: source.path,
+    projectRelative,
     receipt: {
       authority: source.authority,
       receiptHash: source.receiptHash,
@@ -1425,6 +1438,12 @@ export function projectionSourceView(
       readOnly: source.readOnly,
     },
   };
+}
+
+function prefixed(projectRelative: string, semanticPath: string): string {
+  return projectRelative === "."
+    ? semanticPath
+    : path.posix.join(projectRelative, semanticPath);
 }
 
 async function exactObjectPath(

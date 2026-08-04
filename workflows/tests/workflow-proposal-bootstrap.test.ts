@@ -65,7 +65,7 @@ describe("managed proposal bootstrap", () => {
     });
     const firstIdentity = {
       projectId: first.projectId,
-      objectId: first.managed.object.objectId,
+      objectId: first.managed!.object.objectId,
       lineage: first.database.readAcceptedLineage(first.projectId),
     };
     first.database.close();
@@ -80,7 +80,7 @@ describe("managed proposal bootstrap", () => {
     databases.push(reopened.database);
     expect({
       projectId: reopened.projectId,
-      objectId: reopened.managed.object.objectId,
+      objectId: reopened.managed!.object.objectId,
       lineage: reopened.database.readAcceptedLineage(reopened.projectId),
     }).toEqual(firstIdentity);
   });

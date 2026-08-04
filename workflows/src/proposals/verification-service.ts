@@ -117,6 +117,7 @@ export class WorkflowProposalVerificationService {
     readonly executor: ProposalCleanVerificationExecutor,
     readonly processAbsence: ProposalProcessAbsenceProbe,
     private readonly now: () => Date = () => new Date(),
+    private readonly projectRelative: string = ".",
   ) {}
 
   async verify(input: {
@@ -597,7 +598,10 @@ export class WorkflowProposalVerificationService {
       || inspection.outcome !== "passed"
       || inspection.finalObjectReceiptHash !== receipt.receiptHash
       || path.resolve(input.path)
-        !== path.resolve(this.objects.objectPath(binding.objectId))
+        !== semanticRoot(
+          this.objects.objectPath(binding.objectId),
+          this.projectRelative,
+        )
     ) {
       throw new WorkflowProposalDatabaseStateError(
         "Clean verification input is not current exact F",
@@ -792,6 +796,25 @@ export class WorkflowProposalVerificationService {
   private timestamp(): string {
     return this.now().toISOString();
   }
+}
+
+function semanticRoot(root: string, relative: string): string {
+  if (
+    relative !== "."
+    && (
+      !relative
+      || relative.startsWith("/")
+      || relative.includes("\\")
+      || relative.includes("//")
+      || relative.split("/").some(component =>
+        component === "." || component === "..")
+    )
+  ) {
+    throw new TypeError("Verification project prefix is unsafe");
+  }
+  return relative === "."
+    ? path.resolve(root)
+    : path.resolve(root, ...relative.split("/"));
 }
 
 function receiverDispositionCommandId(input: {

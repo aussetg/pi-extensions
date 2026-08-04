@@ -1,9 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
-import { BtrfsNativeHelper } from "../workspaces/btrfs-native.js";
+import {
+  BtrfsNativeHelper,
+  type BtrfsDirectoryPathState,
+} from "../workspaces/btrfs-native.js";
 import { sha256, stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
 import {
+  confineBtrfsNormalizedDelta,
   normalizeBtrfsSendDelta,
 } from "./btrfs-send-delta.js";
 import {
@@ -198,7 +202,7 @@ export class WorkflowProposalInventoryBuilder {
         semanticPath,
         ...(input.signal ? { signal: input.signal } : {}),
       });
-      const delta = await normalizeBtrfsSendDelta({
+      const physicalDelta = await normalizeBtrfsSendDelta({
         evidence: parserResult.evidence,
         parserReceipt: parserResult.receipt,
         stateReader: {
@@ -208,15 +212,22 @@ export class WorkflowProposalInventoryBuilder {
         readState,
         ...(input.signal ? { signal: input.signal } : {}),
       });
+      const delta = confineBtrfsNormalizedDelta(physicalDelta, {
+        evidence: parserResult.evidence,
+        parserReceipt: parserResult.receipt,
+        projectRelative: request.projectRelative,
+      });
       const [sourceRoot, proposalRoot] = await Promise.all([
-        this.helper.inspectImmutableRoot({
+        inspectProjectRoot(this.helper, {
           rootPath: sourcePath,
           expectedRoot: request.sourceAuthority,
+          projectRelative: request.projectRelative,
           ...(input.signal ? { signal: input.signal } : {}),
         }),
-        this.helper.inspectImmutableRoot({
+        inspectProjectRoot(this.helper, {
           rootPath: proposalPath,
           expectedRoot: request.targetAuthority,
+          projectRelative: request.projectRelative,
           ...(input.signal ? { signal: input.signal } : {}),
         }),
       ]);
@@ -304,6 +315,35 @@ export class WorkflowProposalInventoryBuilder {
       await directory.close();
     }
   }
+}
+
+async function inspectProjectRoot(
+  helper: BtrfsNativeHelper,
+  input: {
+    rootPath: string;
+    expectedRoot: Parameters<
+      BtrfsNativeHelper["inspectImmutableRoot"]
+    >[0]["expectedRoot"];
+    projectRelative: string;
+    signal?: AbortSignal;
+  },
+): Promise<BtrfsDirectoryPathState> {
+  const result = input.projectRelative === "."
+    ? await helper.inspectImmutableRoot({
+        rootPath: input.rootPath,
+        expectedRoot: input.expectedRoot,
+        ...(input.signal ? { signal: input.signal } : {}),
+      })
+    : await helper.inspectImmutablePath({
+        rootPath: input.rootPath,
+        expectedRoot: input.expectedRoot,
+        semanticPath: input.projectRelative,
+        ...(input.signal ? { signal: input.signal } : {}),
+      });
+  if (result.kind !== "directory") {
+    throw new Error("Proposal project prefix is not an immutable directory");
+  }
+  return result;
 }
 
 export function validateProposalInventoryBuilderReceipt(

@@ -106,6 +106,38 @@ static bool valid_object_name(const char *name)
 	return true;
 }
 
+static bool safe_relative_path(const char *value)
+{
+	if (strcmp(value, ".") == 0)
+		return true;
+	const size_t length = strlen(value);
+	if (length < 1 || length > 4096 || value[0] == '/' ||
+	    value[length - 1] == '/')
+		return false;
+	const char *component = value;
+	for (const char *cursor = component;; cursor++) {
+		const char byte = *cursor;
+		if (byte != '/' && byte != '\0') {
+			if (!((byte >= 'a' && byte <= 'z') ||
+			      (byte >= 'A' && byte <= 'Z') ||
+			      (byte >= '0' && byte <= '9') ||
+			      byte == '.' || byte == '_' || byte == '-' ||
+			      byte == '@' || byte == '+'))
+				return false;
+			continue;
+		}
+		const size_t size = (size_t)(cursor - component);
+		if (size == 0 ||
+		    (size == 1 && component[0] == '.') ||
+		    (size == 2 && component[0] == '.' &&
+		     component[1] == '.'))
+			return false;
+		if (byte == '\0')
+			return true;
+		component = cursor + 1;
+	}
+}
+
 static bool parse_uuid(const char *text, uint8_t output[BTRFS_UUID_SIZE])
 {
 	if (strlen(text) != 36)
@@ -218,7 +250,8 @@ static int inspect_physical(int fd, struct physical_authority *output)
 }
 
 static int validate_physical(
-	const struct physical_authority *actual, const char *role, char **argv)
+	const struct physical_authority *actual, const char *role, char **argv,
+	int authority_index)
 {
 	uint8_t filesystem[BTRFS_FSID_SIZE];
 	uint8_t metadata[BTRFS_FSID_SIZE];
@@ -226,12 +259,12 @@ static int validate_physical(
 	uint8_t parent[BTRFS_UUID_SIZE];
 	uint8_t received[BTRFS_UUID_SIZE];
 	uint64_t subvolume_id = 0;
-	if (!parse_uuid(argv[6], filesystem) ||
-	    !parse_uuid(argv[7], metadata) ||
-	    !parse_uuid(argv[8], subvolume) ||
-	    !parse_uuid(argv[9], parent) ||
-	    !parse_uuid(argv[10], received) ||
-	    !parse_u64(argv[11], &subvolume_id))
+	if (!parse_uuid(argv[authority_index], filesystem) ||
+	    !parse_uuid(argv[authority_index + 1], metadata) ||
+	    !parse_uuid(argv[authority_index + 2], subvolume) ||
+	    !parse_uuid(argv[authority_index + 3], parent) ||
+	    !parse_uuid(argv[authority_index + 4], received) ||
+	    !parse_u64(argv[authority_index + 5], &subvolume_id))
 		return EINVAL;
 	failure_stage = "authority-filesystem-uuid";
 	if (memcmp(actual->filesystem_uuid, filesystem,
@@ -308,7 +341,8 @@ static int write_proc_file(pid_t pid, const char *name, const char *value)
 }
 
 static int user_namespace(uid_t view_uid, uid_t source_uid,
-			  gid_t view_gid, gid_t source_gid)
+			  gid_t view_gid, gid_t source_gid,
+			  bool map_root_identity)
 {
 	int ready[2];
 	int release[2];
@@ -344,10 +378,14 @@ static int user_namespace(uid_t view_uid, uid_t source_uid,
 	 * For an idmapped mount, this order presents the on-disk source ID
 	 * as the requested view ID.  Reversing it presents overflow IDs.
 	 */
-	if (snprintf(uid_map, sizeof(uid_map), "%u %u 1\n",
-		     (unsigned int)source_uid, (unsigned int)view_uid) < 1 ||
-	    snprintf(gid_map, sizeof(gid_map), "%u %u 1\n",
-		     (unsigned int)source_gid, (unsigned int)view_gid) < 1) {
+	if (snprintf(
+		uid_map, sizeof(uid_map), "%s%u %u 1\n",
+		map_root_identity ? "0 0 1\n" : "",
+		(unsigned int)source_uid, (unsigned int)view_uid) < 1 ||
+	    snprintf(
+		gid_map, sizeof(gid_map), "%s%u %u 1\n",
+		map_root_identity ? "0 0 1\n" : "",
+		(unsigned int)source_gid, (unsigned int)view_gid) < 1) {
 		errno = EOVERFLOW;
 		return -1;
 	}
@@ -381,8 +419,9 @@ static int user_namespace(uid_t view_uid, uid_t source_uid,
 }
 
 static int validate_view(
-	const char *operation, const char *role, int source_fd,
-	int target_parent_fd, const char *target_name, char **argv)
+	const char *operation, const char *role, int authority_fd,
+	int source_fd, int target_parent_fd, const char *target_name,
+	char **argv, int authority_index)
 {
 	failure_stage = "view-open";
 	const int view_fd = open_child_path(
@@ -395,9 +434,10 @@ static int validate_view(
 	struct stat view_native;
 	struct statvfs filesystem;
 	failure_stage = "view-physical-authority";
-	int error = inspect_physical(source_fd, &source);
+	int error = inspect_physical(authority_fd, &source);
 	if (error == 0)
-		error = validate_physical(&source, role, argv);
+		error = validate_physical(
+			&source, role, argv, authority_index);
 	if (error == 0) {
 		failure_stage = "view-stat";
 		error = statx_fd(source_fd, &source_status);
@@ -411,9 +451,13 @@ static int validate_view(
 	const bool provider = strcmp(role, "provider") == 0;
 	const bool inventory = strcmp(role, "inventory") == 0;
 	const uid_t expected_uid =
-		provider || inventory ? STORAGE_UID : WRITER_UID;
+		source_status.stx_uid == 0
+			? source_status.stx_uid
+			: provider ? STORAGE_UID : WRITER_UID;
 	const gid_t expected_gid =
-		provider || inventory ? STORAGE_GID : WRITER_GID;
+		source_status.stx_gid == 0
+			? source_status.stx_gid
+			: provider ? STORAGE_GID : WRITER_GID;
 	const bool expected_read_only =
 		provider || inventory || strcmp(role, "proposal") == 0;
 	if (error == 0) {
@@ -463,7 +507,7 @@ static int validate_view(
 		       (uint64_t)view_native.st_dev,
 		       view_status.stx_dev_major, view_status.stx_dev_minor,
 		       (uint64_t)view_status.stx_ino,
-		       STORAGE_UID, STORAGE_GID,
+		       source_status.stx_uid, source_status.stx_gid,
 		       (unsigned int)view_status.stx_uid,
 		       (unsigned int)view_status.stx_gid,
 		       expected_read_only ? "true" : "false");
@@ -472,10 +516,14 @@ static int validate_view(
 	return error != 0 ? error : close_error;
 }
 
-static int create_or_inspect(int argc, char **argv, bool create)
+static int create_or_inspect(
+	int argc, char **argv, bool create, bool prefixed)
 {
-	const char *operation = create ? "create" : "inspect";
-	if (argc != 12 ||
+	const char *operation = create
+		? (prefixed ? "create-prefix" : "create")
+		: (prefixed ? "inspect-prefix" : "inspect");
+	const int authority_index = prefixed ? 7 : 6;
+	if (argc != (prefixed ? 13 : 12) ||
 	    (strcmp(argv[2], "writer") != 0 &&
 	     strcmp(argv[2], "provider") != 0 &&
 	     strcmp(argv[2], "inventory") != 0 &&
@@ -483,7 +531,8 @@ static int create_or_inspect(int argc, char **argv, bool create)
 	     strcmp(argv[2], "candidate") != 0) ||
 	    !safe_absolute_path(argv[3]) ||
 	    !valid_object_name(argv[4]) ||
-	    !safe_absolute_path(argv[5]))
+	    !safe_absolute_path(argv[5]) ||
+	    (prefixed && !safe_relative_path(argv[6])))
 		return EINVAL;
 	const char *target_name = argv[2];
 	failure_stage = "controlled-paths";
@@ -500,18 +549,26 @@ static int create_or_inspect(int argc, char **argv, bool create)
 	int error = controlled_parent(source_parent, 0700);
 	if (error == 0)
 		error = controlled_parent(target_parent, 0711);
-	const int source = error == 0
+	const int source_object = error == 0
 		? open_child(source_parent, argv[4], false) : -1;
+	if (source_object < 0 && error == 0)
+		error = errno;
+	const int source = error == 0
+		? (prefixed && strcmp(argv[6], ".") != 0
+			? open_child(source_object, argv[6], false)
+			: dup(source_object))
+		: -1;
 	if (source < 0 && error == 0)
 		error = errno;
 	struct physical_authority authority;
 	if (error == 0) {
 		failure_stage = "source-inspection";
-		error = inspect_physical(source, &authority);
+		error = inspect_physical(source_object, &authority);
 	}
 	if (error == 0) {
 		failure_stage = "source-expected-authority";
-		error = validate_physical(&authority, argv[2], argv);
+		error = validate_physical(
+			&authority, argv[2], argv, authority_index);
 	}
 	struct stat source_status;
 	if (error == 0) {
@@ -524,8 +581,15 @@ static int create_or_inspect(int argc, char **argv, bool create)
 		const bool expected_read_only =
 			strcmp(argv[2], "proposal") == 0 ||
 			strcmp(argv[2], "inventory") == 0;
-		if (source_status.st_uid != STORAGE_UID ||
-		    source_status.st_gid != STORAGE_GID ||
+		const bool admitted_ancestor_root =
+			(strcmp(argv[2], "inventory") == 0 ||
+			 strcmp(argv[2], "proposal") == 0 ||
+			 strcmp(argv[2], "candidate") == 0) &&
+			source_status.st_uid == 0 &&
+			source_status.st_gid == 0;
+		if ((!admitted_ancestor_root &&
+		     (source_status.st_uid != STORAGE_UID ||
+		      source_status.st_gid != STORAGE_GID)) ||
 		    !!(authority.flags & BTRFS_SUBVOL_RDONLY) !=
 			    expected_read_only)
 			error = ESTALE;
@@ -555,7 +619,9 @@ static int create_or_inspect(int argc, char **argv, bool create)
 		const gid_t view_gid =
 			provider || inventory ? STORAGE_GID : WRITER_GID;
 		const int userns = user_namespace(
-			view_uid, STORAGE_UID, view_gid, STORAGE_GID);
+			view_uid, STORAGE_UID, view_gid, STORAGE_GID,
+			source_status.st_uid == 0 &&
+				source_status.st_gid == 0);
 		if (userns < 0)
 			error = errno;
 		if (error == 0)
@@ -602,8 +668,8 @@ static int create_or_inspect(int argc, char **argv, bool create)
 	if (error == 0) {
 		failure_stage = "validate-view";
 		error = validate_view(
-			operation, argv[2], source, target_parent,
-			target_name, argv);
+			operation, argv[2], source_object, source,
+			target_parent, target_name, argv, authority_index);
 	}
 	if (error != 0 && attached) {
 		const int original = error;
@@ -621,6 +687,8 @@ static int create_or_inspect(int argc, char **argv, bool create)
 	}
 	if (source >= 0)
 		close(source);
+	if (source_object >= 0)
+		close(source_object);
 	close(target_parent);
 	close(source_parent);
 	return error;
@@ -687,9 +755,13 @@ int main(int argc, char **argv)
 	int error;
 	const char *operation = argv[1];
 	if (strcmp(operation, "create") == 0)
-		error = create_or_inspect(argc, argv, true);
+		error = create_or_inspect(argc, argv, true, false);
+	else if (strcmp(operation, "create-prefix") == 0)
+		error = create_or_inspect(argc, argv, true, true);
 	else if (strcmp(operation, "inspect") == 0)
-		error = create_or_inspect(argc, argv, false);
+		error = create_or_inspect(argc, argv, false, false);
+	else if (strcmp(operation, "inspect-prefix") == 0)
+		error = create_or_inspect(argc, argv, false, true);
 	else if (strcmp(operation, "detach") == 0)
 		error = detach_view(argc, argv);
 	else

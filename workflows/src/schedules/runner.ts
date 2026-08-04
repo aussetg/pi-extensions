@@ -935,12 +935,11 @@ async function restorePublishedRun(
               : stored.definition.project.cwd
           )
           && project.bootstrapFormat
-            === "pi-workflow-proposal-source"
-          && project.canonicalRoot === path.join(
-            proposalContext.storageRoot,
-            "trees",
-            proposalContext.acceptedObjectId,
-          )
+            === "pi-workflow-ancestor-source"
+          && proposalContext.databasePath
+            === path.join(paths.root, "proposal.sqlite")
+          && proposalContext.evidenceRoot
+            === path.join(paths.root, "proposal-evidence")
         )
       : (
           project.canonicalRoot === stored.definition.project.root

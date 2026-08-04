@@ -232,6 +232,7 @@ implements ProposalCodingPhysicalBoundary {
       reservation: input.state.reservation,
       writableReceipt: input.writable.receipt,
       objectParent: this.options.project.storage.treesDir,
+      projectRelative: this.options.project.projectRelative,
       viewParent,
       launcher: {
         path: path.join(
@@ -295,8 +296,7 @@ implements ProposalCodingPhysicalBoundary {
       path.join(evidence, "writer-journal"),
     );
     await journal.initialize();
-    const relativeCwd =
-      this.options.project.managed.receipt.sourceBinding.cwdRelative;
+    const relativeCwd = this.options.project.cwdRelative;
     const authority = {
       transitionId: input.state.reservation.transitionId,
       writableObjectId: input.writable.objectId,
@@ -401,7 +401,7 @@ implements ProposalCodingPhysicalBoundary {
       path.join(this.nativeRoot, "native", "proposal-inventory.json"),
     );
     const directory = await storageDirectory(path.join(
-      this.options.project.storageRoot,
+      this.options.project.evidenceRoot,
       "inventory-evidence",
       input.state.reservation.transitionId,
     ));
@@ -418,6 +418,7 @@ implements ProposalCodingPhysicalBoundary {
       ),
       sourceReceiptHash: input.state.reservation.source.receiptHash,
       proposalReceiptHash: input.proposal.receiptHash,
+      projectRelative: this.options.project.projectRelative,
     });
     const token = request.requestHash.slice(7);
     const native = await new WorkflowProposalInventoryNativeClient({
@@ -427,7 +428,7 @@ implements ProposalCodingPhysicalBoundary {
       broker: binaryFromManifest(this.nativeRoot, record(manifest.broker)),
     }, this.systemd).collect({
       request,
-      sourcePath: this.options.project.accepted.path,
+      sourcePath: this.options.project.accepted.physicalPath,
       proposalPath: input.proposal.path,
       streamPath: path.join(directory, `stream-${token}.bin`),
       nativeReceiptPath: path.join(
@@ -454,7 +455,7 @@ implements ProposalCodingPhysicalBoundary {
       objectParent: this.options.project.storage.treesDir,
       source: {
         objectId: input.state.reservation.source.objectId,
-        path: this.options.project.accepted.path,
+        path: this.options.project.accepted.physicalPath,
       },
       proposal: {
         objectId: input.proposal.objectId,
@@ -570,7 +571,7 @@ implements ProposalCodingPhysicalBoundary {
         systemd: this.systemd,
       });
       const projectionDirectory = await storageDirectory(path.join(
-        this.options.project.storageRoot,
+        this.options.project.evidenceRoot,
         "projection-evidence",
         state.reservation.transitionId,
       ));
@@ -589,8 +590,9 @@ implements ProposalCodingPhysicalBoundary {
           transitionId: state.reservation.transitionId,
           source: {
             ...this.options.project.accepted,
-            path: this.options.project.accepted.path,
+            path: this.options.project.accepted.physicalPath,
           },
+          projectRelative: this.options.project.projectRelative,
           proposal: {
             binding: state.reservation.proposalObject,
             receipt: proposalReceipt,
@@ -632,6 +634,7 @@ implements ProposalCodingPhysicalBoundary {
       ),
       composedAbsence(this.options.now),
       this.options.now,
+      this.options.project.projectRelative,
     );
     this.verificationServices.set(selection.selectionId, service);
     const result = await service.verify({
@@ -639,7 +642,10 @@ implements ProposalCodingPhysicalBoundary {
       final: {
         binding: projection.final.binding,
         receipt: projection.final.receipt,
-        path: projection.final.path,
+        path: semanticObjectPath(
+          projection.final.path,
+          this.options.project.projectRelative,
+        ),
       },
       profile,
       evidenceDirectory: verificationDirectory,
@@ -770,7 +776,7 @@ implements ProposalCodingPhysicalBoundary {
       selectionId,
     }).slice(7, 39)}`;
     const publishedArtifacts = await readJson(path.join(
-      this.options.project.storageRoot,
+      this.options.project.evidenceRoot,
       "projection-evidence",
       state.reservation.transitionId,
       publicationAttemptId,
@@ -821,7 +827,7 @@ implements ProposalCodingPhysicalBoundary {
 
   private evidenceDirectory(transitionId: string): string {
     return path.join(
-      this.options.project.storageRoot,
+      this.options.project.evidenceRoot,
       "evidence",
       transitionId,
     );
@@ -968,6 +974,12 @@ function physicalAuthority(
     receivedUuid: authority.receivedUuid,
     readOnly,
   };
+}
+
+function semanticObjectPath(root: string, relative: string): string {
+  return relative === "."
+    ? root
+    : path.join(root, ...relative.split("/"));
 }
 
 function composedAbsence(
@@ -1209,8 +1221,8 @@ async function createInventoryReadViews(input: {
       || response.operation !== "create"
       || response.role !== "inventory"
       || response.readOnly !== true
-      || String(response.viewUid) !== "1000"
-      || String(response.viewGid) !== "1000"
+      || String(response.viewUid) !== String(response.sourceUid)
+      || String(response.viewGid) !== String(response.sourceGid)
       || typeof response.viewMountId !== "string"
     ) {
       throw new Error("Inventory read view changed exact authority");

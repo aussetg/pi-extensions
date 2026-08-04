@@ -19,6 +19,12 @@ import {
 } from "../workspaces/btrfs-native.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
+import {
+  workflowHostProjectId,
+} from "../persistence/run-database.js";
+import type {
+  WorkflowProjectBindingRecord,
+} from "../persistence/run-database-types.js";
 
 const OBJECT_ID = /^obj_[a-f0-9]{32}$/u;
 const HASH = /^sha256:[a-f0-9]{64}$/u;
@@ -71,6 +77,7 @@ export class WorkflowPrivilegedPhysicalBroker {
 
   async ensureProjectStore(
     context: WorkflowProposalRunContext,
+    binding?: WorkflowProjectBindingRecord,
     signal?: AbortSignal,
   ): Promise<WorkflowPrivilegedProjectStore> {
     signal?.throwIfAborted();
@@ -80,6 +87,33 @@ export class WorkflowPrivilegedPhysicalBroker {
       helper: this.helper,
       ...(signal ? { signal } : {}),
     });
+    const ancestorAuthority = btrfsPhysicalAuthority(
+      ancestor.inspection,
+    );
+    const cwdRelative = path.posix.join(
+      ancestor.projectRelative === "." ? "" : ancestor.projectRelative,
+      ancestor.cwdRelative === "." ? "" : ancestor.cwdRelative,
+    ) || ".";
+    if (
+      binding
+      && (
+        binding.bootstrapFormat !== "pi-workflow-ancestor-source"
+        || binding.canonicalRoot !== ancestor.root
+        || binding.cwdRelative !== cwdRelative
+        || stableJson(binding.liveAuthority)
+          !== stableJson(ancestorAuthority)
+        || binding.projectId !== workflowHostProjectId({
+          canonicalRoot: ancestor.root,
+          liveAuthority: ancestorAuthority,
+        })
+        || binding.storageFilesystemUuid
+          !== ancestor.inspection.filesystemUuid
+        || binding.storageMetadataUuid
+          !== ancestor.inspection.metadataUuid
+      )
+    ) {
+      throw new Error("Privileged ancestor differs from run authority");
+    }
     const key = [
       ancestor.inspection.filesystemUuid,
       ancestor.inspection.metadataUuid,
@@ -131,8 +165,10 @@ export class WorkflowPrivilegedPhysicalBroker {
     }
 
     const runsRoot = path.join(prepared.store.root, "runs");
-    const objectParent = path.join(runsRoot, input.runId);
+    const storageRoot = path.join(runsRoot, input.runId);
+    const objectParent = path.join(storageRoot, "trees");
     await ensureRootDirectory(runsRoot);
+    await ensureRootDirectory(storageRoot);
     await ensureRootDirectory(objectParent);
     input.onStage?.("source-parent");
     const objectId = sourceObjectId(input.runId);
@@ -217,6 +253,7 @@ export class WorkflowPrivilegedPhysicalBroker {
       prepared.store.root,
       "runs",
       input.runId,
+      "trees",
     );
     if (
       receipt.runId !== input.runId
@@ -426,6 +463,31 @@ async function readOptionalSourceSnapshot(
     throw new Error("Privileged source snapshot receipt is not canonical");
   }
   return receipt;
+}
+
+export async function readWorkflowPrivilegedSourceSnapshot(
+  bindingRoot: string,
+  runId: string,
+): Promise<WorkflowPrivilegedSourceSnapshot> {
+  assertExactWorkflowRunId(runId);
+  const root = path.resolve(bindingRoot);
+  if (root !== bindingRoot) {
+    throw new TypeError("Privileged source binding root is not canonical");
+  }
+  const receipt = await readOptionalSourceSnapshot(path.join(
+    root,
+    `${runId}${SOURCE_RECEIPT_SUFFIX}`,
+  ));
+  if (!receipt) {
+    throw new Error(`Privileged source snapshot ${runId} is unavailable`);
+  }
+  return receipt;
+}
+
+export function workflowPrivilegedSourceStorageRoot(
+  receipt: WorkflowPrivilegedSourceSnapshot,
+): string {
+  return path.join(receipt.storeRoot, "runs", receipt.runId);
 }
 
 async function writeCanonicalNew(

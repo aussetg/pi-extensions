@@ -101,6 +101,49 @@ static bool safe_absolute_path(const char *value)
 	}
 }
 
+static bool safe_relative_path(const char *value)
+{
+	if (strcmp(value, ".") == 0)
+		return true;
+	const size_t length = strlen(value);
+	if (length < 1 || length > 4096 || value[0] == '/' ||
+	    value[length - 1] == '/')
+		return false;
+	const char *component = value;
+	for (const char *cursor = component;; cursor++) {
+		const char byte = *cursor;
+		if (byte != '/' && byte != '\0') {
+			if (!((byte >= 'a' && byte <= 'z') ||
+			      (byte >= 'A' && byte <= 'Z') ||
+			      (byte >= '0' && byte <= '9') ||
+			      byte == '.' || byte == '_' || byte == '-' ||
+			      byte == '@' || byte == '+'))
+				return false;
+			continue;
+		}
+		const size_t size = (size_t)(cursor - component);
+		if (size == 0 ||
+		    (size == 1 && component[0] == '.') ||
+		    (size == 2 && component[0] == '.' &&
+		     component[1] == '.'))
+			return false;
+		if (byte == '\0')
+			return true;
+		component = cursor + 1;
+	}
+}
+
+static int semantic_view(
+	const char *root, const char *relative, char output[8192])
+{
+	const int length = strcmp(relative, ".") == 0
+		? snprintf(output, 8192, "%s", root)
+		: snprintf(output, 8192, "%s/%s", root, relative);
+	if (length < 1 || length >= 8192)
+		return EOVERFLOW;
+	return safe_absolute_path(output) ? 0 : EINVAL;
+}
+
 static bool parse_u64(const char *input, uint64_t *output)
 {
 	if (!input[0] || (input[0] == '0' && input[1] != '\0'))
@@ -194,10 +237,11 @@ static int controlled_private_root(const char *path)
 	    (status.st_uid != 0 || status.st_gid != 0 ||
 	     (status.st_mode & 07777) != 0755))
 		result = EPERM;
-	const char *names[4] = {
-		"proposal", "candidate", "publisher", "empty",
+	const char *names[6] = {
+		"proposal", "proposal-authority", "candidate",
+		"candidate-authority", "publisher", "empty",
 	};
-	for (size_t index = 0; !result && index < 4; index++) {
+	for (size_t index = 0; !result && index < 6; index++) {
 		if (fstatat(
 			    root, names[index], &status,
 			    AT_SYMLINK_NOFOLLOW) < 0) {
@@ -207,11 +251,11 @@ static int controlled_private_root(const char *path)
 		if (status.st_uid != 0 || status.st_gid != 0 ||
 		    status.st_nlink < 1)
 			result = EPERM;
-		else if ((index < 2 || index == 3) &&
+		else if (index != 4 &&
 			 (!S_ISDIR(status.st_mode) ||
 			  (status.st_mode & 07777) != 0755))
 			result = EPERM;
-		else if (index == 2 &&
+		else if (index == 4 &&
 			 (!S_ISREG(status.st_mode) ||
 			  status.st_size != 0 ||
 			  status.st_nlink != 1 ||
@@ -234,13 +278,15 @@ static int controlled_private_root(const char *path)
 		    strcmp(entry->d_name, "..") == 0)
 			continue;
 		if (strcmp(entry->d_name, "proposal") != 0 &&
+		    strcmp(entry->d_name, "proposal-authority") != 0 &&
 		    strcmp(entry->d_name, "candidate") != 0 &&
+		    strcmp(entry->d_name, "candidate-authority") != 0 &&
 		    strcmp(entry->d_name, "publisher") != 0 &&
 		    strcmp(entry->d_name, "empty") != 0)
 			result = ENOTEMPTY;
 		entries++;
 	}
-	if (!result && entries != 4)
+	if (!result && entries != 6)
 		result = ENOTEMPTY;
 	if (directory)
 		closedir(directory);
@@ -293,8 +339,9 @@ static int validate_view(
 		error = errno;
 	if (!error &&
 	    (!S_ISDIR(status.st_mode) ||
-	     status.st_uid != PUBLISHER_UID ||
-	     status.st_gid != PUBLISHER_GID ||
+	     !((status.st_uid == PUBLISHER_UID &&
+		status.st_gid == PUBLISHER_GID) ||
+	       (status.st_uid == 0 && status.st_gid == 0)) ||
 	     (uint64_t)status.st_dev != device ||
 	     (uint64_t)status.st_ino != inode ||
 	     (uint64_t)extended.stx_mnt_id != mount_id ||
@@ -450,11 +497,13 @@ static int bind_path(
 	return 0;
 }
 
-static int bind_three_paths(
+static int bind_five_paths(
 	sd_bus_message *message, const char *property,
 	const char *first_source, const char *first_destination,
 	const char *second_source, const char *second_destination,
-	const char *third_source, const char *third_destination)
+	const char *third_source, const char *third_destination,
+	const char *fourth_source, const char *fourth_destination,
+	const char *fifth_source, const char *fifth_destination)
 {
 	int result = sd_bus_message_open_container(message, 'r', "sv");
 	if (result < 0)
@@ -465,13 +514,15 @@ static int bind_three_paths(
 	    (result = sd_bus_message_open_container(
 		     message, 'a', "(ssbt)")) < 0)
 		return result;
-	const char *sources[3] = {
+	const char *sources[5] = {
 		first_source, second_source, third_source,
+		fourth_source, fifth_source,
 	};
-	const char *destinations[3] = {
+	const char *destinations[5] = {
 		first_destination, second_destination, third_destination,
+		fourth_destination, fifth_destination,
 	};
-	for (size_t index = 0; index < 3; index++) {
+	for (size_t index = 0; index < 5; index++) {
 		if ((result = sd_bus_message_append(
 			     message, "(ssbt)", sources[index],
 			     destinations[index], 0,
@@ -525,7 +576,8 @@ static int exec_start(
 
 static int launch_publisher(
 	const char *unit, const char *proposal_view,
-	const char *candidate_view, const char *publisher,
+	const char *proposal_semantic, const char *candidate_view,
+	const char *candidate_semantic, const char *publisher,
 	const char *root_directory, char **publisher_arguments,
 	int control, sd_bus **bus_output)
 {
@@ -617,14 +669,16 @@ static int launch_publisher(
 		result = -ENAMETOOLONG;
 		goto finish;
 	}
-	PROPERTY(bind_three_paths(
+	PROPERTY(bind_five_paths(
 		call, "BindReadOnlyPaths",
-		proposal_view, "/proposal",
+		proposal_semantic, "/proposal",
+		proposal_view, "/proposal-authority",
+		candidate_view, "/candidate-authority",
 		publisher, "/publisher",
 		empty_directory, "/usr"));
 	PROPERTY(bind_path(
 		call, "BindPaths",
-		candidate_view, "/candidate"));
+		candidate_semantic, "/candidate"));
 	PROPERTY(property_h(
 		call, "StandardInputFileDescriptor", PLAN_FD));
 	PROPERTY(property_h(
@@ -741,14 +795,16 @@ int main(int argc, char **argv)
 	 * manifest, projection policy, plan SHA, P object, C object,
 	 * five P authority fields, five C authority fields,
 	 * P mount/device/inode, C mount/device/inode,
-	 * plan device/inode, receipt device/inode, private root.
+	 * plan device/inode, receipt device/inode, private root,
+	 * project-relative prefix.
 	 */
-	if (geteuid() != 0 || argc != 34 ||
+	if (geteuid() != 0 || argc != 35 ||
 	    !publisher_unit(argv[1], argv[5], argv[6]) ||
 	    !safe_absolute_path(argv[2]) ||
 	    !safe_absolute_path(argv[3]) ||
 	    !safe_absolute_path(argv[4]) ||
 	    !safe_absolute_path(argv[33]) ||
+	    !safe_relative_path(argv[34]) ||
 	    !fixed_id(argv[5], "transition_", 32) ||
 	    !fixed_id(argv[6], "selection_", 32) ||
 	    !fixed_id(argv[7], "publication_", 32) ||
@@ -791,6 +847,16 @@ int main(int argc, char **argv)
 		preflight_stage = "private-root";
 		error = controlled_private_root(argv[33]);
 	}
+	char proposal_semantic[8192];
+	char candidate_semantic[8192];
+	if (!error) {
+		preflight_stage = "project-prefix";
+		error = semantic_view(
+			argv[2], argv[34], proposal_semantic);
+	}
+	if (!error)
+		error = semantic_view(
+			argv[3], argv[34], candidate_semantic);
 	if (!error)
 		preflight_stage = "publisher-executable";
 	const int publisher = !error ? controlled_regular(argv[4]) : -1;
@@ -822,7 +888,8 @@ int main(int argc, char **argv)
 	};
 	sd_bus *bus = NULL;
 	error = launch_publisher(
-		argv[1], argv[2], argv[3], argv[4],
+		argv[1], argv[2], proposal_semantic,
+		argv[3], candidate_semantic, argv[4],
 		argv[33], publisher_arguments, control[1], &bus);
 	close(control[1]);
 	if (error < 0)

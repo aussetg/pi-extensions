@@ -48,6 +48,7 @@ export interface WorkflowProposalWriterLaunchPlan {
   writableAuthority: ProposalPhysicalAuthority;
   writableAuthorityHash: string;
   objectParent: string;
+  projectRelative: string;
   rawWritablePath: string;
   viewParent: string;
   writerViewPath: string;
@@ -156,6 +157,7 @@ export function createProposalWriterLaunchPlan(input: {
   reservation: ProposalTransitionReservation;
   writableReceipt: ProposalPhysicalObjectReceipt;
   objectParent: string;
+  projectRelative?: string;
   viewParent: string;
   launcher: { path: string; sha256: string };
   node: { path: string; sha256: string };
@@ -179,6 +181,10 @@ export function createProposalWriterLaunchPlan(input: {
     writableAuthority: structuredClone(input.writableReceipt.authority),
     writableAuthorityHash: input.writableReceipt.authorityHash,
     objectParent,
+    projectRelative: safeRelative(
+      input.projectRelative ?? ".",
+      "writer project prefix",
+    ),
     rawWritablePath,
     viewParent,
     writerViewPath,
@@ -231,7 +237,8 @@ export function normalizeProposalWriterLaunchPlan(
   exactKeys(value, [
     "createdAt", "format", "formatVersion", "handoffPolicyHash",
     "launcherPath", "launcherSha256", "nodePath", "nodeSha256",
-    "objectParent", "planHash", "providerIdmap", "providerViewPath",
+    "objectParent", "planHash", "projectRelative", "providerIdmap",
+    "providerViewPath",
     "rawWritablePath", "supervisorPath", "supervisorSha256",
     "systemdProperties", "systemdPropertiesHash", "transitionId", "unit",
     "viewParent", "workspaceDestination", "writableAuthority",
@@ -258,6 +265,7 @@ export function normalizeProposalWriterLaunchPlan(
     throw new TypeError("Writer authority hash changed");
   }
   const objectParent = safeAbsolute(value.objectParent, "writer object parent");
+  safeRelative(value.projectRelative, "writer project prefix");
   const rawWritablePath = safeAbsolute(
     value.rawWritablePath,
     "raw writer object",
@@ -342,7 +350,10 @@ export function createProposalWriterMountReceipt(input: {
     writableBindingHash: plan.writableBindingHash,
     writableAuthorityHash: plan.writableAuthorityHash,
     role: input.role,
-    sourcePath: plan.rawWritablePath,
+    sourcePath: semanticPath(
+      plan.rawWritablePath,
+      plan.projectRelative,
+    ),
     viewPath,
     sourceMountId: unsigned(input.sourceMountId, "source mount id", false),
     viewMountId: unsigned(input.viewMountId, "view mount id", false),
@@ -429,7 +440,10 @@ export function normalizeProposalWriterMountReceipt(
       || value.writableObjectId !== plan.writableObjectId
       || value.writableBindingHash !== plan.writableBindingHash
       || value.writableAuthorityHash !== plan.writableAuthorityHash
-      || value.sourcePath !== plan.rawWritablePath
+      || value.sourcePath !== semanticPath(
+        plan.rawWritablePath,
+        plan.projectRelative,
+      )
       || value.viewPath !== (
         value.role === "writer"
           ? plan.writerViewPath
@@ -809,6 +823,34 @@ function safeAbsolute(value: unknown, label: string): string {
     throw new TypeError(`Invalid ${label}`);
   }
   return value;
+}
+
+function safeRelative(value: unknown, label: string): string {
+  if (
+    typeof value !== "string"
+    || (
+      value !== "."
+      && (
+        !value
+        || value.length > 4_096
+        || value.includes("\0")
+        || value.includes("\\")
+        || value.includes("//")
+        || path.posix.isAbsolute(value)
+        || value.split("/").some(component =>
+          component === "." || component === "..")
+      )
+    )
+  ) {
+    throw new TypeError(`Invalid ${label}`);
+  }
+  return value;
+}
+
+function semanticPath(root: string, relative: string): string {
+  return relative === "."
+    ? root
+    : path.join(root, ...relative.split("/"));
 }
 
 function exactHash(value: unknown, label: string): string {

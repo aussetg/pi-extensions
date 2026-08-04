@@ -492,7 +492,8 @@ export interface WorkflowProjectBindingRecord {
   storageMetadataUuid: string;
   bootstrapFormat:
     | "pi-workflow-btrfs-project"
-    | "pi-workflow-proposal-source";
+    | "pi-workflow-proposal-source"
+    | "pi-workflow-ancestor-source";
   launchActionId: string;
   launchObjectId: string;
   bindingHash: string;

@@ -8,6 +8,7 @@ import {
   workflowRunPaths,
 } from "../persistence/run-catalog.js";
 import {
+  WorkflowProposalDatabase,
   WorkflowRunDatabase,
   WorkflowRunDatabaseReader,
   workflowProjectBindingHash,
@@ -29,15 +30,17 @@ import {
 } from "../workspaces/btrfs-project-storage.js";
 import type { WorkflowLaunchTemplate } from "./workflow-launch-template.js";
 import {
-  openWorkflowProposalProject,
-  type WorkflowProposalProjectContext,
-} from "../proposals/project-service.js";
-import {
   createWorkflowProposalRunContext,
 } from "../proposals/run-context.js";
 import {
   isProposalNativeWorkflow,
 } from "../proposals/workflow-kinds.js";
+import {
+  inspectWorkflowBtrfsAncestor,
+} from "../workspaces/btrfs-ancestor.js";
+import {
+  btrfsPhysicalAuthority,
+} from "../workspaces/btrfs-native.js";
 
 export interface WorkflowReplayBinding {
   sourceRunId: string;
@@ -101,7 +104,7 @@ export async function materializeWorkflowRun(
     `.launch-${runId}-${crypto.randomUUID()}`,
   );
   let database: WorkflowRunDatabase | undefined;
-  let proposalProject: WorkflowProposalProjectContext | undefined;
+  let proposalDatabase: WorkflowProposalDatabase | undefined;
   let published = false;
   let nativeObjectPresent = false;
   try {
@@ -123,31 +126,46 @@ export async function materializeWorkflowRun(
     const proposalNative = isProposalNativeWorkflow(
       options.template.invocation.workflowId,
     );
-    if (proposalNative) {
-      proposalProject = await openWorkflowProposalProject({
+    const proposalContext = proposalNative
+      ? createWorkflowProposalRunContext({
+          hostProjectRoot: sourceRoot,
+          hostProjectCwd: sourceCwd,
+          databasePath: path.join(paths.root, "proposal.sqlite"),
+          evidenceRoot: path.join(paths.root, "proposal-evidence"),
+          createdAt,
+        })
+      : undefined;
+    const ancestor = proposalNative
+      ? await inspectWorkflowBtrfsAncestor({
         projectRoot: sourceRoot,
         projectCwd: sourceCwd,
-        ...(options.proposalAgentDir
-          ? { agentDir: options.proposalAgentDir }
-          : {}),
         signal: options.signal ?? new AbortController().signal,
-      });
-    }
-    const admittedRoot = proposalProject?.accepted.path ?? sourceRoot;
-    const admittedCwd = proposalProject?.accepted.cwd ?? sourceCwd;
-    const admission = await inspectWorkflowBtrfsProject(
-      admittedRoot,
-      admittedCwd,
-      undefined,
-      options.signal,
-      Boolean(proposalProject),
-    );
+      })
+      : undefined;
+    const admission = ancestor
+      ? {
+          root: ancestor.root,
+          cwd: sourceCwd,
+          cwdRelative: path.posix.join(
+            ancestor.projectRelative === "."
+              ? ""
+              : ancestor.projectRelative,
+            ancestor.cwdRelative === "." ? "" : ancestor.cwdRelative,
+          ) || ".",
+          authority: btrfsPhysicalAuthority(ancestor.inspection),
+        }
+      : await inspectWorkflowBtrfsProject(
+          sourceRoot,
+          sourceCwd,
+          undefined,
+          options.signal,
+        );
     const projectBinding = createWorkflowProjectBindingInput({
       runId,
       admission,
       admittedAt: createdAt,
-      ...(proposalProject
-        ? { bootstrapFormat: "pi-workflow-proposal-source" as const }
+      ...(proposalNative
+        ? { bootstrapFormat: "pi-workflow-ancestor-source" as const }
         : {}),
     });
     const projectBindingHash = workflowProjectBindingHash({
@@ -167,10 +185,10 @@ export async function materializeWorkflowRun(
     });
     await Promise.all([
       writeCanonical(temporaryPaths.staticResources, options.template.staticResources),
-      ...(proposalProject
+      ...(proposalContext
         ? [writeCanonical(
             path.join(temporaryPaths.context, "proposal-project.json"),
-            createWorkflowProposalRunContext(proposalProject, createdAt),
+            proposalContext,
           )]
         : []),
       ...(options.replay
@@ -186,35 +204,47 @@ export async function materializeWorkflowRun(
       contextIdentityHash: stableHash({
         prepared: options.template.contextIdentityHash,
         projectId: projectBinding.projectId,
-        ...(proposalProject
-          ? { proposalProjectId: proposalProject.projectId }
+        ...(proposalContext
+          ? { proposalProjectId: proposalContext.projectId }
           : {}),
       }),
       origin,
       safety: options.safety,
       createdAt,
     });
-    const launch = await new WorkflowBtrfsProjectStorage(
-      temporary,
-      runId,
-      database,
-    ).publishLaunch({
-      projectRoot: admittedRoot,
-      projectCwd: admittedCwd,
-      actionId: projectBinding.launchActionId,
-      objectId: projectBinding.launchObjectId,
-    });
-    nativeObjectPresent = true;
-    if (launch.binding.bindingHash !== projectBindingHash
-      || launch.launch.objectId !== projectBinding.launchObjectId) {
-      throw new Error("Workflow launch publication changed project authority");
+    if (proposalNative) {
+      await fs.promises.mkdir(path.join(temporary, "proposal-evidence"), {
+        mode: 0o700,
+      });
+      proposalDatabase = WorkflowProposalDatabase.create(
+        path.join(temporary, "proposal.sqlite"),
+        { createdAt },
+      );
+      proposalDatabase.close();
+      proposalDatabase = undefined;
+    } else {
+      const launch = await new WorkflowBtrfsProjectStorage(
+        temporary,
+        runId,
+        database,
+      ).publishLaunch({
+        projectRoot: sourceRoot,
+        projectCwd: sourceCwd,
+        actionId: projectBinding.launchActionId,
+        objectId: projectBinding.launchObjectId,
+      });
+      nativeObjectPresent = true;
+      if (launch.binding.bindingHash !== projectBindingHash
+        || launch.launch.objectId !== projectBinding.launchObjectId) {
+        throw new Error(
+          "Workflow launch publication changed project authority",
+        );
+      }
     }
     database.validateIntegrity();
     database.checkpointForHandoff();
     database.close();
     database = undefined;
-    proposalProject?.database.close();
-    proposalProject = undefined;
     await fs.promises.rename(temporary, paths.root);
     published = true;
 
@@ -232,7 +262,7 @@ export async function materializeWorkflowRun(
     }
   } catch (error) {
     database?.close();
-    proposalProject?.database.close();
+    proposalDatabase?.close();
     const cleanupRoot = published ? paths.root : temporary;
     nativeObjectPresent ||= await fs.promises.readdir(
       path.join(cleanupRoot, "trees"),

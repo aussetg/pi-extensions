@@ -27,7 +27,18 @@ async function materialize(input) {
   if (kind !== "paused" && kind !== "mutation") {
     throw new Error("Guest materialization kind must be paused or mutation");
   }
-  if (input.size !== 3) throw new Error("Unexpected materialization option");
+  const hasFiles = input.has("--files");
+  const fileCount = hasFiles
+    ? Number(input.get("--files"))
+    : 0;
+  if (
+    input.size !== (hasFiles ? 4 : 3)
+    || !Number.isSafeInteger(fileCount)
+    || fileCount < 0
+    || fileCount > 10_000
+  ) {
+    throw new Error("Unexpected materialization option");
+  }
   const runtime = path.resolve("dist");
   const [
     { sdkAgentWorkerDescriptor },
@@ -66,6 +77,15 @@ async function materialize(input) {
       })}\n`,
     ),
   ]);
+  if (fileCount) {
+    const fixtureRoot = path.join(project, "fixture");
+    await fs.promises.mkdir(fixtureRoot);
+    await Promise.all(Array.from({ length: fileCount }, (_, index) =>
+      fs.promises.writeFile(
+        path.join(fixtureRoot, `file-${String(index).padStart(5, "0")}`),
+        `${index}\n`,
+      )));
+  }
   const registry = new WorkflowRegistry();
   await registry.refresh(project, {
     builtinDir: path.join(runtime, "src", "builtins"),
@@ -90,6 +110,7 @@ async function materialize(input) {
   const catalog = new WorkflowRunCatalog(
     path.join(agentDir, "workflow-runs"),
   );
+  const materializeStarted = performance.now();
   const materialized = await materializeWorkflowRun({
     catalog,
     template,
@@ -112,6 +133,7 @@ async function materialize(input) {
     },
     proposalAgentDir: agentDir,
   });
+  const materializeMilliseconds = performance.now() - materializeStarted;
   if (kind === "paused") {
     const database = WorkflowRunDatabase.open(materialized.paths.database);
     try {
@@ -141,6 +163,8 @@ async function materialize(input) {
     runId: materialized.runId,
     runDirectory: materialized.paths.root,
     project,
+    fileCount,
+    materializeMilliseconds,
   };
 }
 
@@ -157,13 +181,14 @@ async function mutate(input) {
     { WorkflowArtifactStore },
     { WorkflowRunDatabase },
     { normalizeWorkflowProposalRunContext },
-    { openWorkflowProposalProject },
+    { openWorkflowAncestorProposalProject },
     { WorkflowProposalCodingLifecycle },
     { WorkflowProposalCodingPhysicalBoundary },
     {
       prepareWorkflowPrivilegedRun,
       workflowPrivilegedLaunchPolicyFromEnvironment,
     },
+    { readWorkflowPrivilegedSourceSnapshot },
   ] = await Promise.all([
     load(release, "src/artifacts/store.js"),
     load(release, "src/persistence/run-database.js"),
@@ -172,6 +197,7 @@ async function mutate(input) {
     load(release, "src/proposals/coding-lifecycle.js"),
     load(release, "src/proposals/coding-physical.js"),
     load(release, "src/runtime/privileged-run-binding.js"),
+    load(release, "src/runtime/privileged-physical-broker.js"),
   ]);
   const policy = workflowPrivilegedLaunchPolicyFromEnvironment();
   const prepared = await prepareWorkflowPrivilegedRun(runId, policy);
@@ -182,10 +208,13 @@ async function mutate(input) {
       "utf8",
     ),
   ));
-  const project = await openWorkflowProposalProject({
-    projectRoot: proposalContext.hostProjectRoot,
-    projectCwd: proposalContext.hostProjectCwd,
-    agentDir: policy.agentDir,
+  const source = await readWorkflowPrivilegedSourceSnapshot(
+    policy.bindingRoot,
+    runId,
+  );
+  const project = await openWorkflowAncestorProposalProject({
+    context: proposalContext,
+    source,
     signal: new AbortController().signal,
   });
   const database = WorkflowRunDatabase.open(

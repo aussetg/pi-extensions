@@ -40,6 +40,7 @@ export interface BtrfsNoDataSendRequest {
   sourceAuthorityHash: string;
   targetAuthority: BtrfsPhysicalAuthority;
   targetAuthorityHash: string;
+  projectRelative: string;
   lineageHash: string;
   policyHash: string;
   protocolVersion: 1;
@@ -73,6 +74,7 @@ export function createBtrfsNoDataSendRequest(input: {
   proposalAuthority: BtrfsPhysicalAuthority;
   sourceReceiptHash: string;
   proposalReceiptHash: string;
+  projectRelative?: string;
   maximumStreamBytes?: number;
   deadlineMilliseconds?: number;
 }): BtrfsNoDataSendRequest {
@@ -118,6 +120,10 @@ export function createBtrfsNoDataSendRequest(input: {
   );
   const sourceAuthorityHash = btrfsPhysicalAuthorityHash(sourceAuthority);
   const targetAuthorityHash = btrfsPhysicalAuthorityHash(targetAuthority);
+  const projectRelative = safeRelative(
+    input.projectRelative ?? ".",
+    "project prefix",
+  );
   const lineageHash = stableHash({
     format: "pi-workflow-proposal-send-lineage",
     transitionId: input.transitionId,
@@ -127,6 +133,7 @@ export function createBtrfsNoDataSendRequest(input: {
     proposalObjectId: input.proposalObjectId,
     proposalReceiptHash: input.proposalReceiptHash,
     proposalAuthorityHash: targetAuthorityHash,
+    projectRelative,
     policyHash: PROPOSAL_INVENTORY_POLICY_HASH,
   });
   const body: Omit<BtrfsNoDataSendRequest, "requestHash"> = {
@@ -139,6 +146,7 @@ export function createBtrfsNoDataSendRequest(input: {
     sourceAuthorityHash,
     targetAuthority,
     targetAuthorityHash,
+    projectRelative,
     lineageHash,
     policyHash: PROPOSAL_INVENTORY_POLICY_HASH,
     protocolVersion: 1,
@@ -166,6 +174,7 @@ export function validateBtrfsNoDataSendRequest(
     "maximumStreamBytes",
     "pipeCapacityBytes",
     "policyHash",
+    "projectRelative",
     "protocolVersion",
     "requestHash",
     "sourceAuthority",
@@ -191,6 +200,8 @@ export function validateBtrfsNoDataSendRequest(
       !== BTRFS_NO_DATA_SEND_LIMITS.pipeCapacityBytes
     || !HASH.test(request.lineageHash)
     || !HASH.test(request.requestHash)
+    || safeRelative(request.projectRelative, "project prefix")
+      !== request.projectRelative
   ) {
     throw new TypeError("Proposal send request is invalid");
   }
@@ -221,6 +232,28 @@ export function validateBtrfsNoDataSendRequest(
     throw new TypeError("Proposal send request hash changed");
   }
   return structuredClone(request);
+}
+
+function safeRelative(value: unknown, label: string): string {
+  if (
+    typeof value !== "string"
+    || (
+      value !== "."
+      && (
+        !value
+        || value.length > 4_096
+        || value.includes("\0")
+        || value.includes("\\")
+        || value.includes("//")
+        || value.startsWith("/")
+        || value.split("/").some(component =>
+          component === "." || component === "..")
+      )
+    )
+  ) {
+    throw new TypeError(`Invalid proposal send ${label}`);
+  }
+  return value;
 }
 
 export function parseBtrfsNoDataSendBrokerResponse(

@@ -24,15 +24,18 @@ export class BtrfsProposalLiveApplyBackend
 implements ProposalLiveApplyBackend {
   readonly projectRoot: string;
   readonly finalRoot: string;
+  readonly finalPrefix: string;
 
   constructor(options: {
     projectRoot: string;
     finalRoot: string;
+    finalPrefix?: string;
     finalAuthority: BtrfsPhysicalAuthority;
     helper?: BtrfsNativeHelper;
   }) {
     this.projectRoot = path.resolve(options.projectRoot);
     this.finalRoot = path.resolve(options.finalRoot);
+    this.finalPrefix = safePrefix(options.finalPrefix ?? ".");
     this.finalAuthority = structuredClone(options.finalAuthority);
     this.helper = options.helper ?? new BtrfsNativeHelper();
   }
@@ -275,7 +278,10 @@ implements ProposalLiveApplyBackend {
           );
         }
         await copyFresh(
-          path.join(this.finalRoot, ...finalSemanticPath.split("/")),
+          path.join(
+            this.finalRoot,
+            ...prefixed(this.finalPrefix, finalSemanticPath).split("/"),
+          ),
           stagePath,
           raw.mode,
           Number(raw.uid),
@@ -330,7 +336,7 @@ implements ProposalLiveApplyBackend {
     return this.helper.inspectImmutablePath({
       rootPath: this.finalRoot,
       expectedRoot: this.finalAuthority,
-      semanticPath,
+      semanticPath: prefixed(this.finalPrefix, semanticPath),
       signal,
     });
   }
@@ -351,6 +357,27 @@ implements ProposalLiveApplyBackend {
       signal,
     });
   }
+}
+
+function safePrefix(value: string): string {
+  if (
+    value !== "."
+    && (
+      !value
+      || path.posix.isAbsolute(value)
+      || value.split("/").some(component =>
+        !component || component === "." || component === "..")
+    )
+  ) {
+    throw new TypeError("Live-apply final prefix is unsafe");
+  }
+  return value;
+}
+
+function prefixed(prefix: string, semanticPath: string): string {
+  return prefix === "."
+    ? semanticPath
+    : path.posix.join(prefix, semanticPath);
 }
 
 export class ProposalLiveApplyPublicationError extends Error {

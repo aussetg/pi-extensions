@@ -82,6 +82,7 @@ export async function launchWorkflowPrivilegedProposalCoordinator(
     ?? new WorkflowPrivilegedPhysicalBroker(prepared.release.root);
   const projectStore = await physical.ensureProjectStore(
     prepared.proposalContext,
+    prepared.projectBinding,
   );
   timing.mark("physical-store");
   await physical.snapshotRunSource({

@@ -112,7 +112,10 @@ export function createProposalInventoryEvidence(input: {
       "Proposal root semantics changed outside representable path inventory",
     );
   }
-  const dependencyGraph = createDependencyGraph(input.streamEvidence.commands);
+  const dependencyGraph = createDependencyGraph(
+    input.streamEvidence.commands,
+    request.projectRelative,
+  );
   const entries = delta.entries.map(entry => ({
     path: entry.path,
     before: proposalPathStateFromBtrfs(entry.before),
@@ -432,6 +435,7 @@ function safeSymlink(
 
 function createDependencyGraph(
   commands: readonly BtrfsSendCommandEvidence[],
+  projectRelative: string,
 ): Map<string, string[]> {
   const graph = new Map<string, Set<string>>();
   const add = (from: string, to: string): void => {
@@ -443,17 +447,27 @@ function createDependencyGraph(
   for (const command of commands) {
     const paths = command.paths
       .filter(pathEvidence => pathEvidence.kind === "semantic")
-      .map(pathEvidence => pathEvidence.path);
+      .map(pathEvidence => confinedEvidencePath(
+        pathEvidence.path,
+        projectRelative,
+      ))
+      .filter((value): value is string => value !== undefined);
     if (["rename", "link", "clone"].includes(command.name)) {
       for (const from of paths) {
         for (const to of paths) add(from, to);
       }
     }
     const symlink = command.symlinkTarget;
-    if (symlink?.resolvedTarget && symlink.resolvedTarget !== ".") {
-      const components = symlink.resolvedTarget.split("/");
+    const linkPath = symlink
+      ? confinedEvidencePath(symlink.linkPath, projectRelative)
+      : undefined;
+    const resolvedTarget = symlink?.resolvedTarget
+      ? confinedEvidencePath(symlink.resolvedTarget, projectRelative)
+      : undefined;
+    if (linkPath && resolvedTarget && resolvedTarget !== ".") {
+      const components = resolvedTarget.split("/");
       for (let index = 1; index <= components.length; index++) {
-        add(symlink.linkPath, components.slice(0, index).join("/"));
+        add(linkPath, components.slice(0, index).join("/"));
       }
     }
   }
@@ -463,6 +477,18 @@ function createDependencyGraph(
       key,
       [...values].sort(utf8Compare),
     ]));
+}
+
+function confinedEvidencePath(
+  value: string,
+  projectRelative: string,
+): string | undefined {
+  if (projectRelative === ".") return value;
+  if (value === projectRelative) return ".";
+  const prefix = `${projectRelative}/`;
+  return value.startsWith(prefix)
+    ? value.slice(prefix.length)
+    : undefined;
 }
 
 function validateRoot(
