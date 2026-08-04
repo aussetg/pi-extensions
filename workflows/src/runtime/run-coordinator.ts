@@ -20,6 +20,9 @@ import {
 import {
   isProposalNativeWorkflow,
 } from "../proposals/workflow-kinds.js";
+import {
+  reconcileWorkflowProposalTerminalCleanup,
+} from "./proposal-terminal-cleanup.js";
 
 const SETTLED = new Set(["waiting", "paused", "completed", "failed", "stopped"]);
 
@@ -99,6 +102,16 @@ export class WorkflowRunCoordinator {
       processed += await drain(database);
       let current = database.readRun();
       if (SETTLED.has(current.status)) {
+        if (
+          current.status === "completed"
+          && isProposalNativeWorkflow(current.workflow.id)
+        ) {
+          await reconcileWorkflowProposalTerminalCleanup({
+            runDir: this.runDir,
+            database,
+            ...(signal ? { signal } : {}),
+          });
+        }
         await this.publishAttention();
         return {
           runId: current.runId,
@@ -157,6 +170,16 @@ export class WorkflowRunCoordinator {
       }
       processed += await drain(database);
       current = database.readRun();
+      if (
+        current.status === "completed"
+        && isProposalNativeWorkflow(current.workflow.id)
+      ) {
+        await reconcileWorkflowProposalTerminalCleanup({
+          runDir: this.runDir,
+          database,
+          ...(signal ? { signal } : {}),
+        });
+      }
       await this.publishAttention();
       return { runId: current.runId, status: current.status, processed };
     } finally {

@@ -85,7 +85,7 @@ function inventoryFixture() {
 describe("proposal handoff executable contract", () => {
   it("pins every policy-hash field, transition, and initial bound", () => {
     expect(PROPOSAL_HANDOFF_POLICY_HASH).toBe(
-      "sha256:ab93ea5e36583180f63a71b3887cb4022fd71ec2fef5f46df25adcfb457e078d",
+      "sha256:f7b26671815be4e9f492699affd5c7e86019ff7184c0b6e5e36347eacaff432a",
     );
     expect(Object.keys(PROPOSAL_HANDOFF_POLICY as object).sort()).toEqual(
       [...PROPOSAL_HANDOFF_POLICY_FIELDS].sort(),
@@ -120,7 +120,7 @@ describe("proposal handoff executable contract", () => {
       read: { maximumBytesPerCall: 256 * 1024 },
       prompt: { maximumBytes: 256 * 1024 },
       retention: {
-        automaticDeletion: false,
+        automaticDeletion: true,
         onLimit: "block-new-mutations",
       },
     });
@@ -158,8 +158,8 @@ describe("proposal handoff executable contract", () => {
       first.writableObject.objectId,
       first.proposalObject.objectId,
     ]).toEqual([
-      "obj_02eb8dfc67e78eac639685ecb95cdbe3",
-      "obj_ead2b3ee916d0c8d360aa7f39fc4f314",
+      "obj_b334da68da5c6ab02d66cf7f42997538",
+      "obj_58cdce43c9e2f1f98c1fe4050f449f88",
     ]);
 
     const c1 = deriveProposalObjectBinding({
@@ -186,8 +186,8 @@ describe("proposal handoff executable contract", () => {
     expect(c1.objectId).toMatch(/^obj_[a-f0-9]{32}$/u);
     expect(f1.objectId).toMatch(/^obj_[a-f0-9]{32}$/u);
     expect([c1.objectId, f1.objectId]).toEqual([
-      "obj_84c1fdce3bdd898fc926b19da6390f5a",
-      "obj_ff5502af1d3bad3c6e1d0dbd746dd863",
+      "obj_cd6f642250658cf04aa0d1f0d2ef2c4c",
+      "obj_518baaab9a3baf95680bdc884792d1f0",
     ]);
     expect(new Set([
       first.writableObject.objectId,

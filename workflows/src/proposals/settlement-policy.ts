@@ -26,8 +26,9 @@ export const PROPOSAL_SETTLEMENT_LIMITS = deepFreezeJson({
 };
 
 /**
- * Settlement has one final semantic commit and one startup reconciliation path.
- * Physical cleanup remains deliberately outside this policy.
+ * Settlement has one final semantic commit and one startup reconciliation
+ * path. Snapshot retirement is a separate post-run effect with a durable
+ * root-owned intent and completion receipt.
  */
 export const PROPOSAL_SETTLEMENT_POLICY = deepFreezeJson({
   format: "pi-workflow-proposal-settlement-policy",
@@ -61,12 +62,18 @@ export const PROPOSAL_SETTLEMENT_POLICY = deepFreezeJson({
     identityMismatch: "unresolved-never-accepted",
     sourceStall: "wait-or-remain-unresolved",
     automaticPopulatedSubvolumeDeletion: false,
+    terminalCleanup:
+      "completed-run-plus-root-intent-retries-exact-absent-or-matching-objects",
   },
   retention: {
     accounting: "bounded-logical-tree-bytes",
     incompleteAccounting: "visible-and-blocks-new-mutations",
     age: "classified-time-minus-physical-creation-time",
-    cleanup: "manual-separate-verified-effect",
+    cleanup: "automatic-separate-verified-effect-after-terminal-run",
+    terminalEvidence:
+      "canonical-state-hashes-selected-path-state-and-physical-receipts",
+    maximumTerminalEvidenceBytes:
+      PROPOSAL_HANDOFF_LIMITS.stream.maximumRetainedEvidenceBytes,
     onLimit: PROPOSAL_HANDOFF_LIMITS.retention.onLimit,
   },
   storage: {

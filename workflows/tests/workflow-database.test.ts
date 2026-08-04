@@ -136,6 +136,7 @@ describe("workflow run database", () => {
 
     fixture.database.close();
     open.delete(fixture.database);
+    fs.chmodSync(fixture.databasePath, 0o400);
     const reader = track(WorkflowRunDatabaseReader.open(fixture.databasePath));
     expect(reader.readRun().workflow.snapshotHash).toBe(fixture.snapshot.snapshotHash);
     reader.validateIntegrity();

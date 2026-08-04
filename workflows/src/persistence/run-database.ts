@@ -5552,6 +5552,11 @@ export interface WorkflowProposalDatabaseOpenOptions {
   faultInjector?: (point: WorkflowProposalDatabaseFaultPoint) => void;
 }
 
+export interface WorkflowProposalDatabaseReadOnlyOptions
+extends WorkflowProposalDatabaseOpenOptions {
+  artifactRoot?: string;
+}
+
 export interface CreateWorkflowProposalDatabaseOptions
   extends WorkflowProposalDatabaseOpenOptions {
   createdAt?: string;
@@ -5639,9 +5644,12 @@ export class WorkflowProposalDatabase implements Disposable {
     private readonly proposalDatabase: DatabaseSync,
     databasePath: string,
     private readonly options: WorkflowProposalDatabaseOpenOptions,
+    artifactRoot?: string,
   ) {
     this.databasePath = path.resolve(databasePath);
-    this.artifactRoot = `${this.databasePath}.artifacts`;
+    this.artifactRoot = path.resolve(
+      artifactRoot ?? `${this.databasePath}.artifacts`,
+    );
   }
 
   static create(
@@ -5708,6 +5716,27 @@ export class WorkflowProposalDatabase implements Disposable {
     const databasePath = checkedProposalDatabasePath(databasePathInput);
     const database = openProposalConnection(databasePath, false, options);
     const result = new WorkflowProposalDatabase(database, databasePath, options);
+    try {
+      result.assertFormat();
+      return result;
+    } catch (error) {
+      result.close();
+      throw error;
+    }
+  }
+
+  static openReadOnly(
+    databasePathInput: string,
+    options: WorkflowProposalDatabaseReadOnlyOptions = {},
+  ): WorkflowProposalDatabase {
+    const databasePath = checkedProposalDatabasePath(databasePathInput);
+    const database = openProposalConnection(databasePath, true, options);
+    const result = new WorkflowProposalDatabase(
+      database,
+      databasePath,
+      options,
+      options.artifactRoot,
+    );
     try {
       result.assertFormat();
       return result;
@@ -10392,7 +10421,9 @@ function openProposalConnection(
   });
   try {
     database.exec(
-      `PRAGMA foreign_keys = ON; PRAGMA busy_timeout = ${busyTimeoutMs}; PRAGMA synchronous = FULL`,
+      `PRAGMA foreign_keys = ON; PRAGMA busy_timeout = ${busyTimeoutMs}${
+        readOnly ? "" : "; PRAGMA synchronous = FULL"
+      }`,
     );
     if (!creating) {
       const mode = pragmaText(database, "journal_mode").toLowerCase();
@@ -13003,7 +13034,11 @@ function openConnection(
     enableDoubleQuotedStringLiterals: false,
   });
   try {
-    database.exec(`PRAGMA foreign_keys = ON; PRAGMA busy_timeout = ${busyTimeoutMs}; PRAGMA synchronous = FULL`);
+    database.exec(
+      `PRAGMA foreign_keys = ON; PRAGMA busy_timeout = ${busyTimeoutMs}${
+        readOnly ? "" : "; PRAGMA synchronous = FULL"
+      }`,
+    );
     if (!creating) {
       const mode = pragmaText(database, "journal_mode").toLowerCase();
       if (mode !== "wal") throw corrupt(`Workflow database journal mode is ${mode}, expected WAL`);

@@ -867,7 +867,7 @@ describe("durable proposal curation", () => {
   it("exposes only the proposal producer and receiver typed tool sets", async () => {
     const fixture = await CurationFixture.create();
     expect(PROPOSAL_CURATION_POLICY_HASH).toBe(
-      "sha256:9f29c6afffe2fd61c19d17237ca301d2956c897d6520a23d43c259e9b5d4d96c",
+      "sha256:72385f9a481af2efcc599720408f4b2119726e31740c66b815ddd008363c5fdd",
     );
     const binding = fixture.binding();
     const receiver = createProposalReceiverCurationTools({

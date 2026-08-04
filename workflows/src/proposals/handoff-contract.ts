@@ -149,7 +149,7 @@ const PROPOSAL_HANDOFF_LIMIT_VALUES = {
     maximumTopPrefixes: 100,
   },
   retention: {
-    automaticDeletion: false,
+    automaticDeletion: true,
     onLimit: "block-new-mutations",
     maximumProposalsPerProject: 32,
     maximumRejectedFinalsPerProject: 64,

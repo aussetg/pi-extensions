@@ -562,15 +562,34 @@ function settleLifecycle(
 }
 
 describe("proposal-handoff SQLite semantic spine", () => {
+  it("opens terminal evidence through a read-only proposal connection", () => {
+    const fixture = new DatabaseFixture("proposal-read-only");
+    fixture.database.close();
+    fs.chmodSync(fixture.databasePath, 0o400);
+    const reader = WorkflowProposalDatabase.openReadOnly(
+      fixture.databasePath,
+    );
+    try {
+      expect(reader.snapshotProposalDatabase()).toEqual({
+        managedProjects: [],
+        acceptedLineages: [],
+        transitions: [],
+        liveApplications: [],
+      });
+    } finally {
+      reader.close();
+    }
+  });
+
   it("pins the selected live-apply policy", () => {
     expect(PROPOSAL_LIVE_APPLY_POLICY_HASH).toBe(
-      "sha256:86ddad0624b37563502bb13de1656741daf368e0b546ee423fb6691305e0e6c2",
+      "sha256:60fa1cfbe915459665a65f76438d9d811ad9a03597ca52a3a7e2367b95cc3835",
     );
   });
 
   it("pins the selected settlement policy", () => {
     expect(PROPOSAL_SETTLEMENT_POLICY_HASH).toBe(
-      "sha256:31e9581b1b74d1acfea3c0a02766ac5a51416ed573d9794a01fb201ac73c2811",
+      "sha256:5913cabdd232c58c097c318079ae81f9f74c68924c9aa37e161f49d24d2d5cfa",
     );
   });
 

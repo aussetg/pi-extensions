@@ -75,7 +75,7 @@ describe("clean verification policy and command boundary", () => {
   it("pins one verification policy and derives profile authority from the exact executor", async () => {
     const fixture = await ProposalFixture.create("policy");
     expect(PROPOSAL_VERIFICATION_POLICY_HASH).toBe(
-      "sha256:6b9991155d11eeef7b1dfcffd141b24b09f606d0cb3656137826e412f3b24d08",
+      "sha256:a4cb3ff7e65d8c4d32ef183d6d03bf2c78c6d0c39c24182866c1c885b8b11c61",
     );
     const descriptor = fixture.verifier.describe();
     const plan = createProposalVerificationPlan({

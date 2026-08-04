@@ -37,7 +37,7 @@ export interface WorkflowAuxiliaryProposalRoot {
   objects: WorkflowProposalBtrfsObjectStore;
 }
 
-interface AuxiliaryObjectRecord {
+export interface WorkflowAuxiliaryObjectRecord {
   format: "pi-workflow-auxiliary-object";
   formatVersion: 1;
   semanticPath: string;
@@ -148,7 +148,7 @@ extends WorkflowProposalBtrfsObjectStore {
       "receipts",
       `${binding.objectId}.json`,
     );
-    const existing = await readOptionalRecord(receiptPath);
+    const existing = await readWorkflowAuxiliaryObjectRecord(receiptPath);
     if (existing) {
       if (
         existing.semanticPath !== root.semanticPath
@@ -276,7 +276,7 @@ export async function openWorkflowAuxiliaryProposalRoots(input: {
 
 function objectFromRecord(
   root: WorkflowAuxiliaryProposalRoot,
-  record: AuxiliaryObjectRecord,
+  record: WorkflowAuxiliaryObjectRecord,
 ): WorkflowProposalBtrfsObject {
   return {
     objectId: record.binding.objectId,
@@ -293,9 +293,9 @@ function objectFromRecord(
   };
 }
 
-async function readOptionalRecord(
+export async function readWorkflowAuxiliaryObjectRecord(
   target: string,
-): Promise<AuxiliaryObjectRecord | undefined> {
+): Promise<WorkflowAuxiliaryObjectRecord | undefined> {
   let source: string;
   try {
     const status = await fs.promises.lstat(target);
@@ -316,7 +316,7 @@ async function readOptionalRecord(
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
-  const value = JSON.parse(source) as AuxiliaryObjectRecord;
+  const value = JSON.parse(source) as WorkflowAuxiliaryObjectRecord;
   const keys = [
     "binding",
     "format",
@@ -365,7 +365,7 @@ async function readOptionalRecord(
 
 async function writeCanonicalNew(
   target: string,
-  value: AuxiliaryObjectRecord,
+  value: WorkflowAuxiliaryObjectRecord,
 ): Promise<void> {
   await fs.promises.mkdir(path.dirname(target), {
     recursive: true,

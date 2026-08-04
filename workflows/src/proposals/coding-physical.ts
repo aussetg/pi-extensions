@@ -154,6 +154,7 @@ implements ProposalCodingPhysicalBoundary {
     WorkflowProposalVerificationService
   >();
   private treeSequestered = false;
+  private treeParentWasStorageOwned = false;
   private proposalView?: Awaited<
     ReturnType<typeof createWorkflowProjectPrefixView>
   >;
@@ -189,6 +190,7 @@ implements ProposalCodingPhysicalBoundary {
       throw new Error("Proposal tree parent cannot enter root custody");
     }
     if (before.uid === 1_000) {
+      this.treeParentWasStorageOwned = true;
       await fs.promises.chown(target, 0, 0);
       const parent = await fs.promises.open(path.dirname(target), "r");
       try {
@@ -1233,6 +1235,10 @@ implements ProposalCodingPhysicalBoundary {
 
   private async releaseTreeParent(): Promise<void> {
     if (!this.treeSequestered) return;
+    if (!this.treeParentWasStorageOwned) {
+      this.treeSequestered = false;
+      return;
+    }
     const target = this.options.project.storage.treesDir;
     const before = await fs.promises.lstat(target);
     if (
@@ -1252,6 +1258,7 @@ implements ProposalCodingPhysicalBoundary {
       await parent.close();
     }
     this.treeSequestered = false;
+    this.treeParentWasStorageOwned = false;
   }
 
   private async retireMutableObjects(

@@ -14,8 +14,12 @@ if (command === "materialize") {
   process.stdout.write(`${JSON.stringify(await mutate(options))}\n`);
 } else if (command === "source-snapshot") {
   process.stdout.write(`${JSON.stringify(await sourceSnapshot(options))}\n`);
+} else if (command === "terminal-cleanup") {
+  process.stdout.write(`${JSON.stringify(await terminalCleanup(options))}\n`);
 } else {
-  throw new Error("Expected materialize, source-snapshot, or mutate");
+  throw new Error(
+    "Expected materialize, source-snapshot, mutate, or terminal-cleanup",
+  );
 }
 
 async function materialize(input) {
@@ -208,7 +212,12 @@ async function mutate(input) {
   }
   const release = exactAbsolute(input.get("--release"), "release");
   const runId = input.get("--run-id");
-  if (!/^flow_[a-f0-9]{32}$/u.test(runId ?? "") || input.size !== 2) {
+  const conflict = input.get("--conflict");
+  if (
+    !/^flow_[a-f0-9]{32}$/u.test(runId ?? "")
+    || (conflict !== undefined && conflict !== "yes")
+    || input.size !== 2 + (conflict ? 1 : 0)
+  ) {
     throw new Error("Guest mutation requires one exact run id");
   }
   const [
@@ -363,6 +372,12 @@ async function mutate(input) {
       {},
       signal,
     );
+    if (conflict) {
+      await fs.promises.writeFile(
+        path.join(proposalContext.hostProjectRoot, "value.txt"),
+        "manual-before-apply\n",
+      );
+    }
     const acknowledgement = await requiredTool(
       receiverTools,
       "proposal_acknowledge",
@@ -388,10 +403,45 @@ async function mutate(input) {
       : null;
     if (
       state.status !== "accepted"
-      || liveValue !== "after\n"
-      || (auxiliaryPath && auxiliaryValue !== "nested-after\n")
+      || liveValue !== (conflict ? "manual-before-apply\n" : "after\n")
+      || (
+        auxiliaryPath
+        && auxiliaryValue
+          !== (conflict ? "nested-before\n" : "nested-after\n")
+      )
+      || acknowledgement.details?.response?.status
+        !== (conflict ? "conflicted" : "applied")
     ) {
       throw new Error("Guest mutation did not settle and apply exact state");
+    }
+    let terminalRun = database.readRun();
+    if (terminalRun.status === "queued") {
+      terminalRun = database.transitionRun(terminalRun.revision, {
+        status: "running",
+        at: new Date().toISOString(),
+      });
+    }
+    const rootScope = database.readScope(terminalRun.rootScopeId);
+    if (!rootScope) {
+      throw new Error("Guest mutation lost its root workflow scope");
+    }
+    if (rootScope.status === "active") {
+      database.completeScope({
+        expectedRevision: terminalRun.revision,
+        scopeId: rootScope.scopeId,
+        status: "completed",
+        terminalKey: rootScope.seedKey,
+        at: new Date().toISOString(),
+      });
+      terminalRun = database.readRun();
+    }
+    if (terminalRun.status !== "completed") {
+      database.transitionRun(terminalRun.revision, {
+        status: "completed",
+        rootTerminalKey: rootScope.seedKey,
+        result: acknowledgement.details?.response ?? null,
+        at: new Date().toISOString(),
+      });
     }
     return {
       format: "pi-workflow-privileged-guest-mutation",
@@ -487,6 +537,88 @@ async function sourceSnapshot(input) {
     snapshotValue: snapshotAfter,
     receiptHash: receipt.receiptHash,
     auxiliarySnapshots,
+  };
+}
+
+async function terminalCleanup(input) {
+  if ((process.geteuid?.() ?? -1) !== 0) {
+    throw new Error("Guest terminal cleanup acceptance requires root");
+  }
+  const release = exactAbsolute(input.get("--release"), "release");
+  const runId = input.get("--run-id");
+  if (!/^flow_[a-f0-9]{32}$/u.test(runId ?? "") || input.size !== 2) {
+    throw new Error("Guest terminal cleanup requires one exact run id");
+  }
+  const [
+    { WorkflowRunDatabaseReader },
+    { workflowPrivilegedLaunchPolicyFromEnvironment },
+    {
+      readWorkflowPrivilegedSourceSnapshot,
+    },
+    {
+      reconcileWorkflowProposalTerminalCleanup,
+      readWorkflowProposalTerminalCleanup,
+    },
+  ] = await Promise.all([
+    load(release, "src/persistence/run-database.js"),
+    load(release, "src/runtime/privileged-run-binding.js"),
+    load(release, "src/runtime/privileged-physical-broker.js"),
+    load(release, "src/runtime/proposal-terminal-cleanup.js"),
+  ]);
+  const policy = workflowPrivilegedLaunchPolicyFromEnvironment();
+  const runDirectory = path.join(policy.runRoot, runId);
+  const source = await readWorkflowPrivilegedSourceSnapshot(
+    policy.bindingRoot,
+    runId,
+  );
+  const database = WorkflowRunDatabaseReader.open(
+    path.join(runDirectory, "run.sqlite"),
+  );
+  try {
+    const receipt = await reconcileWorkflowProposalTerminalCleanup({
+      runDir: runDirectory,
+      database,
+      bindingRoot: policy.bindingRoot,
+      releaseRoot: policy.releaseRoot,
+    });
+    if (!receipt) {
+      throw new Error("Guest run is not ready for terminal cleanup");
+    }
+  } finally {
+    database.close();
+  }
+  const terminal = await readWorkflowProposalTerminalCleanup(
+    policy.bindingRoot,
+    runId,
+  );
+  const storageRoots = [
+    path.join(source.storeRoot, "runs", runId),
+    ...source.auxiliaryRoots.map(root => root.storageRoot),
+  ];
+  for (const storageRoot of storageRoots) {
+    await fs.promises.lstat(storageRoot).then(
+      () => {
+        throw new Error(`Guest terminal storage survived: ${storageRoot}`);
+      },
+      error => {
+        if (error?.code !== "ENOENT") throw error;
+      },
+    );
+  }
+  return {
+    format: "pi-workflow-proposal-terminal-cleanup-acceptance",
+    productionAdmission: false,
+    testAdmission: policy.admission,
+    runId,
+    outcome: terminal.evidence.outcome,
+    evidenceHash: terminal.evidence.evidenceHash,
+    cleanupHash: terminal.cleanup.cleanupHash,
+    selectedPaths: terminal.evidence.selectedPaths.map(entry => entry.path),
+    retainedBodyCount: terminal.evidence.selectedPaths.filter(
+      entry => entry.retainedBody,
+    ).length,
+    retiredObjectCount: terminal.cleanup.retiredObjectKeys.length,
+    removedStorageRootCount: terminal.cleanup.removedStorageRoots.length,
   };
 }
 
