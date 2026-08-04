@@ -220,6 +220,33 @@ export class BtrfsNativeHelper {
     }
   }
 
+  async inspectPathIdentity(
+    directoryPath: string,
+    signal?: AbortSignal,
+  ): Promise<BtrfsBootstrapSourceIdentity> {
+    const source = await openRealDirectory(directoryPath, "identity path");
+    try {
+      const value = record(
+        await this.run(["path-identity"], [source.fd], signal),
+        "path identity result",
+      );
+      exactKeys(
+        value,
+        ["identity", "ok", "operation"],
+        "path identity result",
+      );
+      if (value.ok !== true || value.operation !== "path-identity") {
+        throw new BtrfsNativeHelperError(
+          "path-identity",
+          "Native Btrfs path identity result is invalid",
+        );
+      }
+      return parseBootstrapSourceIdentity(value.identity);
+    } finally {
+      await source.close();
+    }
+  }
+
   async snapshot(options: {
     sourcePath: string;
     parentPath: string;

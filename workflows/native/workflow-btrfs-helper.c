@@ -2576,6 +2576,21 @@ static int command_inspect(void)
 	return 0;
 }
 
+static int command_path_identity(void)
+{
+	struct statx state;
+	const int error = bootstrap_statx_fd(SOURCE_FD, &state);
+	if (error || !S_ISDIR(state.stx_mode)) {
+		print_error("path-identity", error ? error : ENOTDIR);
+		return 1;
+	}
+	printf("{\"ok\":true,\"operation\":\"path-identity\","
+	       "\"identity\":");
+	print_bootstrap_source_identity(&state);
+	printf("}\n");
+	return 0;
+}
+
 static int command_snapshot(int argc, char **argv)
 {
 	if (argc != 8 || !valid_object_name(argv[2])) {
@@ -2849,6 +2864,8 @@ int main(int argc, char **argv)
 	}
 	if (strcmp(argv[1], "inspect") == 0 && argc == 2)
 		return command_inspect();
+	if (strcmp(argv[1], "path-identity") == 0 && argc == 2)
+		return command_path_identity();
 	if (strcmp(argv[1], "snapshot") == 0 &&
 	    fcntl(PARENT_FD, F_GETFD) >= 0)
 		return command_snapshot(argc, argv);

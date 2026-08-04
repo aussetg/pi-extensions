@@ -12,6 +12,9 @@ import {
   btrfsPhysicalAuthorityHash,
 } from "../src/workspaces/btrfs-native.js";
 import {
+  inspectWorkflowBtrfsAncestor,
+} from "../src/workspaces/btrfs-ancestor.js";
+import {
   WorkflowBtrfsObjectStore,
   mintWorkflowSubvolumeActionId,
   mintWorkflowSubvolumeObjectId,
@@ -145,6 +148,50 @@ describe("native Btrfs authority helper", () => {
       mode: "exchange",
     });
     await fs.promises.rm(path.join(project, "src", "stage"));
+  });
+
+  it("finds the nearest snapshot ancestor in path-depth work", async () => {
+    const identity = await helper.inspectPathIdentity(
+      path.join(project, "src"),
+    );
+    const inspectedProject = await helper.inspect(project);
+    expect(identity).toMatchObject({
+      subvolumeId: inspectedProject.subvolumeId,
+      uid: String(process.getuid?.() ?? 1000),
+      gid: String(process.getgid?.() ?? 1000),
+    });
+
+    const dedicated = await inspectWorkflowBtrfsAncestor({
+      projectRoot: project,
+      projectCwd: path.join(project, "src"),
+      helper,
+    });
+    expect(dedicated).toMatchObject({
+      root: project,
+      mountRoot: "/home",
+      storeRoot: "/home/.pi-workflow-store",
+      projectRelative: ".",
+      cwdRelative: "src",
+      inspection: {
+        subvolumeId: inspectedProject.subvolumeId,
+      },
+    });
+
+    const ordinaryProject = path.join(source, "ordinary", "project");
+    const ordinaryCwd = path.join(ordinaryProject, "src");
+    await fs.promises.mkdir(ordinaryCwd, { recursive: true });
+    const ordinary = await inspectWorkflowBtrfsAncestor({
+      projectRoot: ordinaryProject,
+      projectCwd: ordinaryCwd,
+      helper,
+    });
+    expect(ordinary).toMatchObject({
+      root: source,
+      mountRoot: "/home",
+      storeRoot: "/home/.pi-workflow-store",
+      projectRelative: "ordinary/project",
+      cwdRelative: "src",
+    });
   });
 
   it("publishes exact F and preserves a third live state", async () => {
