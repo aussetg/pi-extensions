@@ -287,6 +287,7 @@ describe("workflow launch pipeline", () => {
       {
         releaseRoot,
         releaseHash: release.manifest.releaseHash,
+        releaseAttestationPath: path.join(root, "release-attestation.json"),
         runRoot: catalog.root,
         bindingRoot,
         agentDir,
@@ -330,6 +331,26 @@ describe("workflow launch pipeline", () => {
         bindingHash: privileged.binding.bindingHash,
       },
     });
+    const executablePath = path.join(
+      materialized.paths.context,
+      "executable.js",
+    );
+    const executable = await fs.promises.readFile(executablePath, "utf8");
+    await fs.promises.writeFile(
+      executablePath,
+      `${executable}\n`,
+    );
+    await expect(prepareWorkflowPrivilegedRun(
+      materialized.runId,
+      privileged.policy,
+      {
+        requireRoot: false,
+        requireRootOwnership: false,
+      },
+    )).rejects.toThrow(
+      /failed context validation/iu,
+    );
+    await fs.promises.writeFile(executablePath, executable);
     const database = WorkflowRunDatabase.open(materialized.paths.database);
     try {
       const outcome = await executePreparedWorkflowRun(

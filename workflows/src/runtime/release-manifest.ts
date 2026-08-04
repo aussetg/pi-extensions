@@ -2,6 +2,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { stableHash } from "../utils/hashes.js";
+import { stableJson } from "../utils/stable-json.js";
+import {
+  readWorkflowProposalReleaseAuthority,
+  type WorkflowProposalReleaseAuthority,
+} from "./proposal-release-authority.js";
 
 const HASH = /^sha256:[a-f0-9]{64}$/u;
 const VERSION = /^[a-f0-9]{32}$/u;
@@ -40,8 +45,27 @@ export interface VerifiedWorkflowRelease {
   root: string;
   manifestPath: string;
   manifest: WorkflowReleaseManifest;
+  proposalAuthority: WorkflowProposalReleaseAuthority;
 }
 
+export interface WorkflowInstalledReleaseAttestation {
+  format: "pi-workflow-installed-release";
+  formatVersion: 1;
+  productionAdmission: false;
+  releaseRoot: string;
+  releaseHash: string;
+  manifestSha256: string;
+  dependencyTreeHash: string;
+  dependencyFileCount: number;
+  dependencyBytes: number;
+  installedAt: string;
+  attestationHash: string;
+}
+
+/**
+ * Complete install-time verification. This intentionally scales with the
+ * release inventory and must not run in the per-launch path.
+ */
 export async function verifyWorkflowRelease(
   releaseRootInput: string,
   expectedReleaseHash?: string,
@@ -126,11 +150,199 @@ export async function verifyWorkflowRelease(
       manifest.dependencies,
     );
   }
+  const proposalAuthority = await readWorkflowProposalReleaseAuthority(
+    releaseRoot,
+  );
   return Object.freeze({
     root: releaseRoot,
     manifestPath,
     manifest,
+    proposalAuthority,
   });
+}
+
+export async function createWorkflowInstalledReleaseAttestation(
+  release: VerifiedWorkflowRelease,
+  installedAtInput = new Date().toISOString(),
+): Promise<WorkflowInstalledReleaseAttestation> {
+  const installedAt = exactIsoTime(installedAtInput, "installation time");
+  const manifestSource = await fs.promises.readFile(release.manifestPath);
+  const body = {
+    format: "pi-workflow-installed-release" as const,
+    formatVersion: 1 as const,
+    productionAdmission: false as const,
+    releaseRoot: path.resolve(release.root),
+    releaseHash: release.manifest.releaseHash,
+    manifestSha256: sha256Bytes(manifestSource),
+    dependencyTreeHash: release.manifest.dependencies.treeHash,
+    dependencyFileCount: release.manifest.dependencies.fileCount,
+    dependencyBytes: release.manifest.dependencies.bytes,
+    installedAt,
+  };
+  return normalizeWorkflowInstalledReleaseAttestation({
+    ...body,
+    attestationHash: stableHash(body),
+  });
+}
+
+/**
+ * Constant-in-release-size launch verification.
+ *
+ * The installer already verified every release file and dependency before
+ * publishing the root-owned attestation. Launch therefore verifies custody,
+ * the small manifest, and the exact attestation instead of reopening the
+ * dependency tree.
+ */
+export async function verifyInstalledWorkflowRelease(
+  releaseRootInput: string,
+  expectedReleaseHash: string,
+  attestationPathInput: string,
+  options: { requireRootOwnership?: boolean } = {},
+): Promise<VerifiedWorkflowRelease> {
+  const releaseRoot = path.resolve(releaseRootInput);
+  const attestationPath = path.resolve(attestationPathInput);
+  const manifestPath = path.join(releaseRoot, "release.json");
+  if (
+    !HASH.test(expectedReleaseHash)
+    || path.basename(releaseRoot) !== expectedReleaseHash.slice(7)
+  ) {
+    throw new Error("Installed workflow release path changed identity");
+  }
+  const [root, manifestStatus, attestationStatus] = await Promise.all([
+    fs.promises.lstat(releaseRoot),
+    fs.promises.lstat(manifestPath),
+    fs.promises.lstat(attestationPath),
+  ]);
+  if (
+    !root.isDirectory()
+    || root.isSymbolicLink()
+    || !manifestStatus.isFile()
+    || manifestStatus.isSymbolicLink()
+    || manifestStatus.nlink !== 1
+    || manifestStatus.size < 2
+    || manifestStatus.size > MAXIMUM_MANIFEST_BYTES
+    || !attestationStatus.isFile()
+    || attestationStatus.isSymbolicLink()
+    || attestationStatus.nlink !== 1
+    || attestationStatus.size < 2
+    || attestationStatus.size > 64 * 1024
+  ) {
+    throw new Error("Installed workflow release custody is invalid");
+  }
+  if (options.requireRootOwnership) {
+    await Promise.all([
+      assertRootControlledPath(releaseRoot, true),
+      assertRootControlledPath(path.dirname(attestationPath), true),
+    ]);
+    for (const [label, status] of [
+      ["manifest", manifestStatus],
+      ["attestation", attestationStatus],
+    ] as const) {
+      if (
+        status.uid !== 0
+        || status.gid !== 0
+        || (status.mode & 0o022) !== 0
+      ) {
+        throw new Error(`Installed workflow release ${label} is not root controlled`);
+      }
+    }
+  }
+  const [manifestSource, attestationSource] = await Promise.all([
+    fs.promises.readFile(manifestPath),
+    fs.promises.readFile(attestationPath, "utf8"),
+  ]);
+  const manifest = normalizeWorkflowReleaseManifest(
+    JSON.parse(manifestSource.toString("utf8")),
+  );
+  const attestation = normalizeWorkflowInstalledReleaseAttestation(
+    JSON.parse(attestationSource),
+  );
+  if (
+    `${stableJson(attestation)}\n` !== attestationSource
+    || manifest.releaseHash !== expectedReleaseHash
+    || attestation.releaseRoot !== releaseRoot
+    || attestation.releaseHash !== expectedReleaseHash
+    || attestation.manifestSha256 !== sha256Bytes(manifestSource)
+    || attestation.dependencyTreeHash !== manifest.dependencies.treeHash
+    || attestation.dependencyFileCount !== manifest.dependencies.fileCount
+    || attestation.dependencyBytes !== manifest.dependencies.bytes
+  ) {
+    throw new Error("Installed workflow release differs from its attestation");
+  }
+  const proposalAuthority = await readWorkflowProposalReleaseAuthority(
+    releaseRoot,
+  );
+  return Object.freeze({
+    root: releaseRoot,
+    manifestPath,
+    manifest,
+    proposalAuthority,
+  });
+}
+
+export function normalizeWorkflowInstalledReleaseAttestation(
+  input: unknown,
+): WorkflowInstalledReleaseAttestation {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new TypeError("Installed workflow release attestation is invalid");
+  }
+  const value = input as Record<string, unknown>;
+  const keys = [
+    "attestationHash",
+    "dependencyBytes",
+    "dependencyFileCount",
+    "dependencyTreeHash",
+    "format",
+    "formatVersion",
+    "installedAt",
+    "manifestSha256",
+    "productionAdmission",
+    "releaseHash",
+    "releaseRoot",
+  ];
+  if (
+    Object.keys(value).sort().join(",") !== keys.sort().join(",")
+    || value.format !== "pi-workflow-installed-release"
+    || value.formatVersion !== 1
+    || value.productionAdmission !== false
+    || typeof value.releaseRoot !== "string"
+    || !path.isAbsolute(value.releaseRoot)
+    || path.resolve(value.releaseRoot) !== value.releaseRoot
+    || ![
+      value.releaseHash,
+      value.manifestSha256,
+      value.dependencyTreeHash,
+      value.attestationHash,
+    ].every(item => typeof item === "string" && HASH.test(item))
+    || path.basename(value.releaseRoot) !== String(value.releaseHash).slice(7)
+    || !Number.isSafeInteger(value.dependencyFileCount)
+    || (value.dependencyFileCount as number) < 1
+    || (value.dependencyFileCount as number) > MAXIMUM_DEPENDENCY_FILES
+    || !Number.isSafeInteger(value.dependencyBytes)
+    || (value.dependencyBytes as number) < 1
+    || (value.dependencyBytes as number) > 1024 * 1024 * 1024
+  ) {
+    throw new TypeError("Installed workflow release attestation changed authority");
+  }
+  const body = {
+    format: value.format,
+    formatVersion: value.formatVersion,
+    productionAdmission: value.productionAdmission,
+    releaseRoot: value.releaseRoot,
+    releaseHash: value.releaseHash,
+    manifestSha256: value.manifestSha256,
+    dependencyTreeHash: value.dependencyTreeHash,
+    dependencyFileCount: value.dependencyFileCount,
+    dependencyBytes: value.dependencyBytes,
+    installedAt: exactIsoTime(value.installedAt, "installation time"),
+  };
+  if (stableHash(body) !== value.attestationHash) {
+    throw new TypeError("Installed workflow release attestation hash is invalid");
+  }
+  return structuredClone({
+    ...body,
+    attestationHash: value.attestationHash,
+  }) as WorkflowInstalledReleaseAttestation;
 }
 
 export function normalizeWorkflowReleaseManifest(
@@ -463,6 +675,21 @@ async function sha256File(file: string): Promise<string> {
   const hash = crypto.createHash("sha256");
   hash.update(await fs.promises.readFile(file));
   return `sha256:${hash.digest("hex")}`;
+}
+
+function sha256Bytes(value: NodeJS.ArrayBufferView): string {
+  return `sha256:${crypto.createHash("sha256").update(value).digest("hex")}`;
+}
+
+function exactIsoTime(value: unknown, label: string): string {
+  if (
+    typeof value !== "string"
+    || !Number.isFinite(Date.parse(value))
+    || new Date(value).toISOString() !== value
+  ) {
+    throw new TypeError(`Installed workflow release ${label} is invalid`);
+  }
+  return value;
 }
 
 function safeRelative(value: string): boolean {

@@ -1,20 +1,19 @@
 [Unit]
-Description=pi workflow privileged proposal launch gate
+Description=pi workflow persistent privileged launch broker
 Requires=pi-workflow-privileged-launch.socket
 After=pi-workflow-privileged-launch.socket
 
 [Service]
-Type=exec
+Type=notify
+NotifyAccess=main
 Slice=system.slice
-RuntimeMaxSec=15s
 User=root
 Group=root
 SupplementaryGroups=
 EnvironmentFile=/etc/pi-workflows/launch.env
 ExecStart=/usr/lib/pi-workflows/launcher/workflow-privileged-launcher
-StandardInput=socket
-StandardOutput=socket
-StandardError=journal
+Restart=on-failure
+RestartSec=250ms
 UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
@@ -38,8 +37,11 @@ SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH
 AmbientCapabilities=
-TasksMax=16
+TasksMax=32
 MemoryMax=1G
 MemorySwapMax=0
 MemoryZSwapMax=0
 CPUQuota=100%
+
+[Install]
+WantedBy=multi-user.target

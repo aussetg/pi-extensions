@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -13,11 +14,15 @@
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <sys/wait.h>
+#include <systemd/sd-daemon.h>
 #include <unistd.h>
 
 #define STORAGE_UID 1000U
 #define STORAGE_GID 1000U
 #define REQUEST_BYTES 48U
+#define RESPONSE_BYTES 64U
+#define LISTEN_FD 3
 
 static int write_all(int fd, const char *value, size_t length)
 {
@@ -34,13 +39,13 @@ static int write_all(int fd, const char *value, size_t length)
 	return 0;
 }
 
-static int reject(const char *code)
+static int reject_fd(int fd, const char *code)
 {
 	char response[80];
 	const int length = snprintf(
 		response, sizeof(response), "error-v1 %s\n", code);
 	if (length > 0 && (size_t)length < sizeof(response))
-		(void)write_all(STDOUT_FILENO, response, (size_t)length);
+		(void)write_all(fd, response, (size_t)length);
 	return 0;
 }
 
@@ -111,20 +116,20 @@ static int root_regular(const char *path, bool executable)
 	return fd;
 }
 
-static int validate_socket_peer(void)
+static int validate_socket_peer(int fd)
 {
 	struct stat status;
-	if (fstat(STDIN_FILENO, &status) < 0 || !S_ISSOCK(status.st_mode))
+	if (fstat(fd, &status) < 0 || !S_ISSOCK(status.st_mode))
 		return errno != 0 ? errno : ENOTSOCK;
 	struct sockaddr_un local = {0};
 	struct sockaddr_un remote = {0};
 	socklen_t local_length = sizeof(local);
 	socklen_t remote_length = sizeof(remote);
 	if (getsockname(
-		    STDIN_FILENO, (struct sockaddr *)&local,
+		    fd, (struct sockaddr *)&local,
 		    &local_length) < 0 ||
 	    getpeername(
-		    STDIN_FILENO, (struct sockaddr *)&remote,
+		    fd, (struct sockaddr *)&remote,
 		    &remote_length) < 0)
 		return errno;
 	if (local.sun_family != AF_UNIX || remote.sun_family != AF_UNIX)
@@ -132,7 +137,7 @@ static int validate_socket_peer(void)
 	struct ucred peer = {0};
 	socklen_t peer_length = sizeof(peer);
 	if (getsockopt(
-		    STDIN_FILENO, SOL_SOCKET, SO_PEERCRED,
+		    fd, SOL_SOCKET, SO_PEERCRED,
 		    &peer, &peer_length) < 0)
 		return errno;
 	if (peer_length != sizeof(peer) || peer.pid < 1 ||
@@ -141,12 +146,12 @@ static int validate_socket_peer(void)
 	return 0;
 }
 
-static int read_request(char output[REQUEST_BYTES + 1])
+static int read_request(int fd, char output[REQUEST_BYTES + 1])
 {
 	size_t length = 0;
 	while (length < REQUEST_BYTES) {
 		const ssize_t count = read(
-			STDIN_FILENO, output + length,
+			fd, output + length,
 			REQUEST_BYTES - length);
 		if (count < 0) {
 			if (errno == EINTR)
@@ -163,7 +168,7 @@ static int read_request(char output[REQUEST_BYTES + 1])
 	ssize_t count;
 	do {
 		count = recv(
-			STDIN_FILENO, &extra, sizeof(extra),
+			fd, &extra, sizeof(extra),
 			MSG_PEEK | MSG_DONTWAIT);
 	} while (count < 0 && errno == EINTR);
 	if (count > 0)
@@ -185,29 +190,45 @@ static int read_request(char output[REQUEST_BYTES + 1])
 	return 0;
 }
 
-int main(void)
+static int inherited_listener(void)
 {
-	if (geteuid() != 0)
-		return reject("peer-not-authorized");
-	const int peer_error = validate_socket_peer();
-	const struct timeval timeout = {
-		.tv_sec = 5,
-		.tv_usec = 0,
-	};
-	if (setsockopt(
-		    STDIN_FILENO, SOL_SOCKET, SO_RCVTIMEO,
-		    &timeout, sizeof(timeout)) < 0)
-		return reject("invalid-request");
+	const char *listen_pid = getenv("LISTEN_PID");
+	const char *listen_fds = getenv("LISTEN_FDS");
+	char expected_pid[32];
+	const int length = snprintf(
+		expected_pid, sizeof(expected_pid), "%ld", (long)getpid());
+	if (length < 1 || (size_t)length >= sizeof(expected_pid) ||
+	    listen_pid == NULL || strcmp(listen_pid, expected_pid) != 0 ||
+	    listen_fds == NULL || strcmp(listen_fds, "1") != 0)
+		return -1;
+	struct stat status;
+	int accepting = 0;
+	socklen_t accepting_length = sizeof(accepting);
+	struct sockaddr_un local = {0};
+	socklen_t local_length = sizeof(local);
+	if (fstat(LISTEN_FD, &status) < 0 || !S_ISSOCK(status.st_mode) ||
+	    getsockopt(
+		    LISTEN_FD, SOL_SOCKET, SO_ACCEPTCONN,
+		    &accepting, &accepting_length) < 0 ||
+	    accepting_length != sizeof(accepting) || accepting != 1 ||
+	    getsockname(
+		    LISTEN_FD, (struct sockaddr *)&local,
+		    &local_length) < 0 ||
+	    local.sun_family != AF_UNIX)
+		return -1;
+	(void)unsetenv("LISTEN_PID");
+	(void)unsetenv("LISTEN_FDS");
+	(void)unsetenv("LISTEN_FDNAMES");
+	return LISTEN_FD;
+}
 
-	char request[REQUEST_BYTES + 1];
-	const int request_error = read_request(request);
-	if (peer_error != 0)
-		return reject("peer-not-authorized");
-	if (request_error != 0)
-		return reject("invalid-request");
-
+static pid_t spawn_launcher(
+	int listener, int *request_fd, int *response_fd)
+{
 	const char *release_root = getenv("PI_WORKFLOW_RELEASE_ROOT");
 	const char *release_hash = getenv("PI_WORKFLOW_RELEASE_HASH");
+	const char *release_attestation =
+		getenv("PI_WORKFLOW_RELEASE_ATTESTATION");
 	const char *run_root = getenv("PI_WORKFLOW_PRIVILEGED_RUN_ROOT");
 	const char *binding_root =
 		getenv("PI_WORKFLOW_PRIVILEGED_BINDING_ROOT");
@@ -216,19 +237,20 @@ int main(void)
 	const char *admission =
 		getenv("PI_WORKFLOW_PRIVILEGED_ADMISSION");
 	if (!safe_absolute_path(release_root) ||
+	    !safe_absolute_path(release_attestation) ||
 	    !safe_absolute_path(run_root) ||
 	    !safe_absolute_path(binding_root) ||
 	    !safe_absolute_path(agent_dir) ||
 	    !safe_absolute_path(home) ||
 	    !fixed_hash(release_hash) ||
 	    !exact_admission(admission))
-		return reject("run-not-admitted");
+		return -1;
 	if (strlen(release_root) < 65)
-		return reject("runtime-unavailable");
+		return -1;
 	if (strcmp(
 		    release_root + strlen(release_root) - 64,
 		    release_hash + 7) != 0)
-		return reject("runtime-unavailable");
+		return -1;
 
 	char entry[PATH_MAX];
 	const int entry_length = snprintf(
@@ -236,7 +258,7 @@ int main(void)
 		"%s/src/runtime/privileged-launcher-entry.js",
 		release_root);
 	if (entry_length < 1 || (size_t)entry_length >= sizeof(entry))
-		return reject("runtime-unavailable");
+		return -1;
 	const int node = root_regular("/usr/bin/node", true);
 	const int launcher = root_regular(entry, false);
 	if (node < 0 || launcher < 0) {
@@ -244,23 +266,20 @@ int main(void)
 			close(node);
 		if (launcher >= 0)
 			close(launcher);
-		return reject("runtime-unavailable");
+		return -1;
 	}
 	close(node);
 	close(launcher);
 
-	char run_id[38];
-	memcpy(run_id, request + strlen("launch-v1 "), 37);
-	run_id[37] = '\0';
 	char *const arguments[] = {
 		"/usr/bin/node",
 		entry,
-		"--run-id",
-		run_id,
+		"--broker",
 		NULL,
 	};
 	char release_root_environment[PATH_MAX + 32];
 	char release_hash_environment[128];
+	char release_attestation_environment[PATH_MAX + 40];
 	char run_root_environment[PATH_MAX + 48];
 	char binding_root_environment[PATH_MAX + 56];
 	char agent_dir_environment[PATH_MAX + 32];
@@ -271,7 +290,7 @@ int main(void)
 		const int count = snprintf( \
 			target, sizeof(target), "%s=%s", name, value); \
 		if (count < 1 || (size_t)count >= sizeof(target)) \
-			return reject("runtime-unavailable"); \
+			return -1; \
 	} while (0)
 	ENVIRONMENT(
 		release_root_environment,
@@ -279,6 +298,9 @@ int main(void)
 	ENVIRONMENT(
 		release_hash_environment,
 		"PI_WORKFLOW_RELEASE_HASH", release_hash);
+	ENVIRONMENT(
+		release_attestation_environment,
+		"PI_WORKFLOW_RELEASE_ATTESTATION", release_attestation);
 	ENVIRONMENT(
 		run_root_environment,
 		"PI_WORKFLOW_PRIVILEGED_RUN_ROOT", run_root);
@@ -297,6 +319,7 @@ int main(void)
 		"NODE_NO_WARNINGS=1",
 		release_root_environment,
 		release_hash_environment,
+		release_attestation_environment,
 		run_root_environment,
 		binding_root_environment,
 		agent_dir_environment,
@@ -304,6 +327,142 @@ int main(void)
 		admission_environment,
 		NULL,
 	};
-	execve("/usr/bin/node", arguments, environment);
-	return reject("runtime-unavailable");
+	int requests[2];
+	int responses[2];
+	if (pipe2(requests, O_CLOEXEC) < 0)
+		return -1;
+	if (pipe2(responses, O_CLOEXEC) < 0) {
+		const int saved = errno;
+		close(requests[0]);
+		close(requests[1]);
+		errno = saved;
+		return -1;
+	}
+	const pid_t child = fork();
+	if (child < 0) {
+		const int saved = errno;
+		close(requests[0]);
+		close(requests[1]);
+		close(responses[0]);
+		close(responses[1]);
+		errno = saved;
+		return -1;
+	}
+	if (child == 0) {
+		if (dup2(requests[0], STDIN_FILENO) < 0 ||
+		    dup2(responses[1], STDOUT_FILENO) < 0)
+			_exit(126);
+		close(listener);
+		close(requests[0]);
+		close(requests[1]);
+		close(responses[0]);
+		close(responses[1]);
+		execve("/usr/bin/node", arguments, environment);
+		_exit(127);
+	}
+	close(requests[0]);
+	close(responses[1]);
+	*request_fd = requests[1];
+	*response_fd = responses[0];
+	return child;
+}
+
+static int read_response(int fd, char output[RESPONSE_BYTES], size_t *length)
+{
+	*length = 0;
+	while (*length < RESPONSE_BYTES) {
+		const ssize_t count = read(fd, output + *length, 1);
+		if (count < 0) {
+			if (errno == EINTR)
+				continue;
+			return errno;
+		}
+		if (count == 0)
+			return EPIPE;
+		(*length)++;
+		if (output[*length - 1] == '\n')
+			return 0;
+	}
+	return EOVERFLOW;
+}
+
+static int serve_client(int client, int request_fd, int response_fd)
+{
+	const struct timeval timeout = {
+		.tv_sec = 5,
+		.tv_usec = 0,
+	};
+	if (setsockopt(
+		    client, SOL_SOCKET, SO_RCVTIMEO,
+		    &timeout, sizeof(timeout)) < 0)
+		return reject_fd(client, "invalid-request");
+	const int peer_error = validate_socket_peer(client);
+	char request[REQUEST_BYTES + 1];
+	const int request_error = read_request(client, request);
+	if (peer_error != 0)
+		return reject_fd(client, "peer-not-authorized");
+	if (request_error != 0)
+		return reject_fd(client, "invalid-request");
+	if (write_all(request_fd, request, REQUEST_BYTES) != 0)
+		return -1;
+	char response[RESPONSE_BYTES];
+	size_t response_length;
+	if (read_response(response_fd, response, &response_length) != 0)
+		return -1;
+	if (write_all(client, response, response_length) != 0)
+		return 0;
+	return 0;
+}
+
+int main(void)
+{
+	if (geteuid() != 0)
+		return 1;
+	const int listener = inherited_listener();
+	if (listener < 0)
+		return 1;
+	if (signal(SIGPIPE, SIG_IGN) == SIG_ERR)
+		return 1;
+	int request_fd;
+	int response_fd;
+	const pid_t launcher = spawn_launcher(
+		listener, &request_fd, &response_fd);
+	if (launcher < 1)
+		return 1;
+	char ready[RESPONSE_BYTES];
+	size_t ready_length;
+	if (read_response(
+		    response_fd, ready, &ready_length) != 0 ||
+	    ready_length != strlen("ready-v1\n") ||
+	    memcmp(ready, "ready-v1\n", ready_length) != 0 ||
+	    sd_notify(0, "READY=1") <= 0) {
+		close(request_fd);
+		close(response_fd);
+		(void)kill(launcher, SIGTERM);
+		(void)waitpid(launcher, NULL, 0);
+		return 1;
+	}
+	for (;;) {
+		const int client = accept4(
+			listener, NULL, NULL, SOCK_CLOEXEC);
+		if (client < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		const int result = serve_client(
+			client, request_fd, response_fd);
+		(void)shutdown(client, SHUT_RDWR);
+		(void)close(client);
+		if (result < 0)
+			break;
+		int status;
+		if (waitpid(launcher, &status, WNOHANG) == launcher)
+			break;
+	}
+	close(request_fd);
+	close(response_fd);
+	(void)kill(launcher, SIGTERM);
+	(void)waitpid(launcher, NULL, 0);
+	return 1;
 }

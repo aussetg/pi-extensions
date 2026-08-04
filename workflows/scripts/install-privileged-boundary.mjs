@@ -8,6 +8,10 @@ const FIXED_LAUNCHER_ROOT = "/usr/lib/pi-workflows/launcher";
 const FIXED_BINDING_ROOT = "/var/lib/pi-workflows/bindings";
 const FIXED_CONFIG_ROOT = "/etc/pi-workflows";
 const FIXED_SYSTEMD_ROOT = "/etc/systemd/system";
+const FIXED_RELEASE_ATTESTATION = path.join(
+  FIXED_CONFIG_ROOT,
+  "release-attestation.json",
+);
 
 if ((process.geteuid?.() ?? -1) !== 0) {
   throw new Error("Privileged boundary installation requires guest or host root");
@@ -41,10 +45,16 @@ await installDependencies(
   path.join(installedRelease, "node_modules"),
   verifiedSource.manifest.dependencies.packages,
 );
-await verifier.verifyWorkflowRelease(
+const verifiedInstalled = await verifier.verifyWorkflowRelease(
   installedRelease,
   releaseHash,
   { requireRootOwnership: true },
+);
+await installReleaseAttestation(
+  FIXED_RELEASE_ATTESTATION,
+  await verifier.createWorkflowInstalledReleaseAttestation(
+    verifiedInstalled,
+  ),
 );
 await installRegular(
   path.join(
@@ -57,7 +67,7 @@ await installRegular(
 );
 for (const name of [
   "pi-workflow-privileged-launch.socket",
-  "pi-workflow-privileged-launch@.service",
+  "pi-workflow-privileged-launch.service",
 ]) {
   await installRegular(
     path.join(installedRelease, "systemd", name),
@@ -73,17 +83,32 @@ await installEnvironment({
   PI_WORKFLOW_PRIVILEGED_BINDING_ROOT: FIXED_BINDING_ROOT,
   PI_WORKFLOW_PRIVILEGED_RUN_ROOT: runRoot,
   PI_WORKFLOW_RELEASE_HASH: releaseHash,
+  PI_WORKFLOW_RELEASE_ATTESTATION: FIXED_RELEASE_ATTESTATION,
   PI_WORKFLOW_RELEASE_ROOT: installedRelease,
 });
 await command("/usr/bin/systemctl", ["daemon-reload"]);
 await command("/usr/bin/systemctl", [
   "stop",
-  "system-pi\\x2dworkflow\\x2dprivileged\\x2dlaunch.slice",
+  "pi-workflow-privileged-launch.socket",
+  "pi-workflow-privileged-launch.service",
 ], true);
+await command("/usr/bin/systemctl", [
+  "disable",
+  "pi-workflow-privileged-launch@.service",
+], true);
+await fs.promises.rm(
+  path.join(
+    FIXED_SYSTEMD_ROOT,
+    "pi-workflow-privileged-launch@.service",
+  ),
+  { force: true },
+);
+await command("/usr/bin/systemctl", ["daemon-reload"]);
 await command("/usr/bin/systemctl", [
   "enable",
   "--now",
   "pi-workflow-privileged-launch.socket",
+  "pi-workflow-privileged-launch.service",
 ]);
 
 process.stdout.write(`${JSON.stringify({
@@ -93,6 +118,7 @@ process.stdout.write(`${JSON.stringify({
   testAdmission: options.admission,
   releaseHash,
   releaseRoot: installedRelease,
+  releaseAttestation: FIXED_RELEASE_ATTESTATION,
   runRoot,
   bindingRoot: FIXED_BINDING_ROOT,
   socket: "/run/pi-workflows/launch.sock",
@@ -342,6 +368,18 @@ async function installEnvironment(values) {
   await fs.promises.rename(temporary, target);
 }
 
+async function installReleaseAttestation(target, attestation) {
+  const temporary = `${target}.install-${process.pid}`;
+  await fs.promises.rm(temporary, { force: true });
+  await fs.promises.writeFile(
+    temporary,
+    `${stableJson(attestation)}\n`,
+    { encoding: "utf8", mode: 0o600, flag: "wx" },
+  );
+  await fs.promises.chown(temporary, 0, 0);
+  await fs.promises.rename(temporary, target);
+}
+
 async function prepareRunRoot(runRoot) {
   await fs.promises.mkdir(runRoot, { recursive: true, mode: 0o700 });
   const status = await fs.promises.lstat(runRoot);
@@ -411,4 +449,17 @@ async function command(executable, args, allowFailure = false) {
     throw new Error(stderr.trim() || `${executable} exited ${code}`);
   }
   return result;
+}
+
+function stableJson(value) {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(stableJson).join(",")}]`;
+  }
+  return `{${Object.keys(value)
+    .sort()
+    .map(key => `${JSON.stringify(key)}:${stableJson(value[key])}`)
+    .join(",")}}`;
 }

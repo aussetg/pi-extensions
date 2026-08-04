@@ -13,8 +13,11 @@ import {
   parseWorkflowPrivilegedLaunchResponse,
 } from "../src/runtime/privileged-launch-contract.js";
 import {
+  createWorkflowInstalledReleaseAttestation,
+  verifyInstalledWorkflowRelease,
   verifyWorkflowRelease,
 } from "../src/runtime/release-manifest.js";
+import { stableJson } from "../src/utils/stable-json.js";
 
 const roots: string[] = [];
 
@@ -40,6 +43,41 @@ describe("privileged workflow boundary", () => {
     expect(release.manifest.files.map(entry => entry.path)).toContain(
       "systemd/pi-workflow-privileged-launch.socket",
     );
+    expect(release.manifest.files.map(entry => entry.path)).toContain(
+      "systemd/pi-workflow-privileged-launch.service",
+    );
+    expect(release.proposalAuthority.workflows.map(entry => entry.workflowId))
+      .toEqual([
+        "builtin:coding",
+        "builtin:execute-plan",
+        "builtin:goal",
+        "builtin:optimize",
+      ]);
+    expect(release.manifest.files.map(entry => entry.path)).not.toContain(
+      "systemd/pi-workflow-privileged-launch@.service",
+    );
+    const socketUnit = await fs.promises.readFile(
+      path.join(
+        release.root,
+        "systemd",
+        "pi-workflow-privileged-launch.socket",
+      ),
+      "utf8",
+    );
+    expect(socketUnit).toContain("Accept=no");
+    expect(socketUnit).toContain(
+      "Service=pi-workflow-privileged-launch.service",
+    );
+    const brokerUnit = await fs.promises.readFile(
+      path.join(
+        release.root,
+        "systemd",
+        "pi-workflow-privileged-launch.service",
+      ),
+      "utf8",
+    );
+    expect(brokerUnit).toContain("Type=notify");
+    expect(brokerUnit).toContain("Restart=on-failure");
     const privilegedLauncher = await fs.promises.readFile(
       path.join(
         release.root,
@@ -87,6 +125,52 @@ describe("privileged workflow boundary", () => {
       path.join(copied, "src", "runtime", "coordinator-entry.js"),
       "\n",
     );
+    await expect(verifyWorkflowRelease(
+      copied,
+      release.manifest.releaseHash,
+    )).rejects.toThrow("changed");
+  });
+
+  it("reduces launch verification to one root-custody attestation", async () => {
+    const release = await verifyWorkflowRelease(path.resolve("dist"));
+    const root = await fs.promises.mkdtemp(
+      path.join(os.tmpdir(), "workflow-release-attestation-"),
+    );
+    roots.push(root);
+    const copied = path.join(root, release.manifest.releaseHash.slice(7));
+    const attestationPath = path.join(root, "release-attestation.json");
+    await fs.promises.cp(release.root, copied, { recursive: true });
+    const installed = await verifyWorkflowRelease(
+      copied,
+      release.manifest.releaseHash,
+    );
+    const attestation = await createWorkflowInstalledReleaseAttestation(
+      installed,
+      "2026-08-04T00:00:00.000Z",
+    );
+    await fs.promises.writeFile(
+      attestationPath,
+      `${stableJson(attestation)}\n`,
+    );
+    await expect(verifyInstalledWorkflowRelease(
+      copied,
+      release.manifest.releaseHash,
+      attestationPath,
+    )).resolves.toMatchObject({
+      manifest: { releaseHash: release.manifest.releaseHash },
+    });
+
+    await fs.promises.appendFile(
+      path.join(copied, "src", "runtime", "coordinator-entry.js"),
+      "\n",
+    );
+    await expect(verifyInstalledWorkflowRelease(
+      copied,
+      release.manifest.releaseHash,
+      attestationPath,
+    )).resolves.toMatchObject({
+      manifest: { releaseHash: release.manifest.releaseHash },
+    });
     await expect(verifyWorkflowRelease(
       copied,
       release.manifest.releaseHash,

@@ -1,9 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
+import readline from "node:readline";
+import { performance } from "node:perf_hooks";
 import {
   proposalCoordinatorUnitName,
 } from "./coordinator-identity.js";
 import {
+  parseWorkflowPrivilegedLaunchRequest,
   encodeWorkflowPrivilegedLaunchResponse,
   type WorkflowPrivilegedLaunchResponse,
 } from "./privileged-launch-contract.js";
@@ -17,6 +20,24 @@ import {
   workflowPrivilegedLaunchPolicyFromEnvironment,
   type WorkflowPrivilegedLaunchPolicy,
 } from "./privileged-run-binding.js";
+import {
+  verifyInstalledWorkflowRelease,
+  type VerifiedWorkflowRelease,
+} from "./release-manifest.js";
+import { stableJson } from "../utils/stable-json.js";
+
+type PrivilegedLaunchStage =
+  | "runtime-custody"
+  | "release-authority"
+  | "policy-directories"
+  | "run-path"
+  | "database-snapshot"
+  | "database-validation"
+  | "proposal-context"
+  | "durable-binding"
+  | "unit-inspection"
+  | "unit-reconciliation"
+  | "coordinator-start";
 
 export async function launchWorkflowPrivilegedProposalCoordinator(
   runId: string,
@@ -25,8 +46,10 @@ export async function launchWorkflowPrivilegedProposalCoordinator(
     systemdRunPath?: string;
     systemctlPath?: string;
     nodePath?: string;
+    release?: VerifiedWorkflowRelease;
   } = {},
 ): Promise<WorkflowPrivilegedLaunchResponse> {
+  const timing = launchTiming(runId);
   const policy = options.policy
     ?? workflowPrivilegedLaunchPolicyFromEnvironment();
   const systemdRunPath = path.resolve(
@@ -41,13 +64,19 @@ export async function launchWorkflowPrivilegedProposalCoordinator(
     assertRootExecutable(systemctlPath),
     assertRootExecutable(nodePath),
   ]);
-  const prepared = await prepareWorkflowPrivilegedRun(runId, policy);
+  timing.mark("runtime-custody");
+  const prepared = await prepareWorkflowPrivilegedRun(runId, policy, {
+    ...(options.release ? { preverifiedRelease: options.release } : {}),
+    onStage: timing.mark,
+  });
   const unit = proposalCoordinatorUnitName(runId);
   const existing = await inspectPrivilegedCoordinatorSystemUnit(
     runId,
     systemctlPath,
   );
+  timing.mark("unit-inspection");
   if (active(existing.activeState)) {
+    timing.finish("already-active");
     return { status: "already-active" };
   }
   if (existing.loadState !== "not-found") {
@@ -60,6 +89,7 @@ export async function launchWorkflowPrivilegedProposalCoordinator(
       unit,
     ], 5_000);
   }
+  timing.mark("unit-reconciliation");
   const entryPath = path.join(
     prepared.release.root,
     "src",
@@ -78,6 +108,7 @@ export async function launchWorkflowPrivilegedProposalCoordinator(
     PI_WORKFLOW_PRIVILEGED_BINDING_ROOT: policy.bindingRoot,
     PI_WORKFLOW_PRIVILEGED_RUN_ROOT: policy.runRoot,
     PI_WORKFLOW_RELEASE_HASH: policy.releaseHash,
+    PI_WORKFLOW_RELEASE_ATTESTATION: policy.releaseAttestationPath,
     PI_WORKFLOW_RELEASE_ROOT: policy.releaseRoot,
   };
   const args = [
@@ -139,7 +170,60 @@ export async function launchWorkflowPrivilegedProposalCoordinator(
       || `Could not launch privileged proposal coordinator ${unit}`,
     );
   }
+  timing.mark("coordinator-start");
+  timing.finish("started");
   return { status: "started" };
+}
+
+export async function workflowPrivilegedBrokerMain(): Promise<number> {
+  if ((process.geteuid?.() ?? -1) !== 0) return 1;
+  const policy = workflowPrivilegedLaunchPolicyFromEnvironment();
+  const release = await verifyInstalledWorkflowRelease(
+    policy.releaseRoot,
+    policy.releaseHash,
+    policy.releaseAttestationPath,
+    { requireRootOwnership: true },
+  );
+  if (!process.stdout.write("ready-v1\n")) {
+    await new Promise<void>(resolve =>
+      process.stdout.once("drain", resolve));
+  }
+  const input = readline.createInterface({
+    input: process.stdin,
+    crlfDelay: Infinity,
+    terminal: false,
+  });
+  for await (const line of input) {
+    let response: WorkflowPrivilegedLaunchResponse;
+    try {
+      const request = parseWorkflowPrivilegedLaunchRequest(
+        Buffer.from(`${line}\n`, "ascii"),
+      );
+      response = await launchWorkflowPrivilegedProposalCoordinator(
+        request.runId,
+        { policy, release },
+      );
+    } catch (error) {
+      process.stderr.write(
+        `Privileged workflow launch rejected: ${
+          error instanceof Error ? error.message : "unknown launch failure"
+        }\n`,
+      );
+      response = {
+        status: "rejected",
+        code: error instanceof WorkflowPrivilegedRunBindingError
+          ? error.code
+          : "launch-failed",
+      };
+    }
+    if (!process.stdout.write(
+      encodeWorkflowPrivilegedLaunchResponse(response),
+    )) {
+      await new Promise<void>(resolve =>
+        process.stdout.once("drain", resolve));
+    }
+  }
+  return 0;
 }
 
 export async function workflowPrivilegedLauncherMain(
@@ -157,6 +241,11 @@ export async function workflowPrivilegedLauncherMain(
       response = await launchWorkflowPrivilegedProposalCoordinator(args[1]);
     }
   } catch (error) {
+    process.stderr.write(
+      `Privileged workflow launch rejected: ${
+        error instanceof Error ? error.message : "unknown launch failure"
+      }\n`,
+    );
     response = {
       status: "rejected",
       code: error instanceof WorkflowPrivilegedRunBindingError
@@ -191,4 +280,40 @@ function active(value: string): boolean {
   return ["active", "activating", "deactivating", "reloading"].includes(
     value,
   );
+}
+
+function launchTiming(runId: string): {
+  mark(stage: PrivilegedLaunchStage): void;
+  finish(status: "started" | "already-active"): void;
+} {
+  const started = performance.now();
+  let previous = started;
+  const stages: Array<{
+    stage: PrivilegedLaunchStage;
+    milliseconds: number;
+  }> = [];
+  return {
+    mark(stage) {
+      const now = performance.now();
+      stages.push({
+        stage,
+        milliseconds: milliseconds(now - previous),
+      });
+      previous = now;
+    },
+    finish(status) {
+      process.stderr.write(`${stableJson({
+        format: "pi-workflow-privileged-launch-timing",
+        formatVersion: 1,
+        runId,
+        status,
+        stages,
+        totalMilliseconds: milliseconds(performance.now() - started),
+      })}\n`);
+    },
+  };
+}
+
+function milliseconds(value: number): number {
+  return Math.round(value * 1_000) / 1_000;
 }

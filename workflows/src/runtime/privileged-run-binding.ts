@@ -7,22 +7,20 @@ import type {
   WorkflowRunRecord,
 } from "../persistence/run-database-types.js";
 import {
-  readWorkflowInvocationSnapshot,
-} from "../persistence/workflow-invocation.js";
-import {
   normalizeWorkflowProposalRunContext,
   type WorkflowProposalRunContext,
 } from "../proposals/run-context.js";
 import {
   isProposalNativeWorkflow,
 } from "../proposals/workflow-kinds.js";
-import { stableHash } from "../utils/hashes.js";
+import { sha256, stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
 import {
   assertExactWorkflowRunId,
   type WorkflowPrivilegedLaunchErrorCode,
 } from "./privileged-launch-contract.js";
 import {
+  verifyInstalledWorkflowRelease,
   verifyWorkflowRelease,
   type VerifiedWorkflowRelease,
 } from "./release-manifest.js";
@@ -39,6 +37,7 @@ export type WorkflowPrivilegedTestAdmission = "guest" | "disposable-host";
 export interface WorkflowPrivilegedLaunchPolicy {
   releaseRoot: string;
   releaseHash: string;
+  releaseAttestationPath: string;
   runRoot: string;
   bindingRoot: string;
   agentDir: string;
@@ -116,6 +115,10 @@ export function workflowPrivilegedLaunchPolicyFromEnvironment(
   return Object.freeze({
     releaseRoot,
     releaseHash,
+    releaseAttestationPath: exactAbsoluteEnvironment(
+      environment.PI_WORKFLOW_RELEASE_ATTESTATION,
+      "release attestation",
+    ),
     runRoot: exactAbsoluteEnvironment(
       environment.PI_WORKFLOW_PRIVILEGED_RUN_ROOT,
       "run root",
@@ -147,6 +150,17 @@ export async function prepareWorkflowPrivilegedRun(
     requireRoot?: boolean;
     requireRootOwnership?: boolean;
     now?: () => Date;
+    preverifiedRelease?: VerifiedWorkflowRelease;
+    onStage?: (
+      stage:
+        | "release-authority"
+        | "policy-directories"
+        | "run-path"
+        | "database-snapshot"
+        | "database-validation"
+        | "proposal-context"
+        | "durable-binding",
+    ) => void;
   } = {},
 ): Promise<PreparedWorkflowPrivilegedRun> {
   assertExactWorkflowRunId(runId);
@@ -159,17 +173,31 @@ export async function prepareWorkflowPrivilegedRun(
     );
   }
   const policy = normalizePolicy(policyInput);
-  const release = await verifyWorkflowRelease(
-    policy.releaseRoot,
-    policy.releaseHash,
-    { requireRootOwnership },
-  ).catch(error => {
-    throw new WorkflowPrivilegedRunBindingError(
-      "runtime-unavailable",
-      "Installed workflow release failed validation",
-      { cause: error },
-    );
-  });
+  const release = options.preverifiedRelease
+    ? exactPreverifiedRelease(
+        options.preverifiedRelease,
+        policy,
+      )
+    : await (
+      requireRootOwnership
+        ? verifyInstalledWorkflowRelease(
+            policy.releaseRoot,
+            policy.releaseHash,
+            policy.releaseAttestationPath,
+            { requireRootOwnership: true },
+          )
+        : verifyWorkflowRelease(
+            policy.releaseRoot,
+            policy.releaseHash,
+          )
+    ).catch(error => {
+      throw new WorkflowPrivilegedRunBindingError(
+        "runtime-unavailable",
+        "Installed workflow release failed validation",
+        { cause: error },
+      );
+    });
+  options.onStage?.("release-authority");
   if (release.manifest.productionAdmission !== false) {
     throw new WorkflowPrivilegedRunBindingError(
       "runtime-unavailable",
@@ -177,6 +205,7 @@ export async function prepareWorkflowPrivilegedRun(
     );
   }
   await validatePolicyDirectories(policy, requireRootOwnership);
+  options.onStage?.("policy-directories");
   const runDirectory = path.join(policy.runRoot, runId);
   let databaseStatus: fs.Stats;
   try {
@@ -203,6 +232,7 @@ export async function prepareWorkflowPrivilegedRun(
       throw new Error("Unsafe privileged workflow run path");
     }
     databaseStatus = status;
+    options.onStage?.("run-path");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       throw new WorkflowPrivilegedRunBindingError(
@@ -226,6 +256,7 @@ export async function prepareWorkflowPrivilegedRun(
         runId,
       )
     : databasePath;
+  options.onStage?.("database-snapshot");
   let reader: WorkflowRunDatabaseReader | undefined;
   let run: WorkflowRunRecord;
   try {
@@ -256,16 +287,20 @@ export async function prepareWorkflowPrivilegedRun(
       await removeValidationDatabase(validationDatabasePath);
     }
   }
+  options.onStage?.("database-validation");
   let proposalContext: WorkflowProposalRunContext;
   try {
-    const [snapshot, context] = await Promise.all([
-      readWorkflowInvocationSnapshot(runDirectory),
+    const [invocation, context] = await Promise.all([
+      readPrivilegedProposalInvocation(
+        runDirectory,
+        release,
+      ),
       readCanonicalProposalContext(runDirectory),
     ]);
     if (
-      snapshot.workflowId !== run.workflow.id
-      || snapshot.snapshotHash !== run.workflow.snapshotHash
-      || snapshot.definitionHash !== run.workflow.definitionHash
+      invocation.workflowId !== run.workflow.id
+      || invocation.snapshotHash !== run.workflow.snapshotHash
+      || invocation.definitionHash !== run.workflow.definitionHash
       || context.storageRoot !== path.join(
         policy.agentDir,
         "workflow-projects",
@@ -294,6 +329,7 @@ export async function prepareWorkflowPrivilegedRun(
       { cause: error },
     );
   }
+  options.onStage?.("proposal-context");
   const bindingPath = workflowPrivilegedRunBindingPath(
     policy.bindingRoot,
     runId,
@@ -330,6 +366,7 @@ export async function prepareWorkflowPrivilegedRun(
         "Durable privileged run binding changed identity",
       );
     }
+    options.onStage?.("durable-binding");
     return {
       policy,
       release,
@@ -347,6 +384,7 @@ export async function prepareWorkflowPrivilegedRun(
     bindingHash: stableHash(body),
   });
   await writeExclusiveBinding(bindingPath, binding);
+  options.onStage?.("durable-binding");
   return {
     policy,
     release,
@@ -356,6 +394,104 @@ export async function prepareWorkflowPrivilegedRun(
     binding,
     existing: false,
   };
+}
+
+async function readPrivilegedProposalInvocation(
+  runDirectory: string,
+  release: VerifiedWorkflowRelease,
+): Promise<{
+  workflowId: string;
+  snapshotHash: string;
+  definitionHash: string;
+}> {
+  const contextRoot = path.join(runDirectory, "context");
+  const [persistedSource, source, executableSource] = await Promise.all([
+    readBoundedRegular(
+      path.join(contextRoot, "invocation.json"),
+      2 * 1024 * 1024,
+    ),
+    readBoundedRegular(
+      path.join(runDirectory, "source.flow.ts"),
+      512 * 1024,
+    ),
+    readBoundedRegular(
+      path.join(contextRoot, "executable.js"),
+      2 * 1024 * 1024,
+    ),
+  ]);
+  const parsed = JSON.parse(persistedSource);
+  if (
+    !parsed
+    || typeof parsed !== "object"
+    || Array.isArray(parsed)
+    || `${stableJson(parsed)}\n` !== persistedSource
+  ) {
+    throw new Error("Proposal invocation record is not canonical");
+  }
+  const persisted = parsed as Record<string, unknown>;
+  const authority = release.proposalAuthority.workflows.find(entry =>
+    entry.workflowId === persisted.workflowId);
+  const {
+    snapshotHash,
+    ...snapshotBody
+  } = persisted;
+  if (
+    !authority
+    || persisted.namespace !== "builtin"
+    || persisted.name !== authority.workflowId.slice("builtin:".length)
+    || persisted.sourceHash !== authority.sourceHash
+    || persisted.executableSourceHash !== authority.executableSourceHash
+    || persisted.definitionHash !== authority.definitionHash
+    || sha256(source) !== authority.sourceHash
+    || sha256(executableSource) !== authority.executableSourceHash
+    || typeof snapshotHash !== "string"
+    || !HASH.test(snapshotHash)
+    || stableHash(snapshotBody) !== snapshotHash
+  ) {
+    throw new Error(
+      "Proposal invocation differs from its installed built-in authority",
+    );
+  }
+  return {
+    workflowId: authority.workflowId,
+    snapshotHash,
+    definitionHash: authority.definitionHash,
+  };
+}
+
+async function readBoundedRegular(
+  target: string,
+  maximumBytes: number,
+): Promise<string> {
+  const status = await fs.promises.lstat(target);
+  if (
+    !status.isFile()
+    || status.isSymbolicLink()
+    || status.nlink !== 1
+    || status.size < 1
+    || status.size > maximumBytes
+  ) {
+    throw new Error(`Privileged launch record is unsafe: ${target}`);
+  }
+  return await fs.promises.readFile(target, "utf8");
+}
+
+function exactPreverifiedRelease(
+  release: VerifiedWorkflowRelease,
+  policy: WorkflowPrivilegedLaunchPolicy,
+): VerifiedWorkflowRelease {
+  if (
+    release.root !== policy.releaseRoot
+    || release.manifestPath !== path.join(policy.releaseRoot, "release.json")
+    || release.manifest.releaseHash !== policy.releaseHash
+    || release.manifest.productionAdmission !== false
+  ) {
+    throw new WorkflowPrivilegedRunBindingError(
+      "runtime-unavailable",
+      "Preverified workflow release differs from fixed policy",
+    );
+  }
+  return release;
 }
 
 export async function assertCurrentWorkflowPrivilegedRunBinding(
@@ -373,11 +509,6 @@ export async function assertCurrentWorkflowPrivilegedRunBinding(
   if (runDirectory !== path.join(policy.runRoot, run.runId)) {
     throw new Error("Proposal coordinator run path differs from fixed policy");
   }
-  const release = await verifyWorkflowRelease(
-    policy.releaseRoot,
-    policy.releaseHash,
-    { requireRootOwnership: true },
-  );
   const bindingInput = await readOptionalBinding(
     workflowPrivilegedRunBindingPath(policy.bindingRoot, run.runId),
     true,
@@ -394,7 +525,7 @@ export async function assertCurrentWorkflowPrivilegedRunBinding(
     || binding.workflowId !== run.workflow.id
     || binding.invocationSnapshotHash !== run.workflow.snapshotHash
     || binding.projectBindingHash !== run.projectBindingHash
-    || binding.releaseHash !== release.manifest.releaseHash
+    || binding.releaseHash !== policy.releaseHash
     || binding.testAdmission !== policy.admission
     || binding.databaseDevice !== String(databaseStatus.dev)
     || binding.databaseInode !== String(databaseStatus.ino)
@@ -510,6 +641,10 @@ function normalizePolicy(
   const result = {
     ...input,
     releaseRoot: exactAbsolute(input.releaseRoot, "release root"),
+    releaseAttestationPath: exactAbsolute(
+      input.releaseAttestationPath,
+      "release attestation",
+    ),
     runRoot: exactAbsolute(input.runRoot, "run root"),
     bindingRoot: exactAbsolute(input.bindingRoot, "binding root"),
     agentDir: exactAbsolute(input.agentDir, "agent directory"),

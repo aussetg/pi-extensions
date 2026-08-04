@@ -279,6 +279,7 @@ try {
   await compileNativeProgram(
     privilegedLauncherSource,
     privilegedLauncher,
+    ["-lsystemd"],
   );
   const writerSupervisor = path.join(
     temporary,
@@ -413,6 +414,11 @@ try {
     { encoding: "utf8", mode: 0o600 },
   );
   await fs.promises.writeFile(
+    path.join(temporary, "native", "proposal-workflows.json"),
+    `${stableJson(await proposalWorkflowAuthority(temporary))}\n`,
+    { encoding: "utf8", mode: 0o600 },
+  );
+  await fs.promises.writeFile(
     path.join(temporary, "runtime.json"),
     `${JSON.stringify({
       format: "pi-workflow-runtime",
@@ -487,6 +493,55 @@ async function compileNativeProgram(sourcePath, targetPath, libraries = []) {
     });
   });
   await fs.promises.chmod(targetPath, 0o755);
+}
+
+async function proposalWorkflowAuthority(releaseRoot) {
+  const { WorkflowRegistry } = await import(pathToFileURL(path.join(
+    releaseRoot,
+    "src",
+    "registry",
+    "structured-workflows.js",
+  )).href);
+  const {
+    PROPOSAL_NATIVE_WORKFLOW_IDS,
+  } = await import(pathToFileURL(path.join(
+    releaseRoot,
+    "src",
+    "proposals",
+    "workflow-kinds.js",
+  )).href);
+  const emptyUserRoot = path.join(releaseRoot, ".empty-workflows");
+  await fs.promises.mkdir(emptyUserRoot);
+  const registry = new WorkflowRegistry();
+  await registry.refresh(releaseRoot, {
+    builtinDir: path.join(releaseRoot, "src", "builtins"),
+    userDir: emptyUserRoot,
+    includeProject: false,
+    apiPath: path.join(releaseRoot, "workflow-api.d.ts"),
+  });
+  await fs.promises.rmdir(emptyUserRoot);
+  if (registry.listInvalid().length !== 0) {
+    throw new Error("Proposal workflow release authority has invalid built-ins");
+  }
+  const workflows = PROPOSAL_NATIVE_WORKFLOW_IDS.map(workflowId => {
+    const definition = registry.resolve(workflowId);
+    return {
+      workflowId,
+      sourceHash: definition.sourceHash,
+      executableSourceHash:
+        definition.parsed.transform.executableSourceHash,
+      definitionHash: definition.definitionHash,
+    };
+  });
+  const body = {
+    format: "pi-workflow-proposal-release-authority",
+    formatVersion: 1,
+    workflows,
+  };
+  return {
+    ...body,
+    authorityHash: stableHash(body),
+  };
 }
 
 async function sha256File(file) {

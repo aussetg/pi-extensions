@@ -7,8 +7,9 @@ SocketUser=1000
 SocketGroup=1000
 SocketMode=0600
 DirectoryMode=0755
-Accept=yes
-MaxConnections=16
+Accept=no
+Service=pi-workflow-privileged-launch.service
+Backlog=16
 RemoveOnStop=yes
 
 [Install]
