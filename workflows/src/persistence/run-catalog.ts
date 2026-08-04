@@ -35,8 +35,15 @@ export class WorkflowRunCatalog {
   async ensureRoot(): Promise<void> {
     await fs.promises.mkdir(this.root, { recursive: true, mode: 0o700 });
     const stat = await fs.promises.lstat(this.root);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("Unsafe workflow run root");
-    await fs.promises.chmod(this.root, 0o700);
+    assertRunRoot(stat);
+    if (stat.uid === (process.geteuid?.() ?? -1)) {
+      await fs.promises.chmod(this.root, 0o700);
+    } else {
+      await fs.promises.access(
+        this.root,
+        fs.constants.W_OK | fs.constants.X_OK,
+      );
+    }
   }
 
   allocate(): { runId: string; paths: WorkflowRunPaths } {
@@ -48,7 +55,9 @@ export class WorkflowRunCatalog {
     let root: fs.Stats;
     try { root = await fs.promises.lstat(this.root); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
-    if (!root.isDirectory() || root.isSymbolicLink()) throw new Error("Unsafe workflow run root");
+    if (!root.isDirectory() || root.isSymbolicLink()) {
+      throw new Error("Unsafe workflow run root");
+    }
     let entries: fs.Dirent[];
     entries = await fs.promises.readdir(this.root, { withFileTypes: true });
     const result = entries.filter(entry => entry.isDirectory() && !entry.isSymbolicLink() && RUN_ID.test(entry.name))
@@ -100,6 +109,27 @@ export class WorkflowRunCatalog {
     await makeRemovable(quarantine);
     await fs.promises.rm(quarantine, { recursive: true, force: false });
   }
+}
+
+function assertRunRoot(stat: fs.Stats): void {
+  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+    throw new Error("Unsafe workflow run root");
+  }
+  const uid = process.geteuid?.() ?? -1;
+  const gid = process.getegid?.() ?? -1;
+  const mode = stat.mode & 0o7777;
+  if (
+    (stat.uid === uid && mode === 0o700)
+    || (
+      uid !== 0
+      && stat.uid === 0
+      && stat.gid === gid
+      && mode === 0o1770
+    )
+  ) {
+    return;
+  }
+  throw new Error("Workflow run root has unsafe custody");
 }
 
 export function workflowRunPaths(rootInput: string, runId: string): WorkflowRunPaths {

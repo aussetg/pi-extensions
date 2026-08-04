@@ -110,7 +110,7 @@ export class WorkflowScheduleUnitManager {
 
   constructor(options: WorkflowScheduleUnitManagerOptions = {}) {
     this.nodePath = absolutePath(
-      options.nodePath ?? process.execPath,
+      options.nodePath ?? "/usr/bin/node",
       "workflow schedule Node executable",
     );
     this.workerEntryPath = absolutePath(

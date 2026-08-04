@@ -1453,6 +1453,7 @@ function nativeRuntimeRoot(): string {
     "../..",
   );
   return path.basename(moduleRoot) === "dist"
+    || fs.existsSync(path.join(moduleRoot, "release.json"))
     ? moduleRoot
     : path.join(moduleRoot, "dist");
 }

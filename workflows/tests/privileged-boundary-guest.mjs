@@ -1,0 +1,333 @@
+#!/usr/bin/env node
+
+import fs from "node:fs";
+import path from "node:path";
+
+const args = process.argv.slice(2);
+const command = args.shift();
+const options = parseOptions(args);
+
+if (command === "materialize") {
+  process.stdout.write(`${JSON.stringify(await materialize(options))}\n`);
+} else if (command === "mutate") {
+  process.stdout.write(`${JSON.stringify(await mutate(options))}\n`);
+} else {
+  throw new Error("Expected materialize or mutate");
+}
+
+async function materialize(input) {
+  if ((process.geteuid?.() ?? -1) !== 1000) {
+    throw new Error("Guest materialization must run as storage UID 1000");
+  }
+  const agentDir = exactAbsolute(input.get("--agent-dir"), "agent directory");
+  const project = exactAbsolute(input.get("--project"), "project");
+  const kind = input.get("--kind");
+  if (kind !== "paused" && kind !== "mutation") {
+    throw new Error("Guest materialization kind must be paused or mutation");
+  }
+  if (input.size !== 3) throw new Error("Unexpected materialization option");
+  const runtime = path.resolve("dist");
+  const [
+    { sdkAgentWorkerDescriptor },
+    { sandboxedCommandExecutorDescriptor },
+    { HostMeasurementEnvironmentProvider },
+    { WorkflowRunCatalog },
+    { WorkflowRunDatabase },
+    { WorkflowRegistry },
+    { prepareWorkflowLaunchTemplate },
+    {
+      DEFAULT_WORKFLOW_SAFETY_CONFIGURATION,
+      materializeWorkflowRun,
+    },
+  ] = await Promise.all([
+    load(runtime, "src/agents/sdk-descriptor.js"),
+    load(runtime, "src/commands/executor-descriptor.js"),
+    load(runtime, "src/measurements/environment.js"),
+    load(runtime, "src/persistence/run-catalog.js"),
+    load(runtime, "src/persistence/run-database.js"),
+    load(runtime, "src/registry/structured-workflows.js"),
+    load(runtime, "src/runtime/workflow-launch-template.js"),
+    load(runtime, "src/runtime/workflow-run-materializer.js"),
+  ]);
+  await fs.promises.mkdir(project, { recursive: false, mode: 0o700 });
+  await Promise.all([
+    fs.promises.writeFile(path.join(project, "value.txt"), "before\n"),
+    fs.promises.writeFile(
+      path.join(project, "package.json"),
+      `${JSON.stringify({
+        name: "pi-workflow-privileged-acceptance",
+        private: true,
+        scripts: {
+          test: "test -f value.txt",
+          typecheck: "true",
+        },
+      })}\n`,
+    ),
+  ]);
+  const registry = new WorkflowRegistry();
+  await registry.refresh(project, {
+    builtinDir: path.join(runtime, "src", "builtins"),
+    userDir: path.join(agentDir, "workflows"),
+    includeProject: false,
+  });
+  const definition = registry.resolve("builtin:coding");
+  const template = await prepareWorkflowLaunchTemplate({
+    definition,
+    input: { objective: "Replace value.txt with the exact text after." },
+    authority: "user",
+    cwd: project,
+    projectTrusted: false,
+    availableModels: ["test/model"],
+    defaultModel: "test/model",
+    thinking: "off",
+    agentExecutor: sdkAgentWorkerDescriptor(),
+    commandExecutor: sandboxedCommandExecutorDescriptor(),
+    measurementEnvironment:
+      new HostMeasurementEnvironmentProvider().describe(),
+  });
+  const catalog = new WorkflowRunCatalog(
+    path.join(agentDir, "workflow-runs"),
+  );
+  const materialized = await materializeWorkflowRun({
+    catalog,
+    template,
+    cwd: project,
+    origin: {
+      kind: "interactive",
+      authority: "user",
+      mode: "async",
+      sessionId: `guest-${kind}`,
+    },
+    safety: {
+      ...DEFAULT_WORKFLOW_SAFETY_CONFIGURATION,
+      concurrency: 1,
+      maximumAgentLaunches: 8,
+      memoryBytes: 2 * 1024 * 1024 * 1024,
+      tasks: 512,
+      cpuQuotaPercent: 400,
+      outputBytes: 64 * 1024 * 1024,
+      commandTimeoutMs: 120_000,
+    },
+    proposalAgentDir: agentDir,
+  });
+  if (kind === "paused") {
+    const database = WorkflowRunDatabase.open(materialized.paths.database);
+    try {
+      const queued = database.readRun();
+      database.transitionRun(queued.revision, {
+        status: "running",
+        at: new Date().toISOString(),
+      });
+      const running = database.readRun();
+      database.transitionRun(running.revision, {
+        status: "paused",
+        reason: {
+          category: "user",
+          code: "guest-acceptance-paused",
+          summary: "Guest acceptance launch must not invoke a model.",
+          retryable: true,
+        },
+        at: new Date().toISOString(),
+      });
+    } finally {
+      database.close();
+    }
+  }
+  return {
+    format: "pi-workflow-privileged-guest-materialization",
+    kind,
+    runId: materialized.runId,
+    runDirectory: materialized.paths.root,
+    project,
+  };
+}
+
+async function mutate(input) {
+  if ((process.geteuid?.() ?? -1) !== 0) {
+    throw new Error("Guest physical acceptance requires root");
+  }
+  const release = exactAbsolute(input.get("--release"), "release");
+  const runId = input.get("--run-id");
+  if (!/^flow_[a-f0-9]{32}$/u.test(runId ?? "") || input.size !== 2) {
+    throw new Error("Guest mutation requires one exact run id");
+  }
+  const [
+    { WorkflowArtifactStore },
+    { WorkflowRunDatabase },
+    { normalizeWorkflowProposalRunContext },
+    { openWorkflowProposalProject },
+    { WorkflowProposalCodingLifecycle },
+    { WorkflowProposalCodingPhysicalBoundary },
+    {
+      prepareWorkflowPrivilegedRun,
+      workflowPrivilegedLaunchPolicyFromEnvironment,
+    },
+  ] = await Promise.all([
+    load(release, "src/artifacts/store.js"),
+    load(release, "src/persistence/run-database.js"),
+    load(release, "src/proposals/run-context.js"),
+    load(release, "src/proposals/project-service.js"),
+    load(release, "src/proposals/coding-lifecycle.js"),
+    load(release, "src/proposals/coding-physical.js"),
+    load(release, "src/runtime/privileged-run-binding.js"),
+  ]);
+  const policy = workflowPrivilegedLaunchPolicyFromEnvironment();
+  const prepared = await prepareWorkflowPrivilegedRun(runId, policy);
+  const runDirectory = prepared.runDirectory;
+  const proposalContext = normalizeWorkflowProposalRunContext(JSON.parse(
+    await fs.promises.readFile(
+      path.join(runDirectory, "context", "proposal-project.json"),
+      "utf8",
+    ),
+  ));
+  const project = await openWorkflowProposalProject({
+    projectRoot: proposalContext.hostProjectRoot,
+    projectCwd: proposalContext.hostProjectCwd,
+    agentDir: policy.agentDir,
+    signal: new AbortController().signal,
+  });
+  const database = WorkflowRunDatabase.open(
+    path.join(runDirectory, "run.sqlite"),
+  );
+  try {
+    const run = database.readRun();
+    const resources = JSON.parse(await fs.promises.readFile(
+      path.join(runDirectory, "context", "static-resources.json"),
+      "utf8",
+    ));
+    const physical = new WorkflowProposalCodingPhysicalBoundary({
+      runDir: runDirectory,
+      runDatabase: database,
+      artifacts: new WorkflowArtifactStore(runDirectory, database),
+      resources,
+      safety: run.safety,
+      project,
+    });
+    const lifecycle = new WorkflowProposalCodingLifecycle({
+      runId,
+      objective: "Replace value.txt with the exact text after.",
+      project,
+      physical,
+    });
+    const signal = new AbortController().signal;
+    const producer = await lifecycle.prepareProducer(signal);
+    const workspace = {
+      mode: producer.workspace.mode,
+      root: producer.workspace.root,
+      cwd: producer.workspace.cwd,
+      workspaceId: producer.workspace.workspace.workspaceId,
+      objectId: producer.workspace.workspace.objectId,
+      authorityHash: producer.workspace.workspace.authorityHash,
+      mutationHead: producer.workspace.workspace.mutationHead,
+    };
+    await producer.writer.executeTool({
+      workspace,
+      executionId: "execution:guest-producer",
+      attemptId: "attempt:guest-producer",
+      toolCallId: "tool:guest-write",
+      toolName: "write",
+      payload: { path: "value.txt", content: "after\n" },
+      signal,
+    });
+    const producerTools = await lifecycle.producerTools(signal);
+    await requiredTool(producerTools, "producer_handoff").execute(
+      "tool:guest-handoff",
+      {
+        summary: "Replaced the requested value.",
+        details: "value.txt now contains the exact requested text.",
+        intendedPaths: [{ path: "value.txt", scope: "exact" }],
+        artifactPaths: [],
+        noisePaths: [],
+        checks: [{
+          label: "File written through dedicated writer",
+          command: null,
+          outcome: "passed",
+        }],
+        unresolvedQuestions: [],
+      },
+      signal,
+    );
+    await lifecycle.completeProducer(signal);
+    const receiverTools = await lifecycle.receiverTools(signal);
+    await requiredTool(receiverTools, "changes_promote").execute(
+      "tool:guest-promote",
+      {
+        path: "value.txt",
+        scope: "exact",
+        reason: "This is the exact requested project mutation.",
+      },
+      signal,
+    );
+    await requiredTool(receiverTools, "changes_finalize").execute(
+      "tool:guest-finalize",
+      {},
+      signal,
+    );
+    const acknowledgement = await requiredTool(
+      receiverTools,
+      "proposal_acknowledge",
+    ).execute(
+      "tool:guest-acknowledge",
+      { summary: "Clean verification passed for the selected mutation." },
+      signal,
+    );
+    const state = lifecycle.state();
+    const liveValue = await fs.promises.readFile(
+      path.join(proposalContext.hostProjectRoot, "value.txt"),
+      "utf8",
+    );
+    if (state.status !== "accepted" || liveValue !== "after\n") {
+      throw new Error("Guest mutation did not settle and apply exact state");
+    }
+    return {
+      format: "pi-workflow-privileged-guest-mutation",
+      productionAdmission: false,
+      testAdmission: policy.admission,
+      runId,
+      releaseHash: policy.releaseHash,
+      bindingHash: prepared.binding.bindingHash,
+      transitionId: state.reservation.transitionId,
+      status: state.status,
+      liveValue,
+      acknowledgement: acknowledgement.details?.response,
+    };
+  } finally {
+    database.close();
+    project.database.close();
+  }
+}
+
+function parseOptions(args) {
+  const result = new Map();
+  for (let index = 0; index < args.length; index += 2) {
+    const key = args[index];
+    const value = args[index + 1];
+    if (!key?.startsWith("--") || !value || result.has(key)) {
+      throw new Error("Invalid guest acceptance options");
+    }
+    result.set(key, value);
+  }
+  return result;
+}
+
+function exactAbsolute(value, label) {
+  if (
+    typeof value !== "string"
+    || !path.isAbsolute(value)
+    || path.resolve(value) !== value
+    || value.includes("\0")
+  ) {
+    throw new Error(`Invalid ${label}`);
+  }
+  return value;
+}
+
+function requiredTool(tools, name) {
+  const tool = tools.find(candidate => candidate.name === name);
+  if (!tool) throw new Error(`Missing acceptance tool ${name}`);
+  return tool;
+}
+
+async function load(root, relative) {
+  return await import(`${path.join(root, relative)}?acceptance=${Date.now()}`);
+}

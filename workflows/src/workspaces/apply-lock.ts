@@ -95,7 +95,7 @@ async function acquire(
     "--timeout",
     String(Math.max(1, Math.ceil(timeoutMs / 1_000))),
     lockPath,
-    process.execPath,
+    "/usr/bin/node",
     "-e",
     HOLDER_SOURCE,
   ], {

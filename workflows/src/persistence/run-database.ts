@@ -2263,6 +2263,22 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
     }
   }
 
+  checkpointForHandoff(): void {
+    this.assertOpen();
+    const result = this.database.prepare(
+      "PRAGMA wal_checkpoint(TRUNCATE)",
+    ).get() as SqlRow;
+    if (
+      requiredNumber(result, "busy") !== 0
+      || requiredNumber(result, "log") !== 0
+      || requiredNumber(result, "checkpointed") !== 0
+    ) {
+      throw new WorkflowRunDatabaseStateError(
+        "Workflow run database could not checkpoint for handoff",
+      );
+    }
+  }
+
   requestHumanInteraction(
     input: WorkflowHumanInteractionRequest,
   ): WorkflowHumanInteractionRecord {

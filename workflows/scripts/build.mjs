@@ -9,7 +9,9 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const sourceRoot = path.join(root, "src");
 const output = path.join(root, "dist");
 const temporary = path.join(root, `.dist-${process.pid}`);
-const runtimeVersion = crypto.randomBytes(16).toString("hex");
+const runtimeDependencyPackages = await dependencyPackageRoots();
+const sourceHash = await releaseSourceHash();
+const runtimeVersion = sourceHash.slice("sha256:".length, "sha256:".length + 32);
 
 await fs.promises.rm(temporary, { recursive: true, force: true });
 await fs.promises.mkdir(temporary, { recursive: true });
@@ -37,6 +39,11 @@ try {
   await fs.promises.cp(path.join(sourceRoot, "builtins"), path.join(temporary, "src", "builtins"), {
     recursive: true,
   });
+  await fs.promises.cp(
+    path.join(root, "systemd"),
+    path.join(temporary, "systemd"),
+    { recursive: true },
+  );
   const helperSource = path.join(
     root,
     "native",
@@ -259,6 +266,20 @@ try {
     writerLauncher,
     ["-lsystemd"],
   );
+  const privilegedLauncherSource = path.join(
+    root,
+    "native",
+    "workflow-privileged-launcher.c",
+  );
+  const privilegedLauncher = path.join(
+    temporary,
+    "native",
+    "workflow-privileged-launcher",
+  );
+  await compileNativeProgram(
+    privilegedLauncherSource,
+    privilegedLauncher,
+  );
   const writerSupervisor = path.join(
     temporary,
     "src",
@@ -294,6 +315,35 @@ try {
         file: "../src/agents/writer-supervisor-entry.js",
         sha256: await sha256File(writerSupervisor),
         nodeFlags: ["--jitless", "--no-expose-wasm"],
+      },
+    }, null, 2)}\n`,
+    { encoding: "utf8", mode: 0o600 },
+  );
+  const privilegedLauncherEntry = path.join(
+    temporary,
+    "src",
+    "runtime",
+    "privileged-launcher-entry.js",
+  );
+  await fs.promises.writeFile(
+    path.join(temporary, "native", "privileged-launch.json"),
+    `${JSON.stringify({
+      format: "pi-workflow-privileged-launch-native",
+      formatVersion: 1,
+      productionAdmission: false,
+      protocol: "launch-v1-run-id-only",
+      peer: { uid: 1000, gid: 1000 },
+      coordinator: { uid: 0, gid: 0 },
+      writer: { uid: 2000, gid: 2000 },
+      socket: "/run/pi-workflows/launch.sock",
+      launcher: {
+        sourceSha256: await sha256File(privilegedLauncherSource),
+        file: "workflow-privileged-launcher",
+        sha256: await sha256File(privilegedLauncher),
+      },
+      entry: {
+        file: "../src/runtime/privileged-launcher-entry.js",
+        sha256: await sha256File(privilegedLauncherEntry),
       },
     }, null, 2)}\n`,
     { encoding: "utf8", mode: 0o600 },
@@ -364,8 +414,37 @@ try {
   );
   await fs.promises.writeFile(
     path.join(temporary, "runtime.json"),
-    `${JSON.stringify({ version: runtimeVersion })}\n`,
+    `${JSON.stringify({
+      format: "pi-workflow-runtime",
+      version: runtimeVersion,
+      sourceHash,
+    })}\n`,
     "utf8",
+  );
+  const releaseBody = {
+    format: "pi-workflow-release",
+    formatVersion: 1,
+    productionAdmission: false,
+    sourceHash,
+    runtimeVersion,
+    dependencies: await (await import(pathToFileURL(path.join(
+      temporary,
+      "src",
+      "runtime",
+      "release-manifest.js",
+    )).href)).inspectWorkflowReleaseDependencies(
+      path.join(root, "node_modules"),
+      runtimeDependencyPackages,
+    ),
+    files: await releaseFiles(temporary),
+  };
+  await fs.promises.writeFile(
+    path.join(temporary, "release.json"),
+    `${stableJson({
+      ...releaseBody,
+      releaseHash: stableHash(releaseBody),
+    })}\n`,
+    { encoding: "utf8", mode: 0o600 },
   );
 
   await fs.promises.rm(output, { recursive: true, force: true });
@@ -414,6 +493,149 @@ async function sha256File(file) {
   const hash = crypto.createHash("sha256");
   hash.update(await fs.promises.readFile(file));
   return `sha256:${hash.digest("hex")}`;
+}
+
+async function releaseSourceHash() {
+  const inputs = [
+    ...await files(sourceRoot),
+    ...await files(path.join(root, "native")),
+    ...await files(path.join(root, "systemd")),
+    path.join(root, "workflow-api.d.ts"),
+    path.join(root, "package.json"),
+    path.join(root, "package-lock.json"),
+    fileURLToPath(import.meta.url),
+  ].sort((left, right) =>
+    path.relative(root, left).localeCompare(path.relative(root, right)));
+  const hash = crypto.createHash("sha256");
+  for (const file of inputs) {
+    const relative = path.relative(root, file);
+    const body = await fs.promises.readFile(file);
+    hash.update(`${relative}\0${body.length}\0`, "utf8");
+    hash.update(body);
+    hash.update("\0", "utf8");
+  }
+  return `sha256:${hash.digest("hex")}`;
+}
+
+async function dependencyPackageRoots() {
+  const nodeModules = path.join(root, "node_modules");
+  const queue = [
+    "acorn",
+    "ajv",
+    "amaro",
+    "typescript",
+    "typebox",
+    "@earendil-works/pi-coding-agent",
+    "@earendil-works/pi-tui",
+  ].map(name => ({ name, from: root, optional: false }));
+  const selected = new Set();
+  while (queue.length > 0) {
+    const request = queue.shift();
+    const packageJson = await resolvePackageJson(
+      request.name,
+      request.from,
+    );
+    if (!packageJson) {
+      if (request.optional) continue;
+      throw new Error(
+        `Runtime dependency ${request.name} is not installed`,
+      );
+    }
+    const packageRoot = path.dirname(packageJson);
+    if (selected.has(packageRoot)) continue;
+    selected.add(packageRoot);
+    const manifest = JSON.parse(
+      await fs.promises.readFile(packageJson, "utf8"),
+    );
+    for (const name of Object.keys(manifest.dependencies ?? {}).sort()) {
+      queue.push({ name, from: packageRoot, optional: false });
+    }
+    for (const name of Object.keys(
+      manifest.optionalDependencies ?? {},
+    ).sort()) {
+      queue.push({ name, from: packageRoot, optional: true });
+    }
+    for (const name of Object.keys(manifest.peerDependencies ?? {}).sort()) {
+      queue.push({
+        name,
+        from: packageRoot,
+        optional: manifest.peerDependenciesMeta?.[name]?.optional === true,
+      });
+    }
+  }
+  const roots = [...selected].filter(candidate =>
+    ![...selected].some(parent =>
+      parent !== candidate
+      && candidate.startsWith(`${parent}${path.sep}`)
+    )
+  ).map(directory => path.relative(nodeModules, directory)).sort();
+  if (
+    roots.length < 1
+    || roots.some(value =>
+      value.startsWith("..")
+      || path.isAbsolute(value)
+      || value.includes("\\"))
+  ) {
+    throw new Error("Runtime dependency package roots are invalid");
+  }
+  return roots;
+}
+
+async function resolvePackageJson(name, from) {
+  let current = from;
+  while (true) {
+    const candidate = path.join(
+      current,
+      "node_modules",
+      ...name.split("/"),
+      "package.json",
+    );
+    try {
+      const status = await fs.promises.lstat(candidate);
+      if (status.isFile() && !status.isSymbolicLink()) return candidate;
+      throw new Error(`Runtime dependency package is unsafe: ${candidate}`);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return undefined;
+    current = parent;
+  }
+}
+
+async function releaseFiles(directory) {
+  const result = [];
+  for (const file of (await files(directory)).sort((left, right) =>
+    path.relative(directory, left).localeCompare(
+      path.relative(directory, right),
+    ))) {
+    const status = await fs.promises.lstat(file);
+    result.push({
+      path: path.relative(directory, file),
+      sha256: await sha256File(file),
+      mode: status.mode & 0o777,
+      bytes: status.size,
+    });
+  }
+  return result;
+}
+
+function stableHash(value) {
+  return `sha256:${crypto.createHash("sha256")
+    .update(stableJson(value))
+    .digest("hex")}`;
+}
+
+function stableJson(value) {
+  if (Array.isArray(value)) {
+    return `[${value.map(stableJson).join(",")}]`;
+  }
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value).sort().map(key =>
+      `${JSON.stringify(key)}:${stableJson(value[key])}`
+    ).join(",")}}`;
+  }
+  return JSON.stringify(value);
 }
 
 async function files(directory) {

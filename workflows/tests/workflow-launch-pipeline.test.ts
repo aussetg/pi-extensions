@@ -31,6 +31,12 @@ import {
   normalizeWorkflowProposalRunContext,
 } from "../src/proposals/run-context.js";
 import {
+  prepareWorkflowPrivilegedRun,
+} from "../src/runtime/privileged-run-binding.js";
+import {
+  verifyWorkflowRelease,
+} from "../src/runtime/release-manifest.js";
+import {
   createWorkflowTestSubvolume,
   removeWorkflowTestTree,
 } from "./workflow-btrfs-fixture.js";
@@ -112,6 +118,13 @@ describe("workflow launch pipeline", () => {
       materialized.paths.staticResources,
       "utf8",
     ))).toEqual(template.staticResources);
+    const wal = await fs.promises.stat(
+      `${materialized.paths.database}-wal`,
+    ).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    });
+    expect(wal?.size ?? 0).toBe(0);
     const replayPath = path.join(materialized.paths.context, "replay.json");
     const replaySource = await fs.promises.readFile(replayPath, "utf8");
     expect(replaySource).toBe(`${stableJson(JSON.parse(replaySource))}\n`);
@@ -144,7 +157,7 @@ describe("workflow launch pipeline", () => {
 
   it("materializes coding from managed accepted Q when the host project is an ordinary directory", async () => {
     const root = await fs.promises.mkdtemp(
-      path.join(os.homedir(), ".wf-proposal-launch-"),
+      path.join(os.homedir(), ".wfp-"),
     );
     roots.push(root);
     const project = path.join(root, "ordinary-project");
@@ -204,7 +217,9 @@ describe("workflow launch pipeline", () => {
         process.env.PI_CODING_AGENT_DIR = priorAgentDir;
       }
     }
-    const catalog = new WorkflowRunCatalog(path.join(root, "runs"));
+    const catalog = new WorkflowRunCatalog(
+      path.join(agentDir, "workflow-runs"),
+    );
     const materialized = await materializeWorkflowRun({
       catalog,
       template,
@@ -255,6 +270,66 @@ describe("workflow launch pipeline", () => {
     } finally {
       reader.close();
     }
+    const release = await verifyWorkflowRelease(path.resolve("dist"));
+    const releaseRoot = path.join(
+      root,
+      "releases",
+      release.manifest.releaseHash.slice(7),
+    );
+    const bindingRoot = path.join(root, "bindings");
+    await Promise.all([
+      fs.promises.mkdir(path.dirname(releaseRoot), { recursive: true }),
+      fs.promises.mkdir(bindingRoot, { mode: 0o700 }),
+    ]);
+    await fs.promises.cp(release.root, releaseRoot, { recursive: true });
+    const privileged = await prepareWorkflowPrivilegedRun(
+      materialized.runId,
+      {
+        releaseRoot,
+        releaseHash: release.manifest.releaseHash,
+        runRoot: catalog.root,
+        bindingRoot,
+        agentDir,
+        userHome: os.homedir(),
+        admission: "guest",
+        storageUid: 1000,
+        storageGid: 1000,
+        writerUid: 2000,
+        writerGid: 2000,
+      },
+      {
+        requireRoot: false,
+        requireRootOwnership: false,
+        now: () => new Date("2026-08-02T12:00:01.000Z"),
+      },
+    );
+    expect(privileged).toMatchObject({
+      existing: false,
+      run: {
+        runId: materialized.runId,
+        workflow: { id: "builtin:coding" },
+      },
+      binding: {
+        productionAdmission: false,
+        testAdmission: "guest",
+        runId: materialized.runId,
+        releaseHash: release.manifest.releaseHash,
+        proposalContextHash: proposal.contextHash,
+      },
+    });
+    await expect(prepareWorkflowPrivilegedRun(
+      materialized.runId,
+      privileged.policy,
+      {
+        requireRoot: false,
+        requireRootOwnership: false,
+      },
+    )).resolves.toMatchObject({
+      existing: true,
+      binding: {
+        bindingHash: privileged.binding.bindingHash,
+      },
+    });
     const database = WorkflowRunDatabase.open(materialized.paths.database);
     try {
       const outcome = await executePreparedWorkflowRun(

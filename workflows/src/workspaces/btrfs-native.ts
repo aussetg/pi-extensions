@@ -1313,6 +1313,7 @@ async function assertHelper(helperPath: string): Promise<void> {
 function defaultHelperPath(): string {
   const moduleRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
   return path.basename(moduleRoot) === "dist"
+    || fs.existsSync(path.join(moduleRoot, "release.json"))
     ? path.join(moduleRoot, "native", "workflow-btrfs-helper")
     : path.join(moduleRoot, "dist", "native", "workflow-btrfs-helper");
 }

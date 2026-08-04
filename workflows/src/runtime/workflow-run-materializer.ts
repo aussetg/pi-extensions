@@ -210,6 +210,7 @@ export async function materializeWorkflowRun(
       throw new Error("Workflow launch publication changed project authority");
     }
     database.validateIntegrity();
+    database.checkpointForHandoff();
     database.close();
     database = undefined;
     proposalProject?.database.close();

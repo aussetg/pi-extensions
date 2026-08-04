@@ -14,6 +14,12 @@ import {
 } from "./coordinator-identity.js";
 import { COORDINATOR_TELEMETRY_LIMITS } from "./agent-progress-limits.js";
 import { executePreparedWorkflowRun } from "./prepared-workflow-run.js";
+import {
+  assertCurrentWorkflowPrivilegedRunBinding,
+} from "./privileged-run-binding.js";
+import {
+  isProposalNativeWorkflow,
+} from "../proposals/workflow-kinds.js";
 
 const SETTLED = new Set(["waiting", "paused", "completed", "failed", "stopped"]);
 
@@ -64,6 +70,14 @@ export class WorkflowRunCoordinator {
     try {
       const initial = database.readRun();
       if (path.basename(this.runDir) !== initial.runId) throw new Error("Coordinator run directory and database identity differ");
+      if (isProposalNativeWorkflow(initial.workflow.id)) {
+        await assertCurrentWorkflowPrivilegedRunBinding(
+          this.runDir,
+          initial,
+        );
+      } else if ((process.geteuid?.() ?? -1) === 0) {
+        throw new Error("Root coordinator may execute only proposal-native workflows");
+      }
       if (this.identityCheck) {
         await this.identityCheck(initial.runId, initial.workflow.id);
       }

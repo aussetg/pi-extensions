@@ -26,6 +26,10 @@ import {
   type WorkflowPrivilegedLaunchErrorCode,
   type WorkflowPrivilegedLaunchTransport,
 } from "./privileged-launch-contract.js";
+import {
+  SystemdWorkflowPrivilegedCoordinatorInspector,
+  UnixWorkflowPrivilegedLaunchTransport,
+} from "./privileged-launch-client.js";
 
 export type WorkflowCoordinatorRoute = "user" | "privileged-proposal";
 
@@ -181,9 +185,9 @@ implements WorkflowCoordinatorBackend {
     inspector?: WorkflowPrivilegedCoordinatorInspector;
   } = {}) {
     this.transport = options.transport
-      ?? new UnavailablePrivilegedLaunchTransport();
+      ?? new UnixWorkflowPrivilegedLaunchTransport();
     this.inspector = options.inspector
-      ?? new UnavailablePrivilegedCoordinatorInspector();
+      ?? new SystemdWorkflowPrivilegedCoordinatorInspector();
   }
 
   async launch(
@@ -375,24 +379,6 @@ function targetIdentity(
     runId: target.runId,
     workflowId: target.workflowId,
   };
-}
-
-class UnavailablePrivilegedLaunchTransport
-implements WorkflowPrivilegedLaunchTransport {
-  async exchange(_request: Uint8Array): Promise<Uint8Array> {
-    throw new Error(
-      "Proposal coordinator launch requires the reviewed privileged boundary; production admission remains disabled",
-    );
-  }
-}
-
-class UnavailablePrivilegedCoordinatorInspector
-implements WorkflowPrivilegedCoordinatorInspector {
-  async inspect(_runId: string): Promise<WorkflowUnitState> {
-    throw new Error(
-      "Proposal coordinator inspection requires the reviewed privileged boundary; production admission remains disabled",
-    );
-  }
 }
 
 function credentials(): Record<string, string> {
