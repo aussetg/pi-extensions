@@ -78,6 +78,11 @@ describe("privileged workflow boundary", () => {
     );
     expect(brokerUnit).toContain("Type=notify");
     expect(brokerUnit).toContain("Restart=on-failure");
+    expect(brokerUnit).toContain("ProtectHome=no");
+    expect(brokerUnit).toContain(
+      "ReadWritePaths=/home /var/lib/pi-workflows/bindings",
+    );
+    expect(brokerUnit).not.toContain("RestrictSUIDSGID=yes");
     const privilegedLauncher = await fs.promises.readFile(
       path.join(
         release.root,
@@ -92,6 +97,9 @@ describe("privileged workflow boundary", () => {
     );
     expect(privilegedLauncher).toContain(
       '"--property=AmbientCapabilities=CAP_SETUID"',
+    );
+    expect(privilegedLauncher).toContain(
+      "physical.ensureProjectStore(prepared.proposalContext)",
     );
     expect(privilegedLauncher).not.toContain(
       '"--property=RestrictSUIDSGID=yes"',

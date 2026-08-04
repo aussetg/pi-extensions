@@ -194,6 +194,22 @@ describe("native Btrfs authority helper", () => {
     });
   });
 
+  it("reserves workflow-store creation for the privileged broker", async () => {
+    const sourceInspection = await helper.inspect(source);
+    await expect(helper.ensureWorkflowStore({
+      mountRoot: source,
+      expectedFilesystemUuid: sourceInspection.filesystemUuid,
+      expectedMetadataUuid: sourceInspection.metadataUuid,
+    })).rejects.toMatchObject({
+      name: "BtrfsNativeHelperError",
+      operation: "store",
+      errno: 1,
+    });
+    await expect(fs.promises.lstat(
+      path.join(source, ".pi-workflow-store"),
+    )).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   it("publishes exact F and preserves a third live state", async () => {
     const finalSource = path.join(root, "live-final-source");
     await btrfs("subvolume", "create", finalSource);

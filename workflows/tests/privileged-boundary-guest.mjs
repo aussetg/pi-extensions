@@ -11,8 +11,10 @@ if (command === "materialize") {
   process.stdout.write(`${JSON.stringify(await materialize(options))}\n`);
 } else if (command === "mutate") {
   process.stdout.write(`${JSON.stringify(await mutate(options))}\n`);
+} else if (command === "source-snapshot") {
+  process.stdout.write(`${JSON.stringify(await sourceSnapshot(options))}\n`);
 } else {
-  throw new Error("Expected materialize or mutate");
+  throw new Error("Expected materialize, source-snapshot, or mutate");
 }
 
 async function materialize(input) {
@@ -295,6 +297,72 @@ async function mutate(input) {
     database.close();
     project.database.close();
   }
+}
+
+async function sourceSnapshot(input) {
+  if ((process.geteuid?.() ?? -1) !== 0) {
+    throw new Error("Guest source snapshot acceptance requires root");
+  }
+  const release = exactAbsolute(input.get("--release"), "release");
+  const runId = input.get("--run-id");
+  if (!/^flow_[a-f0-9]{32}$/u.test(runId ?? "") || input.size !== 2) {
+    throw new Error("Guest source snapshot requires one exact run id");
+  }
+  const [
+    { workflowPrivilegedLaunchPolicyFromEnvironment },
+    { normalizeWorkflowPrivilegedSourceSnapshot },
+  ] = await Promise.all([
+    load(release, "src/runtime/privileged-run-binding.js"),
+    load(release, "src/runtime/privileged-physical-broker.js"),
+  ]);
+  const policy = workflowPrivilegedLaunchPolicyFromEnvironment();
+  const receiptPath = path.join(
+    policy.bindingRoot,
+    `${runId}.source-snapshot.json`,
+  );
+  const source = await fs.promises.readFile(receiptPath, "utf8");
+  const receipt = normalizeWorkflowPrivilegedSourceSnapshot(
+    JSON.parse(source),
+  );
+  const liveValuePath = path.join(
+    receipt.ancestorRoot,
+    receipt.projectRelative === "."
+      ? ""
+      : receipt.projectRelative,
+    "value.txt",
+  );
+  const snapshotValuePath = path.join(receipt.projectRoot, "value.txt");
+  const [liveBefore, snapshotBefore] = await Promise.all([
+    fs.promises.readFile(liveValuePath, "utf8"),
+    fs.promises.readFile(snapshotValuePath, "utf8"),
+  ]);
+  if (
+    liveBefore !== "before\n"
+    || snapshotBefore !== "before\n"
+    || !receipt.snapshot.readOnly
+  ) {
+    throw new Error("Guest source snapshot did not capture exact Q");
+  }
+  await fs.promises.writeFile(liveValuePath, "changed-after-q\n");
+  const snapshotAfter = await fs.promises.readFile(
+    snapshotValuePath,
+    "utf8",
+  );
+  await fs.promises.writeFile(liveValuePath, liveBefore);
+  if (snapshotAfter !== snapshotBefore) {
+    throw new Error("Guest source snapshot changed with live project");
+  }
+  return {
+    format: "pi-workflow-privileged-source-snapshot-acceptance",
+    productionAdmission: false,
+    testAdmission: policy.admission,
+    runId,
+    objectId: receipt.objectId,
+    projectRelative: receipt.projectRelative,
+    cwdRelative: receipt.cwdRelative,
+    snapshotValue: snapshotAfter,
+    receiptHash: receipt.receiptHash,
+  };
 }
 
 function parseOptions(args) {

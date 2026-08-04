@@ -25,6 +25,9 @@ import {
   type VerifiedWorkflowRelease,
 } from "./release-manifest.js";
 import { stableJson } from "../utils/stable-json.js";
+import {
+  WorkflowPrivilegedPhysicalBroker,
+} from "./privileged-physical-broker.js";
 
 type PrivilegedLaunchStage =
   | "runtime-custody"
@@ -35,6 +38,11 @@ type PrivilegedLaunchStage =
   | "database-validation"
   | "proposal-context"
   | "durable-binding"
+  | "physical-store"
+  | "source-parent"
+  | "source-q"
+  | "source-paths"
+  | "source-receipt"
   | "unit-inspection"
   | "unit-reconciliation"
   | "coordinator-start";
@@ -47,6 +55,7 @@ export async function launchWorkflowPrivilegedProposalCoordinator(
     systemctlPath?: string;
     nodePath?: string;
     release?: VerifiedWorkflowRelease;
+    physical?: WorkflowPrivilegedPhysicalBroker;
   } = {},
 ): Promise<WorkflowPrivilegedLaunchResponse> {
   const timing = launchTiming(runId);
@@ -67,6 +76,19 @@ export async function launchWorkflowPrivilegedProposalCoordinator(
   timing.mark("runtime-custody");
   const prepared = await prepareWorkflowPrivilegedRun(runId, policy, {
     ...(options.release ? { preverifiedRelease: options.release } : {}),
+    onStage: timing.mark,
+  });
+  const physical = options.physical
+    ?? new WorkflowPrivilegedPhysicalBroker(prepared.release.root);
+  const projectStore = await physical.ensureProjectStore(
+    prepared.proposalContext,
+  );
+  timing.mark("physical-store");
+  await physical.snapshotRunSource({
+    runId,
+    context: prepared.proposalContext,
+    bindingRoot: policy.bindingRoot,
+    projectStore,
     onStage: timing.mark,
   });
   const unit = proposalCoordinatorUnitName(runId);
@@ -184,6 +206,7 @@ export async function workflowPrivilegedBrokerMain(): Promise<number> {
     policy.releaseAttestationPath,
     { requireRootOwnership: true },
   );
+  const physical = new WorkflowPrivilegedPhysicalBroker(release.root);
   if (!process.stdout.write("ready-v1\n")) {
     await new Promise<void>(resolve =>
       process.stdout.once("drain", resolve));
@@ -201,7 +224,7 @@ export async function workflowPrivilegedBrokerMain(): Promise<number> {
       );
       response = await launchWorkflowPrivilegedProposalCoordinator(
         request.runId,
-        { policy, release },
+        { policy, release, physical },
       );
     } catch (error) {
       process.stderr.write(

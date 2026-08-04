@@ -21,15 +21,19 @@ PrivateDevices=yes
 PrivateNetwork=yes
 PrivateIPC=yes
 ProtectSystem=strict
-ProtectHome=read-only
-ReadWritePaths=/var/lib/pi-workflows/bindings
+ProtectHome=no
+# The broker creates fixed-name nested stores and snapshots on the Btrfs
+# filesystems mounted below /home. Its protocol still accepts only a run ID;
+# callers cannot select a path or operation.
+ReadWritePaths=/home /var/lib/pi-workflows/bindings
 ProtectControlGroups=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectClock=yes
 ProtectHostname=yes
-RestrictSUIDSGID=yes
+# RestrictSUIDSGID is intentionally absent. systemd 261 implements it with a
+# BPF hook that makes descriptor-safe openat2 return ENOSYS.
 LockPersonality=yes
 RestrictAddressFamilies=AF_UNIX
 SystemCallArchitectures=native

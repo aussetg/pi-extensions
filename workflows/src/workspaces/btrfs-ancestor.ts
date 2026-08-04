@@ -3,13 +3,15 @@ import path from "node:path";
 import {
   BtrfsNativeHelper,
   BtrfsNativeHelperError,
+  WORKFLOW_BTRFS_STORE_NAME,
   ZERO_BTRFS_UUID,
   type BtrfsBootstrapSourceIdentity,
   type BtrfsSubvolumeInspection,
 } from "./btrfs-native.js";
 
 const NOT_SUBVOLUME_ERRNOS = new Set([22, 25]);
-export const WORKFLOW_BTRFS_ANCESTOR_STORE_NAME = ".pi-workflow-store";
+export const WORKFLOW_BTRFS_ANCESTOR_STORE_NAME =
+  WORKFLOW_BTRFS_STORE_NAME;
 
 export interface WorkflowBtrfsAncestor {
   projectRoot: string;

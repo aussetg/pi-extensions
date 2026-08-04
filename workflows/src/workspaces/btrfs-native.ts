@@ -20,6 +20,7 @@ const MAX_BOOTSTRAP_AGGREGATE_BYTES = 4_294_967_296;
 const MAX_BOOTSTRAP_GIT_POINTER_BYTES = 8 * 1024;
 
 export const ZERO_BTRFS_UUID = "00000000-0000-0000-0000-000000000000";
+export const WORKFLOW_BTRFS_STORE_NAME = ".pi-workflow-store";
 
 export interface BtrfsSubvolumeInspection {
   format: "pi-workflow-btrfs-inspection";
@@ -38,6 +39,12 @@ export interface BtrfsSubvolumeInspection {
 
 export interface BtrfsSnapshotResult extends BtrfsSubvolumeInspection {
   snapshotIoctlErrno: number;
+}
+
+export interface BtrfsWorkflowStoreResult {
+  root: string;
+  created: boolean;
+  inspection: BtrfsSubvolumeInspection;
 }
 
 export interface BtrfsBootstrapSourceIdentity extends JsonObject {
@@ -245,6 +252,71 @@ export class BtrfsNativeHelper {
     } finally {
       await source.close();
     }
+  }
+
+  async ensureWorkflowStore(options: {
+    mountRoot: string;
+    expectedFilesystemUuid: string;
+    expectedMetadataUuid: string;
+    signal?: AbortSignal;
+  }): Promise<BtrfsWorkflowStoreResult> {
+    if (
+      !UUID.test(options.expectedFilesystemUuid)
+      || !UUID.test(options.expectedMetadataUuid)
+    ) {
+      throw new TypeError("Btrfs workflow store filesystem is invalid");
+    }
+    const source = await openRealDirectory(
+      options.mountRoot,
+      "workflow store mount root",
+    );
+    let created: boolean;
+    try {
+      const value = record(
+        await this.run([
+          "store",
+          options.expectedFilesystemUuid,
+          options.expectedMetadataUuid,
+        ], [source.fd], options.signal),
+        "workflow store result",
+      );
+      exactKeys(
+        value,
+        ["created", "ok", "operation"],
+        "workflow store result",
+      );
+      if (
+        value.ok !== true
+        || value.operation !== "store"
+        || typeof value.created !== "boolean"
+      ) {
+        throw new BtrfsNativeHelperError(
+          "store",
+          "Native Btrfs workflow store result is invalid",
+        );
+      }
+      created = value.created;
+    } finally {
+      await source.close();
+    }
+    const root = path.join(
+      path.resolve(options.mountRoot),
+      WORKFLOW_BTRFS_STORE_NAME,
+    );
+    const inspection = await this.inspect(root, options.signal);
+    if (
+      inspection.filesystemUuid !== options.expectedFilesystemUuid
+      || inspection.metadataUuid !== options.expectedMetadataUuid
+      || inspection.parentUuid !== ZERO_BTRFS_UUID
+      || inspection.receivedUuid !== ZERO_BTRFS_UUID
+      || inspection.readOnly
+    ) {
+      throw new BtrfsNativeHelperError(
+        "store",
+        "Btrfs workflow store differs from expected authority",
+      );
+    }
+    return { root, created, inspection };
   }
 
   async snapshot(options: {

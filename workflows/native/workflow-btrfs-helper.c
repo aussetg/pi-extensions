@@ -32,6 +32,7 @@
 #define MAX_BOOTSTRAP_DEPTH 128
 #define MAX_BOOTSTRAP_AGGREGATE_BYTES (UINT64_C(4) * 1024 * 1024 * 1024)
 #define MAX_BOOTSTRAP_GIT_POINTER_BYTES (8 * 1024)
+#define WORKFLOW_STORE_NAME ".pi-workflow-store"
 
 enum path_state_kind {
 	PATH_STATE_ABSENT,
@@ -2576,6 +2577,91 @@ static int command_inspect(void)
 	return 0;
 }
 
+static int command_store(int argc, char **argv)
+{
+	const char *operation = "store";
+	if (argc != 4 || geteuid() != 0) {
+		print_error(operation, argc == 4 ? EPERM : EINVAL);
+		return 1;
+	}
+
+	uint8_t expected_filesystem[BTRFS_FSID_SIZE];
+	uint8_t expected_metadata[BTRFS_FSID_SIZE];
+	if (!parse_uuid(argv[2], expected_filesystem) ||
+	    !parse_uuid(argv[3], expected_metadata)) {
+		print_error(operation, EINVAL);
+		return 1;
+	}
+	uint8_t filesystem_uuid[BTRFS_FSID_SIZE];
+	uint8_t metadata_uuid[BTRFS_FSID_SIZE];
+	int error = inspect_filesystem(
+		SOURCE_FD, filesystem_uuid, metadata_uuid);
+	if (error ||
+	    memcmp(filesystem_uuid, expected_filesystem,
+		   BTRFS_FSID_SIZE) != 0 ||
+	    memcmp(metadata_uuid, expected_metadata,
+		   BTRFS_FSID_SIZE) != 0) {
+		print_error(operation, error ? error : ESTALE);
+		return 1;
+	}
+
+	const mode_t old_mask = umask(077);
+	struct btrfs_ioctl_vol_args_v2 arguments = {0};
+	memcpy(arguments.name, WORKFLOW_STORE_NAME,
+	       sizeof(WORKFLOW_STORE_NAME));
+	bool created = true;
+	if (ioctl(SOURCE_FD, BTRFS_IOC_SUBVOL_CREATE_V2, &arguments) < 0) {
+		error = errno;
+		created = false;
+	}
+	umask(old_mask);
+	if (error && error != EEXIST) {
+		print_error(operation, error);
+		return 1;
+	}
+	if (error == EEXIST)
+		error = 0;
+
+	const int store_fd = open_child(SOURCE_FD, WORKFLOW_STORE_NAME);
+	if (store_fd < 0) {
+		print_error(operation, errno);
+		return 1;
+	}
+	if (created &&
+	    (fchown(store_fd, 0, 0) < 0 ||
+	     fchmod(store_fd, 0700) < 0 ||
+	     fsync(store_fd) < 0 ||
+	     fsync(SOURCE_FD) < 0))
+		error = errno;
+
+	struct inspected_subvolume store;
+	struct stat status;
+	if (!error)
+		error = inspect_subvolume(store_fd, &store);
+	if (!error && fstat(store_fd, &status) < 0)
+		error = errno;
+	if (!error &&
+	    (memcmp(store.filesystem_uuid, expected_filesystem,
+		    BTRFS_FSID_SIZE) != 0 ||
+	     memcmp(store.metadata_uuid, expected_metadata,
+		    BTRFS_FSID_SIZE) != 0 ||
+	     !uuid_is_zero(store.subvolume.parent_uuid) ||
+	     !uuid_is_zero(store.subvolume.received_uuid) ||
+	     store.subvolume_flags != 0 ||
+	     status.st_uid != 0 ||
+	     status.st_gid != 0 ||
+	     (status.st_mode & 07777U) != 0700))
+		error = ESTALE;
+	const int close_error = close(store_fd) < 0 ? errno : 0;
+	if (error || close_error) {
+		print_error(operation, error ? error : close_error);
+		return 1;
+	}
+	printf("{\"ok\":true,\"operation\":\"store\",\"created\":%s}\n",
+	       created ? "true" : "false");
+	return 0;
+}
+
 static int command_path_identity(void)
 {
 	struct statx state;
@@ -2864,6 +2950,8 @@ int main(int argc, char **argv)
 	}
 	if (strcmp(argv[1], "inspect") == 0 && argc == 2)
 		return command_inspect();
+	if (strcmp(argv[1], "store") == 0)
+		return command_store(argc, argv);
 	if (strcmp(argv[1], "path-identity") == 0 && argc == 2)
 		return command_path_identity();
 	if (strcmp(argv[1], "snapshot") == 0 &&
