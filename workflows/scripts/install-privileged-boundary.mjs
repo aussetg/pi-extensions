@@ -65,7 +65,42 @@ await installRegular(
   path.join(FIXED_LAUNCHER_ROOT, "workflow-privileged-launcher"),
   0o755,
 );
+await installRegular(
+  path.join(
+    installedRelease,
+    "native",
+    "workflow-btrfs-send-broker-worker",
+  ),
+  path.join(
+    FIXED_LAUNCHER_ROOT,
+    "workflow-btrfs-send-broker-worker",
+  ),
+  0o755,
+);
+await installRegular(
+  path.join(
+    installedRelease,
+    "native",
+    "workflow-idmap-mount-worker",
+  ),
+  path.join(
+    FIXED_LAUNCHER_ROOT,
+    "workflow-idmap-mount-worker",
+  ),
+  0o755,
+);
+await installRegular(
+  path.join(
+    installedRelease,
+    "native",
+    "workflow-physical-broker",
+  ),
+  path.join(FIXED_LAUNCHER_ROOT, "workflow-physical-broker"),
+  0o755,
+);
 for (const name of [
+  "pi-workflow-physical-broker.socket",
+  "pi-workflow-physical-broker.service",
   "pi-workflow-privileged-launch.socket",
   "pi-workflow-privileged-launch.service",
 ]) {
@@ -89,6 +124,8 @@ await installEnvironment({
 await command("/usr/bin/systemctl", ["daemon-reload"]);
 await command("/usr/bin/systemctl", [
   "stop",
+  "pi-workflow-physical-broker.socket",
+  "pi-workflow-physical-broker.service",
   "pi-workflow-privileged-launch.socket",
   "pi-workflow-privileged-launch.service",
 ], true);
@@ -107,6 +144,7 @@ await command("/usr/bin/systemctl", ["daemon-reload"]);
 await command("/usr/bin/systemctl", [
   "enable",
   "--now",
+  "pi-workflow-physical-broker.socket",
   "pi-workflow-privileged-launch.socket",
   "pi-workflow-privileged-launch.service",
 ]);
@@ -122,6 +160,7 @@ process.stdout.write(`${JSON.stringify({
   runRoot,
   bindingRoot: FIXED_BINDING_ROOT,
   socket: "/run/pi-workflows/launch.sock",
+  physicalSocket: "/run/pi-workflows/physical.sock",
 })}\n`);
 
 function parseArguments(args) {

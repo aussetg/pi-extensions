@@ -156,12 +156,12 @@ export async function launchWorkflowPrivilegedProposalCoordinator(
     "--property=TimeoutStopSec=10s",
     "--property=UMask=0027",
     "--property=NoNewPrivileges=yes",
-    // The coordinator writes the fixed 1000↔2000 uid_map, snapshots
-    // storage-UID subvolumes, and retires only root-receipted terminal
-    // snapshots. Btrfs snapshot deletion requires CAP_SYS_ADMIN on this
-    // mount even when the exact parent and subvolume identity are known.
-    "--property=CapabilityBoundingSet=CAP_SETUID CAP_FOWNER CAP_SYS_ADMIN",
-    "--property=AmbientCapabilities=CAP_SETUID CAP_FOWNER CAP_SYS_ADMIN",
+    // The coordinator crosses the storage-owned run tree, moves fixed tree
+    // parents into and out of root custody, and snapshots storage-owned
+    // subvolumes. Idmapped mounts and terminal deletion are delegated to the
+    // fixed physical broker, so semantic Node never receives CAP_SYS_ADMIN.
+    "--property=CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETGID CAP_SETPCAP CAP_SETUID",
+    "--property=AmbientCapabilities=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETGID CAP_SETPCAP CAP_SETUID",
     // Mount-namespace properties are intentionally absent. The coordinator
     // creates fixed idmapped views under /run which PID 1 must see before it
     // binds them into the UID-2000 writer service.

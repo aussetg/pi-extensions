@@ -210,6 +210,7 @@ async function mutate(input) {
   if ((process.geteuid?.() ?? -1) !== 0) {
     throw new Error("Guest physical acceptance requires root");
   }
+  await assertEffectiveCapabilityAbsent(21, "CAP_SYS_ADMIN");
   const release = exactAbsolute(input.get("--release"), "release");
   const runId = input.get("--run-id");
   const conflict = input.get("--conflict");
@@ -415,7 +416,10 @@ async function mutate(input) {
       throw new Error("Guest mutation did not settle and apply exact state");
     }
     let terminalRun = database.readRun();
-    if (terminalRun.status === "queued") {
+    if (
+      terminalRun.status === "queued"
+      || terminalRun.status === "paused"
+    ) {
       terminalRun = database.transitionRun(terminalRun.revision, {
         status: "running",
         at: new Date().toISOString(),
@@ -544,6 +548,7 @@ async function terminalCleanup(input) {
   if ((process.geteuid?.() ?? -1) !== 0) {
     throw new Error("Guest terminal cleanup acceptance requires root");
   }
+  await assertEffectiveCapabilityAbsent(21, "CAP_SYS_ADMIN");
   const release = exactAbsolute(input.get("--release"), "release");
   const runId = input.get("--run-id");
   if (!/^flow_[a-f0-9]{32}$/u.test(runId ?? "") || input.size !== 2) {
@@ -670,6 +675,17 @@ function requiredTool(tools, name) {
   const tool = tools.find(candidate => candidate.name === name);
   if (!tool) throw new Error(`Missing acceptance tool ${name}`);
   return tool;
+}
+
+async function assertEffectiveCapabilityAbsent(number, name) {
+  const status = await fs.promises.readFile("/proc/self/status", "utf8");
+  const value = /^CapEff:\s*([a-f0-9]+)$/imu.exec(status)?.[1];
+  if (
+    !value
+    || (BigInt(`0x${value}`) & (1n << BigInt(number))) !== 0n
+  ) {
+    throw new Error(`Guest acceptance unexpectedly retains ${name}`);
+  }
 }
 
 async function load(root, relative) {

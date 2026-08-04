@@ -32,7 +32,8 @@ struct broker_subvolume {
 
 static volatile sig_atomic_t broker_deadline_expired;
 
-static void broker_print_error(const char *operation, int error)
+static __attribute__((unused)) void broker_print_error(
+	const char *operation, int error)
 {
 	(void)dprintf(STDOUT_FILENO,
 		      "{\"ok\":false,\"operation\":\"%s\",\"errno\":%d}\n",
@@ -115,8 +116,8 @@ static int broker_inspect_filesystem(
 	return 0;
 }
 
-static int broker_inspect_subvolume(int fd,
-				    struct broker_subvolume *output)
+static __attribute__((unused)) int broker_inspect_subvolume(
+	int fd, struct broker_subvolume *output)
 {
 	struct stat status;
 	memset(output, 0, sizeof(*output));
@@ -141,7 +142,7 @@ static int broker_inspect_subvolume(int fd,
 	return 0;
 }
 
-static bool broker_subvolume_matches(
+static __attribute__((unused)) bool broker_subvolume_matches(
 	const struct broker_subvolume *actual,
 	const uint8_t filesystem_uuid[BTRFS_FSID_SIZE],
 	const uint8_t metadata_uuid[BTRFS_FSID_SIZE],
@@ -212,7 +213,8 @@ static void broker_deadline_handler(int signal_number)
 	broker_deadline_expired = 1;
 }
 
-static int broker_start_deadline(uint64_t milliseconds)
+static __attribute__((unused)) int broker_start_deadline(
+	uint64_t milliseconds)
 {
 	struct sigaction action = {0};
 	action.sa_handler = broker_deadline_handler;
@@ -230,7 +232,7 @@ static int broker_start_deadline(uint64_t milliseconds)
 	return 0;
 }
 
-static int broker_stop_deadline(void)
+static __attribute__((unused)) int broker_stop_deadline(void)
 {
 	struct itimerval timer = {0};
 	if (setitimer(ITIMER_REAL, &timer, NULL) < 0)

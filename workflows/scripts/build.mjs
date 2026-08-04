@@ -82,19 +82,68 @@ try {
     "native",
     "workflow-btrfs-send-broker",
   );
+  const sendBrokerSource = path.join(
+    root,
+    "native",
+    "workflow-btrfs-send-broker.c",
+  );
+  const sendClientSource = path.join(
+    root,
+    "native",
+    "workflow-btrfs-send-client.c",
+  );
+  const sendWorker = path.join(
+    temporary,
+    "native",
+    "workflow-btrfs-send-broker-worker",
+  );
   const deleteBroker = path.join(
     temporary,
     "native",
     "workflow-btrfs-delete-broker",
   );
+  const physicalBrokerSource = path.join(
+    root,
+    "native",
+    "workflow-physical-broker.c",
+  );
+  const physicalBroker = path.join(
+    temporary,
+    "native",
+    "workflow-physical-broker",
+  );
+  const idmapWorkerSource = path.join(
+    root,
+    "native",
+    "workflow-idmap-mount.c",
+  );
+  const idmapClientSource = path.join(
+    root,
+    "native",
+    "workflow-idmap-client.c",
+  );
+  const idmapHelper = path.join(
+    temporary,
+    "native",
+    "workflow-idmap-mount",
+  );
+  const idmapWorker = path.join(
+    temporary,
+    "native",
+    "workflow-idmap-mount-worker",
+  );
   await compileNativeProgram(
-    path.join(root, "native", "workflow-btrfs-send-broker.c"),
+    sendClientSource,
     sendBroker,
   );
+  await compileNativeProgram(sendBrokerSource, sendWorker);
   await compileNativeProgram(
     path.join(root, "native", "workflow-btrfs-delete-broker.c"),
     deleteBroker,
   );
+  await compileNativeProgram(physicalBrokerSource, physicalBroker);
+  await compileNativeProgram(idmapClientSource, idmapHelper);
+  await compileNativeProgram(idmapWorkerSource, idmapWorker);
   await fs.promises.writeFile(
     path.join(temporary, "native", "proposal-native-brokers.json"),
     `${JSON.stringify({
@@ -107,15 +156,87 @@ try {
           inheritedDescriptors: ["source", "target", "output"],
           requiresEffectiveUid: 0,
         },
-        {
-          operation: "delete-subvolume",
-          file: "workflow-btrfs-delete-broker",
-          sha256: await sha256File(deleteBroker),
-          inheritedDescriptors: ["parent"],
-          requiresEffectiveUid: 0,
-        },
       ],
     }, null, 2)}\n`,
+    { encoding: "utf8", mode: 0o600 },
+  );
+  await fs.promises.writeFile(
+    path.join(temporary, "native", "privileged-physical-api.json"),
+    `${stableJson({
+      format: "pi-workflow-privileged-physical-api",
+      formatVersion: 1,
+      productionAdmission: false,
+      socket: {
+        path: "/run/pi-workflows/physical.sock",
+        type: "SOCK_SEQPACKET",
+        peer: { uid: 0, gid: 0 },
+        maximumRequestBytes: 64 * 1024,
+      },
+      broker: {
+        sourceSha256: await sha256File(physicalBrokerSource),
+        commonSourceSha256: await sha256File(path.join(
+          root,
+          "native",
+          "workflow-btrfs-broker-common.h",
+        )),
+        file: "workflow-physical-broker",
+        sha256: await sha256File(physicalBroker),
+        capabilities: [
+          "CAP_DAC_READ_SEARCH",
+          "CAP_SETGID",
+          "CAP_SETFCAP",
+          "CAP_SETUID",
+          "CAP_SYS_ADMIN",
+        ],
+      },
+      operations: [
+        {
+          operation: "retire-subvolume",
+          protocol: "retire-v1-exact-parent-fd-and-btrfs-identity",
+          clientSourceSha256: await sha256File(path.join(
+            root,
+            "native",
+            "workflow-btrfs-delete-broker.c",
+          )),
+          clientFile: "workflow-btrfs-delete-broker",
+          clientSha256: await sha256File(deleteBroker),
+          inheritedDescriptors: ["parent"],
+          callerCapabilities: [],
+        },
+        {
+          operation: "manage-idmapped-view",
+          protocol: "view-v1-reviewed-argv",
+          clientSourceSha256: await sha256File(idmapClientSource),
+          clientFile: "workflow-idmap-mount",
+          clientSha256: await sha256File(idmapHelper),
+          workerSourceSha256: await sha256File(idmapWorkerSource),
+          workerFile: "workflow-idmap-mount-worker",
+          workerSha256: await sha256File(idmapWorker),
+          commands: [
+            "create",
+            "create-prefix",
+            "inspect",
+            "inspect-prefix",
+            "graft-prefix",
+            "inspect-graft",
+            "detach",
+          ],
+          callerCapabilities: [],
+        },
+        {
+          operation: "collect-btrfs-send",
+          protocol: "send-v1-exact-source-target-output-fds",
+          clientSourceSha256: await sha256File(sendClientSource),
+          clientFile: "workflow-btrfs-send-broker",
+          clientSha256: await sha256File(sendBroker),
+          workerSourceSha256: await sha256File(sendBrokerSource),
+          workerFile: "workflow-btrfs-send-broker-worker",
+          workerSha256: await sha256File(sendWorker),
+          inheritedDescriptors: ["source", "target", "output"],
+          callerCapabilities: [],
+        },
+      ],
+    })}\n`,
     { encoding: "utf8", mode: 0o600 },
   );
   const collectorSource = path.join(
@@ -177,11 +298,7 @@ try {
         sha256: await sha256File(collector),
       },
       broker: {
-        sourceSha256: await sha256File(path.join(
-          root,
-          "native",
-          "workflow-btrfs-send-broker.c",
-        )),
+        sourceSha256: await sha256File(sendClientSource),
         commonSourceSha256: await sha256File(path.join(
           root,
           "native",
@@ -192,6 +309,10 @@ try {
         operation: "send-no-data-pipe",
         flags: 9,
         protocolVersion: 1,
+        privilegedWorkerSourceSha256:
+          await sha256File(sendBrokerSource),
+        privilegedWorkerFile: "workflow-btrfs-send-broker-worker",
+        privilegedWorkerSha256: await sha256File(sendWorker),
       },
       parser: {
         mechanism: "reviewed-systemd-setpriv-bootstrap",
@@ -240,17 +361,7 @@ try {
     publisherRunner,
     ["-lsystemd"],
   );
-  const idmapSource = path.join(
-    root,
-    "native",
-    "workflow-idmap-mount.c",
-  );
-  const idmapHelper = path.join(
-    temporary,
-    "native",
-    "workflow-idmap-mount",
-  );
-  await compileNativeProgram(idmapSource, idmapHelper);
+  const idmapSource = idmapClientSource;
   const writerLauncherSource = path.join(
     root,
     "native",

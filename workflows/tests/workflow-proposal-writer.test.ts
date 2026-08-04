@@ -104,7 +104,7 @@ describe("proposal writer durable boundary", () => {
     });
     expect(manifest.idmap.sourceSha256).toBe(sha256(
       await fs.promises.readFile(
-        path.join(repository, "native", "workflow-idmap-mount.c"),
+        path.join(repository, "native", "workflow-idmap-client.c"),
       ),
     ));
     expect(manifest.launcher.sourceSha256).toBe(sha256(

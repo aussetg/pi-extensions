@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { spawn } from "node:child_process";
 import {
   WorkflowRunDatabase,
   WorkflowRunDatabaseReader,
@@ -42,6 +41,9 @@ import {
 import {
   assertCurrentWorkflowPrivilegedRunBinding,
 } from "./privileged-run-binding.js";
+import {
+  WorkflowPrivilegedPhysicalClient,
+} from "./privileged-physical-client.js";
 
 const OBJECT_ID = /^obj_[a-f0-9]{32}$/u;
 const HASH = /^sha256:[a-f0-9]{64}$/u;
@@ -246,14 +248,14 @@ export async function reconcileWorkflowProposalTerminalCleanup(input: {
       return completed;
     }
 
-    const broker = await reviewedRetirementBroker(
+    const physical = await WorkflowPrivilegedPhysicalClient.open(
       exactReleaseRoot(input.releaseRoot),
     );
     await retireTerminalObjects({
       evidence,
       source,
       helper,
-      broker,
+      physical,
       signal: input.signal,
     });
     await removeTerminalStorage(evidence, source);
@@ -1041,7 +1043,7 @@ async function retireTerminalObjects(input: {
   evidence: WorkflowProposalTerminalEvidence;
   source: WorkflowPrivilegedSourceSnapshot;
   helper: BtrfsNativeHelper;
-  broker: string;
+  physical: WorkflowPrivilegedPhysicalClient;
   signal?: AbortSignal;
 }): Promise<void> {
   const locations = terminalObjectLocations(
@@ -1064,12 +1066,11 @@ async function retireTerminalObjects(input: {
       location.evidence,
       input.signal,
     );
-    await runRetirementBroker({
-      broker: input.broker,
+    await input.physical.retireSubvolume({
       parent: location.parent,
       objectId: location.evidence.objectId,
       inspection,
-      signal: input.signal,
+      ...(input.signal ? { signal: input.signal } : {}),
     });
   }
   for (const location of locations) {
@@ -1320,128 +1321,6 @@ function compareUtf8(left: string, right: string): number {
   return Buffer.compare(Buffer.from(left), Buffer.from(right));
 }
 
-async function reviewedRetirementBroker(releaseRoot: string): Promise<string> {
-  const manifestPath = path.join(
-    releaseRoot,
-    "native",
-    "proposal-native-brokers.json",
-  );
-  const manifest = await readBoundedJson(manifestPath) as {
-    brokers?: Array<Record<string, unknown>>;
-  };
-  const entry = manifest.brokers?.find(
-    value => value.operation === "delete-subvolume",
-  );
-  if (!entry || typeof entry.file !== "string" || typeof entry.sha256 !== "string") {
-    throw new Error("Proposal terminal retirement broker is unavailable");
-  }
-  const target = path.join(releaseRoot, "native", entry.file);
-  const handle = await fs.promises.open(
-    target,
-    fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
-  );
-  try {
-    const status = await handle.stat();
-    if (
-      !status.isFile()
-      || status.isSymbolicLink()
-      || status.uid !== 0
-      || status.gid !== 0
-      || status.nlink !== 1
-      || (status.mode & 0o022) !== 0
-      || sha256(await handle.readFile()) !== entry.sha256
-    ) {
-      throw new Error("Proposal terminal retirement broker changed");
-    }
-  } finally {
-    await handle.close();
-  }
-  return target;
-}
-
-async function runRetirementBroker(input: {
-  broker: string;
-  parent: string;
-  objectId: string;
-  inspection: BtrfsSubvolumeInspection;
-  signal?: AbortSignal;
-}): Promise<void> {
-  const parent = await fs.promises.open(
-    input.parent,
-    fs.constants.O_RDONLY
-      | fs.constants.O_DIRECTORY
-      | fs.constants.O_NOFOLLOW,
-  );
-  const status = await parent.stat();
-  let child;
-  try {
-    child = spawn(input.broker, [
-      "delete-subvolume",
-      input.objectId,
-      input.inspection.filesystemUuid,
-      input.inspection.metadataUuid,
-      input.inspection.subvolumeUuid,
-      input.inspection.parentUuid,
-      input.inspection.readOnly ? "1" : "0",
-      String(status.dev),
-      String(status.ino),
-      "5000",
-    ], {
-      cwd: "/",
-      stdio: ["ignore", "pipe", "pipe", parent.fd],
-      env: {
-        PATH: "/usr/bin",
-        LANG: "C.UTF-8",
-        LC_ALL: "C.UTF-8",
-      },
-      ...(input.signal ? { signal: input.signal } : {}),
-    });
-  } finally {
-    await parent.close();
-  }
-  if (!child.stdout || !child.stderr) {
-    child.kill("SIGKILL");
-    throw new Error("Proposal terminal retirement lacks evidence pipes");
-  }
-  let stdout = Buffer.alloc(0);
-  let stderr = Buffer.alloc(0);
-  child.stdout.on("data", chunk => {
-    stdout = appendOutput(stdout, chunk);
-  });
-  child.stderr.on("data", chunk => {
-    stderr = appendOutput(stderr, chunk);
-  });
-  await new Promise<void>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", code => {
-      try {
-        const lines = stdout.toString("utf8").trim().split("\n");
-        const result = lines.length === 1 && lines[0]
-          ? JSON.parse(lines[0]) as Record<string, unknown>
-          : undefined;
-        if (
-          code !== 0
-          || !result
-          || result.ok !== true
-          || result.operation !== "delete-subvolume"
-          || result.name !== input.objectId
-          || result.synced !== true
-          || result.subvolumeId !== input.inspection.subvolumeId
-        ) {
-          throw new Error(
-            `Proposal terminal retirement failed: ${
-              stderr.toString("utf8").trim() || JSON.stringify(result)
-            }`,
-          );
-        }
-        resolve();
-      } catch (error) {
-        reject(error);
-      }
-    });
-  });
-}
-
 async function readOptionalTerminalEvidence(
   target: string,
 ): Promise<WorkflowProposalTerminalEvidence | undefined> {
@@ -1676,19 +1555,6 @@ async function readCanonical(target: string): Promise<unknown> {
   return value;
 }
 
-async function readBoundedJson(target: string): Promise<unknown> {
-  const status = await fs.promises.lstat(target);
-  if (
-    !status.isFile()
-    || status.isSymbolicLink()
-    || status.size < 2
-    || status.size > 1024 * 1024
-  ) {
-    throw new Error(`Proposal cleanup JSON is unsafe: ${target}`);
-  }
-  return JSON.parse(await fs.promises.readFile(target, "utf8")) as unknown;
-}
-
 async function snapshotDatabaseForCleanup(
   sourcePath: string,
   runId: string,
@@ -1865,19 +1731,6 @@ async function pathExists(target: string): Promise<boolean> {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw error;
   }
-}
-
-function appendOutput(
-  current: Buffer<ArrayBuffer>,
-  chunk: unknown,
-): Buffer<ArrayBuffer> {
-  return Buffer.concat([
-    current,
-    Buffer.from(chunk as Uint8Array).subarray(
-      0,
-      Math.max(0, 64 * 1024 - current.length),
-    ),
-  ]);
 }
 
 function nullableHash(value: string | null): boolean {

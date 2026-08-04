@@ -1,7 +1,7 @@
 [Unit]
 Description=pi workflow persistent privileged launch broker
-Requires=pi-workflow-privileged-launch.socket
-After=pi-workflow-privileged-launch.socket
+Requires=pi-workflow-privileged-launch.socket pi-workflow-physical-broker.socket
+After=pi-workflow-privileged-launch.socket pi-workflow-physical-broker.socket
 
 [Service]
 Type=notify
@@ -40,11 +40,9 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 # CAP_FOWNER snapshots a declared nested subvolume owned by the storage UID.
-# CAP_SYS_ADMIN retires only exact root-receipted terminal snapshots; this
-# Btrfs mount does not permit snapshot deletion from effective UID alone.
-# Paths still derive only from root-validated run and project bindings.
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SYS_ADMIN
-AmbientCapabilities=CAP_FOWNER CAP_SYS_ADMIN
+# Terminal Btrfs deletion is isolated in pi-workflow-physical-broker.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_FOWNER
+AmbientCapabilities=CAP_FOWNER
 TasksMax=32
 MemoryMax=1G
 MemorySwapMax=0

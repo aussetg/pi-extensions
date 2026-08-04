@@ -1,0 +1,37 @@
+[Unit]
+Description=pi workflow narrow privileged physical-operation broker
+Requires=pi-workflow-physical-broker.socket
+After=pi-workflow-physical-broker.socket
+
+[Service]
+Type=simple
+Slice=system.slice
+User=root
+Group=root
+SupplementaryGroups=
+ExecStart=/usr/lib/pi-workflows/launcher/workflow-physical-broker
+Restart=on-failure
+RestartSec=250ms
+UMask=0077
+NoNewPrivileges=yes
+LockPersonality=yes
+# Mount-namespace hardening is intentionally absent. The reviewed broker must
+# attach idmapped views in PID 1's namespace before systemd binds them into the
+# writer service. RestrictSUIDSGID is also absent because systemd 261 turns the
+# broker's descriptor-confined openat2 into ENOSYS.
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+# Retirement receives one descriptor for an already-open exact object parent.
+# View requests admit only the fixed command grammar and execute only the
+# installed reviewed native worker. This is the only long-lived process that
+# retains host CAP_SYS_ADMIN.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SETGID CAP_SETFCAP CAP_SETUID CAP_SYS_ADMIN
+AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_SETGID CAP_SETFCAP CAP_SETUID CAP_SYS_ADMIN
+TasksMax=4
+MemoryMax=64M
+MemorySwapMax=0
+MemoryZSwapMax=0
+CPUQuota=25%
+
+[Install]
+WantedBy=multi-user.target

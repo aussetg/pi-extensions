@@ -46,6 +46,21 @@ describe("privileged workflow boundary", () => {
     expect(release.manifest.files.map(entry => entry.path)).toContain(
       "systemd/pi-workflow-privileged-launch.service",
     );
+    expect(release.manifest.files.map(entry => entry.path)).toContain(
+      "native/workflow-physical-broker",
+    );
+    expect(release.manifest.files.map(entry => entry.path)).toContain(
+      "native/workflow-idmap-mount-worker",
+    );
+    expect(release.manifest.files.map(entry => entry.path)).toContain(
+      "native/workflow-btrfs-send-broker-worker",
+    );
+    expect(release.manifest.files.map(entry => entry.path)).toContain(
+      "systemd/pi-workflow-physical-broker.socket",
+    );
+    expect(release.manifest.files.map(entry => entry.path)).toContain(
+      "systemd/pi-workflow-physical-broker.service",
+    );
     expect(release.proposalAuthority.workflows.map(entry => entry.workflowId))
       .toEqual([
         "builtin:coding",
@@ -83,6 +98,73 @@ describe("privileged workflow boundary", () => {
       "ReadWritePaths=/home /var/lib/pi-workflows/bindings",
     );
     expect(brokerUnit).not.toContain("RestrictSUIDSGID=yes");
+    expect(brokerUnit).not.toContain("CAP_SYS_ADMIN");
+    const physicalSocketUnit = await fs.promises.readFile(
+      path.join(
+        release.root,
+        "systemd",
+        "pi-workflow-physical-broker.socket",
+      ),
+      "utf8",
+    );
+    expect(physicalSocketUnit).toContain(
+      "ListenSequentialPacket=/run/pi-workflows/physical.sock",
+    );
+    expect(physicalSocketUnit).toContain("SocketMode=0600");
+    const physicalBrokerUnit = await fs.promises.readFile(
+      path.join(
+        release.root,
+        "systemd",
+        "pi-workflow-physical-broker.service",
+      ),
+      "utf8",
+    );
+    expect(physicalBrokerUnit).toContain(
+      "CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SETGID CAP_SETFCAP CAP_SETUID CAP_SYS_ADMIN",
+    );
+    expect(physicalBrokerUnit).not.toContain("PrivateMounts=yes");
+    expect(physicalBrokerUnit).not.toContain("ProtectSystem=");
+    expect(physicalBrokerUnit).not.toContain("ProtectHome=");
+    expect(physicalBrokerUnit).not.toContain("RestrictSUIDSGID=yes");
+    const physicalApi = JSON.parse(await fs.promises.readFile(
+      path.join(
+        release.root,
+        "native",
+        "privileged-physical-api.json",
+      ),
+      "utf8",
+    )) as {
+      broker: { capabilities: string[] };
+      operations: Array<{
+        operation: string;
+        callerCapabilities: string[];
+      }>;
+    };
+    expect(physicalApi.broker.capabilities).toEqual([
+      "CAP_DAC_READ_SEARCH",
+      "CAP_SETGID",
+      "CAP_SETFCAP",
+      "CAP_SETUID",
+      "CAP_SYS_ADMIN",
+    ]);
+    expect(physicalApi.operations).toContainEqual(
+      expect.objectContaining({
+        operation: "retire-subvolume",
+        callerCapabilities: [],
+      }),
+    );
+    expect(physicalApi.operations).toContainEqual(
+      expect.objectContaining({
+        operation: "manage-idmapped-view",
+        callerCapabilities: [],
+      }),
+    );
+    expect(physicalApi.operations).toContainEqual(
+      expect.objectContaining({
+        operation: "collect-btrfs-send",
+        callerCapabilities: [],
+      }),
+    );
     const privilegedLauncher = await fs.promises.readFile(
       path.join(
         release.root,
@@ -96,7 +178,10 @@ describe("privileged workflow boundary", () => {
       '"--property=NoNewPrivileges=yes"',
     );
     expect(privilegedLauncher).toContain(
-      '"--property=AmbientCapabilities=CAP_SETUID CAP_FOWNER CAP_SYS_ADMIN"',
+      '"--property=AmbientCapabilities=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETGID CAP_SETPCAP CAP_SETUID"',
+    );
+    expect(privilegedLauncher).not.toContain(
+      "CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETGID CAP_SETPCAP CAP_SETUID CAP_SYS_ADMIN",
     );
     expect(privilegedLauncher).toContain(
       "physical.ensureProjectStores(prepared.proposalContext, prepared.projectBinding)",

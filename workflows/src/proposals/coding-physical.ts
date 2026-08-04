@@ -116,6 +116,9 @@ import type {
 import {
   WorkflowAuxiliaryProjectionInspector,
 } from "./auxiliary-projection.js";
+import {
+  WorkflowPrivilegedPhysicalClient,
+} from "../runtime/privileged-physical-client.js";
 
 interface WriterRuntime {
   plan: ReturnType<typeof createProposalWriterLaunchPlan>;
@@ -142,6 +145,7 @@ implements ProposalCodingPhysicalBoundary {
   private readonly helper = new BtrfsNativeHelper({
     helperPath: path.join(this.nativeRoot, "native", "workflow-btrfs-helper"),
   });
+  private physicalClient?: Promise<WorkflowPrivilegedPhysicalClient>;
   private readonly command = new SandboxedCommandExecutor();
   private readonly systemd = new SystemdSystemWriterController();
   private writerRuntime?: WriterRuntime;
@@ -1265,22 +1269,11 @@ implements ProposalCodingPhysicalBoundary {
     state: ProposalTransitionState,
     signal: AbortSignal,
   ): Promise<void> {
-    const manifest = await readManifest(path.join(
-      this.nativeRoot,
-      "native",
-      "proposal-native-brokers.json",
-    ));
-    const deletion = (manifest.brokers as unknown[]).map(record)
-      .find(entry => entry.operation === "delete-subvolume");
-    if (!deletion) {
-      throw new Error("Proposal retirement broker is unavailable");
-    }
-    const broker = path.join(
-      this.nativeRoot,
-      "native",
-      String(deletion.file),
+    const physical = await (
+      this.physicalClient ??= WorkflowPrivilegedPhysicalClient.open(
+        this.nativeRoot,
+      )
     );
-    await assertReviewedRootBinary(broker, String(deletion.sha256));
     const selection = state.selectionObjects.at(-1);
     const objectIds = [
       selection?.candidateObject.objectId,
@@ -1320,8 +1313,7 @@ implements ProposalCodingPhysicalBoundary {
             "Mutable proposal retirement found immutable state",
           );
         }
-        await runRetirementBroker({
-          broker,
+        await physical.retireSubvolume({
           parent: location.parent,
           objectId,
           inspection,
@@ -1851,116 +1843,6 @@ function runInventoryViewNative(
           );
         }
         resolve(value);
-      } catch (error) {
-        reject(error);
-      }
-    });
-  });
-}
-
-async function assertReviewedRootBinary(
-  target: string,
-  expectedHash: string,
-): Promise<void> {
-  const handle = await fs.promises.open(
-    target,
-    fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
-  );
-  try {
-    const status = await handle.stat();
-    if (
-      !status.isFile()
-      || status.isSymbolicLink()
-      || status.uid !== 0
-      || status.gid !== 0
-      || status.nlink !== 1
-      || (status.mode & 0o022) !== 0
-      || sha256(await handle.readFile()) !== expectedHash
-    ) {
-      throw new Error(`Proposal retirement broker changed: ${target}`);
-    }
-  } finally {
-    await handle.close();
-  }
-}
-
-async function runRetirementBroker(input: {
-  broker: string;
-  parent: string;
-  objectId: string;
-  inspection: Awaited<ReturnType<BtrfsNativeHelper["inspect"]>>;
-  signal: AbortSignal;
-}): Promise<void> {
-  const parent = await fs.promises.open(
-    input.parent,
-    fs.constants.O_RDONLY
-      | fs.constants.O_DIRECTORY
-      | fs.constants.O_NOFOLLOW,
-  );
-  const status = await parent.stat();
-  let child;
-  try {
-    child = spawn(input.broker, [
-      "delete-subvolume",
-      input.objectId,
-      input.inspection.filesystemUuid,
-      input.inspection.metadataUuid,
-      input.inspection.subvolumeUuid,
-      input.inspection.parentUuid,
-      "0",
-      String(status.dev),
-      String(status.ino),
-      "5000",
-    ], {
-      cwd: "/",
-      stdio: ["ignore", "pipe", "pipe", parent.fd],
-      env: {
-        PATH: "/usr/bin",
-        LANG: "C.UTF-8",
-        LC_ALL: "C.UTF-8",
-      },
-      signal: input.signal,
-    });
-  } finally {
-    await parent.close();
-  }
-  if (!child.stdout || !child.stderr) {
-    child.kill("SIGKILL");
-    throw new Error("Proposal retirement broker lacks evidence pipes");
-  }
-  let stdout = Buffer.alloc(0);
-  let stderr = Buffer.alloc(0);
-  child.stdout.on("data", chunk => {
-    stdout = appendNativeOutput(stdout, chunk);
-  });
-  child.stderr.on("data", chunk => {
-    stderr = appendNativeOutput(stderr, chunk);
-  });
-  await new Promise<void>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", code => {
-      try {
-        const lines = stdout.toString("utf8").trim().split("\n");
-        const result = lines.length === 1 && lines[0]
-          ? JSON.parse(lines[0]) as Record<string, unknown>
-          : undefined;
-        if (
-          code !== 0
-          || !result
-          || result.ok !== true
-          || result.operation !== "delete-subvolume"
-          || result.name !== input.objectId
-          || result.synced !== true
-          || result.subvolumeId !== input.inspection.subvolumeId
-        ) {
-          throw new Error(
-            `Proposal mutable retirement failed: ${
-              stderr.toString("utf8").trim()
-              || JSON.stringify(result)
-            }`,
-          );
-        }
-        resolve();
       } catch (error) {
         reject(error);
       }
