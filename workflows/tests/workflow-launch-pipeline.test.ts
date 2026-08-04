@@ -40,6 +40,10 @@ import {
   createWorkflowTestSubvolume,
   removeWorkflowTestTree,
 } from "./workflow-btrfs-fixture.js";
+import {
+  WORKFLOW_AUXILIARY_ROOTS_FILE,
+  createWorkflowAuxiliaryRootsDeclaration,
+} from "../src/workspaces/auxiliary-roots.js";
 
 const roots: string[] = [];
 
@@ -165,6 +169,9 @@ describe("workflow launch pipeline", () => {
     const agentDir = path.join(root, "agent");
     await Promise.all([
       fs.promises.mkdir(cwd, { recursive: true }),
+      fs.promises.mkdir(path.join(project, "cache"), {
+        recursive: true,
+      }),
       fs.promises.mkdir(path.join(project, ".git"), {
         recursive: true,
       }),
@@ -183,6 +190,12 @@ describe("workflow launch pipeline", () => {
             typecheck: "true",
           },
         }) + "\n",
+      ),
+      fs.promises.writeFile(
+        path.join(project, WORKFLOW_AUXILIARY_ROOTS_FILE),
+        `${stableJson(
+          createWorkflowAuxiliaryRootsDeclaration(["cache"]),
+        )}\n`,
       ),
     ]);
     const registry = new WorkflowRegistry();
@@ -251,6 +264,7 @@ describe("workflow launch pipeline", () => {
         materialized.paths.root,
         "proposal-evidence",
       ),
+      auxiliaryRoots: ["cache"],
     });
     const reader = WorkflowRunDatabaseReader.open(
       materialized.paths.database,

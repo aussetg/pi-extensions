@@ -25,6 +25,7 @@ import {
 } from "../workspaces/btrfs-object-store.js";
 import { sha256, stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
+import { graftWorkflowProjectView } from "../workspaces/project-prefix-view.js";
 
 const PUBLISHER_UID = 2_000;
 const STORAGE_UID = 1_000;
@@ -102,6 +103,9 @@ implements ProposalPublisher {
       path: string;
     };
     candidate: WorkflowProposalBtrfsObject;
+    auxiliaryRoots?: Parameters<ProposalPublisher["publish"]>[0][
+      "auxiliaryRoots"
+    ];
     projectRelative?: string;
     evidenceDirectory: string;
     completedAt: string;
@@ -196,6 +200,42 @@ implements ProposalPublisher {
         projectRelative: input.projectRelative ?? ".",
         signal: input.signal,
       });
+      for (const root of input.auxiliaryRoots ?? []) {
+        const proposal = root.proposal;
+        const candidate = root.candidate;
+        const semanticPath = input.projectRelative === "."
+          || input.projectRelative === undefined
+          ? root.semanticPath
+          : path.posix.join(input.projectRelative, root.semanticPath);
+        await graftWorkflowProjectView({
+          helperPath: idmap.path,
+          role: "proposal",
+          targetRoot: path.join(this.viewParent, "proposal"),
+          targetMountId: proposalView.viewMountId,
+          source: {
+            semanticPath,
+            objectParent: path.dirname(proposal.path),
+            objectId: proposal.objectId,
+            projectRelative: root.projectRelative,
+            inspection: proposal.inspection,
+          },
+          ...(input.signal ? { signal: input.signal } : {}),
+        });
+        await graftWorkflowProjectView({
+          helperPath: idmap.path,
+          role: "candidate",
+          targetRoot: path.join(this.viewParent, "candidate"),
+          targetMountId: candidateView.viewMountId,
+          source: {
+            semanticPath,
+            objectParent: path.dirname(candidate.path),
+            objectId: candidate.objectId,
+            projectRelative: root.projectRelative,
+            inspection: candidate.inspection,
+          },
+          ...(input.signal ? { signal: input.signal } : {}),
+        });
+      }
       const [planStatus, receiptStatus] = await Promise.all([
         planHandle.stat({ bigint: true }),
         receiptHandle.stat({ bigint: true }),

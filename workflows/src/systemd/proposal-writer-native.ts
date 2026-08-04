@@ -578,6 +578,14 @@ export interface WorkflowProposalWriterStarted {
   providerMount: WorkflowProposalWriterMountReceipt;
 }
 
+export interface WorkflowProposalWriterViewSet {
+  plan: WorkflowProposalWriterLaunchPlan;
+  writerMount: WorkflowProposalWriterMountReceipt;
+  providerMount: WorkflowProposalWriterMountReceipt;
+  inspect: boolean;
+  signal?: AbortSignal;
+}
+
 /**
  * Creates both exact views, submits the system service, freezes its initial
  * sole supervisor, validates credentials/population, and only then thaws it
@@ -593,6 +601,9 @@ export class WorkflowProposalWriterLaunchController {
     plan: WorkflowProposalWriterLaunchPlan;
     launcherReceiptPath: string;
     checkedAt: string;
+    prepareViews?: (
+      views: WorkflowProposalWriterViewSet,
+    ) => Promise<void>;
     signal?: AbortSignal;
   }): Promise<WorkflowProposalWriterStarted> {
     assertRootBoundary();
@@ -611,6 +622,13 @@ export class WorkflowProposalWriterLaunchController {
         plan,
         role: "provider",
         checkedAt: input.checkedAt,
+        ...(input.signal ? { signal: input.signal } : {}),
+      });
+      await input.prepareViews?.({
+        plan,
+        writerMount,
+        providerMount,
+        inspect: false,
         ...(input.signal ? { signal: input.signal } : {}),
       });
       nativeLaunch = await this.native.launch({
@@ -765,6 +783,9 @@ export class WorkflowProposalWriterLaunchController {
     launchReceipt: unknown;
     controlDirectory: string;
     checkedAt: string;
+    prepareViews?: (
+      views: WorkflowProposalWriterViewSet,
+    ) => Promise<void>;
     signal?: AbortSignal;
   }): Promise<WorkflowProposalWriterStarted> {
     assertRootBoundary();
@@ -875,6 +896,13 @@ export class WorkflowProposalWriterLaunchController {
       ) {
         throw new Error("Writer restart evidence changed launch authority");
       }
+      await input.prepareViews?.({
+        plan,
+        writerMount,
+        providerMount,
+        inspect: true,
+        ...(input.signal ? { signal: input.signal } : {}),
+      });
       attached = this.native.attach({
         plan,
         controlDirectory: input.controlDirectory,

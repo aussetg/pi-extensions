@@ -68,6 +68,7 @@ export interface ProposalProcessAbsenceProbe {
       binding: ProposalPhysicalObjectBinding;
       receipt: ProposalPhysicalObjectReceipt;
       path: string;
+      workspacePath?: string;
     };
     evidenceDirectory: string;
     signal?: AbortSignal;
@@ -126,6 +127,7 @@ export class WorkflowProposalVerificationService {
       binding: ProposalPhysicalObjectBinding;
       receipt: ProposalPhysicalObjectReceipt;
       path: string;
+      workspacePath?: string;
     };
     profile: VerificationProfileSnapshot;
     evidenceDirectory: string;
@@ -400,6 +402,7 @@ export class WorkflowProposalVerificationService {
       binding: ProposalPhysicalObjectBinding;
       receipt: ProposalPhysicalObjectReceipt;
       path: string;
+      workspacePath?: string;
     };
     profile: VerificationProfileSnapshot;
     evidenceDirectory: string;
@@ -461,7 +464,7 @@ export class WorkflowProposalVerificationService {
       profile: input.profile,
       final: {
         objectId: input.final.binding.objectId,
-        path: input.final.path,
+        path: input.final.workspacePath ?? input.final.path,
         receiptHash: input.final.receipt.receiptHash,
         readOnly: true,
       },
@@ -564,11 +567,13 @@ export class WorkflowProposalVerificationService {
       binding: ProposalPhysicalObjectBinding;
       receipt: ProposalPhysicalObjectReceipt;
       path: string;
+      workspacePath?: string;
     },
   ): {
     binding: ProposalPhysicalObjectBinding;
     receipt: ProposalPhysicalObjectReceipt;
     path: string;
+    workspacePath?: string;
   } {
     const binding = normalizeProposalPhysicalObjectBinding(input.binding);
     const receipt = normalizeProposalPhysicalObjectReceipt(
@@ -607,7 +612,14 @@ export class WorkflowProposalVerificationService {
         "Clean verification input is not current exact F",
       );
     }
-    return { binding, receipt, path: path.resolve(input.path) };
+    return {
+      binding,
+      receipt,
+      path: path.resolve(input.path),
+      ...(input.workspacePath
+        ? { workspacePath: path.resolve(input.workspacePath) }
+        : {}),
+    };
   }
 
   private apply<K extends ProposalCommandKind>(

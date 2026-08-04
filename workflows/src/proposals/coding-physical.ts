@@ -55,6 +55,13 @@ import {
   BtrfsNativeHelper,
 } from "../workspaces/btrfs-native.js";
 import {
+  WorkflowCompositeProposalObjectStore,
+} from "../workspaces/auxiliary-root-runtime.js";
+import {
+  createWorkflowProjectPrefixView,
+  graftWorkflowProjectView,
+} from "../workspaces/project-prefix-view.js";
+import {
   WorkflowProposalBtrfsPhysicalObserver,
   type WorkflowProposalBtrfsObject,
 } from "../workspaces/btrfs-object-store.js";
@@ -62,16 +69,21 @@ import {
   createBtrfsNoDataSendRequest,
 } from "./btrfs-send-request.js";
 import {
+  createProposalObservedInventory,
+  createProposalProtectedSet,
   normalizeProposalObservedInventory,
   normalizeProposalProtectedSet,
   PROPOSAL_PROCESS_ROLES,
 } from "./handoff-contract.js";
 import type {
+  ProposalObservedInventory,
+  ProposalProtectedSet,
   ProposalTransitionState,
 } from "./handoff-types.js";
 import {
   BtrfsProposalProjectionInspector,
   type ProposalPublishedArtifacts,
+  type ProposalPublisher,
 } from "./projection.js";
 import {
   WorkflowProposalProjectionService,
@@ -101,6 +113,9 @@ import type {
 import type {
   VerificationProfileSnapshot,
 } from "../verification/profiles.js";
+import {
+  WorkflowAuxiliaryProjectionInspector,
+} from "./auxiliary-projection.js";
 
 interface WriterRuntime {
   plan: ReturnType<typeof createProposalWriterLaunchPlan>;
@@ -139,6 +154,9 @@ implements ProposalCodingPhysicalBoundary {
     WorkflowProposalVerificationService
   >();
   private treeSequestered = false;
+  private proposalView?: Awaited<
+    ReturnType<typeof createWorkflowProjectPrefixView>
+  >;
 
   constructor(readonly options: {
     runDir: string;
@@ -268,6 +286,11 @@ implements ProposalCodingPhysicalBoundary {
           launchReceipt: await readJson(launchPath),
           controlDirectory: evidence,
           checkedAt: this.timestamp(),
+          prepareViews: async views =>
+            this.prepareAuxiliaryWriterViews(
+              input.writable.objectId,
+              views,
+            ),
           signal: input.signal,
         });
       } catch (error) {
@@ -284,6 +307,11 @@ implements ProposalCodingPhysicalBoundary {
             "writer-launcher.json",
           ),
           checkedAt: this.timestamp(),
+          prepareViews: async views =>
+            this.prepareAuxiliaryWriterViews(
+              input.writable.objectId,
+              views,
+            ),
           signal: input.signal,
         });
       } catch (error) {
@@ -380,6 +408,50 @@ implements ProposalCodingPhysicalBoundary {
         binding: input.state.reservation.proposalObject,
         receipt: receipt.proposalReceipt,
       }, input.signal);
+    const objects = this.options.project.storage.objects;
+    if (
+      objects instanceof WorkflowCompositeProposalObjectStore
+      && objects.auxiliaryRoots.length
+    ) {
+      this.proposalView ??= await createWorkflowProjectPrefixView({
+        runId: this.options.runDatabase.readRun().runId,
+        viewSuffix: `proposal-${
+          input.state.reservation.transitionId.slice(
+            "transition_".length,
+            "transition_".length + 16,
+          )
+        }`,
+        objectParent: this.options.project.storage.treesDir,
+        objectId: input.state.reservation.proposalObject.objectId,
+        projectRelative: this.options.project.projectRelative,
+        cwdRelative: ".",
+        inspection,
+        helperPath: path.join(
+          this.nativeRoot,
+          "native",
+          "workflow-idmap-mount",
+        ),
+        auxiliaryRoots: objects.auxiliaryRoots.map(root => {
+          const proposal = objects.auxiliaryObject(
+            root,
+            input.state.reservation.proposalObject.objectId,
+          );
+          if (!proposal || proposal.role !== "P") {
+            throw new Error(
+              `Auxiliary root ${root.semanticPath} lacks exact P`,
+            );
+          }
+          return {
+            semanticPath: root.semanticPath,
+            objectParent: root.objects.treesDir,
+            objectId: proposal.objectId,
+            projectRelative: root.projectRelative,
+            inspection: proposal.inspection,
+          };
+        }),
+        signal: input.signal,
+      });
+    }
     return {
       proposal: objectFromPhysical(
         this.options.project,
@@ -388,6 +460,9 @@ implements ProposalCodingPhysicalBoundary {
         inspection,
         receipt.snapshotIoctlErrno,
       ),
+      ...(this.proposalView
+        ? { semanticRoot: this.proposalView.root }
+        : {}),
     };
   }
 
@@ -405,42 +480,175 @@ implements ProposalCodingPhysicalBoundary {
       "inventory-evidence",
       input.state.reservation.transitionId,
     ));
+    const collected = [await this.collectInventoryRoot({
+      state: input.state,
+      source: {
+        objectId: input.state.reservation.source.objectId,
+        path: this.options.project.accepted.physicalPath,
+        authority: physicalAuthority(
+          this.options.project.accepted.authority,
+          true,
+        ),
+        receiptHash: input.state.reservation.source.receiptHash,
+      },
+      proposal: input.proposal,
+      projectRelative: this.options.project.projectRelative,
+      semanticPrefix: ".",
+      directory,
+      manifest,
+      signal: input.signal,
+    })];
+    const objects = this.options.project.storage.objects;
+    if (objects instanceof WorkflowCompositeProposalObjectStore) {
+      for (const root of objects.auxiliaryRoots) {
+        const proposal = objects.auxiliaryObject(
+          root,
+          input.proposal.objectId,
+        );
+        if (!proposal || proposal.role !== "P" || !proposal.readOnly) {
+          throw new Error(
+            `Auxiliary root ${root.semanticPath} lacks immutable P`,
+          );
+        }
+        collected.push(await this.collectInventoryRoot({
+          state: input.state,
+          source: {
+            objectId: root.source.objectId,
+            path: root.source.path,
+            authority: physicalAuthority(root.source.authority, true),
+            receiptHash: root.source.receiptHash,
+          },
+          proposal,
+          projectRelative: root.projectRelative,
+          semanticPrefix: root.semanticPath,
+          directory,
+          manifest,
+          signal: input.signal,
+        }));
+      }
+    }
+    return mergeRootInventories(
+      input.state.reservation.transitionId,
+      input.state.reservation.source.objectId,
+      input.proposal.objectId,
+      collected,
+      this.timestamp(),
+    );
+  }
+
+  async proposalRoot(input: {
+    state: ProposalTransitionState;
+    proposal: WorkflowProposalBtrfsObject;
+    signal: AbortSignal;
+  }): Promise<string> {
+    const objects = this.options.project.storage.objects;
+    if (
+      !(objects instanceof WorkflowCompositeProposalObjectStore)
+      || !objects.auxiliaryRoots.length
+    ) {
+      return semanticObjectPath(
+        input.proposal.path,
+        this.options.project.projectRelative,
+      );
+    }
+    this.proposalView ??= await createWorkflowProjectPrefixView({
+      runId: this.options.runDatabase.readRun().runId,
+      viewSuffix: `proposal-${
+        input.state.reservation.transitionId.slice(
+          "transition_".length,
+          "transition_".length + 16,
+        )
+      }`,
+      objectParent: this.options.project.storage.treesDir,
+      objectId: input.proposal.objectId,
+      projectRelative: this.options.project.projectRelative,
+      cwdRelative: ".",
+      inspection: input.proposal.inspection,
+      helperPath: path.join(
+        this.nativeRoot,
+        "native",
+        "workflow-idmap-mount",
+      ),
+      auxiliaryRoots: objects.auxiliaryRoots.map(root => {
+        const proposal = objects.auxiliaryObject(
+          root,
+          input.proposal.objectId,
+        );
+        if (!proposal || proposal.role !== "P") {
+          throw new Error(
+            `Auxiliary root ${root.semanticPath} lacks exact P`,
+          );
+        }
+        return {
+          semanticPath: root.semanticPath,
+          objectParent: root.objects.treesDir,
+          objectId: proposal.objectId,
+          projectRelative: root.projectRelative,
+          inspection: proposal.inspection,
+        };
+      }),
+      signal: input.signal,
+    });
+    return this.proposalView.root;
+  }
+
+  private async collectInventoryRoot(input: {
+    state: ProposalTransitionState;
+    source: {
+      objectId: string;
+      path: string;
+      authority: ReturnType<typeof btrfsPhysicalAuthority>;
+      receiptHash: string;
+    };
+    proposal: WorkflowProposalBtrfsObject;
+    projectRelative: string;
+    semanticPrefix: string;
+    directory: string;
+    manifest: Record<string, unknown>;
+    signal: AbortSignal;
+  }) {
     const request = createBtrfsNoDataSendRequest({
       transitionId: input.state.reservation.transitionId,
-      sourceObjectId: input.state.reservation.source.objectId,
+      sourceObjectId: input.source.objectId,
       proposalObjectId: input.proposal.objectId,
-      sourceAuthority: physicalAuthority(
-        this.options.project.accepted.authority,
-        true,
-      ),
+      sourceAuthority: input.source.authority,
       proposalAuthority: btrfsPhysicalAuthority(
         input.proposal.inspection,
       ),
-      sourceReceiptHash: input.state.reservation.source.receiptHash,
+      sourceReceiptHash: input.source.receiptHash,
       proposalReceiptHash: input.proposal.receiptHash,
-      projectRelative: this.options.project.projectRelative,
+      projectRelative: input.projectRelative,
     });
     const token = request.requestHash.slice(7);
     const native = await new WorkflowProposalInventoryNativeClient({
-      runner: binaryFromManifest(this.nativeRoot, record(manifest.runner)),
+      runner: binaryFromManifest(
+        this.nativeRoot,
+        record(input.manifest.runner),
+      ),
       collector:
-        binaryFromManifest(this.nativeRoot, record(manifest.collector)),
-      broker: binaryFromManifest(this.nativeRoot, record(manifest.broker)),
+        binaryFromManifest(
+          this.nativeRoot,
+          record(input.manifest.collector),
+        ),
+      broker: binaryFromManifest(
+        this.nativeRoot,
+        record(input.manifest.broker),
+      ),
     }, this.systemd).collect({
       request,
-      sourcePath: this.options.project.accepted.physicalPath,
+      sourcePath: input.source.path,
       proposalPath: input.proposal.path,
-      streamPath: path.join(directory, `stream-${token}.bin`),
+      streamPath: path.join(input.directory, `stream-${token}.bin`),
       nativeReceiptPath: path.join(
-        directory,
+        input.directory,
         `native-receipt-${token}.json`,
       ),
       boundaryEvidencePath: path.join(
-        directory,
+        input.directory,
         `collector-boundary-${token}.json`,
       ),
       collectorReceiptPath: path.join(
-        directory,
+        input.directory,
         `collector-receipt-${token}.json`,
       ),
       collectedAt: this.timestamp(),
@@ -452,10 +660,10 @@ implements ProposalCodingPhysicalBoundary {
         "native",
         "workflow-idmap-mount",
       ),
-      objectParent: this.options.project.storage.treesDir,
+      objectParent: path.dirname(input.source.path),
       source: {
-        objectId: input.state.reservation.source.objectId,
-        path: this.options.project.accepted.physicalPath,
+        objectId: input.source.objectId,
+        path: input.source.path,
       },
       proposal: {
         objectId: input.proposal.objectId,
@@ -469,7 +677,7 @@ implements ProposalCodingPhysicalBoundary {
       ReturnType<WorkflowProposalInventoryParserClient["run"]>
     >;
     try {
-      const parser = record(manifest.parser);
+      const parser = record(input.manifest.parser);
       parsed = await new WorkflowProposalInventoryParserClient({
         node: await reviewed("/usr/bin/node"),
         entry: binaryFromManifest(this.nativeRoot, {
@@ -493,13 +701,13 @@ implements ProposalCodingPhysicalBoundary {
         sourcePath: views.source,
         proposalPath: views.proposal,
         streamPath: native.streamPath,
-        evidenceDirectory: directory,
+        evidenceDirectory: input.directory,
         manifestPath: path.join(
-          directory,
+          input.directory,
           `parser-manifest-${token}.json`,
         ),
         absenceReceiptPath: path.join(
-          directory,
+          input.directory,
           `parser-absence-${token}.json`,
         ),
         completedAt: this.timestamp(),
@@ -509,9 +717,15 @@ implements ProposalCodingPhysicalBoundary {
       await views.close();
     }
     const [inventory, protectedSet] = await Promise.all([
-      readJson(path.join(directory, `observed-inventory-${token}.json`))
+      readJson(path.join(
+        input.directory,
+        `observed-inventory-${token}.json`,
+      ))
         .then(normalizeProposalObservedInventory),
-      readJson(path.join(directory, `protected-set-${token}.json`))
+      readJson(path.join(
+        input.directory,
+        `protected-set-${token}.json`,
+      ))
         .then(normalizeProposalProtectedSet),
     ]);
     if (
@@ -521,7 +735,11 @@ implements ProposalCodingPhysicalBoundary {
     ) {
       throw new Error("Proposal parser output changed inventory authority");
     }
-    return { inventory, protectedSet };
+    return {
+      semanticPrefix: input.semanticPrefix,
+      inventory,
+      protectedSet,
+    };
   }
 
   async projectAndVerify(input: {
@@ -570,6 +788,60 @@ implements ProposalCodingPhysicalBoundary {
         viewParent: publisherViewParent,
         systemd: this.systemd,
       });
+      const compositeObjects =
+        this.options.project.storage.objects
+          instanceof WorkflowCompositeProposalObjectStore
+          ? this.options.project.storage.objects
+          : undefined;
+      const routedPublisher: ProposalPublisher = compositeObjects
+        ? new WorkflowAuxiliaryProposalPublisher(
+            publisher,
+            compositeObjects,
+          )
+        : publisher;
+      const proposalAuxiliaryView = compositeObjects?.auxiliaryRoots.length
+        ? await createWorkflowProjectPrefixView({
+            runId: this.options.runDatabase.readRun().runId,
+            viewSuffix: `proposal-${selection.selectionId.slice(
+              "selection_".length,
+              "selection_".length + 16,
+            )}`,
+            objectParent: this.options.project.storage.treesDir,
+            objectId: state.reservation.proposalObject.objectId,
+            projectRelative: this.options.project.projectRelative,
+            cwdRelative: ".",
+            inspection: await this.helper.inspect(
+              this.options.project.storage.objects.objectPath(
+                state.reservation.proposalObject.objectId,
+              ),
+              input.signal,
+            ),
+            helperPath: path.join(
+              this.nativeRoot,
+              "native",
+              "workflow-idmap-mount",
+            ),
+            auxiliaryRoots: compositeObjects.auxiliaryRoots.map(root => {
+              const proposal = compositeObjects.auxiliaryObject(
+                root,
+                state.reservation.proposalObject.objectId,
+              );
+              if (!proposal || proposal.role !== "P") {
+                throw new Error(
+                  `Auxiliary root ${root.semanticPath} lacks exact P`,
+                );
+              }
+              return {
+                semanticPath: root.semanticPath,
+                objectParent: root.objects.treesDir,
+                objectId: proposal.objectId,
+                projectRelative: root.projectRelative,
+                inspection: proposal.inspection,
+              };
+            }),
+            signal: input.signal,
+          })
+        : undefined;
       const projectionDirectory = await storageDirectory(path.join(
         this.options.project.evidenceRoot,
         "projection-evidence",
@@ -582,8 +854,13 @@ implements ProposalCodingPhysicalBoundary {
         created = await new WorkflowProposalProjectionService(
           this.options.project.database,
           this.options.project.storage.objects,
-          publisher,
-          new BtrfsProposalProjectionInspector(this.helper),
+          routedPublisher,
+          compositeObjects
+            ? new WorkflowAuxiliaryProjectionInspector(
+                new BtrfsProposalProjectionInspector(this.helper),
+                compositeObjects,
+              )
+            : new BtrfsProposalProjectionInspector(this.helper),
           this.options.artifacts,
           this.options.now,
         ).project({
@@ -600,6 +877,9 @@ implements ProposalCodingPhysicalBoundary {
               state.reservation.proposalObject.objectId,
             ),
           },
+          ...(proposalAuxiliaryView
+            ? { artifactProposalRoot: proposalAuxiliaryView.root }
+            : {}),
           evidenceDirectory: projectionDirectory,
           publicationAttemptId: `publication_${stableHash({
             transitionId: state.reservation.transitionId,
@@ -608,6 +888,7 @@ implements ProposalCodingPhysicalBoundary {
           signal: input.signal,
         });
       } finally {
+        await proposalAuxiliaryView?.close().catch(() => undefined);
         await removePublisherViews(publisherViewParent)
           .catch(() => undefined);
       }
@@ -637,21 +918,72 @@ implements ProposalCodingPhysicalBoundary {
       this.options.project.projectRelative,
     );
     this.verificationServices.set(selection.selectionId, service);
-    const result = await service.verify({
-      transitionId: state.reservation.transitionId,
-      final: {
-        binding: projection.final.binding,
-        receipt: projection.final.receipt,
-        path: semanticObjectPath(
-          projection.final.path,
-          this.options.project.projectRelative,
-        ),
-      },
-      profile,
-      evidenceDirectory: verificationDirectory,
-      signal: input.signal,
-    });
-    return { review: result.review };
+    const composite = this.options.project.storage.objects
+      instanceof WorkflowCompositeProposalObjectStore
+      ? this.options.project.storage.objects
+      : undefined;
+    const finalView = composite?.auxiliaryRoots.length
+      ? await createWorkflowProjectPrefixView({
+          runId: this.options.runDatabase.readRun().runId,
+          viewSuffix: `final-${selection.selectionId.slice(
+            "selection_".length,
+            "selection_".length + 16,
+          )}`,
+          parentPath: path.join(
+            verificationDirectory,
+            "workspace-view",
+          ),
+          objectParent: path.dirname(projection.final.path),
+          objectId: projection.final.objectId,
+          projectRelative: this.options.project.projectRelative,
+          cwdRelative: ".",
+          inspection: projection.final.inspection,
+          helperPath: path.join(
+            this.nativeRoot,
+            "native",
+            "workflow-idmap-mount",
+          ),
+          auxiliaryRoots: composite.auxiliaryRoots.map(root => {
+            const final = composite.auxiliaryObject(
+              root,
+              projection!.final.objectId,
+            );
+            if (!final || final.role !== "F" || !final.readOnly) {
+              throw new Error(
+                `Auxiliary root ${root.semanticPath} lacks exact F`,
+              );
+            }
+            return {
+              semanticPath: root.semanticPath,
+              objectParent: path.dirname(final.path),
+              objectId: final.objectId,
+              projectRelative: root.projectRelative,
+              inspection: final.inspection,
+            };
+          }),
+          signal: input.signal,
+        })
+      : undefined;
+    try {
+      const result = await service.verify({
+        transitionId: state.reservation.transitionId,
+        final: {
+          binding: projection.final.binding,
+          receipt: projection.final.receipt,
+          path: semanticObjectPath(
+            projection.final.path,
+            this.options.project.projectRelative,
+          ),
+          ...(finalView ? { workspacePath: finalView.root } : {}),
+        },
+        profile,
+        evidenceDirectory: verificationDirectory,
+        signal: input.signal,
+      });
+      return { review: result.review };
+    } finally {
+      await finalView?.close();
+    }
   }
 
   async recordDisposition(input: {
@@ -717,12 +1049,19 @@ implements ProposalCodingPhysicalBoundary {
       throw new Error("Settled proposal live application remains pending");
     }
     await this.releaseTreeParent();
+    await this.close();
     return {
       status: application.status,
       changedPaths: application.changedPaths,
       receiptHash: application.receiptHash!,
       conflicts: application.conflicts,
     };
+  }
+
+  async close(): Promise<void> {
+    const view = this.proposalView;
+    this.proposalView = undefined;
+    await view?.close();
   }
 
   writer(): DurableWorkflowProposalWriter | undefined {
@@ -837,6 +1176,61 @@ implements ProposalCodingPhysicalBoundary {
     return (this.options.now ?? (() => new Date()))().toISOString();
   }
 
+  private async prepareAuxiliaryWriterViews(
+    writableObjectId: string,
+    views: {
+      plan: ReturnType<typeof createProposalWriterLaunchPlan>;
+      writerMount: { viewMountId: string };
+      providerMount: { viewMountId: string };
+      inspect: boolean;
+      signal?: AbortSignal;
+    },
+  ): Promise<void> {
+    const objects = this.options.project.storage.objects;
+    if (!(objects instanceof WorkflowCompositeProposalObjectStore)) return;
+    for (const root of objects.auxiliaryRoots) {
+      const writable = objects.auxiliaryObject(root, writableObjectId);
+      if (!writable || writable.role !== "W" || writable.readOnly) {
+        throw new Error(
+          `Auxiliary root ${root.semanticPath} lacks exact W authority`,
+        );
+      }
+      const source = {
+        semanticPath: root.semanticPath,
+        objectParent: root.objects.treesDir,
+        objectId: writable.objectId,
+        projectRelative: root.projectRelative,
+        inspection: writable.inspection,
+      };
+      await graftWorkflowProjectView({
+        helperPath: path.join(
+          this.nativeRoot,
+          "native",
+          "workflow-idmap-mount",
+        ),
+        role: "writer",
+        targetRoot: views.plan.writerViewPath,
+        targetMountId: views.writerMount.viewMountId,
+        source,
+        inspect: views.inspect,
+        ...(views.signal ? { signal: views.signal } : {}),
+      });
+      await graftWorkflowProjectView({
+        helperPath: path.join(
+          this.nativeRoot,
+          "native",
+          "workflow-idmap-mount",
+        ),
+        role: "provider",
+        targetRoot: views.plan.providerViewPath,
+        targetMountId: views.providerMount.viewMountId,
+        source,
+        inspect: views.inspect,
+        ...(views.signal ? { signal: views.signal } : {}),
+      });
+    }
+  }
+
   private async releaseTreeParent(): Promise<void> {
     if (!this.treeSequestered) return;
     const target = this.options.project.storage.treesDir;
@@ -886,28 +1280,92 @@ implements ProposalCodingPhysicalBoundary {
       state.reservation.writableObject.objectId,
     ].filter((value): value is string => Boolean(value));
     for (const objectId of objectIds) {
-      signal.throwIfAborted();
-      const target = this.options.project.storage.objects.objectPath(
-        objectId,
-      );
-      try {
-        await fs.promises.lstat(target);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-        throw error;
-      }
-      const inspection = await this.helper.inspect(target, signal);
-      if (inspection.readOnly) {
-        throw new Error("Mutable proposal retirement found immutable state");
-      }
-      await runRetirementBroker({
-        broker,
+      const objects = this.options.project.storage.objects;
+      const locations = [{
         parent: this.options.project.storage.treesDir,
-        objectId,
-        inspection,
-        signal,
-      });
+        target: objects.objectPath(objectId),
+      }];
+      if (objects instanceof WorkflowCompositeProposalObjectStore) {
+        for (const root of objects.auxiliaryRoots) {
+          const auxiliary = objects.auxiliaryObject(root, objectId);
+          if (auxiliary) {
+            locations.push({
+              parent: root.objects.treesDir,
+              target: auxiliary.path,
+            });
+          }
+        }
+      }
+      for (const location of locations) {
+        signal.throwIfAborted();
+        try {
+          await fs.promises.lstat(location.target);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+          throw error;
+        }
+        const inspection = await this.helper.inspect(
+          location.target,
+          signal,
+        );
+        if (inspection.readOnly) {
+          throw new Error(
+            "Mutable proposal retirement found immutable state",
+          );
+        }
+        await runRetirementBroker({
+          broker,
+          parent: location.parent,
+          objectId,
+          inspection,
+          signal,
+        });
+      }
     }
+  }
+}
+
+class WorkflowAuxiliaryProposalPublisher implements ProposalPublisher {
+  constructor(
+    private readonly delegate: ProposalPublisher,
+    private readonly objects: WorkflowCompositeProposalObjectStore,
+  ) {}
+
+  async publish(
+    input: Parameters<ProposalPublisher["publish"]>[0],
+  ) {
+    const auxiliaryRoots = this.objects.auxiliaryRoots.map(root => {
+      const proposal = this.objects.auxiliaryObject(
+        root,
+        input.proposal.binding.objectId,
+      );
+      const candidate = this.objects.auxiliaryObject(
+        root,
+        input.candidate.objectId,
+      );
+      if (
+        !proposal
+        || proposal.role !== "P"
+        || !proposal.readOnly
+        || !candidate
+        || candidate.role !== "C"
+        || candidate.readOnly
+      ) {
+        throw new Error(
+          `Auxiliary root ${root.semanticPath} lacks exact P/C authority`,
+        );
+      }
+      return {
+        semanticPath: root.semanticPath,
+        projectRelative: root.projectRelative,
+        proposal,
+        candidate,
+      };
+    });
+    return await this.delegate.publish({
+      ...input,
+      auxiliaryRoots,
+    });
   }
 }
 
@@ -937,6 +1395,81 @@ function producerRuntime(
     },
   };
   return { workspace, writer: runtime.writer };
+}
+
+function mergeRootInventories(
+  transitionId: string,
+  sourceObjectId: string,
+  proposalObjectId: string,
+  roots: Array<{
+    semanticPrefix: string;
+    inventory: ProposalObservedInventory;
+    protectedSet: ProposalProtectedSet;
+  }>,
+  createdAt: string,
+): {
+  inventory: ProposalObservedInventory;
+  protectedSet: ProposalProtectedSet;
+} {
+  const entries = roots.flatMap(root =>
+    root.inventory.entries.map(entry => ({
+      path: prefixedAuxiliaryPath(root.semanticPrefix, entry.path),
+      before: entry.before,
+      after: entry.after,
+      dependencyPaths: entry.dependencyPaths.map(dependency =>
+        prefixedAuxiliaryPath(root.semanticPrefix, dependency)),
+    })));
+  const inventory = createProposalObservedInventory({
+    transitionId,
+    sourceObjectId,
+    proposalObjectId,
+    collectorReceiptHash: stableHash({
+      format: "pi-workflow-composite-collector-receipts",
+      values: roots.map(root => root.inventory.collectorReceiptHash),
+    }),
+    parserReceiptHash: stableHash({
+      format: "pi-workflow-composite-parser-receipts",
+      values: roots.map(root => root.inventory.parserReceiptHash),
+    }),
+    comparisonReceiptHash: stableHash({
+      format: "pi-workflow-composite-comparison-receipts",
+      values: roots.map(root => root.inventory.comparisonReceiptHash),
+    }),
+    entries,
+    createdAt,
+  });
+  const mergedByPath = new Map(
+    inventory.entries.map(entry => [entry.path, entry]),
+  );
+  const protectedEntries = roots.flatMap(root =>
+    root.protectedSet.entries.map(entry => {
+      const merged = mergedByPath.get(
+        prefixedAuxiliaryPath(root.semanticPrefix, entry.path),
+      );
+      if (!merged) {
+        throw new Error("Composite protected change lost inventory entry");
+      }
+      return {
+        changeId: merged.changeId,
+        reasons: entry.reasons,
+      };
+    }));
+  return {
+    inventory,
+    protectedSet: createProposalProtectedSet({
+      inventory,
+      entries: protectedEntries,
+      createdAt,
+    }),
+  };
+}
+
+function prefixedAuxiliaryPath(prefix: string, semanticPath: string): string {
+  return prefix === "."
+    ? semanticPath
+    : semanticPath === "."
+      ? prefix
+      : path.posix.join(prefix, semanticPath);
 }
 
 function objectFromPhysical(

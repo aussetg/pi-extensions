@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <linux/btrfs.h>
@@ -453,11 +454,11 @@ static int validate_view(
 	const uid_t expected_uid =
 		source_status.stx_uid == 0
 			? source_status.stx_uid
-			: provider ? STORAGE_UID : WRITER_UID;
+			: provider || inventory ? STORAGE_UID : WRITER_UID;
 	const gid_t expected_gid =
 		source_status.stx_gid == 0
 			? source_status.stx_gid
-			: provider ? STORAGE_GID : WRITER_GID;
+			: provider || inventory ? STORAGE_GID : WRITER_GID;
 	const bool expected_read_only =
 		provider || inventory || strcmp(role, "proposal") == 0;
 	if (error == 0) {
@@ -514,6 +515,232 @@ static int validate_view(
 	}
 	const int close_error = close(view_fd) < 0 ? errno : 0;
 	return error != 0 ? error : close_error;
+}
+
+static int directory_empty(int fd)
+{
+	const int copied = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+	if (copied < 0)
+		return -1;
+	DIR *directory = fdopendir(copied);
+	if (!directory) {
+		const int saved = errno;
+		close(copied);
+		errno = saved;
+		return -1;
+	}
+	int result = 1;
+	for (;;) {
+		errno = 0;
+		struct dirent *entry = readdir(directory);
+		if (!entry) {
+			if (errno)
+				result = -1;
+			break;
+		}
+		if (strcmp(entry->d_name, ".") != 0 &&
+		    strcmp(entry->d_name, "..") != 0) {
+			result = 0;
+			break;
+		}
+	}
+	const int saved = errno;
+	const int close_error = closedir(directory) < 0 ? errno : 0;
+	if (close_error != 0 && result >= 0) {
+		errno = close_error;
+		return -1;
+	}
+	errno = saved;
+	return result;
+}
+
+static int graft_or_inspect(int argc, char **argv, bool create)
+{
+	const char *operation = create ? "graft-prefix" : "inspect-graft";
+	if (argc != 15 ||
+	    (strcmp(argv[2], "writer") != 0 &&
+	     strcmp(argv[2], "provider") != 0 &&
+	     strcmp(argv[2], "inventory") != 0 &&
+	     strcmp(argv[2], "proposal") != 0 &&
+	     strcmp(argv[2], "candidate") != 0) ||
+	    !safe_absolute_path(argv[3]) ||
+	    !valid_object_name(argv[4]) ||
+	    !safe_relative_path(argv[5]) ||
+	    !safe_absolute_path(argv[6]) ||
+	    !safe_relative_path(argv[7]))
+		return EINVAL;
+	uint64_t expected_target_mount = 0;
+	if (!parse_u64(argv[8], &expected_target_mount))
+		return EINVAL;
+
+	failure_stage = "graft-controlled-paths";
+	const int source_parent = open_beneath_root(argv[3]);
+	if (source_parent < 0)
+		return errno;
+	const int target_root = open_beneath_root(argv[6]);
+	if (target_root < 0) {
+		const int saved = errno;
+		close(source_parent);
+		return saved;
+	}
+	int error = controlled_parent(source_parent, 0700);
+	const int source_object = error == 0
+		? open_child(source_parent, argv[4], false) : -1;
+	if (source_object < 0 && error == 0)
+		error = errno;
+	const int source = error == 0
+		? (strcmp(argv[5], ".") == 0
+			? dup(source_object)
+			: open_child(source_object, argv[5], false))
+		: -1;
+	if (source < 0 && error == 0)
+		error = errno;
+	struct physical_authority authority;
+	if (error == 0) {
+		failure_stage = "graft-source-authority";
+		error = inspect_physical(source_object, &authority);
+	}
+	if (error == 0)
+		error = validate_physical(&authority, argv[2], argv, 9);
+
+	struct stat source_status;
+	struct statx target_root_status;
+	if (error == 0 && fstat(source, &source_status) < 0)
+		error = errno;
+	if (error == 0) {
+		failure_stage = "graft-target-root";
+		error = statx_fd(target_root, &target_root_status);
+	}
+	if (error == 0 &&
+	    target_root_status.stx_mnt_id != expected_target_mount)
+		error = ESTALE;
+
+	if (error == 0)
+		failure_stage = "graft-target-open";
+	const int target = error == 0
+		? open_child(target_root, argv[7], true) : -1;
+	if (target < 0 && error == 0)
+		error = errno;
+	struct statx target_status;
+	if (error == 0)
+		error = statx_fd(target, &target_status);
+	if (create && error == 0) {
+		failure_stage = "graft-empty-target";
+		const bool nested_boundary =
+			target_status.stx_mnt_id != expected_target_mount &&
+			target_status.stx_ino == 2 &&
+			target_status.stx_dev_major ==
+				target_root_status.stx_dev_major &&
+			target_status.stx_dev_minor ==
+				target_root_status.stx_dev_minor;
+		if (target_status.stx_mnt_id != expected_target_mount &&
+		    !nested_boundary) {
+			snprintf(
+				failure_detail, sizeof(failure_detail),
+				"targetMount=%" PRIu64
+				";expectedMount=%" PRIu64
+				";targetInode=%" PRIu64
+				";targetDevice=%u:%u;rootDevice=%u:%u",
+				(uint64_t)target_status.stx_mnt_id,
+				expected_target_mount,
+				(uint64_t)target_status.stx_ino,
+				target_status.stx_dev_major,
+				target_status.stx_dev_minor,
+				target_root_status.stx_dev_major,
+				target_root_status.stx_dev_minor);
+			error = ESTALE;
+		} else {
+			const int empty = directory_empty(target);
+			if (empty < 0)
+				error = errno;
+			else if (!empty)
+				error = ENOTEMPTY;
+		}
+	}
+
+	bool attached = false;
+	if (create && error == 0) {
+		const bool provider = strcmp(argv[2], "provider") == 0;
+		const bool inventory = strcmp(argv[2], "inventory") == 0;
+		const uid_t view_uid =
+			provider || inventory ? STORAGE_UID : WRITER_UID;
+		const gid_t view_gid =
+			provider || inventory ? STORAGE_GID : WRITER_GID;
+		failure_stage = "graft-user-namespace";
+		const int userns = user_namespace(
+			view_uid, STORAGE_UID, view_gid, STORAGE_GID,
+			source_status.st_uid == 0 &&
+				source_status.st_gid == 0);
+		if (userns < 0)
+			error = errno;
+		const int tree = error == 0
+			? (int)syscall(
+				SYS_open_tree, source, "",
+				AT_EMPTY_PATH | AT_RECURSIVE |
+					OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC)
+			: -1;
+		if (tree < 0 && error == 0)
+			error = errno;
+		if (error == 0) {
+			failure_stage = "graft-apply-idmap";
+			struct mount_attr attributes = {
+				.attr_set = MOUNT_ATTR_IDMAP |
+					((provider || inventory ||
+					  strcmp(argv[2], "proposal") == 0)
+					 ? MOUNT_ATTR_RDONLY : 0),
+				.userns_fd =
+					(uint64_t)(unsigned int)userns,
+				.propagation = MS_PRIVATE,
+			};
+			if (syscall(
+				SYS_mount_setattr, tree, "",
+				AT_EMPTY_PATH | AT_RECURSIVE,
+				&attributes, sizeof(attributes)) < 0)
+				error = errno;
+		}
+		if (error == 0) {
+			failure_stage = "graft-attach";
+			if (syscall(
+				SYS_move_mount, tree, "", target_root,
+				argv[7], MOVE_MOUNT_F_EMPTY_PATH) < 0)
+				error = errno;
+			else
+				attached = true;
+		}
+		if (tree >= 0)
+			close(tree);
+		if (userns >= 0)
+			close(userns);
+	}
+	if (target >= 0)
+		close(target);
+	if (error == 0) {
+		failure_stage = "graft-validate";
+		error = validate_view(
+			operation, argv[2], source_object, source,
+			target_root, argv[7], argv, 9);
+	}
+	if (error != 0 && attached) {
+		const int original = error;
+		char target_path[8192];
+		const int length = snprintf(
+			target_path, sizeof(target_path), "%s/%s",
+			argv[6], argv[7]);
+		if (length < 1 || (size_t)length >= sizeof(target_path) ||
+		    umount2(target_path, MNT_DETACH) < 0)
+			error = length < 1 ||
+				(size_t)length >= sizeof(target_path)
+				? EOVERFLOW : errno;
+		else
+			error = original;
+	}
+	if (source >= 0)
+		close(source);
+	if (source_object >= 0)
+		close(source_object);
+	close(target_root);
+	close(source_parent);
+	return error;
 }
 
 static int create_or_inspect(
@@ -643,6 +870,7 @@ static int create_or_inspect(
 					  strcmp(argv[2], "proposal") == 0)
 					 ? MOUNT_ATTR_RDONLY : 0),
 				.userns_fd = (uint64_t)(unsigned int)userns,
+				.propagation = MS_PRIVATE,
 			};
 			if (syscall(
 				SYS_mount_setattr, tree, "",
@@ -727,7 +955,7 @@ static int detach_view(int argc, char **argv)
 		error = EOVERFLOW;
 	if (view >= 0)
 		close(view);
-	if (error == 0 && umount2(target, 0) < 0)
+	if (error == 0 && umount2(target, MNT_DETACH) < 0)
 		error = errno;
 	if (error == 0) {
 		const int plain = open_child(parent, argv[2], false);
@@ -762,6 +990,10 @@ int main(int argc, char **argv)
 		error = create_or_inspect(argc, argv, false, false);
 	else if (strcmp(operation, "inspect-prefix") == 0)
 		error = create_or_inspect(argc, argv, false, true);
+	else if (strcmp(operation, "graft-prefix") == 0)
+		error = graft_or_inspect(argc, argv, true);
+	else if (strcmp(operation, "inspect-graft") == 0)
+		error = graft_or_inspect(argc, argv, false);
 	else if (strcmp(operation, "detach") == 0)
 		error = detach_view(argc, argv);
 	else

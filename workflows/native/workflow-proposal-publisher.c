@@ -686,7 +686,7 @@ static int open_semantic_path(int root, const char *path, int flags)
 	struct open_how how = {
 		.flags = (uint64_t)(unsigned int)(
 			flags | O_CLOEXEC | O_NOFOLLOW),
-		.resolve = RESOLVE_BENEATH | RESOLVE_NO_XDEV |
+		.resolve = RESOLVE_BENEATH |
 			   RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS,
 	};
 	return (int)syscall(
@@ -866,8 +866,7 @@ static bool confined_symlink(
 }
 
 static int inspect_state(
-	int root, const struct physical_authority *authority,
-	const char *path, struct actual_state *output)
+	int root, const char *path, struct actual_state *output)
 {
 	memset(output, 0, sizeof(*output));
 	const int object = open_semantic_path(root, path, O_PATH);
@@ -881,8 +880,7 @@ static int inspect_state(
 	struct statx status;
 	int result = statx_fd(object, &status);
 	if (!result &&
-	    (status.stx_subvol != authority->subvolume.treeid ||
-	     status.stx_uid != PUBLISHER_UID ||
+	    (status.stx_uid != PUBLISHER_UID ||
 	     status.stx_gid != PUBLISHER_GID ||
 	     (status.stx_mode & 07000U) != 0 ||
 	     status.stx_attributes != 0))
@@ -1530,16 +1528,14 @@ static int set_directory_mode(int candidate, struct plan_entry *entry)
 
 static int publish_entries(
 	int proposal, int candidate,
-	const struct physical_authority *proposal_authority,
-	const struct physical_authority *candidate_authority,
 	struct plan_entry *entries, size_t count)
 {
 	for (size_t index = 0; index < count; index++) {
 		failure_action = "preflight-candidate";
 		failure_entry = index;
 		int result = inspect_state(
-			candidate, candidate_authority,
-			entries[index].path, &entries[index].result);
+			candidate, entries[index].path,
+			&entries[index].result);
 		if (!result && !same_expected(
 		    &entries[index].result, &entries[index].before))
 			result = EBADE;
@@ -1547,8 +1543,8 @@ static int publish_entries(
 			failure_action = "preflight-proposal";
 		if (!result)
 			result = inspect_state(
-				proposal, proposal_authority,
-				entries[index].path, &entries[index].source);
+				proposal, entries[index].path,
+				&entries[index].source);
 		if (!result && !same_expected(
 		    &entries[index].source, &entries[index].after))
 			result = EBADE;
@@ -1629,8 +1625,8 @@ static int publish_entries(
 		failure_action = "verify";
 		failure_entry = index;
 		const int result = inspect_state(
-			candidate, candidate_authority,
-			entries[index].path, &entries[index].result);
+			candidate, entries[index].path,
+			&entries[index].result);
 		if (result)
 			return result;
 		if (!same_expected(
@@ -2001,9 +1997,7 @@ int main(int argc, char **argv)
 	if (!error) {
 		failure_stage = "publication";
 		error = publish_entries(
-			proposal, candidate,
-			&proposal_authority, &candidate_authority,
-			entries, count);
+			proposal, candidate, entries, count);
 	}
 	if (!error) {
 		failure_stage = "receipt";

@@ -96,10 +96,10 @@ describe("privileged workflow boundary", () => {
       '"--property=NoNewPrivileges=yes"',
     );
     expect(privilegedLauncher).toContain(
-      '"--property=AmbientCapabilities=CAP_SETUID"',
+      '"--property=AmbientCapabilities=CAP_SETUID CAP_FOWNER"',
     );
     expect(privilegedLauncher).toContain(
-      "physical.ensureProjectStore(prepared.proposalContext, prepared.projectBinding)",
+      "physical.ensureProjectStores(prepared.proposalContext, prepared.projectBinding)",
     );
     expect(privilegedLauncher).not.toContain(
       '"--property=RestrictSUIDSGID=yes"',

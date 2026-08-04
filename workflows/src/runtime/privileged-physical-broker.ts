@@ -36,9 +36,35 @@ export interface WorkflowPrivilegedProjectStore {
   store: BtrfsWorkflowStoreResult;
 }
 
+export interface WorkflowPrivilegedAuxiliaryProjectStore
+extends WorkflowPrivilegedProjectStore {
+  semanticPath: string;
+}
+
+export interface WorkflowPrivilegedProjectStores {
+  primary: WorkflowPrivilegedProjectStore;
+  auxiliary: WorkflowPrivilegedAuxiliaryProjectStore[];
+}
+
+export interface WorkflowPrivilegedAuxiliarySourceSnapshot {
+  semanticPath: string;
+  objectId: string;
+  objectRoot: string;
+  projectRoot: string;
+  projectRelative: string;
+  ancestorRoot: string;
+  ancestorAuthority: BtrfsPhysicalAuthority;
+  storeRoot: string;
+  storeAuthority: BtrfsPhysicalAuthority;
+  storageRoot: string;
+  snapshot: BtrfsSubvolumeInspection;
+  snapshotIoctlErrno: number;
+  rootHash: string;
+}
+
 export interface WorkflowPrivilegedSourceSnapshot {
   format: "pi-workflow-privileged-source-snapshot";
-  formatVersion: 1;
+  formatVersion: 2;
   runId: string;
   proposalContextHash: string;
   objectId: string;
@@ -53,6 +79,7 @@ export interface WorkflowPrivilegedSourceSnapshot {
   storeAuthority: BtrfsPhysicalAuthority;
   snapshot: BtrfsSubvolumeInspection;
   snapshotIoctlErrno: number;
+  auxiliaryRoots: WorkflowPrivilegedAuxiliarySourceSnapshot[];
   createdAt: string;
   receiptHash: string;
 }
@@ -135,11 +162,56 @@ export class WorkflowPrivilegedPhysicalBroker {
     return { ancestor, store };
   }
 
+  async ensureProjectStores(
+    context: WorkflowProposalRunContext,
+    binding?: WorkflowProjectBindingRecord,
+    signal?: AbortSignal,
+  ): Promise<WorkflowPrivilegedProjectStores> {
+    const primary = await this.ensureProjectStore(context, binding, signal);
+    const auxiliary = await Promise.all(context.auxiliaryRoots.map(
+      async semanticPath => {
+        signal?.throwIfAborted();
+        const hostRoot = semanticRoot(
+          context.hostProjectRoot,
+          semanticPath,
+        );
+        const ancestor = await inspectWorkflowBtrfsAncestor({
+          projectRoot: hostRoot,
+          projectCwd: hostRoot,
+          helper: this.helper,
+          ...(signal ? { signal } : {}),
+        });
+        if (
+          ancestor.root !== hostRoot
+          || ancestor.projectRelative !== "."
+          || ancestor.cwdRelative !== "."
+          || (
+            ancestor.projectIdentity.deviceMajor
+              === primary.ancestor.projectIdentity.deviceMajor
+            && ancestor.projectIdentity.deviceMinor
+              === primary.ancestor.projectIdentity.deviceMinor
+            && ancestor.projectIdentity.mountId
+              === primary.ancestor.projectIdentity.mountId
+            && ancestor.projectIdentity.subvolumeId
+              === primary.ancestor.projectIdentity.subvolumeId
+          )
+        ) {
+          throw new Error(
+            `Declared auxiliary root ${semanticPath} is not an exact nested Btrfs subvolume`,
+          );
+        }
+        const store = await this.ensureStore(ancestor, signal);
+        return { semanticPath, ancestor, store };
+      },
+    ));
+    return { primary, auxiliary };
+  }
+
   async snapshotRunSource(input: {
     runId: string;
     context: WorkflowProposalRunContext;
     bindingRoot: string;
-    projectStore: WorkflowPrivilegedProjectStore;
+    projectStores: WorkflowPrivilegedProjectStores;
     now?: () => Date;
     signal?: AbortSignal;
     onStage?: (
@@ -156,10 +228,10 @@ export class WorkflowPrivilegedPhysicalBroker {
       path.resolve(input.bindingRoot),
       `${input.runId}${SOURCE_RECEIPT_SUFFIX}`,
     );
-    const prepared = input.projectStore;
+    const prepared = input.projectStores.primary;
     const existing = await readOptionalSourceSnapshot(receiptPath);
     if (existing) {
-      await this.validateSourceSnapshot(existing, input, prepared);
+      await this.validateSourceSnapshot(existing, input, input.projectStores);
       input.onStage?.("source-receipt");
       return existing;
     }
@@ -201,7 +273,7 @@ export class WorkflowPrivilegedPhysicalBroker {
     input.onStage?.("source-paths");
     const body = {
       format: "pi-workflow-privileged-source-snapshot" as const,
-      formatVersion: 1 as const,
+      formatVersion: 2 as const,
       runId: input.runId,
       proposalContextHash: input.context.contextHash,
       objectId,
@@ -220,6 +292,10 @@ export class WorkflowPrivilegedPhysicalBroker {
       ),
       snapshot,
       snapshotIoctlErrno,
+      auxiliaryRoots: await Promise.all(
+        input.projectStores.auxiliary.map(auxiliary =>
+          this.snapshotAuxiliarySource(input, auxiliary)),
+      ),
       createdAt: (input.now?.() ?? new Date()).toISOString(),
     };
     const receipt = normalizeWorkflowPrivilegedSourceSnapshot({
@@ -237,7 +313,7 @@ export class WorkflowPrivilegedPhysicalBroker {
       runId: string;
       context: WorkflowProposalRunContext;
       bindingRoot: string;
-      projectStore: WorkflowPrivilegedProjectStore;
+      projectStores: WorkflowPrivilegedProjectStores;
       signal?: AbortSignal;
       onStage?: (
         stage:
@@ -247,8 +323,9 @@ export class WorkflowPrivilegedPhysicalBroker {
           | "source-receipt",
       ) => void;
     },
-    prepared: WorkflowPrivilegedProjectStore,
+    stores: WorkflowPrivilegedProjectStores,
   ): Promise<void> {
+    const prepared = stores.primary;
     const objectParent = path.join(
       prepared.store.root,
       "runs",
@@ -278,6 +355,7 @@ export class WorkflowPrivilegedPhysicalBroker {
       || stableJson(receipt.storeAuthority) !== stableJson(
         btrfsPhysicalAuthority(prepared.store.inspection),
       )
+      || receipt.auxiliaryRoots.length !== stores.auxiliary.length
     ) {
       throw new Error("Privileged source snapshot changed run binding");
     }
@@ -294,7 +372,157 @@ export class WorkflowPrivilegedPhysicalBroker {
     await Promise.all([
       assertExactDirectory(receipt.projectRoot, "snapshotted project root"),
       assertExactDirectory(receipt.projectCwd, "snapshotted project cwd"),
+      ...receipt.auxiliaryRoots.map(async (root, index) => {
+        const expected = stores.auxiliary[index];
+        if (!expected) {
+          throw new Error("Privileged auxiliary source count changed");
+        }
+        await this.validateAuxiliarySourceSnapshot(
+          receipt.runId,
+          root,
+          expected,
+          input.signal,
+        );
+      }),
     ]);
+  }
+
+  private async ensureStore(
+    ancestor: WorkflowBtrfsAncestor,
+    signal?: AbortSignal,
+  ): Promise<BtrfsWorkflowStoreResult> {
+    const key = [
+      ancestor.inspection.filesystemUuid,
+      ancestor.inspection.metadataUuid,
+      ancestor.mountRoot,
+    ].join("\u0000");
+    let store = this.stores.get(key);
+    if (!store) {
+      store = await this.helper.ensureWorkflowStore({
+        mountRoot: ancestor.mountRoot,
+        expectedFilesystemUuid: ancestor.inspection.filesystemUuid,
+        expectedMetadataUuid: ancestor.inspection.metadataUuid,
+        ...(signal ? { signal } : {}),
+      });
+      this.stores.set(key, store);
+    }
+    if (store.root !== ancestor.storeRoot) {
+      throw new Error("Privileged Btrfs store changed derived location");
+    }
+    return store;
+  }
+
+  private async snapshotAuxiliarySource(
+    input: {
+      runId: string;
+      signal?: AbortSignal;
+    },
+    prepared: WorkflowPrivilegedAuxiliaryProjectStore,
+  ): Promise<WorkflowPrivilegedAuxiliarySourceSnapshot> {
+    const storageRoot = auxiliaryStorageRoot(
+      prepared.store.root,
+      input.runId,
+      prepared.semanticPath,
+    );
+    const objectParent = path.join(storageRoot, "trees");
+    await ensureRootDirectory(path.join(prepared.store.root, "runs"));
+    await ensureRootDirectory(path.join(
+      prepared.store.root,
+      "runs",
+      input.runId,
+    ));
+    await ensureRootDirectory(path.dirname(storageRoot));
+    await ensureRootDirectory(storageRoot);
+    await ensureRootDirectory(objectParent);
+    const objectId = sourceObjectId(input.runId);
+    const result = await this.helper.snapshot({
+      sourcePath: prepared.ancestor.root,
+      parentPath: objectParent,
+      name: objectId,
+      readOnly: true,
+      expectedSource: prepared.ancestor.inspection,
+      ...(input.signal ? { signal: input.signal } : {}),
+    });
+    const { snapshotIoctlErrno, ...snapshot } = result;
+    const body = {
+      semanticPath: prepared.semanticPath,
+      objectId,
+      objectRoot: path.join(objectParent, objectId),
+      projectRoot: semanticRoot(
+        path.join(objectParent, objectId),
+        prepared.ancestor.projectRelative,
+      ),
+      projectRelative: prepared.ancestor.projectRelative,
+      ancestorRoot: prepared.ancestor.root,
+      ancestorAuthority: btrfsPhysicalAuthority(
+        prepared.ancestor.inspection,
+      ),
+      storeRoot: prepared.store.root,
+      storeAuthority: btrfsPhysicalAuthority(
+        prepared.store.inspection,
+      ),
+      storageRoot,
+      snapshot,
+      snapshotIoctlErrno,
+    };
+    await assertExactDirectory(
+      body.projectRoot,
+      `auxiliary source ${prepared.semanticPath}`,
+    );
+    return {
+      ...body,
+      rootHash: stableHash(body),
+    };
+  }
+
+  private async validateAuxiliarySourceSnapshot(
+    runId: string,
+    receipt: WorkflowPrivilegedAuxiliarySourceSnapshot,
+    prepared: WorkflowPrivilegedAuxiliaryProjectStore,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const storageRoot = auxiliaryStorageRoot(
+      prepared.store.root,
+      runId,
+      prepared.semanticPath,
+    );
+    if (
+      receipt.semanticPath !== prepared.semanticPath
+      || receipt.objectId !== sourceObjectId(runId)
+      || receipt.storageRoot !== storageRoot
+      || receipt.objectRoot
+        !== path.join(storageRoot, "trees", receipt.objectId)
+      || receipt.projectRelative !== prepared.ancestor.projectRelative
+      || receipt.projectRoot !== semanticRoot(
+        receipt.objectRoot,
+        receipt.projectRelative,
+      )
+      || receipt.ancestorRoot !== prepared.ancestor.root
+      || stableJson(receipt.ancestorAuthority) !== stableJson(
+        btrfsPhysicalAuthority(prepared.ancestor.inspection),
+      )
+      || receipt.storeRoot !== prepared.store.root
+      || stableJson(receipt.storeAuthority) !== stableJson(
+        btrfsPhysicalAuthority(prepared.store.inspection),
+      )
+    ) {
+      throw new Error(
+        `Privileged auxiliary source ${prepared.semanticPath} changed binding`,
+      );
+    }
+    const inspected = await this.helper.inspect(receipt.objectRoot, signal);
+    if (
+      !inspected.readOnly
+      || stableJson(inspected) !== stableJson(receipt.snapshot)
+    ) {
+      throw new Error(
+        `Privileged auxiliary source ${prepared.semanticPath} changed authority`,
+      );
+    }
+    await assertExactDirectory(
+      receipt.projectRoot,
+      `auxiliary source ${prepared.semanticPath}`,
+    );
   }
 }
 
@@ -308,6 +536,7 @@ export function normalizeWorkflowPrivilegedSourceSnapshot(
   const keys = [
     "ancestorAuthority",
     "ancestorRoot",
+    "auxiliaryRoots",
     "createdAt",
     "cwdRelative",
     "format",
@@ -328,7 +557,7 @@ export function normalizeWorkflowPrivilegedSourceSnapshot(
   if (
     Object.keys(value).sort().join(",") !== keys.sort().join(",")
     || value.format !== "pi-workflow-privileged-source-snapshot"
-    || value.formatVersion !== 1
+    || value.formatVersion !== 2
     || typeof value.runId !== "string"
     || typeof value.proposalContextHash !== "string"
     || !HASH.test(value.proposalContextHash)
@@ -366,6 +595,7 @@ export function normalizeWorkflowPrivilegedSourceSnapshot(
     ),
     snapshot: inspection(value.snapshot),
     snapshotIoctlErrno: value.snapshotIoctlErrno,
+    auxiliaryRoots: normalizeAuxiliarySourceRoots(value.auxiliaryRoots),
     createdAt: exactTime(value.createdAt),
   };
   if (stableHash(body) !== value.receiptHash) {
@@ -377,11 +607,124 @@ export function normalizeWorkflowPrivilegedSourceSnapshot(
   }) as WorkflowPrivilegedSourceSnapshot;
 }
 
+function normalizeAuxiliarySourceRoots(
+  input: unknown,
+): WorkflowPrivilegedAuxiliarySourceSnapshot[] {
+  if (!Array.isArray(input) || input.length > 16) {
+    throw new TypeError("Privileged auxiliary source roots are invalid");
+  }
+  let previous: string | undefined;
+  return input.map(entry => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new TypeError("Privileged auxiliary source root is invalid");
+    }
+    const value = entry as Record<string, unknown>;
+    const keys = [
+      "ancestorAuthority",
+      "ancestorRoot",
+      "objectId",
+      "objectRoot",
+      "projectRelative",
+      "projectRoot",
+      "rootHash",
+      "semanticPath",
+      "snapshot",
+      "snapshotIoctlErrno",
+      "storageRoot",
+      "storeAuthority",
+      "storeRoot",
+    ];
+    if (
+      Object.keys(value).sort().join(",") !== keys.sort().join(",")
+      || typeof value.objectId !== "string"
+      || !OBJECT_ID.test(value.objectId)
+      || typeof value.snapshotIoctlErrno !== "number"
+      || !Number.isSafeInteger(value.snapshotIoctlErrno)
+      || value.snapshotIoctlErrno < 0
+      || typeof value.rootHash !== "string"
+      || !HASH.test(value.rootHash)
+    ) {
+      throw new TypeError("Privileged auxiliary source root changed shape");
+    }
+    const semanticPath = exactRelative(
+      value.semanticPath,
+      "auxiliary semantic path",
+    );
+    if (
+      semanticPath === "."
+      || (previous !== undefined
+        && Buffer.compare(Buffer.from(previous), Buffer.from(semanticPath))
+          >= 0)
+    ) {
+      throw new TypeError(
+        "Privileged auxiliary source roots are not canonical",
+      );
+    }
+    previous = semanticPath;
+    const body = {
+      semanticPath,
+      objectId: value.objectId,
+      objectRoot: exactAbsolute(value.objectRoot, "auxiliary object root"),
+      projectRoot: exactAbsolute(
+        value.projectRoot,
+        "auxiliary project root",
+      ),
+      projectRelative: exactRelative(
+        value.projectRelative,
+        "auxiliary project prefix",
+      ),
+      ancestorRoot: exactAbsolute(
+        value.ancestorRoot,
+        "auxiliary ancestor root",
+      ),
+      ancestorAuthority: physicalAuthority(
+        value.ancestorAuthority,
+        "auxiliary ancestor authority",
+      ),
+      storeRoot: exactAbsolute(value.storeRoot, "auxiliary store root"),
+      storeAuthority: physicalAuthority(
+        value.storeAuthority,
+        "auxiliary store authority",
+      ),
+      storageRoot: exactAbsolute(
+        value.storageRoot,
+        "auxiliary storage root",
+      ),
+      snapshot: inspection(value.snapshot),
+      snapshotIoctlErrno: value.snapshotIoctlErrno,
+    };
+    if (stableHash(body) !== value.rootHash) {
+      throw new TypeError("Privileged auxiliary source root hash changed");
+    }
+    return {
+      ...body,
+      rootHash: value.rootHash,
+    } as WorkflowPrivilegedAuxiliarySourceSnapshot;
+  });
+}
+
 function sourceObjectId(runId: string): string {
   return `obj_${stableHash({
     format: "pi-workflow-ancestor-source-object",
     runId,
   }).slice(7, 39)}`;
+}
+
+function auxiliaryStorageRoot(
+  storeRoot: string,
+  runId: string,
+  semanticPath: string,
+): string {
+  return path.join(
+    storeRoot,
+    "runs",
+    runId,
+    "auxiliary",
+    stableHash({
+      format: "pi-workflow-auxiliary-storage-root",
+      semanticPath,
+    }).slice(7, 39),
+  );
 }
 
 async function ensureRootDirectory(directory: string): Promise<void> {

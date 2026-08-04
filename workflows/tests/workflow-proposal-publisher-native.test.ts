@@ -81,10 +81,10 @@ describe("proposal publisher native boundary", () => {
     ]);
     for (const restriction of [
       "RESOLVE_BENEATH",
-      "RESOLVE_NO_XDEV",
       "RESOLVE_NO_MAGICLINKS",
       "RESOLVE_NO_SYMLINKS",
     ]) expect(publisher).toContain(restriction);
+    expect(publisher).not.toContain("RESOLVE_NO_XDEV");
     expect(publisher).toContain("O_CREAT | O_EXCL");
     expect(publisher).toContain("SYS_renameat2");
     expect(publisher).toContain("empty_xattrs");
@@ -106,6 +106,8 @@ describe("proposal publisher native boundary", () => {
     expect(runner).not.toContain("RestrictSUIDSGID\", 1");
     expect(idmap).toContain('"proposal"');
     expect(idmap).toContain('"candidate"');
+    expect(idmap).toContain('"graft-prefix"');
+    expect(idmap).toContain('"inspect-graft"');
     expect(`${publisher}\n${runner}\n${idmap}`)
       .not.toMatch(/runtime[-_ ]fallback|second[-_ ]send/iu);
   });

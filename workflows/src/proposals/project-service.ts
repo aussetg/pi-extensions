@@ -44,6 +44,14 @@ import {
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
 import { PROPOSAL_HANDOFF_POLICY_HASH } from "./handoff-contract.js";
+import {
+  WorkflowCompositeProposalObjectStore,
+  openWorkflowAuxiliaryProposalRoots,
+  type WorkflowAuxiliaryProposalRoot,
+} from "../workspaces/auxiliary-root-runtime.js";
+import {
+  WorkflowAuxiliaryLiveApplyBackend,
+} from "./auxiliary-live-apply.js";
 
 export interface WorkflowProposalPhysicalStorage {
   root: string;
@@ -63,6 +71,7 @@ export interface WorkflowProposalProjectContext {
   cwdRelative: string;
   database: WorkflowProposalDatabase;
   storage: WorkflowProposalPhysicalStorage;
+  auxiliaryRoots: WorkflowAuxiliaryProposalRoot[];
   managed?: WorkflowManagedBtrfsProject;
   accepted: WorkflowProposalBtrfsSourceObject & {
     physicalPath: string;
@@ -91,25 +100,61 @@ export function createWorkflowProposalLiveApply(
   ) {
     throw new Error("Live apply requires exact accepted F authority");
   }
+  const primaryBackend = new BtrfsProposalLiveApplyBackend({
+    projectRoot: context.projectRoot,
+    finalRoot: context.storage.objects.objectPath(finalObjectId),
+    finalPrefix: context.projectRelative,
+    finalAuthority: {
+      format: "pi-workflow-btrfs-physical-authority",
+      filesystemUuid: finalReceipt.authority.filesystemUuid,
+      metadataUuid: finalReceipt.authority.metadataUuid,
+      subvolumeUuid: finalReceipt.authority.subvolumeUuid,
+      parentUuid: finalReceipt.authority.parentUuid,
+      receivedUuid: finalReceipt.authority.receivedUuid,
+      readOnly: true,
+    },
+    helper: context.storage.helper,
+  });
+  const composite = context.storage.objects
+    instanceof WorkflowCompositeProposalObjectStore
+    ? context.storage.objects
+    : undefined;
+  const auxiliary = composite?.auxiliaryRoots.map(root => {
+    const final = composite.auxiliaryObject(root, finalObjectId);
+    if (!final || final.role !== "F" || !final.readOnly) {
+      throw new Error(
+        `Auxiliary root ${root.semanticPath} lost accepted F`,
+      );
+    }
+    return {
+      semanticPath: root.semanticPath,
+      backend: new BtrfsProposalLiveApplyBackend({
+        projectRoot: root.hostRoot,
+        finalRoot: final.path,
+        finalPrefix: root.projectRelative,
+        finalAuthority: {
+          format: "pi-workflow-btrfs-physical-authority" as const,
+          filesystemUuid: final.receipt.authority.filesystemUuid,
+          metadataUuid: final.receipt.authority.metadataUuid,
+          subvolumeUuid: final.receipt.authority.subvolumeUuid,
+          parentUuid: final.receipt.authority.parentUuid,
+          receivedUuid: final.receipt.authority.receivedUuid,
+          readOnly: true,
+        },
+        helper: context.storage.helper,
+      }),
+    };
+  }) ?? [];
   return new ProposalLiveApplyService({
     database: context.database,
     objects: context.storage.objects,
     projectRoot: context.projectRoot,
-    backend: new BtrfsProposalLiveApplyBackend({
-      projectRoot: context.projectRoot,
-      finalRoot: context.storage.objects.objectPath(finalObjectId),
-      finalPrefix: context.projectRelative,
-      finalAuthority: {
-        format: "pi-workflow-btrfs-physical-authority",
-        filesystemUuid: finalReceipt.authority.filesystemUuid,
-        metadataUuid: finalReceipt.authority.metadataUuid,
-        subvolumeUuid: finalReceipt.authority.subvolumeUuid,
-        parentUuid: finalReceipt.authority.parentUuid,
-        receivedUuid: finalReceipt.authority.receivedUuid,
-        readOnly: true,
-      },
-      helper: context.storage.helper,
-    }),
+    backend: auxiliary.length
+      ? new WorkflowAuxiliaryLiveApplyBackend(
+          primaryBackend,
+          auxiliary,
+        )
+      : primaryBackend,
     withLock: (projectRoot, signal, body) => withWorkflowApplyLock(
       projectRoot,
       signal,
@@ -193,6 +238,7 @@ export async function openWorkflowProposalProject(input: {
         cwdRelative: managed.receipt.sourceBinding.cwdRelative,
         database,
         storage,
+        auxiliaryRoots: [],
         managed,
         accepted,
       };
@@ -373,9 +419,22 @@ export async function openWorkflowAncestorProposalProject(input: {
     ) {
       throw new Error("Ancestor proposal Q changed accepted lineage");
     }
-    const objects = new WorkflowProposalBtrfsObjectStore(
+    const auxiliaryRoots = await openWorkflowAuxiliaryProposalRoots({
+      hostProjectRoot,
+      roots: source.auxiliaryRoots,
+      helper,
+      signal: input.signal,
+    });
+    if (
+      stableJson(auxiliaryRoots.map(root => root.semanticPath))
+        !== stableJson(context.auxiliaryRoots)
+    ) {
+      throw new Error("Ancestor proposal auxiliary roots changed declaration");
+    }
+    const compositeObjects = new WorkflowCompositeProposalObjectStore(
       storageRoot,
       helper,
+      auxiliaryRoots,
     );
     const projectView = input.projectView ?? {
       root: source.projectRoot,
@@ -401,8 +460,9 @@ export async function openWorkflowAncestorProposalProject(input: {
         root: storageRoot,
         treesDir,
         helper,
-        objects,
+        objects: compositeObjects,
       },
+      auxiliaryRoots,
       accepted: {
         objectId: source.objectId,
         role: "Q",

@@ -14,6 +14,14 @@ export interface WorkflowProjectPrefixView {
   close(): Promise<void>;
 }
 
+export interface WorkflowAuxiliaryViewSource {
+  semanticPath: string;
+  objectParent: string;
+  objectId: string;
+  projectRelative: string;
+  inspection: BtrfsSubvolumeInspection;
+}
+
 /**
  * Mounts one immutable project subtree for semantic UID-1000 services.
  * The physical ancestor remains available only to the root coordinator.
@@ -25,12 +33,20 @@ export async function createWorkflowProjectPrefixView(input: {
   projectRelative: string;
   cwdRelative: string;
   inspection: BtrfsSubvolumeInspection;
+  auxiliaryRoots?: WorkflowAuxiliaryViewSource[];
   helperPath: string;
+  viewSuffix?: string;
+  parentPath?: string;
   signal?: AbortSignal;
 }): Promise<WorkflowProjectPrefixView> {
   assertExactWorkflowRunId(input.runId);
   const token = input.runId.slice("flow_".length);
-  const parent = path.join("/run", `pi-workflow-source-${token}`);
+  const suffix = input.viewSuffix
+    ? exactSuffix(input.viewSuffix)
+    : "source";
+  const parent = input.parentPath
+    ? exactAbsolute(input.parentPath, "project view parent")
+    : path.join("/run", `pi-workflow-${suffix}-${token}`);
   const root = path.join(parent, "inventory");
   await fs.promises.mkdir(parent, { mode: 0o711 });
   await fs.promises.chmod(parent, 0o711);
@@ -61,26 +77,38 @@ export async function createWorkflowProjectPrefixView(input: {
   ) {
     throw new Error("Project source view changed exact authority");
   }
+  try {
+    for (const auxiliary of input.auxiliaryRoots ?? []) {
+      await graftWorkflowProjectView({
+        helperPath: input.helperPath,
+        role: "inventory",
+        targetRoot: root,
+        targetMountId: response.viewMountId,
+        source: auxiliary,
+        ...(input.signal ? { signal: input.signal } : {}),
+      });
+    }
+  } catch (error) {
+    await detachProjectView(
+      input.helperPath,
+      "inventory",
+      parent,
+      response.viewMountId as string,
+    ).catch(() => undefined);
+    throw error;
+  }
   const cwdRelative = exactRelative(input.cwdRelative, "cwd prefix");
   const cwd = cwdRelative === "."
     ? root
     : path.join(root, ...cwdRelative.split("/"));
   await exactDirectory(cwd, "project source cwd");
   const close = async () => {
-    const detached = await runNative(input.helperPath, [
-      "detach",
+    await detachProjectView(
+      input.helperPath,
       "inventory",
       parent,
       response.viewMountId as string,
-    ]);
-    if (
-      detached.ok !== true
-      || detached.operation !== "detach"
-      || detached.role !== "inventory"
-      || detached.mountId !== response.viewMountId
-    ) {
-      throw new Error("Project source view detach changed authority");
-    }
+    );
     await fs.promises.rmdir(root);
     await fs.promises.rmdir(parent);
   };
@@ -89,6 +117,70 @@ export async function createWorkflowProjectPrefixView(input: {
     cwd,
     close,
   };
+}
+
+export async function graftWorkflowProjectView(input: {
+  helperPath: string;
+  role: "writer" | "provider" | "inventory" | "proposal" | "candidate";
+  targetRoot: string;
+  targetMountId: unknown;
+  source: WorkflowAuxiliaryViewSource;
+  inspect?: boolean;
+  signal?: AbortSignal;
+}): Promise<Record<string, unknown>> {
+  const operation = input.inspect ? "inspect-graft" : "graft-prefix";
+  const source = input.source;
+  const response = await runNative(input.helperPath, [
+    operation,
+    input.role,
+    exactAbsolute(source.objectParent, "auxiliary object parent"),
+    source.objectId,
+    exactRelative(source.projectRelative, "auxiliary project prefix"),
+    exactAbsolute(input.targetRoot, "auxiliary target root"),
+    exactRelative(source.semanticPath, "auxiliary semantic path"),
+    decimal(input.targetMountId, "target mount id"),
+    source.inspection.filesystemUuid,
+    source.inspection.metadataUuid,
+    source.inspection.subvolumeUuid,
+    source.inspection.parentUuid,
+    source.inspection.receivedUuid,
+    source.inspection.subvolumeId,
+  ], input.signal);
+  if (
+    response.ok !== true
+    || response.operation !== operation
+    || response.role !== input.role
+    || response.productionAdmission !== false
+    || typeof response.viewMountId !== "string"
+    || typeof response.sourceMountId !== "string"
+  ) {
+    throw new Error(
+      `Auxiliary ${input.role} view changed exact authority`,
+    );
+  }
+  return response;
+}
+
+async function detachProjectView(
+  helperPath: string,
+  role: "inventory",
+  parent: string,
+  mountId: string,
+): Promise<void> {
+  const detached = await runNative(helperPath, [
+    "detach",
+    role,
+    parent,
+    mountId,
+  ]);
+  if (
+    detached.ok !== true
+    || detached.operation !== "detach"
+    || detached.role !== role
+    || detached.mountId !== mountId
+  ) {
+    throw new Error("Project source view detach changed authority");
+  }
 }
 
 function runNative(
@@ -122,7 +214,9 @@ function runNative(
         if (code !== 0) {
           throw new Error(
             stderr.toString("utf8").trim()
-            || `Project source view helper exited ${code}`,
+            || `Project source view helper rejected operation: ${
+              JSON.stringify(value)
+            }`,
           );
         }
         resolve(value);
@@ -163,6 +257,23 @@ function exactRelative(value: string, label: string): string {
     )
   ) {
     throw new TypeError(`Invalid ${label}`);
+  }
+  return value;
+}
+
+function decimal(value: unknown, label: string): string {
+  if (
+    typeof value !== "string"
+    || !/^[1-9][0-9]*$/u.test(value)
+  ) {
+    throw new TypeError(`Invalid ${label}`);
+  }
+  return value;
+}
+
+function exactSuffix(value: string): string {
+  if (!/^[a-z][a-z0-9-]{0,63}$/u.test(value)) {
+    throw new TypeError("Invalid project view suffix");
   }
   return value;
 }

@@ -2,6 +2,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { spawn } from "node:child_process";
 
 const args = process.argv.slice(2);
 const command = args.shift();
@@ -28,11 +29,12 @@ async function materialize(input) {
     throw new Error("Guest materialization kind must be paused or mutation");
   }
   const hasFiles = input.has("--files");
+  const auxiliary = input.get("--auxiliary");
   const fileCount = hasFiles
     ? Number(input.get("--files"))
     : 0;
   if (
-    input.size !== (hasFiles ? 4 : 3)
+    input.size !== 3 + (hasFiles ? 1 : 0) + (auxiliary ? 1 : 0)
     || !Number.isSafeInteger(fileCount)
     || fileCount < 0
     || fileCount > 10_000
@@ -48,6 +50,8 @@ async function materialize(input) {
     { WorkflowRunDatabase },
     { WorkflowRegistry },
     { prepareWorkflowLaunchTemplate },
+    { createWorkflowAuxiliaryRootsDeclaration },
+    { stableJson },
     {
       DEFAULT_WORKFLOW_SAFETY_CONFIGURATION,
       materializeWorkflowRun,
@@ -60,6 +64,8 @@ async function materialize(input) {
     load(runtime, "src/persistence/run-database.js"),
     load(runtime, "src/registry/structured-workflows.js"),
     load(runtime, "src/runtime/workflow-launch-template.js"),
+    load(runtime, "src/workspaces/auxiliary-roots.js"),
+    load(runtime, "src/utils/stable-json.js"),
     load(runtime, "src/runtime/workflow-run-materializer.js"),
   ]);
   await fs.promises.mkdir(project, { recursive: false, mode: 0o700 });
@@ -77,6 +83,33 @@ async function materialize(input) {
       })}\n`,
     ),
   ]);
+  if (auxiliary) {
+    if (
+      !/^[a-z][a-z0-9_-]{0,63}$/u.test(auxiliary)
+      || auxiliary.startsWith(".pi-workflow-")
+    ) {
+      throw new Error("Guest auxiliary root path is invalid");
+    }
+    const auxiliaryRoot = path.join(project, auxiliary);
+    await execute("/usr/bin/btrfs", [
+      "subvolume",
+      "create",
+      auxiliaryRoot,
+    ]);
+    const declaration = createWorkflowAuxiliaryRootsDeclaration([
+      auxiliary,
+    ]);
+    await Promise.all([
+      fs.promises.writeFile(
+        path.join(auxiliaryRoot, "value.txt"),
+        "nested-before\n",
+      ),
+      fs.promises.writeFile(
+        path.join(project, ".pi-workflow-auxiliary-roots.json"),
+        `${stableJson(declaration)}\n`,
+      ),
+    ]);
+  }
   if (fileCount) {
     const fixtureRoot = path.join(project, "fixture");
     await fs.promises.mkdir(fixtureRoot);
@@ -164,6 +197,7 @@ async function materialize(input) {
     runDirectory: materialized.paths.root,
     project,
     fileCount,
+    auxiliary: auxiliary ?? null,
     materializeMilliseconds,
   };
 }
@@ -220,13 +254,14 @@ async function mutate(input) {
   const database = WorkflowRunDatabase.open(
     path.join(runDirectory, "run.sqlite"),
   );
+  let physical;
   try {
     const run = database.readRun();
     const resources = JSON.parse(await fs.promises.readFile(
       path.join(runDirectory, "context", "static-resources.json"),
       "utf8",
     ));
-    const physical = new WorkflowProposalCodingPhysicalBoundary({
+    physical = new WorkflowProposalCodingPhysicalBoundary({
       runDir: runDirectory,
       runDatabase: database,
       artifacts: new WorkflowArtifactStore(runDirectory, database),
@@ -242,6 +277,7 @@ async function mutate(input) {
     });
     const signal = new AbortController().signal;
     const producer = await lifecycle.prepareProducer(signal);
+    const auxiliaryPath = source.auxiliaryRoots[0]?.semanticPath;
     const workspace = {
       mode: producer.workspace.mode,
       root: producer.workspace.root,
@@ -260,13 +296,35 @@ async function mutate(input) {
       payload: { path: "value.txt", content: "after\n" },
       signal,
     });
+    if (auxiliaryPath) {
+      await producer.writer.executeTool({
+        workspace,
+        executionId: "execution:guest-producer",
+        attemptId: "attempt:guest-producer",
+        toolCallId: "tool:guest-write-auxiliary",
+        toolName: "write",
+        payload: {
+          path: `${auxiliaryPath}/value.txt`,
+          content: "nested-after\n",
+        },
+        signal,
+      });
+    }
     const producerTools = await lifecycle.producerTools(signal);
     await requiredTool(producerTools, "producer_handoff").execute(
       "tool:guest-handoff",
       {
         summary: "Replaced the requested value.",
         details: "value.txt now contains the exact requested text.",
-        intendedPaths: [{ path: "value.txt", scope: "exact" }],
+        intendedPaths: [
+          { path: "value.txt", scope: "exact" },
+          ...(auxiliaryPath
+            ? [{
+                path: `${auxiliaryPath}/value.txt`,
+                scope: "exact",
+              }]
+            : []),
+        ],
         artifactPaths: [],
         noisePaths: [],
         checks: [{
@@ -289,6 +347,17 @@ async function mutate(input) {
       },
       signal,
     );
+    if (auxiliaryPath) {
+      await requiredTool(receiverTools, "changes_promote").execute(
+        "tool:guest-promote-auxiliary",
+        {
+          path: `${auxiliaryPath}/value.txt`,
+          scope: "exact",
+          reason: "This is the exact requested auxiliary mutation.",
+        },
+        signal,
+      );
+    }
     await requiredTool(receiverTools, "changes_finalize").execute(
       "tool:guest-finalize",
       {},
@@ -307,7 +376,21 @@ async function mutate(input) {
       path.join(proposalContext.hostProjectRoot, "value.txt"),
       "utf8",
     );
-    if (state.status !== "accepted" || liveValue !== "after\n") {
+    const auxiliaryValue = auxiliaryPath
+      ? await fs.promises.readFile(
+          path.join(
+            proposalContext.hostProjectRoot,
+            auxiliaryPath,
+            "value.txt",
+          ),
+          "utf8",
+        )
+      : null;
+    if (
+      state.status !== "accepted"
+      || liveValue !== "after\n"
+      || (auxiliaryPath && auxiliaryValue !== "nested-after\n")
+    ) {
       throw new Error("Guest mutation did not settle and apply exact state");
     }
     return {
@@ -320,9 +403,11 @@ async function mutate(input) {
       transitionId: state.reservation.transitionId,
       status: state.status,
       liveValue,
+      auxiliaryValue,
       acknowledgement: acknowledgement.details?.response,
     };
   } finally {
+    await physical?.close?.().catch(() => undefined);
     database.close();
     project.database.close();
   }
@@ -381,6 +466,16 @@ async function sourceSnapshot(input) {
   if (snapshotAfter !== snapshotBefore) {
     throw new Error("Guest source snapshot changed with live project");
   }
+  const auxiliarySnapshots = await Promise.all(
+    receipt.auxiliaryRoots.map(async root => ({
+      semanticPath: root.semanticPath,
+      value: await fs.promises.readFile(
+        path.join(root.projectRoot, "value.txt"),
+        "utf8",
+      ),
+      readOnly: root.snapshot.readOnly,
+    })),
+  );
   return {
     format: "pi-workflow-privileged-source-snapshot-acceptance",
     productionAdmission: false,
@@ -391,7 +486,27 @@ async function sourceSnapshot(input) {
     cwdRelative: receipt.cwdRelative,
     snapshotValue: snapshotAfter,
     receiptHash: receipt.receiptHash,
+    auxiliarySnapshots,
   };
+}
+
+function execute(executable, argv) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(executable, argv, {
+      cwd: "/",
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { PATH: "/usr/bin", LANG: "C.UTF-8", LC_ALL: "C.UTF-8" },
+    });
+    let stderr = "";
+    child.stderr.on("data", chunk => {
+      stderr += chunk.toString("utf8");
+    });
+    child.once("error", reject);
+    child.once("close", code => {
+      if (code === 0) resolve();
+      else reject(new Error(stderr.trim() || `${executable} exited ${code}`));
+    });
+  });
 }
 
 function parseOptions(args) {

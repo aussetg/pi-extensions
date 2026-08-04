@@ -82,6 +82,7 @@ export class WorkflowProposalProjectionService {
       receipt: ProposalPhysicalObjectReceipt;
       path: string;
     };
+    artifactProposalRoot?: string;
     evidenceDirectory: string;
     publicationAttemptId?: string;
     signal?: AbortSignal;
@@ -224,7 +225,7 @@ export class WorkflowProposalProjectionService {
       ? await this.publishArtifacts({
           selection,
           inventory: state.inventory!,
-          proposalRoot: semanticRoot(
+          proposalRoot: input.artifactProposalRoot ?? semanticRoot(
             input.proposal.path,
             input.projectRelative ?? ".",
           ),

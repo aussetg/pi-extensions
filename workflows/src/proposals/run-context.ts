@@ -3,6 +3,9 @@ import { PROPOSAL_HANDOFF_POLICY_HASH } from "./handoff-contract.js";
 import { PROPOSAL_LIVE_APPLY_POLICY_HASH } from "./live-apply.js";
 import { stableHash } from "../utils/hashes.js";
 import { workflowManagedHostProjectId } from "../workspaces/btrfs-project-storage.js";
+import {
+  createWorkflowAuxiliaryRootsDeclaration,
+} from "../workspaces/auxiliary-roots.js";
 
 const HASH = /^sha256:[a-f0-9]{64}$/u;
 const PROJECT_ID = /^project_[a-f0-9]{32}$/u;
@@ -15,10 +18,12 @@ const PROJECT_ID = /^project_[a-f0-9]{32}$/u;
  */
 export interface WorkflowProposalRunContext {
   format: "pi-workflow-proposal-run-context";
-  formatVersion: 2;
+  formatVersion: 3;
   projectId: string;
   hostProjectRoot: string;
   hostProjectCwd: string;
+  auxiliaryRoots: string[];
+  auxiliaryRootsHash: string;
   databasePath: string;
   evidenceRoot: string;
   handoffPolicyHash: string;
@@ -30,6 +35,8 @@ export interface WorkflowProposalRunContext {
 export function createWorkflowProposalRunContext(input: {
   hostProjectRoot: string;
   hostProjectCwd: string;
+  auxiliaryRoots?: string[];
+  auxiliaryRootsHash?: string;
   databasePath: string;
   evidenceRoot: string;
   createdAt: string;
@@ -54,10 +61,14 @@ export function createWorkflowProposalRunContext(input: {
   }
   const body = {
     format: "pi-workflow-proposal-run-context" as const,
-    formatVersion: 2 as const,
+    formatVersion: 3 as const,
     projectId: workflowManagedHostProjectId(hostProjectRoot),
     hostProjectRoot,
     hostProjectCwd,
+    ...exactAuxiliaryDeclaration(
+      input.auxiliaryRoots ?? [],
+      input.auxiliaryRootsHash,
+    ),
     databasePath,
     evidenceRoot,
     handoffPolicyHash: PROPOSAL_HANDOFF_POLICY_HASH,
@@ -78,6 +89,8 @@ export function normalizeWorkflowProposalRunContext(
   }
   const value = input as Record<string, unknown>;
   const keys = [
+    "auxiliaryRoots",
+    "auxiliaryRootsHash",
     "contextHash",
     "createdAt",
     "databasePath",
@@ -93,7 +106,7 @@ export function normalizeWorkflowProposalRunContext(
   if (
     Object.keys(value).sort().join(",") !== keys.sort().join(",")
     || value.format !== "pi-workflow-proposal-run-context"
-    || value.formatVersion !== 2
+    || value.formatVersion !== 3
     || typeof value.projectId !== "string"
     || !PROJECT_ID.test(value.projectId)
     || typeof value.contextHash !== "string"
@@ -128,6 +141,10 @@ export function normalizeWorkflowProposalRunContext(
     projectId: value.projectId,
     hostProjectRoot,
     hostProjectCwd,
+    ...exactAuxiliaryDeclaration(
+      exactAuxiliaryRoots(value.auxiliaryRoots),
+      value.auxiliaryRootsHash,
+    ),
     databasePath,
     evidenceRoot,
     handoffPolicyHash: value.handoffPolicyHash,
@@ -141,6 +158,69 @@ export function normalizeWorkflowProposalRunContext(
     ...body,
     contextHash: value.contextHash,
   }) as WorkflowProposalRunContext;
+}
+
+function exactAuxiliaryRoots(value: unknown): string[] {
+  if (
+    !Array.isArray(value)
+    || value.length > 16
+    || value.some(entry => typeof entry !== "string")
+  ) {
+    throw new TypeError("Proposal auxiliary roots are invalid");
+  }
+  const roots = value as string[];
+  if (
+    [...roots].sort(compareUtf8).join("\0") !== roots.join("\0")
+    || new Set(roots).size !== roots.length
+  ) {
+    throw new TypeError("Proposal auxiliary roots are not canonical");
+  }
+  for (const root of roots) {
+    if (
+      !root
+      || root === "."
+      || root.startsWith("/")
+      || root.includes("\\")
+      || root.includes("//")
+      || root.split("/").some(component =>
+        component === "." || component === "..")
+    ) {
+      throw new TypeError("Proposal auxiliary root is invalid");
+    }
+  }
+  return [...roots];
+}
+
+function exactAuxiliaryDeclaration(
+  roots: string[],
+  expectedHash?: unknown,
+): { auxiliaryRoots: string[]; auxiliaryRootsHash: string } {
+  const declaration = createWorkflowAuxiliaryRootsDeclaration(roots);
+  if (
+    expectedHash !== undefined
+    && exactHash(expectedHash, "auxiliary roots hash")
+      !== declaration.declarationHash
+  ) {
+    throw new TypeError("Proposal auxiliary roots hash changed");
+  }
+  return {
+    auxiliaryRoots: declaration.roots.map(entry => entry.path),
+    auxiliaryRootsHash: declaration.declarationHash,
+  };
+}
+
+function compareUtf8(left: string, right: string): number {
+  return Buffer.compare(Buffer.from(left), Buffer.from(right));
+}
+
+function exactHash(value: unknown, label: string): string {
+  if (
+    typeof value !== "string"
+    || !HASH.test(value)
+  ) {
+    throw new TypeError(`Proposal ${label} is invalid`);
+  }
+  return value;
 }
 
 function exactAbsolute(value: unknown, label: string): string {

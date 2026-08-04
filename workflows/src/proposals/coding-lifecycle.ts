@@ -58,6 +58,7 @@ import type {
 
 export interface ProposalCodingCaptureResult {
   proposal: WorkflowProposalBtrfsObject;
+  semanticRoot?: string;
 }
 
 export interface ProposalCodingInventoryResult {
@@ -110,6 +111,11 @@ export interface ProposalCodingPhysicalBoundary {
     proposal: WorkflowProposalBtrfsObject;
     signal: AbortSignal;
   }): Promise<ProposalCodingInventoryResult>;
+  proposalRoot?(input: {
+    state: ProposalTransitionState;
+    proposal: WorkflowProposalBtrfsObject;
+    signal: AbortSignal;
+  }): Promise<string>;
   projectAndVerify(input: {
     state: ProposalTransitionState;
     signal: AbortSignal;
@@ -126,6 +132,7 @@ export interface ProposalCodingPhysicalBoundary {
     state: ProposalTransitionState;
     signal: AbortSignal;
   }): Promise<ProposalCodingApplicationResult>;
+  close?(): Promise<void>;
 }
 
 export interface WorkflowProposalCodingLifecycleOptions {
@@ -153,6 +160,7 @@ export class WorkflowProposalCodingLifecycle {
   private transitionId?: string;
   private writable?: WorkflowProposalBtrfsObject;
   private proposal?: WorkflowProposalBtrfsObject;
+  private proposalSemanticRoot?: string;
   private review?: ProposalReceiverVerificationReview;
   private producerRuntime?: ProposalCodingProducerRuntime;
 
@@ -268,7 +276,7 @@ export class WorkflowProposalCodingLifecycle {
             };
             if (!await intendedProposalChanged(
               this.options.project.accepted.path,
-              this.writable!.path,
+              this.producerRuntime?.workspace.root ?? this.writable!.path,
               params.intendedPaths,
             )) {
               throw new Error(
@@ -405,6 +413,7 @@ export class WorkflowProposalCodingLifecycle {
         throw new Error("Producer capture returned another immutable P");
       }
       this.proposal = captured.proposal;
+      this.proposalSemanticRoot = captured.semanticRoot;
       state = this.apply(
         state,
         "record-object",
@@ -419,6 +428,11 @@ export class WorkflowProposalCodingLifecycle {
         signal,
       );
     }
+    this.proposalSemanticRoot = await this.options.physical.proposalRoot?.({
+      state,
+      proposal: this.proposal,
+      signal,
+    }) ?? this.proposalSemanticRoot;
     if (!state.inventory || !state.protectedSet) {
       const observed = await this.options.physical.inventory({
         state,
@@ -611,9 +625,10 @@ export class WorkflowProposalCodingLifecycle {
         },
         proposal: {
           objectId: state.reservation.proposalObject.objectId,
-          rootPath: this.options.project.storage.objects.objectPath(
-            state.reservation.proposalObject.objectId,
-          ),
+          rootPath: this.proposalSemanticRoot
+            ?? this.options.project.storage.objects.objectPath(
+              state.reservation.proposalObject.objectId,
+            ),
           validate: async signal => {
             signal?.throwIfAborted();
           },

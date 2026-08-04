@@ -39,8 +39,10 @@ RestrictAddressFamilies=AF_UNIX
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH
-AmbientCapabilities=
+# CAP_FOWNER is required to snapshot a declared nested subvolume owned by the
+# storage UID. Paths still come only from the root-validated project binding.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_FOWNER
+AmbientCapabilities=CAP_FOWNER
 TasksMax=32
 MemoryMax=1G
 MemorySwapMax=0

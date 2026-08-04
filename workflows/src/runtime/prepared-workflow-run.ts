@@ -131,6 +131,13 @@ export async function executePreparedWorkflowRun(
         projectRelative: proposalSource.projectRelative,
         cwdRelative: proposalSource.cwdRelative,
         inspection: proposalSource.snapshot,
+        auxiliaryRoots: proposalSource.auxiliaryRoots.map(root => ({
+          semanticPath: root.semanticPath,
+          objectParent: path.dirname(root.objectRoot),
+          objectId: root.objectId,
+          projectRelative: root.projectRelative,
+          inspection: root.snapshot,
+        })),
         helperPath: path.join(
           path.dirname(sourceHelper!.helperPath),
           "workflow-idmap-mount",
@@ -405,6 +412,7 @@ export async function executePreparedWorkflowRun(
   } finally {
     replay?.close();
     await protocol.close();
+    await proposalPhysical?.close();
     proposalProject?.database.close();
   }
   } finally {

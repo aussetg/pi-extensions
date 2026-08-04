@@ -80,7 +80,7 @@ export async function launchWorkflowPrivilegedProposalCoordinator(
   });
   const physical = options.physical
     ?? new WorkflowPrivilegedPhysicalBroker(prepared.release.root);
-  const projectStore = await physical.ensureProjectStore(
+  const projectStores = await physical.ensureProjectStores(
     prepared.proposalContext,
     prepared.projectBinding,
   );
@@ -89,7 +89,7 @@ export async function launchWorkflowPrivilegedProposalCoordinator(
     runId,
     context: prepared.proposalContext,
     bindingRoot: policy.bindingRoot,
-    projectStore,
+    projectStores,
     onStage: timing.mark,
   });
   const unit = proposalCoordinatorUnitName(runId);
@@ -153,10 +153,10 @@ export async function launchWorkflowPrivilegedProposalCoordinator(
     "--property=TimeoutStopSec=10s",
     "--property=UMask=0027",
     "--property=NoNewPrivileges=yes",
-    // The idmapped-view helper writes the fixed 1000↔2000 uid_map. Several
-    // Protect* properties remove CAP_SETUID from the effective set, so restore
-    // only that capability through the service's ambient set.
-    "--property=AmbientCapabilities=CAP_SETUID",
+    // The coordinator writes the fixed 1000↔2000 uid_map and snapshots
+    // storage-UID subvolumes. Restore only those two required capabilities.
+    "--property=CapabilityBoundingSet=CAP_SETUID CAP_FOWNER",
+    "--property=AmbientCapabilities=CAP_SETUID CAP_FOWNER",
     // Mount-namespace properties are intentionally absent. The coordinator
     // creates fixed idmapped views under /run which PID 1 must see before it
     // binds them into the UID-2000 writer service.

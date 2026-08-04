@@ -160,6 +160,12 @@ export interface ProposalPublisher {
       path: string;
     };
     candidate: WorkflowProposalBtrfsObject;
+    auxiliaryRoots?: Array<{
+      semanticPath: string;
+      projectRelative: string;
+      proposal: WorkflowProposalBtrfsObject;
+      candidate: WorkflowProposalBtrfsObject;
+    }>;
     projectRelative?: string;
     evidenceDirectory: string;
     completedAt: string;
@@ -871,6 +877,24 @@ implements ProposalProjectionInspector {
           ...(signal ? { signal } : {}),
         })
       : await this.helper.inspectImmutablePath({
+          rootPath: object.path,
+          expectedRoot: objectAuthority(object),
+          semanticPath: object.projectRelative!,
+          ...(signal ? { signal } : {}),
+        });
+  }
+
+  async inspectRootIdentity(
+    object: ProposalProjectionObjectView,
+    signal?: AbortSignal,
+  ): Promise<BtrfsImmutablePathIdentity> {
+    return (object.projectRelative ?? ".") === "."
+      ? await this.helper.inspectImmutableRootIdentity({
+          rootPath: object.path,
+          expectedRoot: objectAuthority(object),
+          ...(signal ? { signal } : {}),
+        })
+      : await this.helper.inspectImmutablePathIdentity({
           rootPath: object.path,
           expectedRoot: objectAuthority(object),
           semanticPath: object.projectRelative!,

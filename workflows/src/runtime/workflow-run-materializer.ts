@@ -41,6 +41,9 @@ import {
 import {
   btrfsPhysicalAuthority,
 } from "../workspaces/btrfs-native.js";
+import {
+  readWorkflowAuxiliaryRoots,
+} from "../workspaces/auxiliary-roots.js";
 
 export interface WorkflowReplayBinding {
   sourceRunId: string;
@@ -126,10 +129,15 @@ export async function materializeWorkflowRun(
     const proposalNative = isProposalNativeWorkflow(
       options.template.invocation.workflowId,
     );
+    const auxiliaryRoots = proposalNative
+      ? await readWorkflowAuxiliaryRoots(sourceRoot)
+      : undefined;
     const proposalContext = proposalNative
       ? createWorkflowProposalRunContext({
           hostProjectRoot: sourceRoot,
           hostProjectCwd: sourceCwd,
+          auxiliaryRoots: auxiliaryRoots!.roots.map(entry => entry.path),
+          auxiliaryRootsHash: auxiliaryRoots!.declarationHash,
           databasePath: path.join(paths.root, "proposal.sqlite"),
           evidenceRoot: path.join(paths.root, "proposal-evidence"),
           createdAt,
