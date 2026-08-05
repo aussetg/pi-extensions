@@ -7,7 +7,7 @@ import {
 import {
   CURRENT_SESSION_VERSION,
   createAgentSession,
-  createExtensionRuntime,
+  DefaultResourceLoader,
   ModelRuntime,
   SessionManager,
   SettingsManager,
@@ -46,6 +46,14 @@ type SdkModel = NonNullable<CreateAgentSessionOptions["model"]>;
 interface WorkerSession {
   subscribe(listener: (event: AgentSessionEvent) => void): () => void;
   prompt(text: string, options?: { expandPromptTemplates?: boolean }): Promise<void>;
+  bindExtensions?(bindings: {
+    mode: "print";
+    onError(error: {
+      extensionPath: string;
+      event: string;
+      error: string;
+    }): void;
+  }): Promise<void>;
   dispose(): void;
   getActiveToolNames(): string[];
   getAllTools(): Array<{ name: string; parameters: unknown }>;
@@ -75,23 +83,55 @@ export interface SdkAgentWorkerDependencies {
   now?: () => Date;
 }
 
-/** A loader with no discovery path at all. Credentials/model routing are separate SDK services. */
-export function createIsolatedAgentResourceLoader(systemPrompt: string): ResourceLoader {
-  if (typeof systemPrompt !== "string" || !systemPrompt.trim()) throw new TypeError("Agent system prompt is empty");
-  const extensions = { extensions: [], errors: [], runtime: createExtensionRuntime() };
-  return Object.freeze({
-    getExtensions: () => extensions,
-    getSkills: () => ({ skills: [], diagnostics: [] }),
-    getPrompts: () => ({ prompts: [], diagnostics: [] }),
-    getThemes: () => ({ themes: [], diagnostics: [] }),
-    getAgentsFiles: () => ({ agentsFiles: [] }),
-    getSystemPrompt: () => systemPrompt,
-    getSystemPromptSource: () => undefined,
-    getAppendSystemPrompt: () => [],
-    getAppendSystemPromptSources: () => [],
-    extendResources: () => {},
-    reload: async () => {},
+const RESERVED_WORKER_EXTENSION_TOOLS = new Set([
+  "workflow",
+  "workflow_draft",
+]);
+
+/**
+ * Load the same trusted project/user extensions as Pi while keeping skills,
+ * prompts, themes, context discovery, and the workflow launcher itself out of
+ * a child worker. Extension selection will become an explicit profile policy;
+ * for now every enabled extension except this one is passed through.
+ */
+export async function createWorkerResourceLoader(input: {
+  cwd: string;
+  agentDir: string;
+  systemPrompt: string;
+}): Promise<ResourceLoader> {
+  if (!input.systemPrompt.trim()) {
+    throw new TypeError("Agent system prompt is empty");
+  }
+  const cwd = path.resolve(input.cwd);
+  const agentDir = path.resolve(input.agentDir);
+  const workflowExtensionRoot = path.join(
+    agentDir,
+    "extensions",
+    "workflows",
+  );
+  const discoverySettings = SettingsManager.create(cwd, agentDir);
+  discoverySettings.setProjectTrusted(true);
+  const loader = new DefaultResourceLoader({
+    cwd,
+    agentDir,
+    settingsManager: discoverySettings,
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+    systemPrompt: input.systemPrompt,
+    extensionsOverride(result) {
+      return {
+        ...result,
+        extensions: result.extensions.filter(extension =>
+          !containedBy(workflowExtensionRoot, extension.resolvedPath)
+          && ![...extension.tools.keys()].some(name =>
+            RESERVED_WORKER_EXTENSION_TOOLS.has(name))),
+      };
+    },
   });
+  await loader.reload();
+  return loader;
 }
 
 export async function runSdkAgentWorker(
@@ -119,7 +159,16 @@ export async function runSdkAgentWorker(
       request,
       dependencies.semanticTools ?? createSdkSemanticTools(protocol, request),
     );
-    const activeToolNames = [...request.tools.map((tool) => tool.name), ...TERMINAL_TOOL_NAMES];
+    const resourceLoader = await createWorkerResourceLoader({
+      cwd: request.workspace.cwd,
+      agentDir,
+      systemPrompt: buildSystemPrompt(request),
+    });
+    reportExtensionLoadErrors(resourceLoader);
+    const activeToolNames = workerActiveToolNames(
+      request,
+      resourceLoader,
+    );
     if (activeToolNames.includes("workflow")) throw new Error("The workflow tool is never available to an SDK agent worker");
     const settingsManager = SettingsManager.inMemory({
       compaction: { enabled: true },
@@ -145,7 +194,6 @@ export async function runSdkAgentWorker(
     const model = dependencies.resolveModel
       ? dependencies.resolveModel(request, agentDir)
       : resolvePinnedModel(request, modelRuntime);
-    const resourceLoader = createIsolatedAgentResourceLoader(buildSystemPrompt(request));
     const createSession = dependencies.createSession ?? (createAgentSession as SdkAgentWorkerDependencies["createSession"]);
     const created = await createSession!({
       cwd: request.workspace.cwd,
@@ -160,11 +208,16 @@ export async function runSdkAgentWorker(
       tools: activeToolNames,
       customTools: [...semanticTools, ...terminal.tools],
     });
-    if (created.extensionsResult.extensions.length || created.extensionsResult.errors.length) {
-      throw new Error("SDK agent resource isolation admitted an ambient extension");
-    }
     session = created.session;
-    assertExactActiveTools(session, activeToolNames, request);
+    await session.bindExtensions?.({
+      mode: "print",
+      onError: reportExtensionRuntimeError,
+    });
+    assertExactActiveTools(
+      session,
+      workerActiveToolNames(request, resourceLoader),
+      request,
+    );
     assertExactRoute(session, request);
     unsubscribe = session.subscribe((event) => events.observe(event, terminal.committedFinish()));
     await events.emit({ type: "execution-start", pid: process.pid });
@@ -804,13 +857,62 @@ function exactSemanticTools(request: AgentExecutionRequest, supplied: ToolDefini
   return selected;
 }
 
+function workerActiveToolNames(
+  request: AgentExecutionRequest,
+  resourceLoader: ResourceLoader,
+): string[] {
+  const names = new Set([
+    ...request.tools.map(tool => tool.name),
+    ...TERMINAL_TOOL_NAMES,
+  ]);
+  for (const extension of resourceLoader.getExtensions().extensions) {
+    for (const name of extension.tools.keys()) {
+      if (RESERVED_WORKER_EXTENSION_TOOLS.has(name)) {
+        throw new Error(
+          `Worker extension ${extension.path} registered reserved tool ${name}`,
+        );
+      }
+      names.add(name);
+    }
+  }
+  return [...names];
+}
+
+function reportExtensionLoadErrors(resourceLoader: ResourceLoader): void {
+  for (const error of resourceLoader.getExtensions().errors.slice(0, 32)) {
+    process.stderr.write(
+      `Worker extension load failed: ${bounded(
+        `${error.path}: ${error.error}`,
+        2_000,
+      )}\n`,
+    );
+  }
+}
+
+function reportExtensionRuntimeError(error: {
+  extensionPath: string;
+  event: string;
+  error: string;
+}): void {
+  process.stderr.write(
+    `Worker extension ${bounded(error.event, 128)} failed: ${bounded(
+      `${error.extensionPath}: ${error.error}`,
+      2_000,
+    )}\n`,
+  );
+}
+
 function assertExactActiveTools(session: WorkerSession, expected: string[], request: AgentExecutionRequest): void {
   const active = [...session.getActiveToolNames()].sort();
   const wanted = [...expected].sort();
   if (stableHash(active) !== stableHash(wanted)) throw new Error(`Pi SDK activated unexpected tools: ${active.join(", ")}`);
-  if (active.includes("workflow")) throw new Error("Pi SDK exposed forbidden workflow authority");
+  if (active.some(name => RESERVED_WORKER_EXTENSION_TOOLS.has(name))) {
+    throw new Error("Pi SDK exposed forbidden workflow authority");
+  }
   const catalog = new Map(session.getAllTools().map((tool) => [tool.name, tool]));
-  if (catalog.has("workflow")) throw new Error("Pi SDK registered forbidden workflow authority");
+  if ([...RESERVED_WORKER_EXTENSION_TOOLS].some(name => catalog.has(name))) {
+    throw new Error("Pi SDK registered forbidden workflow authority");
+  }
   for (const descriptor of request.tools) {
     const tool = catalog.get(descriptor.name);
     if (!tool) throw new Error(`Pi SDK omitted admitted tool ${descriptor.name}`);
@@ -847,11 +949,23 @@ function buildSystemPrompt(request: AgentExecutionRequest): string {
     request.workspace.mode === "proposal"
         ? "You are working in a provisional proposal workspace. Never claim to have edited the live project."
         : "You are inspecting an immutable project snapshot. Do not attempt to modify it.",
-    "Use only the active tools and pinned artifact inputs. No ambient extensions, skills, prompts, themes, or context exist.",
+    "Use only the active tools, enabled worker extensions, and pinned artifact inputs. No ambient skills, prompts, themes, or context exist.",
     "When an immutable artifact is required, write it below /outputs and call publish_artifact with its relative path.",
     "Assistant final text is evidence only and never completes this task. Call finish_work with the exact requested schema to complete successfully.",
     context ? `# Pinned project guidance\n${context}` : "",
   ].filter(Boolean).join("\n\n");
+}
+
+function containedBy(root: string, target: string): boolean {
+  const relative = path.relative(root, path.resolve(target));
+  return (
+    relative === ""
+    || (
+      relative !== ".."
+      && !relative.startsWith(`..${path.sep}`)
+      && !path.isAbsolute(relative)
+    )
+  );
 }
 
 async function dispatchInstruction(session: WorkerSession, request: AgentExecutionRequest): Promise<void> {

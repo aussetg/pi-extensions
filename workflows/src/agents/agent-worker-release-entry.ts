@@ -1,4 +1,9 @@
+import { registerBunOAuthFlows } from "@earendil-works/pi-ai/bun-oauth";
 import { agentWorkerMain } from "./sdk-worker.js";
+
+// The sealed release has no installed node_modules. Register every provider
+// OAuth flow statically so auth never falls back to a relative package import.
+registerBunOAuthFlows();
 
 try {
   process.exitCode = await agentWorkerMain(process.argv.slice(2));

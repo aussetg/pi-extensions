@@ -1714,10 +1714,26 @@ async function copyStableDatabaseFile(
       || before.isSymbolicLink()
       || before.nlink !== 1
       || (before.mode & 0o022) !== 0
-      || before.size < 1
+      || (!optional && before.size < 1)
       || before.size > 2 * 1024 * 1024 * 1024
     ) {
       throw new Error(`Proposal terminal database file is unsafe: ${sourcePath}`);
+    }
+    if (optional && before.size === 0) {
+      const after = await source.stat();
+      if (
+        after.dev !== before.dev
+        || after.ino !== before.ino
+        || after.size !== 0
+        || after.mtimeMs !== before.mtimeMs
+        || after.ctimeMs !== before.ctimeMs
+      ) {
+        throw new Error(
+          `Proposal terminal database changed during snapshot: ${sourcePath}`,
+        );
+      }
+      await fs.promises.rm(targetPath);
+      return;
     }
     const buffer = Buffer.allocUnsafe(1024 * 1024);
     let position = 0;

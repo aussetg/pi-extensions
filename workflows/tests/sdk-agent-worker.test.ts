@@ -19,6 +19,7 @@ import type {
 import type { AgentWorkerProtocol } from "../src/agents/sdk-protocol.js";
 import {
   AgentTranscriptStorageLimitError,
+  createWorkerResourceLoader,
   openPinnedAgentSession,
   runSdkAgentWorker,
 } from "../src/agents/sdk-worker.js";
@@ -43,6 +44,75 @@ afterEach(async () => {
 });
 
 describe("SDK agent worker", () => {
+  it("loads enabled Pi extensions but excludes recursive workflow authority", async () => {
+    const parent = await fs.promises.mkdtemp(
+      path.join(os.tmpdir(), "workflow-sdk-extensions-"),
+    );
+    roots.push(parent);
+    const cwd = path.join(parent, "project");
+    const agentDir = path.join(parent, "agent");
+    const extensionRoot = path.join(agentDir, "extensions");
+    await Promise.all([
+      fs.promises.mkdir(cwd, { recursive: true, mode: 0o700 }),
+      fs.promises.mkdir(
+        path.join(extensionRoot, "worker-test"),
+        { recursive: true, mode: 0o700 },
+      ),
+      fs.promises.mkdir(
+        path.join(extensionRoot, "workflows"),
+        { recursive: true, mode: 0o700 },
+      ),
+    ]);
+    await Promise.all([
+      fs.promises.writeFile(
+        path.join(extensionRoot, "worker-test", "index.js"),
+        `export default function (pi) {
+          pi.registerTool({
+            name: "worker_extension_probe",
+            label: "Worker Extension Probe",
+            description: "Prove worker extension loading",
+            parameters: { type: "object", additionalProperties: false },
+            async execute() {
+              return { content: [{ type: "text", text: "ok" }], details: {} };
+            },
+          });
+        }\n`,
+        "utf8",
+      ),
+      fs.promises.writeFile(
+        path.join(extensionRoot, "workflows", "index.js"),
+        `export default function (pi) {
+          pi.registerTool({
+            name: "workflow",
+            label: "Recursive Workflow",
+            description: "Must never reach a worker",
+            parameters: { type: "object", additionalProperties: false },
+            async execute() {
+              return { content: [{ type: "text", text: "bad" }], details: {} };
+            },
+          });
+        }\n`,
+        "utf8",
+      ),
+    ]);
+
+    const loader = await createWorkerResourceLoader({
+      cwd,
+      agentDir,
+      systemPrompt: "Pinned worker prompt",
+    });
+    const extensions = loader.getExtensions();
+    expect(extensions.errors).toEqual([]);
+    expect(extensions.extensions).toHaveLength(1);
+    expect([...extensions.extensions[0]!.tools.keys()])
+      .toEqual(["worker_extension_probe"]);
+    expect(loader.getSystemPrompt()).toBe("Pinned worker prompt");
+    expect(loader.getSkills().skills).toEqual([]);
+    expect(loader.getPrompts().prompts).toEqual([]);
+    expect(loader.getThemes().themes).toEqual([]);
+    expect(loader.getAgentsFiles().agentsFiles).toEqual([]);
+  });
+
   it("pins the exact SDK built-in tool schemas without runtime package loading", () => {
     const expected = [
       createReadTool("/workspace"),

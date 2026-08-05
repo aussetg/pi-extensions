@@ -320,26 +320,10 @@ export async function executePreparedWorkflowRun(
                 }`
               : prompt,
           beforeFinish: async request => {
-            const state = proposalLifecycle!.state();
-            if (
-              request.binding.selector
-                === "builtin:proposal-producer"
-              && !proposalLifecycle!.producerHandoffCommitted()
-            ) {
-              throw new Error(
-                "Commit producer_handoff before finish_work",
-              );
-            }
-            if (
-              request.binding.selector
-                === "builtin:proposal-receiver"
-              && state.status !== "accepted"
-              && state.status !== "rejected"
-            ) {
-              throw new Error(
-                "Commit one exact proposal disposition before finish_work",
-              );
-            }
+            assertProposalAgentFinishReady(
+              proposalLifecycle!,
+              request.binding.selector,
+            );
           },
           afterFinish: async (request, finish) => {
             if (
@@ -451,6 +435,29 @@ export async function executePreparedWorkflowRun(
   }
   } finally {
     await sourceView?.close();
+  }
+}
+
+export function assertProposalAgentFinishReady(
+  lifecycle: Pick<
+    WorkflowProposalCodingLifecycle,
+    "producerHandoffCommitted" | "state"
+  >,
+  selector: string,
+): void {
+  if (
+    selector === "builtin:proposal-producer"
+    && !lifecycle.producerHandoffCommitted()
+  ) {
+    throw new Error("Commit producer_handoff before finish_work");
+  }
+  if (selector === "builtin:proposal-receiver") {
+    const state = lifecycle.state();
+    if (state.status !== "accepted" && state.status !== "rejected") {
+      throw new Error(
+        "Commit one exact proposal disposition before finish_work",
+      );
+    }
   }
 }
 

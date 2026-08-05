@@ -13,6 +13,16 @@ const temporary = path.join(root, `.dist-${process.pid}`);
 const runtimeDependencyPackages = await dependencyPackageRoots();
 const sourceHash = await releaseSourceHash();
 const runtimeVersion = sourceHash.slice("sha256:".length, "sha256:".length + 32);
+const piExtensionLoader = path.join(
+  root,
+  "node_modules",
+  "@earendil-works",
+  "pi-coding-agent",
+  "dist",
+  "core",
+  "extensions",
+  "loader.js",
+);
 
 await fs.promises.rm(temporary, { recursive: true, force: true });
 await fs.promises.mkdir(temporary, { recursive: true });
@@ -856,7 +866,7 @@ async function bundlePrivilegedRuntime(releaseRoot) {
                 /^\.\.\/(persistence\/workflow-invocation|definition\/workflow-frontend)\.js(?:\?v=[a-f0-9]{32})?$/,
             }, args => ({ path: args.path, external: true }));
           },
-        }],
+        }, sealedExtensionVirtualModulesPlugin()],
         banner: {
           js: [
             "import { createRequire as __piCreateRequire } from \"node:module\";",
@@ -979,6 +989,34 @@ async function bundlePrivilegedRuntime(releaseRoot) {
   } finally {
     await fs.promises.rm(output, { recursive: true, force: true });
   }
+}
+
+function sealedExtensionVirtualModulesPlugin() {
+  return {
+    name: "sealed-extension-virtual-modules",
+    setup(build) {
+      build.onLoad({ filter: /[/\\]core[/\\]extensions[/\\]loader\.js$/ },
+        async args => {
+          if (path.resolve(args.path) !== path.resolve(piExtensionLoader)) {
+            return undefined;
+          }
+          const source = await fs.promises.readFile(args.path, "utf8");
+          const needle =
+            "...(isBunBinary ? { virtualModules: VIRTUAL_MODULES, tryNative: false } : { alias: getAliases() }),";
+          const replacement =
+            "...((isBunBinary || globalThis.PI_WORKFLOW_SEALED_PROPOSAL_RUNTIME === true) ? { virtualModules: VIRTUAL_MODULES, tryNative: false } : { alias: getAliases() }),";
+          if (source.split(needle).length !== 2) {
+            throw new Error(
+              "Pi extension loader virtual-module boundary changed shape",
+            );
+          }
+          return {
+            contents: source.replace(needle, replacement),
+            loader: "js",
+          };
+        });
+    },
+  };
 }
 
 async function compileNativeProgram(sourcePath, targetPath, libraries = []) {

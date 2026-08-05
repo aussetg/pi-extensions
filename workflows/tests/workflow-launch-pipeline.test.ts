@@ -23,6 +23,7 @@ import {
   materializeWorkflowRun,
 } from "../src/runtime/workflow-run-materializer.js";
 import {
+  assertProposalAgentFinishReady,
   executePreparedWorkflowRun,
 } from "../src/runtime/prepared-workflow-run.js";
 import { stableHash } from "../src/utils/hashes.js";
@@ -53,6 +54,28 @@ afterEach(async () => {
 });
 
 describe("workflow launch pipeline", () => {
+  it("allows pre-proposal agents to finish before lifecycle initialization", () => {
+    const lifecycle = {
+      producerHandoffCommitted: vi.fn(() => false),
+      state: vi.fn(() => {
+        throw new Error("Proposal coding lifecycle is not initialized");
+      }),
+    };
+
+    expect(() => assertProposalAgentFinishReady(
+      lifecycle,
+      "builtin:researcher",
+    )).not.toThrow();
+    expect(lifecycle.producerHandoffCommitted).not.toHaveBeenCalled();
+    expect(lifecycle.state).not.toHaveBeenCalled();
+
+    expect(() => assertProposalAgentFinishReady(
+      lifecycle,
+      "builtin:proposal-producer",
+    )).toThrow("Commit producer_handoff before finish_work");
+    expect(lifecycle.state).not.toHaveBeenCalled();
+  });
+
   it("prepares exact launch authority without retaining a Pi context", async () => {
     const fixture = await launchFixture();
     const template = await prepare(fixture);

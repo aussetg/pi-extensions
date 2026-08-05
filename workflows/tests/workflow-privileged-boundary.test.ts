@@ -86,6 +86,17 @@ describe("privileged workflow boundary", () => {
     expect(release.manifest.bundledRuntime.bytes).toBeLessThan(
       release.manifest.dependencies.bytes,
     );
+    const agentBundle = await fs.promises.readFile(
+      path.join(
+        release.root,
+        "src",
+        "agents",
+        "agent-worker-entry.js",
+      ),
+      "utf8",
+    );
+    expect(agentBundle).toContain("app_EMoamEEZ73f0CkXaXp7hrann");
+    expect(agentBundle).not.toContain('resolve("typebox")');
     expect(release.manifest.files.map(entry => entry.path)).toContain(
       "systemd/pi-workflow-privileged-launch.socket",
     );
