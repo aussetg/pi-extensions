@@ -1,329 +1,438 @@
 # Workflow security model
 
-## Scope and support
+This document is the normative security contract for the workflow extension.
+Implementation details are in [WORKSPACE.md](WORKSPACE.md) and
+[ORCHESTRATION.md](ORCHESTRATION.md).
 
-This extension is defense in depth for one trusted Linux user on one workstation. It is not a
-multi-user service, a privilege boundary against the account that runs Pi, or a portable sandbox.
-Only the current checkout, pinned dependencies, public workflow API, and current SQLite layout are
-supported. There are no compatibility or security updates for old storage schemas.
+## Scope
 
-The extension module itself executes with the full permissions of the Pi process. Review changes to
-this repository and its dependencies before loading it. The restrictions below apply to validated
-workflow definitions and spawned effects; they do not sandbox a malicious extension implementation.
+The extension provides defense in depth for one trusted Linux user on one
+workstation. It is not:
 
-For private security reports, send a minimal reproducer through the same private channel used to
-share this repository. Do not include provider credentials, private prompts, run databases, or
-project snapshots unless they have been sanitized. There is no public vulnerability-response SLA.
+- a multi-user or multi-tenant service;
+- a privilege boundary against the account that runs Pi;
+- a boundary against root;
+- a sandbox for a malicious Pi extension implementation; or
+- a portable workflow engine.
+
+The extension module itself runs with the Pi process's user authority. Review
+this checkout and its pinned dependencies before loading it. The restrictions
+below apply to validated workflow definitions, model workers, effects,
+proposal services, schedules, and the reviewed privileged boundary.
+
+Only the current source, release format, policies, and SQLite schemas are
+supported. There are no compatibility or security updates for old storage
+formats.
+
+For private security reports, use the same private channel used for this
+repository. Do not include unsanitized credentials, prompts, transcripts,
+databases, snapshots, or project files. There is no public
+vulnerability-response SLA.
+
+## Production status
+
+All checked-in privileged release, proposal, inventory, projection,
+verification, settlement, live-apply, and installation records require:
+
+```text
+productionAdmission: false
+```
+
+The root installer accepts only `guest` or `disposable-host` test admission.
+Kernel-lab acceptance evidence does not authorize production mutation. Any
+production enablement requires a separate review and an explicit policy
+change; it must not arise from an environment variable, caller argument, or
+successful test alone.
+
+Read-only workflows and user-manager schedules remain available without
+granting proposal mutation authority.
 
 ## Trust and authority boundaries
 
-- **Installed workflow source is reviewed policy.** It can choose descriptors, control flow,
-  resource selectors, candidate scopes, human interactions, and apply sites. Invocation arguments
-  are untrusted data validated against the exact installed input schema.
-- **Draft source is inert.** Validation parses and reviews it but never calls `run()`. It becomes
-  installed policy only after an exact human promotion challenge succeeds.
-- **Agent and provider output is untrusted.** Assistant prose is never completion authority. An
-  agent operation succeeds only after the host commits a `finish_work` receipt whose payload matches
-  the admitted output schema.
-- **Human control belongs to the primary Pi session.** Models cannot approve apply, promote drafts,
-  or delete runs. Control requests and exact challenge hashes are committed to SQLite.
-- **Project resources require Pi project trust.** Project definitions, agent/command/verification/
-  measurement profiles, and project drafts are neither enumerated nor used before trust is active.
-- **`run.sqlite` is the mutable authority.** Artifact bodies, sessions, manifests, snapshots, and
-  checkpoints are accepted only through exact database records, paths, sizes, and digests.
+- **Installed workflow source is reviewed policy.** It can select
+  descriptors, control flow, resources, and proposal semantics. Invocation
+  arguments are untrusted data validated against the installed schema.
+- **Draft source is inert.** Validation parses and reviews it but never calls
+  `run()`. Only an exact human promotion transaction installs it.
+- **Model and provider output is untrusted.** Assistant prose is never
+  completion, selection, settlement, or apply authority.
+- **Human control belongs to the primary Pi session.** Models cannot promote
+  drafts, create or change schedules, answer `flow.ask()`, delete runs, or
+  enable production admission.
+- **Project resources require Pi project trust.** Project workflows, drafts,
+  profiles, routes, and resources are unavailable before trust.
+- **SQLite is mutable semantic authority.** Filesystem bodies, sessions,
+  artifacts, receipts, and Btrfs objects are accepted only through exact
+  database records, canonical hashes, and physical identity.
+- **Root-owned records are privileged authority.** Release attestations, run
+  bindings, source receipts, terminal evidence, and cleanup receipts cannot be
+  inferred from user-owned names.
+- **Physical paths are derived.** Privileged callers submit an exact run ID,
+  never an arbitrary path, executable, identity, unit property, mount option,
+  or operation.
 
-The `workflow` model tool accepts only a model-exposed installed name, its exact JSON arguments, and
-delivery mode. The `workflow_draft` tool can stage or validate source but has no promotion,
-installation, approval, exposure, or execution operation.
+The model-facing `workflow` tool accepts only one exposed installed ID, exact
+JSON arguments, and delivery mode. `workflow_draft` can stage or validate
+source but cannot promote, expose, approve, install, or execute it.
 
-## Workflow language containment
+## Unix identities and capabilities
 
-`.flow.ts` accepts erasable TypeScript and one virtual `pi/workflows` import. Strict typechecking and
-static review derive every agent profile, command profile, verification profile, measurement class,
-workspace mode, network grant, human interaction, and apply site before launch.
+Proposal execution uses distinct identities:
 
-Workflow source has no ambient imports or direct process, filesystem, socket, environment, clock,
-randomness, code-generation, or workflow-launch primitive. The reviewed JavaScript control program
-runs in a separate memory-bounded child with frozen globals, string/Wasm code generation disabled,
-bounded typed messages, a synchronous-segment watchdog, and host admission limits for effectful
-loops.
+| Component | Identity and privilege |
+| --- | --- |
+| Pi, materializer, semantic coordinator, provider, and run databases | UID/GID 1000. Proposal coordinator has `NoNewPrivileges=yes` and empty capability masks. |
+| Proposal writer | UID/GID 2000 with one admitted writable W view. |
+| Persistent launch broker | Root with only the capabilities required for source registration, snapshots, custody publication, and privileged reconciliation. It does not execute workflow semantics. |
+| Native physical broker | Root and the only long-lived process retaining `CAP_SYS_ADMIN`; fixed native operations only. |
+| Physical workers | Installed binaries with operation-specific descriptors, argv, identities, and dropped capability sets. |
 
-Static purity and capture analysis follows local helper calls and returned aliases. Effectful helper
-graphs must be finite and nonrecursive. Keyed `parallel`, keyed `map`, and candidate callbacks create
-separately checked capture boundaries. Concurrent callbacks cannot mutate captured state or share a
-mutable workspace capability.
+The physical socket admits UID/GID 1000 only from the exact
+`pi-workflow-proposal-coordinator-<run>.service` system cgroup. Peer
+credentials alone are insufficient.
 
-Descriptors and runtime values are host-minted capabilities. Plain objects that resemble agent
-tasks, artifacts, candidates, workspaces, verification receipts, measurements, accepted candidates,
-or apply receipts carry no authority. Foreign, stale, revoked, malformed, or cross-run capabilities
-fail closed.
+There is no broad Polkit rule, unrestricted `sudo`, public root command
+runner, arbitrary `systemd-run`, or caller-selected systemd property surface.
+
+The physical broker necessarily shares the host mount namespace so reviewed
+idmapped mounts are visible to PID 1 when it launches subordinate services.
+That exception is isolated to the native broker. The broker's API manifest
+binds exact source, executable, protocol, role, and capability hashes.
+
+## Release and privileged admission
+
+Complete dependency and release verification occurs before installation.
+Installation:
+
+1. validates the exact dependency and release inventory;
+2. installs a root-owned content-addressed release;
+3. installs no `node_modules` tree;
+4. enables fs-verity on every release file;
+5. writes and seals a canonical v2 attestation;
+6. seals the native workers, systemd units, and launch configuration;
+7. prewarms a bounded root-owned read-only Node compile cache; and
+8. restarts brokers before publishing the new identity.
+
+The native launch gate requires fs-verity for the attestation, release
+manifest, and privileged runtime entry. The persistent broker validates and
+caches immutable release identity at startup.
+
+The public launch socket accepts exactly:
+
+```text
+launch-v1 flow_<32 lowercase hex>\n
+```
+
+The native gate verifies `SO_PEERCRED` UID/GID 1000, exact 48-byte framing,
+and absence of trailing data. Root then validates:
+
+- the fixed run root and exact run ID;
+- the `run.sqlite` inode and small canonical run records;
+- one of the four fixed proposal-native built-ins;
+- source, transformed executable, definition, and invocation hashes against
+  install-time authority;
+- project and ancestor binding;
+- test admission mode and `productionAdmission: false`; and
+- the durable root-owned run binding.
+
+Per-launch checks do not walk the dependency tree or reconstruct workflow
+source through the TypeScript frontend. Full semantic validation remains in
+the capless UID-1000 runtime.
+
+## Workflow-language containment
+
+`.flow.ts` accepts erasable TypeScript and one virtual `pi/workflows` import.
+Strict typechecking and static review derive every profile, command,
+workspace, network grant, resource, and human interaction before launch.
+
+Workflow source has no ambient imports or direct process, filesystem, socket,
+environment, clock, randomness, dynamic code, or workflow-launch primitive.
+The reviewed control program runs in a separate memory-bounded child with:
+
+- frozen globals;
+- string and Wasm code generation disabled;
+- bounded typed messages;
+- a synchronous-segment watchdog; and
+- host admission limits for loops, operations, branches, and effects.
+
+Static purity and capture analysis follows local helper calls and returned
+aliases. Effectful helper graphs must be finite and nonrecursive. Keyed
+`parallel` and `map` form separately checked capture boundaries. Concurrent
+callbacks cannot mutate captured state or share mutable authority.
+
+Descriptors and runtime products are host-minted capabilities. Plain objects
+that resemble agents, artifacts, workspaces, proposals, or launch snapshots
+have no authority. Foreign, stale, revoked, malformed, or cross-run
+capabilities fail closed.
 
 ## Agent execution and credentials
 
-Each logical agent has a pinned semantic profile, exact provider/model/thinking route, fixed tool
-schemas, workspace authority, and network authority. The visible tools are the intersection of:
+Each logical agent has a pinned profile, exact provider/model/thinking route,
+fixed tool schemas, workspace authority, and network authority. The visible
+tools are the intersection of:
 
-1. the semantic profile's maximum tool set;
-2. snapshot/candidate and mediated-network authority admitted by the descriptor; and
-3. the executor's fixed tool catalog.
+1. the profile's maximum tool set;
+2. admitted snapshot/proposal and mediated-network authority; and
+3. the executor's fixed catalog.
 
-There is no `workflow` tool in an agent session. The SDK worker uses in-memory Pi settings, an
-explicit resource loader, and a run-owned session manager; it does not discover ambient extensions,
-skills, prompts, themes, or project context.
+Agent sessions never receive the `workflow` tool. The SDK worker uses
+in-memory Pi settings, an explicit resource loader, and a run-owned parentless
+session. It does not discover ambient extensions, skills, prompts, themes, or
+project context.
 
-The agent Bubblewrap sandbox mounts only the runtime, exact workspace, read-only artifact inputs,
-output staging, persistent run-owned session, protocol socket, and selected Pi auth/model files.
-Snapshot workspaces are read-only; candidate workspaces are writable only for agents granted
-candidate authority.
+Workers run in hardened systemd services. Proposal providers receive only a
+read-only semantic workspace; mutation crosses a bounded coordinator protocol
+to UID-2000 writer service. Local read tools are bounded mediators.
+`workspace_command` starts a separate networkless service.
 
-Each execution may retain at most 256 nonterminal protocol receipts and publish at most 64
-artifacts totaling 64 MiB. Each published body is capped at 2 MiB. `finish_work` remains available
-after the nonterminal receipt budget is exhausted.
+The agent service retains network access for provider transport. The model
+does not receive an arbitrary network or shell tool. Kagi search/fetch is
+coordinator-mediated. This is capability containment, not a general outbound
+firewall for trusted provider runtime code.
 
-The agent sandbox intentionally retains network access for provider transport. The model receives no
-arbitrary network or shell tool: `web_search` and `web_fetch` are coordinator-mediated Kagi calls,
-and `workspace_command` starts a separate networkless service. This is capability containment, not a
-general egress firewall for trusted worker code.
+The coordinator forwards only a fixed set of provider environment variables.
+The worker mounts the agent directory read-only and copies the selected
+provider credentials from a safe owner-only `auth.json` into an in-memory
+credential store. `models.json` is read-only. Credential values are
+operational input: they are not semantic replay identity, artifact content,
+or proposal evidence.
 
-The coordinator forwards only a fixed set of bounded provider API-key environment variables and an
-optional Kagi key. The worker may bind Pi's `auth.json` read-write so Pi can maintain authentication,
-and binds `models.json` read-only. Credential contents are operational input: they are not copied into
-artifacts, hashed into replay identity, or used as semantic evidence. Run directories are not a safe
-place to store secrets deliberately returned by a model.
+Run directories and transcripts are not secret stores. A model can disclose
+secrets that appear in its prompt or tool results; the runtime does not
+provide general secret redaction.
 
-Agent completion, progress, and evidence use bounded host tools:
+Agent success requires a host-committed `finish_work` receipt whose payload
+matches the admitted schema. Progress, logs, and artifacts do not change
+workflow branching before completion. Tool-call IDs are idempotent: exact
+repeats return the committed response and conflicting repeats fail.
 
-- `finish_work` commits the only result authority;
-- `report_progress`, `log_result`, and `publish_artifact` record bounded evidence but do not change
-  workflow branching before completion;
-- tool-call IDs are idempotent: exact repeats return the committed response and conflicting repeats
-  fail;
-- an effect intent without a receipt after a crash is quarantined and pauses the hierarchy instead
-  of blindly repeating an operation with unknown outcome.
-
-Provider retries, compaction, worker crashes, and service failures reopen and append to the same
-persistent Pi session. Workflow sessions are parentless: the worker rejects legacy or forked
-headers rather than copying inherited history. A 32 MiB pre-append ceiling stops a session before
-its transcript can grow without bound. Three consecutive clean yields without a finish receipt or
-meaningful progress pause the operation while preserving its session and workspace.
+An effect intent without a receipt after a crash is quarantined rather than
+blindly retried. Sessions, retries, clean yields, tool receipts, command
+output, artifacts, memory, tasks, CPU, and wall time are bounded.
 
 ## Filesystem isolation
 
-Launch requires the live project and run root on one Btrfs filesystem. Every admitted regular file
-is cloned with `COPYFILE_FICLONE_FORCE`; the destination inode is then hashed. VCS internals and
-workflow state directories are excluded and recorded. Escaping symlinks, special files, source
-mutation during capture, excessive trees, or missing reflink support abort launch. Agents never
-receive the live project as their initial workspace.
+### Ordinary workspaces
 
-Replay imports, agent input bundles, file artifacts, and apply also require reflinks on durable
-storage. Agent input/output/home staging is removed after settlement; immutable artifacts,
-receipts, and the bounded transcript remain as evidence.
+Ordinary read-only launches use bounded storage-identity materialization and
+Btrfs reflinks where required. Unsafe roots, symlink escapes, special files,
+source mutation during capture, unsupported mounts, excessive trees, or
+missing required reflink support abort launch.
 
-Candidate mutation happens only inside a candidate body scope. Candidate creation clones an exact
-base tree. Freeze then:
+Read-only and temporary effects receive admitted disposable views. Temporary
+writes are discarded. There is no fallback to the live host project.
 
-- scans without following symlinks;
-- checks path, type, mode, file-size, tree-size, and write-scope limits;
-- computes the exact changed path set and diff;
-- writes immutable tree-identity/delta artifacts without serializing every unchanged entry; and
-- pairs successful mutable work with a restorable Btrfs checkpoint.
+### Proposal workspaces
 
-Recovery verifies the current candidate or restores the exact checkpoint before reusing a settled
-mutating result. Verification and apply independently rescan the supposedly frozen candidate and
-reject contamination.
+Proposal-native source capture snapshots the closest containing Btrfs
+ancestor. Unchanged source is opaque snapshot content: launch does not attempt
+to prove every entry safe. Authority is enforced at the boundaries where
+content is exposed or changed.
 
-Commands never use shell interpolation. A command profile fixes an absolute executable and argv
-template; invocation values replace complete reviewed tokens only. Commands, tests, diagnostics,
-and measurements run as transient systemd services inside Bubblewrap with a cleared environment,
-read-only system runtime, private PID/UTS/IPC namespaces, and an unshared network namespace.
-Read-only effects bind the immutable launch snapshot, temporary effects use a discarded tmp overlay,
-and candidate effects bind only the selected candidate. There is no host-process fallback.
+Workers receive only `Q/<project-prefix>` and explicitly declared nested
+subvolume grafts. They never receive the ancestor snapshot root. Every
+auxiliary root has independent Q/W/P/C/F physical authority and is grafted at
+one canonical semantic path.
 
-## Verification, acceptance, and apply
+Views use private mount propagation, exact idmap and mount inspection, and
+descriptor-relative traversal. Project and auxiliary paths reject symlink
+escape, magic links, unsafe names, protected Git authority, workflow-internal
+state, special files, and unsupported changes.
 
-Verification binds the candidate tree, lineage, write scope, project snapshot, profile hash,
-executor environment, ordered gate evidence, and optional reviewer finish receipt. Verification
-commands are networkless and read-only over the frozen candidate. The adversarial reviewer receives
-only its pinned reviewed tools, the complete bounded Git binary patch, authoritative tree-delta
-metadata, the workflow input and candidate claims, and configured gate results. An unrepresentable
-or oversized review patch fails closed. Changed source or stale bindings prevent a passing result
-from being used.
+Proposal mutation follows one host-owned transition:
 
-Acceptance binds the exact candidate and passed verification, plus measurement evidence when
-provided. Measurement observations remain pending until the candidate is accepted or rejected; the
-disposition and metric-state transition commit together.
+1. root captures fresh read-only Q objects;
+2. UID 2000 receives W through an idmapped read-write project view;
+3. UID 1000 provider code sees only read-only semantic views;
+4. producer handoff freezes and validates the writer before capturing P;
+5. descriptor-bound Btrfs send collection and capless parsing produce the
+   complete bounded Q→P changed-state inventory;
+6. receiver selection publishes C and immutable F;
+7. clean verification runs from a disposable derivative of F;
+8. the receiver commits one current disposition; and
+9. live apply changes only selected paths whose live state is Q or already F.
 
-`flow.apply` always creates a durable human interaction. Its challenge binds the operation,
-candidate tree, verification/measurement evidence, changed paths, and observed live-project tree.
-After approval, the run is queued and its coordinator resumes it.
+Any third live state remains untouched and becomes a durable conflict. Live
+apply is serialized, descriptor-confined, and uses no-replace or exchange
+semantics.
 
-Apply is serialized across coordinators with a kernel `flock`. Under that lock it repeats all
-candidate and live-project drift checks, rejects symlink ancestors, touches only the verified delta,
-fsyncs changed files and directories, and records success only after the complete semantic project
-tree equals the candidate. Re-entry after a crash is idempotent. There is no unattended or model
-approval path.
+Persistent physical state outside the admitted primary or auxiliary prefixes
+fails settlement. Inert temporary Btrfs send names are accepted only after
+exact compaction proves no sibling state remains.
 
-Approval is not a general backup. It deliberately mutates the current working tree, not a Git
-branch, and run deletion can remove the retained candidate/checkpoint evidence.
+### Terminal cleanup
 
-## Persistence, process ownership, and control
+Applied, conflicted, and rejected runs write bounded root-owned terminal
+evidence before snapshot deletion. Evidence binds semantic records and every
+primary/auxiliary physical object. Exact intended bodies for conflicted
+selected files or symlinks may be retained, with aggregate evidence capped at
+64 MiB.
 
-Each run has one SQLite database configured with WAL, foreign keys, full synchronization, and a
-bounded busy timeout. Mutations use short `BEGIN IMMEDIATE` transactions and expected revisions.
-Rows and canonical JSON that violate current schema or cross-table invariants are treated as corrupt.
+Cleanup verifies custody, identity, receipts, read-only state, parent
+contents, and absence of children before deleting Q/W/P/C/F. It is idempotent
+and restart-recoverable. Unknown or changed objects fail closed.
 
-Coordinator, agent, command, verification, and measurement processes are deterministic systemd user
-services. Systemd, not the Pi extension process, owns their lifetime. Services set memory, task, CPU,
-I/O, swap/zswap, kill-mode, and stop-time limits. Coordinators use `Restart=on-failure`; subordinate
-effects are reopened or restarted by their durable supervisor. Cancellation sends `SIGTERM`, waits a
-bounded interval, then sends `SIGKILL`. Cgroup CPU, I/O, memory, PID, OOM, and pressure evidence is
-sampled before inactive units are collected.
+Terminal evidence is audit material, not a backup and not proof that selected
+changes are correct.
 
-Pause, resume, stop, stop-effect, ask responses, and apply decisions are durable database requests.
-The coordinator drains them and exits at durable waiting/paused/terminal boundaries. Extension
-shutdown only removes local polling and rendering; it never implicitly stops a unit.
+## Proposal curation and settlement
 
-Prepared runs pin exact source and executable transform, input/output schemas, runtime API hash,
-derived static review, registry policy revision, launch actor, project trust, invocation resources,
-profile/model/tool routes, executors, environments, and project snapshot. A coordinator whose
-runtime identity differs refuses to execute that prepared run.
+Producer handoff is intent evidence, not selection authority. The receiver
+must classify every non-protected observed change. Protected, unsupported,
+absent, stale, or unaccounted state cannot be selected.
 
-Run data is integrity-checked but not encrypted, signed, or protected from the same local account.
-A process with the user's filesystem permissions can read private project snapshots and agent
-transcripts or destroy evidence. Root can bypass every boundary described here.
+Projection binds exact Q, P, selection revision, policy, C, and F identities.
+Verification binds immutable F, selected manifest, profile/environment
+hashes, ordered gate evidence, process absence, and current receiver
+acknowledgement.
 
-## Replay safety
+Settlement commits once. A failed or stale verification cannot settle as
+accepted. Live apply preserves third states and records exact per-path
+outcomes. Scheduling does not introduce a second mutation or approval path.
 
-Same-run recovery re-executes exact snapshotted TypeScript and consumes scope-local calls and
-physical settlements. Settled effects are not reissued simply because the coordinator crashed.
+There is no public `flow.apply()` and no model-facing apply approval tool.
+The dedicated receiver can commit only the host-admitted disposition after
+complete curation and current clean verification.
 
-Cross-run replay is explicit, causal, and prefix-only per sequential scope. Child lanes match by
-parent prefix and authored key; joins bind output order, failure policy, terminal keys, and outcomes.
-Sibling lanes can remain reusable independently, but a changed join stops later parent reuse.
+## Persistence, replay, and control
 
-Replay identity includes semantic input, reviewed resources, artifacts, workspace/context authority,
-and prior local call key. Credentials, cgroup policy, temporary paths, source locations, display
-titles, wall time, and unit IDs are excluded. Failed, incomplete, quarantined, or explicitly
-nonreplayable effects execute fresh. Apply never replays. Mutating replay must restore and verify its
-exact post-workspace checkpoint before the imported call commits.
+Run and proposal databases use WAL, foreign keys, full synchronization,
+bounded busy timeouts, short immediate transactions, and expected revisions.
+Rows and canonical JSON that violate current cross-table invariants are
+corrupt and fail closed.
 
-Replay is an optimization, not a trust escalation: it is restricted to the same canonical project
-and current installed workflow identity.
+systemd owns coordinator, agent, command, writer, inventory, publisher,
+verification, and measurement lifetime. Services set process, memory, task,
+CPU, I/O, swap, kill, and stop-time limits. Cancellation freezes or stops the
+applicable cgroup and records process-absence evidence before collection.
+
+Pause, resume, stop, stop-effect, and ask responses are durable requests.
+Extension shutdown does not implicitly stop services.
+
+Same-run recovery reuses exact admitted code and settled receipts. Cross-run
+replay is explicit, causal, lane-local, and prefix-only. Replay cannot grant
+new project, profile, network, workspace, or proposal authority. Proposal
+producer and receiver effects never replay across runs.
+
+Run data is integrity-checked but not encrypted or signed against the owning
+Unix account. That account can read project snapshots and transcripts or
+destroy user-owned evidence. Root can bypass every boundary.
 
 ## Draft and registry transactions
 
-Draft revisions are immutable, content-addressed `.flow.ts` files selected by compare-and-swap head
-records. Promotion binds the exact draft, installed preimage, static review, current policy,
-requested exposure, and challenge hash.
+Draft revisions are immutable and content-addressed. Compare-and-swap head
+records select the current revision. Promotion binds the exact draft,
+installed preimage, static review, current policy, requested exposure, and
+human challenge.
 
-Source and `registry.json` are replaced under a namespace lock with a durable
-`.registry-promotion.json` marker. Discovery refuses the namespace while that marker is present.
-After a crash, only an exact retry of the challenged transaction may complete it; conflicting source
-or policy changes fail closed.
+Source and `registry.json` replacement occur under a namespace lock with a
+durable transaction marker. Discovery refuses an incomplete namespace. Only
+an exact retry can complete an interrupted promotion.
 
-Registry and profile roots/files must be regular non-symlink objects. Missing workflow exposure
-policy is human-only. Malformed or incomplete policy never grants model exposure.
+Registry and profile roots must be regular non-symlink objects. Missing policy
+is human-only. Malformed or incomplete policy never grants model exposure.
+Frontend caches are content-addressed; mtimes are not authority.
 
-Registry frontend caching is process-local and content-addressed. Discovery still rereads exact
-source, API declaration, and policy bytes; cache identity also binds the TypeScript version/options,
-runtime API, installed filename, and an explicit frontend/analyzer revision. Mtimes are not trusted,
-and exposure policy is reapplied independently on every refresh.
+## Scheduled authority
 
-## Scheduled authority and unattended execution
+Scheduling is human/RPC authority. Models cannot create, confirm, enable,
+replace, renew, unblock, or delete schedules.
 
-Scheduling is human/RPC command authority. No model tool can create, confirm, enable, replace,
-renew, unblock, or delete a schedule. Creation, replacement, renewal, and deletion use short-lived,
-session-bound challenges over canonical reviewed content and exact durable preconditions. New or
-changed authority remains paused until a separate resume revalidates it.
+Each schedule pins workflow code, arguments, resources, routes, models,
+project identity, calendar, timezone, catch-up policy, safety limits, and a
+finite lease. Changed standing authority is never adopted implicitly.
 
-A schedule pins the exact workflow source and executable transform, arguments, profiles, routes,
-models, resources, safety policy, project root/device/inode/trust binding, calendar/timezone,
-catch-up policy, and finite lease. Each occurrence captures a fresh ordinary project snapshot, but
-changed standing authority is never adopted implicitly. Resume and unblock fail closed if the
-project, installed workflow, resources, routes, models, credentials, calendar, or lease no longer
-matches reviewed authority.
+A timer carries only one schedule ID and fixed executable. SQLite owns
+occurrence admission and preallocated run identity. Exact cgroup and
+`INVOCATION_ID` checks prevent arbitrary worker invocation.
 
-systemd owns only persistent wakeups. A timer invokes a fixed Node entry with a schedule ID; it does
-not contain prompts, credentials, arbitrary executable authority, or a Pi session. The worker
-requires the exact systemd service cgroup and `INVOCATION_ID`. SQLite owns occurrence admission and
-preallocated run identity, so duplicate wakeups and process crashes cannot authorize two launches
-for one occurrence.
+The scheduler enforces:
 
-The scheduler enforces no same-schedule overlap, a 15-minute minimum launch spacing, finite leases,
-a three-consecutive-launch-failure circuit breaker, and a machine-global limit of four nonterminal
-scheduled runs. The global count includes queued, running, waiting, paused, and crash-interrupted
-preparing work. Missing, corrupt, or unsafe admission evidence denies launch rather than assuming
-capacity.
+- no same-schedule overlap;
+- at least 15 minutes between launches;
+- at most four machine-global nonterminal scheduled runs;
+- finite run/time leases;
+- a three-launch-failure circuit breaker; and
+- fail-closed global-capacity and authority checks.
 
-Pause and deletion revoke future timer launches but do not stop already-admitted runs. Such runs
-carry their schedule/definition/occurrence origin in their own database and remain recoverable after
-schedule storage is deleted. Replacement quiesces the old timer before publishing a new immutable
-revision. Content-addressed projection and deletion intents make SQLite/filesystem/systemd crash
-boundaries recoverable; ordinary timer admission refuses incomplete projection state.
+Schedules do not bypass questions, proposal curation, verification,
+settlement, conflict protection, or production admission. Inbox projection
+does not inject content into an LLM turn or modify source evidence.
 
-Scheduled runs do not bypass human workflow boundaries. `flow.ask()` and `flow.apply()` still enter
-durable waiting states requiring the ordinary human response or approval commands. Results and
-attention are projected into a project-scoped SQLite inbox; inbox polling never injects a message
-into an LLM turn and inbox acknowledgement/clearing never changes source run or schedule evidence.
-
-Generated units use fixed executables and argv, a fixed locale/path, no shell, resource limits,
-read-only system/home protection with narrow writable paths, and no embedded credential values.
-Environment-only provider credentials needed by unattended workers must exist in the systemd user
-manager environment. Any process under the same Unix account can inspect that environment; prefer
-Pi credential files and never place secrets in schedule arguments.
-
-User-manager availability remains an operational boundary, not execution authority. Without
-lingering, timers stop while the user manager is absent. Persistent catch-up may admit one missed
-occurrence when it returns, subject to every durable gate. Powered-off systems, unavailable
-encrypted mounts, and unavailable networks cannot be made reliable by the scheduler.
+Environment-only credentials imported into a systemd user manager are visible
+to other processes owned by the same account. Prefer Pi's owner-only
+credential files and never place secrets in schedule arguments.
 
 ## Operational limits and non-goals
 
 The implementation does not provide:
 
-- protection from a malicious Pi extension, the owning Unix account, or root;
-- a general outbound-network firewall for trusted provider workers;
-- secret redaction from prompts, transcripts, artifacts, command output, or provider requests;
-- encrypted run storage or tamper-evident signatures against the local user;
-- a portable snapshot, process, sandbox, database, or init-system fallback;
-- distributed execution, remote workers, multi-host consensus, or multi-tenant authorization;
-- source/storage migrations or long-term compatibility for old runs;
-- automatic retention, secure deletion, or backup of run evidence;
-- proof that model-generated changes are correct or safe. Human approval remains mandatory but is
-  not infallible.
+- protection from a malicious extension, the owning Unix account, or root;
+- a general outbound-network firewall for trusted provider runtime code;
+- secret redaction from prompts, transcripts, artifacts, commands, or
+  provider requests;
+- encrypted run storage or signatures against the local user;
+- portable snapshot, process, database, sandbox, or init-system fallbacks;
+- distributed execution, remote workers, consensus, or multi-tenant
+  authorization;
+- compatibility migrations or long-term support for old runs;
+- secure deletion or backup of retained evidence; or
+- proof that generated changes are correct or safe.
 
-## Hardening and incident handling
+Hard limits reduce denial-of-service exposure but do not make model output
+trusted. Important bounds include workflow source and definition counts,
+operations and agent launches, concurrency, changed paths, aggregate inspected
+bytes, artifacts, protocol receipts, session size, command output, systemd
+resources, schedule spacing/capacity, and 64 MiB terminal evidence.
 
-The automated test gates exercise strict frontend/type contracts, native-loop and admission runaway
-containment, control-worker memory/wire/cancellation bounds, systemd ownership, structured
-concurrency, crash matrices, candidate lifecycle, artifact limits, measurement dispositions,
-frozen-tree tampering, replay corruption, registry symlinks, project trust, apply drift/locking/
-re-entry, and malformed persistence/protocol data.
+## Production-admission review
 
-Before trusting a changed build, also perform product trials with real providers and disposable
-projects: approval and rejection, extension reload, coordinator/agent `SIGKILL`, receiptless agent
-recovery, network failure, explicit replay, schedule timer catch-up, user-manager restart, and
-scheduled ask/apply handoff.
+Production mutation must remain disabled until a dedicated review confirms at
+least:
+
+- exact release and fs-verity installation on the intended host;
+- root custody of releases, attestations, bindings, receipts, and evidence;
+- no caller-controlled privileged paths, executables, unit properties, or
+  identities;
+- exact launch and physical socket peer/cgroup admission;
+- only reviewed physical broker roles and descriptor protocols;
+- capless UID-1000 semantic coordination and isolated UID-2000 writer;
+- project-prefix and auxiliary-root confinement;
+- applied, conflicted, rejected, crash, restart, and partial-cleanup behavior;
+- current warm/cold filesystem and million-file performance matrix;
+- no disposable credentials, mounts, stores, units, or network changes left
+  by acceptance; and
+- an explicit reviewed policy change rather than an operational bypass.
+
+Passing this list is necessary but not sufficient. Enabling production remains
+a separate human decision.
+
+## Incident handling
 
 If a run behaves unexpectedly:
 
-1. Do not edit `run.sqlite`, manifests, or candidate trees in place.
+1. Do not edit `run.sqlite`, `proposal.sqlite`, receipts, manifests, bindings,
+   or proposal objects.
 2. Inspect `/flow open RUN` and `/flow status RUN`.
-3. Use `/flow stop-effect RUN OPERATION` for one active effect or `/flow stop RUN` for the run.
-4. Inspect remaining units with `systemctl --user list-units 'pi-workflow-*.service'`.
-5. Preserve the complete run directory before debugging corruption.
-6. Rotate provider/Kagi credentials if logs, artifacts, or snapshots may have exposed them.
-7. Rebuild storage rather than attempting an undocumented migration.
+3. Use `/flow stop-effect RUN OPERATION` or `/flow stop RUN` when appropriate.
+4. Inspect matching user and system `pi-workflow-*.service` units.
+5. Preserve the complete run directory and relevant root-owned receipts before
+   debugging.
+6. Rotate provider or Kagi credentials if prompts, transcripts, artifacts, or
+   snapshots may have exposed them.
+7. Rebuild unsupported storage instead of attempting an undocumented
+   migration.
 
 If a schedule behaves unexpectedly:
 
-1. Run `/schedule doctor`; it is read-only and does not repair or enable anything.
-2. Pause the schedule if it is enabled. This prevents future activation without stopping admitted
-   runs.
-3. Inspect `/schedule inspect SCHEDULE`, `/schedule inbox --all`, and the associated `/flow` run.
-4. Inspect units and logs with `systemctl --user status`, `systemctl --user list-timers`, and
-   `journalctl --user-unit`; do not edit generated units in place.
-5. Preserve the schedule directory, associated run directories, inbox database, and relevant
-   journal output before debugging corruption.
-6. Delete only through the exact challenged `/schedule delete` path. A startup reconciler completes
-   interrupted deletion and projection intents.
+1. Run `/schedule doctor`; it is read-only.
+2. Pause the schedule to prevent future activation.
+3. Inspect the schedule, inbox, associated run, timers, services, and journal.
+4. Preserve schedule storage, run storage, inbox database, and logs.
+5. Delete only through the exact challenged `/schedule delete` operation.
+
+Before trusting a changed privileged build, repeat isolated acceptance with
+real systemd and Btrfs: primary and auxiliary mutation, accepted/rejected/
+conflicted disposition, live conflicts, process kills, broker restart,
+partial cleanup, user-manager schedule recovery, malformed authority, release
+tampering, and an exact cleanup/network-off check.
