@@ -484,7 +484,11 @@ class ExistingSystemdCycle extends SystemdCycle {
   ) { super(request, resultPath); }
 
   async wait(): Promise<AgentExecutionResult> {
-    while (active((await this.launcher.inspect(this.unit)).activeState)) await delay(50);
+    await this.launcher.waitForState(
+      this.unit,
+      "inactive",
+      43_200_000,
+    );
     const cleanup = await this.launcher.collect(this.unit).catch(() => undefined);
     const result = await this.resultOrFailure(
       "Recovered SDK worker unit emitted no result receipt",
@@ -661,4 +665,3 @@ function containedRelative(rootInput: string, targetInput: string, label: string
 function portable(value: string): string { return value.split(path.sep).join("/"); }
 function active(state: string): boolean { return ["active", "activating", "deactivating", "reloading"].includes(state); }
 async function exists(filePath: string): Promise<boolean> { try { await fs.promises.access(filePath); return true; } catch { return false; } }
-function delay(milliseconds: number): Promise<void> { return new Promise((resolve) => setTimeout(resolve, milliseconds)); }

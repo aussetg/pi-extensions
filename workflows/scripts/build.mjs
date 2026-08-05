@@ -166,6 +166,11 @@ try {
     "native",
     "workflow-systemd-manager-worker",
   );
+  const systemdUserManager = path.join(
+    temporary,
+    "native",
+    "workflow-systemd-user-manager",
+  );
   const idmapWorkerSource = path.join(
     root,
     "native",
@@ -199,6 +204,11 @@ try {
     systemdManagerSource,
     systemdManagerWorker,
     ["-lsystemd"],
+  );
+  await compileNativeProgram(
+    systemdManagerSource,
+    systemdUserManager,
+    ["-DWORKFLOW_USER_MANAGER=1", "-lsystemd"],
   );
   await compileNativeProgram(physicalBrokerSource, physicalBroker);
   await compileNativeProgram(idmapClientSource, idmapHelper);
@@ -475,6 +485,45 @@ try {
         capabilities: [],
         noNewPrivileges: true,
         productionAdmission: false,
+      },
+    })}\n`,
+    { encoding: "utf8", mode: 0o644 },
+  );
+  await fs.promises.writeFile(
+    path.join(temporary, "native", "systemd-user-manager.json"),
+    `${stableJson({
+      format: "pi-workflow-reviewed-user-systemd-manager",
+      formatVersion: 1,
+      sourceSha256: await sha256File(systemdManagerSource),
+      file: "workflow-systemd-user-manager",
+      sha256: await sha256File(systemdUserManager),
+      identity: { uid: 1000, gid: 1000, capabilities: [] },
+      bus: {
+        destination: "org.freedesktop.systemd1",
+        managerPath: "/org/freedesktop/systemd1",
+        managerInterface: "org.freedesktop.systemd1.Manager",
+        transport: "sd-bus-user",
+      },
+      units: [
+        "coordinator",
+        "agent",
+        "command",
+        "verification",
+        "measurement",
+      ],
+      commands: [
+        "inspect",
+        "kill-kill",
+        "kill-term",
+        "manager-state",
+        "reset-failed",
+        "stop",
+        "wait",
+      ],
+      waits: {
+        mechanism: "PropertiesChanged-and-UnitRemoved",
+        polling: false,
+        conditions: ["absent", "inactive", "started", "terminal"],
       },
     })}\n`,
     { encoding: "utf8", mode: 0o644 },

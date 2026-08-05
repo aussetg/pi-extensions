@@ -118,6 +118,32 @@ describe("systemd unit contracts", () => {
 });
 
 describe("systemd user-manager integration", () => {
+  it("waits for long-running services without polling systemctl", async () => {
+    const root = await temporary("systemd-no-poll-");
+    const calls = path.join(root, "systemctl.calls");
+    const wrapper = path.join(root, "systemctl");
+    await fs.promises.writeFile(
+      wrapper,
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> ${shellQuote(calls)}\nexec /usr/bin/systemctl "$@"\n`,
+      { mode: 0o700 },
+    );
+    const direct = new SystemdUserUnitLauncher({
+      systemctlPath: wrapper,
+    });
+    const id = `agent_${crypto.randomBytes(16).toString("hex")}`;
+    const handle = await direct.launch({
+      kind: "agent",
+      id,
+      argv: ["/usr/bin/sleep", "0.4"],
+    });
+    launched.add(handle.unit);
+    const completion = await handle.wait();
+    expect(completion.outcome).toBe("success");
+    expect(await exists(calls)).toBe(false);
+    expect((await handle.collect()).collected).toBe(true);
+    expect(await exists(calls)).toBe(false);
+  }, 15_000);
+
   it("keeps the payload alive after the launching helper dies and applies every resource property", async () => {
     const handle = await launch("coordinator", ["/usr/bin/sleep", "30"]);
     const properties = await show(handle.unit, [

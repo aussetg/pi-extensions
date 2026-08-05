@@ -46,6 +46,7 @@ static bool hexadecimal(const char *value, size_t length)
 	return true;
 }
 
+#ifndef WORKFLOW_USER_MANAGER
 static bool fixed_id(
 	const char *value, const char *prefix, size_t hexadecimal_length)
 {
@@ -93,7 +94,38 @@ static bool proposal_system_unit(const char *unit, bool coordinator)
 			       unit + sizeof(publisher) - 1 + 33, 8);
 	return false;
 }
+#endif
 
+#ifdef WORKFLOW_USER_MANAGER
+static bool workflow_user_unit(const char *unit)
+{
+	static const char *const prefixes[] = {
+		"pi-workflow-coordinator-",
+		"pi-workflow-agent-",
+		"pi-workflow-command-",
+		"pi-workflow-verification-",
+		"pi-workflow-measurement-",
+	};
+	static const char suffix[] = ".service";
+	const size_t length = strlen(unit);
+	const size_t suffix_length = sizeof(suffix) - 1;
+	if (length <= suffix_length ||
+	    memcmp(unit + length - suffix_length,
+		   suffix, suffix_length) != 0)
+		return false;
+	for (size_t index = 0;
+	     index < sizeof(prefixes) / sizeof(prefixes[0]); index++) {
+		const size_t prefix_length = strlen(prefixes[index]);
+		if (length == prefix_length + 32 + suffix_length &&
+		    memcmp(unit, prefixes[index], prefix_length) == 0 &&
+		    hexadecimal(unit + prefix_length, 32))
+			return true;
+	}
+	return false;
+}
+#endif
+
+#ifndef WORKFLOW_USER_MANAGER
 static bool safe_absolute_path(const char *value)
 {
 	const size_t length = strlen(value);
@@ -147,6 +179,7 @@ static bool contained_path(const char *parent, const char *child)
 	return strncmp(parent, child, parent_length) == 0 &&
 	       child[parent_length] == '/' && child[parent_length + 1] != '\0';
 }
+#endif
 
 static bool parse_u64(
 	const char *source, uint64_t minimum, uint64_t maximum,
@@ -352,10 +385,15 @@ static int read_state(
 		return result;
 	}
 	result = invocation_property(bus, path, state->invocation_id);
-	if (result < 0)
+	if (result < 0) {
 		(void)dprintf(
 			STDERR_FILENO, "Unit.InvocationID: %s\n",
 			strerror(-result));
+#ifdef WORKFLOW_USER_MANAGER
+		state->invocation_id[0] = '\0';
+		result = 0;
+#endif
+	}
 	return result;
 }
 
@@ -377,6 +415,25 @@ static int print_state(const char *unit, const struct unit_state *state)
 		return EIO;
 	return fflush(stdout) == 0 ? 0 : errno;
 }
+
+#ifdef WORKFLOW_USER_MANAGER
+static int print_manager_state(sd_bus *bus)
+{
+	char control_group[PATH_MAX];
+	const int result = copy_property(
+		bus,
+		"/org/freedesktop/systemd1",
+		"org.freedesktop.systemd1.Manager",
+		"ControlGroup",
+		control_group,
+		sizeof(control_group));
+	if (result < 0)
+		return result;
+	if (printf("ControlGroup=%s\n", control_group) < 0)
+		return -EIO;
+	return fflush(stdout) == 0 ? 0 : -errno;
+}
+#endif
 
 static int manager_call(
 	sd_bus *bus, const char *method, const char *types, ...)
@@ -417,6 +474,7 @@ static int control_unit(sd_bus *bus, const char *command, const char *unit)
 	return -EINVAL;
 }
 
+#ifndef WORKFLOW_USER_MANAGER
 static int property_s(
 	sd_bus_message *message, const char *name, const char *value)
 {
@@ -659,6 +717,7 @@ finish:
 	sd_bus_message_unref(call);
 	return result;
 }
+#endif
 
 static uint64_t monotonic_ms(void)
 {
@@ -726,6 +785,11 @@ static int wait_state(
 			 inactive(&state)) ||
 			(strcmp(condition, "absent") == 0 &&
 			 !state.found) ||
+			(strcmp(condition, "started") == 0 &&
+			 state.found &&
+			 (state.main_pid != 0 || inactive(&state))) ||
+			(strcmp(condition, "terminal") == 0 &&
+			 inactive(&state)) ||
 			(strcmp(condition, "frozen") == 0 &&
 			 state.found &&
 			 strcmp(state.freezer_state, "frozen") == 0);
@@ -739,15 +803,18 @@ static int wait_state(
 			goto finish;
 		}
 		const uint64_t remaining = timeout_ms - (now - started);
+		bool processed = false;
 		do {
 			result = sd_bus_process(bus, NULL);
+			if (result > 0)
+				processed = true;
 		} while (result > 0);
 		if (result < 0)
 			goto finish;
-		const uint64_t wait_microseconds = remaining < 250
-			? remaining * UINT64_C(1000)
-			: UINT64_C(250000);
-		result = sd_bus_wait(bus, wait_microseconds);
+		if (processed)
+			continue;
+		result = sd_bus_wait(
+			bus, remaining * UINT64_C(1000));
 		if (result < 0)
 			goto finish;
 	}
@@ -761,6 +828,61 @@ int main(int argc, char **argv)
 {
 	if (argc < 2)
 		return 2;
+#ifdef WORKFLOW_USER_MANAGER
+	if (geteuid() != STORAGE_UID || getegid() != STORAGE_UID ||
+	    drop_capabilities() != 0)
+		return 2;
+	sd_bus *bus = NULL;
+	int result = sd_bus_open_user(&bus);
+	if (result < 0)
+		goto finish;
+	if (argc == 2 && strcmp(argv[1], "manager-state") == 0) {
+		result = print_manager_state(bus);
+		goto finish;
+	}
+	if (argc == 3 && strcmp(argv[1], "inspect") == 0 &&
+	    workflow_user_unit(argv[2])) {
+		struct unit_state state;
+		result = read_state(bus, argv[2], &state);
+		if (result >= 0)
+			result = print_state(argv[2], &state);
+		goto finish;
+	}
+	if (argc == 5 && strcmp(argv[1], "wait") == 0 &&
+	    workflow_user_unit(argv[2]) &&
+	    (strcmp(argv[3], "started") == 0 ||
+	     strcmp(argv[3], "terminal") == 0 ||
+	     strcmp(argv[3], "inactive") == 0 ||
+	     strcmp(argv[3], "absent") == 0)) {
+		uint64_t timeout_ms = 0;
+		if (!parse_u64(
+			    argv[4], 1, MAXIMUM_WAIT_MS, &timeout_ms))
+			result = -EINVAL;
+		else
+			result = wait_state(
+				bus, argv[2], argv[3], timeout_ms);
+		goto finish;
+	}
+	if (argc == 3 && workflow_user_unit(argv[2]) &&
+	    (strcmp(argv[1], "kill-term") == 0 ||
+	     strcmp(argv[1], "kill-kill") == 0 ||
+	     strcmp(argv[1], "stop") == 0 ||
+	     strcmp(argv[1], "reset-failed") == 0)) {
+		result = control_unit(bus, argv[1], argv[2]);
+		goto finish;
+	}
+	result = -EINVAL;
+finish:
+	sd_bus_unref(bus);
+	if (result < 0) {
+		(void)dprintf(
+			STDERR_FILENO,
+			"workflow user systemd manager: %s\n",
+			strerror(-result));
+		return result == -ETIMEDOUT ? 3 : 1;
+	}
+	return 0;
+#else
 	const uid_t caller = geteuid();
 	const bool launch =
 		strcmp(argv[1], "launch-coordinator") == 0;
@@ -816,4 +938,5 @@ finish:
 		return result == -ETIMEDOUT ? 3 : 1;
 	}
 	return 0;
+#endif
 }

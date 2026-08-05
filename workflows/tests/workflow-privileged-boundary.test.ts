@@ -128,6 +128,12 @@ describe("privileged workflow boundary", () => {
       "native/systemd-manager.json",
     );
     expect(release.manifest.files.map(entry => entry.path)).toContain(
+      "native/workflow-systemd-user-manager",
+    );
+    expect(release.manifest.files.map(entry => entry.path)).toContain(
+      "native/systemd-user-manager.json",
+    );
+    expect(release.manifest.files.map(entry => entry.path)).toContain(
       "systemd/pi-workflow-physical-broker.socket",
     );
     expect(release.manifest.files.map(entry => entry.path)).toContain(

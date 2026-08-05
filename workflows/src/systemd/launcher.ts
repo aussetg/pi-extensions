@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { readCgroupMetrics, type CgroupMetrics } from "./cgroup-metrics.js";
 import { stableHash } from "../utils/hashes.js";
 import {
@@ -103,9 +104,9 @@ export interface StaleUnitReconciliation extends UnitCleanupResult {
 export interface SystemdUserUnitLauncherOptions {
   systemdRunPath?: string;
   systemctlPath?: string;
+  userManagerPath?: string;
   cgroupRoot?: string;
   launchTimeoutMs?: number;
-  pollIntervalMs?: number;
   systemServiceOwner?: { uid: number; gid: number };
 }
 
@@ -130,9 +131,9 @@ export class WorkflowUnitClaimError extends Error {
 export class SystemdUserUnitLauncher {
   readonly systemdRunPath: string;
   readonly systemctlPath: string;
+  readonly userManagerPath: string;
   readonly cgroupRoot: string;
   private readonly launchTimeoutMs: number;
-  private readonly pollIntervalMs: number;
   private readonly systemServiceOwner?: { uid: number; gid: number };
   private preflightPromise?: Promise<void>;
   private managerControlGroup?: string;
@@ -140,9 +141,11 @@ export class SystemdUserUnitLauncher {
   constructor(options: SystemdUserUnitLauncherOptions = {}) {
     this.systemdRunPath = options.systemdRunPath ?? "/usr/bin/systemd-run";
     this.systemctlPath = options.systemctlPath ?? "/usr/bin/systemctl";
+    this.userManagerPath = path.resolve(
+      options.userManagerPath ?? defaultUserSystemdManagerPath(),
+    );
     this.cgroupRoot = options.cgroupRoot ?? "/sys/fs/cgroup";
     this.launchTimeoutMs = boundedInteger(options.launchTimeoutMs ?? 5_000, "systemd launch timeout", 100, 30_000);
-    this.pollIntervalMs = boundedInteger(options.pollIntervalMs ?? 20, "systemd poll interval", 5, 1_000);
     if (options.systemServiceOwner) {
       if ((process.geteuid?.() ?? -1) !== 0) {
         throw new Error("System workflow services require root");
@@ -225,7 +228,7 @@ export class SystemdUserUnitLauncher {
     );
     try {
       await request.onSpawn?.(handle);
-      await handle.waitUntilStarted(this.launchTimeoutMs, this.pollIntervalMs);
+      await handle.waitUntilStarted(this.launchTimeoutMs);
     } catch (error) {
       // A same-name launch race may belong to another process. Never stop a
       // unit when our systemd-run helper failed before proving ownership.
@@ -237,13 +240,21 @@ export class SystemdUserUnitLauncher {
 
   async inspect(unit: string): Promise<WorkflowUnitState> {
     assertWorkflowUnitName(unit);
-    const result = await this.systemctl([
-      "show",
-      unit,
-      "--property=Description,LoadState,ActiveState,SubState,Result,MainPID,ControlGroup,ExecMainCode,ExecMainStatus",
-      "--no-pager",
-    ], 2_000, true);
-    if (result.code !== 0) return missingState(unit);
+    const result = this.systemServiceOwner
+      ? await this.systemctl([
+          "show",
+          unit,
+          "--property=Description,LoadState,ActiveState,SubState,Result,MainPID,ControlGroup,ExecMainCode,ExecMainStatus",
+          "--no-pager",
+        ], 2_000, true)
+      : await this.userManager(["inspect", unit], 2_000);
+    if (result.code !== 0) {
+      if (this.systemServiceOwner) return missingState(unit);
+      throw new Error(
+        result.stderr.trim()
+        || `Could not inspect user workflow unit ${unit}`,
+      );
+    }
     const values = parseProperties(result.stdout);
     const loadState = values.LoadState || "not-found";
     return {
@@ -279,15 +290,11 @@ export class SystemdUserUnitLauncher {
     let termSent = false;
     let killSent = false;
     if (isActive(before)) {
-      termSent = (await this.systemctl([
-        "kill", "--kill-whom=all", "--signal=SIGTERM", unit,
-      ], 5_000, true)).code === 0;
+      termSent = (await this.control("kill-term", unit)).code === 0;
       const settled = await this.waitInactive(unit, timeout, (sample) => { metrics = newerMetrics(metrics, sample); });
       if (!settled) {
-        killSent = (await this.systemctl([
-          "kill", "--kill-whom=all", "--signal=SIGKILL", unit,
-        ], 5_000, true)).code === 0;
-        await this.systemctl(["stop", unit], 5_000, true);
+        killSent = (await this.control("kill-kill", unit)).code === 0;
+        await this.control("stop", unit);
         await this.waitInactive(unit, Math.max(250, timeout), (sample) => { metrics = newerMetrics(metrics, sample); });
       }
     }
@@ -355,6 +362,46 @@ export class SystemdUserUnitLauncher {
     }
   }
 
+  async waitForState(
+    unit: string,
+    condition: "started" | "terminal" | "inactive" | "absent",
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<WorkflowUnitState | undefined> {
+    assertWorkflowUnitName(unit);
+    const timeout = boundedInteger(
+      timeoutMs,
+      "systemd wait timeout",
+      1,
+      43_200_000,
+    );
+    if (this.systemServiceOwner) {
+      const deadline = Date.now() + timeout;
+      let backoff = 10;
+      while (Date.now() < deadline && !signal?.aborted) {
+        const state = await this.inspect(unit);
+        if (unitStateSatisfies(state, condition)) return state;
+        await delay(Math.min(backoff, Math.max(1, deadline - Date.now())));
+        backoff = Math.min(backoff * 2, 250);
+      }
+      return undefined;
+    }
+    const result = await spawnResult(
+      this.userManagerPath,
+      ["wait", unit, condition, String(timeout)],
+      timeout + 1_000,
+      signal,
+    );
+    if (signal?.aborted || result.code === 3) return undefined;
+    if (result.code !== 0) {
+      throw new Error(
+        result.stderr.trim()
+        || `Could not wait for user workflow unit ${unit}`,
+      );
+    }
+    return stateFromManagerProperties(unit, result.stdout);
+  }
+
   async systemctl(
     args: readonly string[],
     timeoutMs: number,
@@ -374,21 +421,41 @@ export class SystemdUserUnitLauncher {
   private async runPreflight(): Promise<void> {
     await Promise.all([
       assertExecutable(this.systemdRunPath),
-      assertExecutable(this.systemctlPath),
+      assertExecutable(
+        this.systemServiceOwner
+          ? this.systemctlPath
+          : this.userManagerPath,
+      ),
       fs.promises.access(path.join(this.cgroupRoot, "cgroup.controllers"), fs.constants.R_OK),
     ]);
     const stat = await fs.promises.statfs(this.cgroupRoot);
     if (stat.type !== 0x6367_7270) throw new Error(`${this.cgroupRoot} is not a cgroup v2 filesystem`);
-    const manager = await this.systemctl(["show-environment"], 5_000, true);
-    if (manager.code !== 0) {
-      throw new Error(`Service manager is unavailable${manager.stderr.trim() ? `: ${manager.stderr.trim()}` : ""}`);
-    }
     if (this.systemServiceOwner) {
+      const manager = await this.systemctl(
+        ["show-environment"],
+        5_000,
+        true,
+      );
+      if (manager.code !== 0) {
+        throw new Error(
+          `Service manager is unavailable${
+            manager.stderr.trim()
+              ? `: ${manager.stderr.trim()}`
+              : ""
+          }`,
+        );
+      }
       this.managerControlGroup = "/";
       return;
     }
-    const controlGroup = await this.systemctl(["show", "--property=ControlGroup", "--value"], 5_000);
-    this.managerControlGroup = controlGroup.stdout.trim();
+    const manager = await this.userManager(["manager-state"], 5_000);
+    if (manager.code !== 0) {
+      throw new Error(
+        manager.stderr.trim() || "Systemd user manager is unavailable",
+      );
+    }
+    this.managerControlGroup =
+      parseProperties(manager.stdout).ControlGroup;
     if (!this.managerControlGroup.startsWith("/")) throw new Error("Service manager has no cgroup v2 path");
   }
 
@@ -397,15 +464,11 @@ export class SystemdUserUnitLauncher {
     timeoutMs: number,
     onMetrics: (metrics: CgroupMetrics) => void,
   ): Promise<boolean> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      const state = await this.inspect(unit);
-      const metrics = await this.metricsForState(state);
-      if (metrics) onMetrics(metrics);
-      if (!isActive(state)) return true;
-      await delay(this.pollIntervalMs);
-    }
-    return !isActive(await this.inspect(unit));
+    const state = await this.waitForState(unit, "inactive", timeoutMs);
+    if (!state) return false;
+    const metrics = await this.metricsForState(state);
+    if (metrics) onMetrics(metrics);
+    return true;
   }
 
   private async collectInactive(
@@ -415,17 +478,52 @@ export class SystemdUserUnitLauncher {
     let state = await this.inspect(unit);
     let metrics = newerMetrics(priorMetrics, await this.metricsForState(state));
     if (state.loadState !== "not-found") {
-      await this.systemctl(["stop", unit], 5_000, true);
+      await this.control("stop", unit);
       state = await this.inspect(unit);
       metrics = newerMetrics(metrics, await this.metricsForState(state));
-      await this.systemctl(["reset-failed", unit], 5_000, true);
+      await this.control("reset-failed", unit);
     }
-    for (let attempt = 0; attempt < 40; attempt++) {
-      state = await this.inspect(unit);
-      if (state.loadState === "not-found") return { ...(metrics ? { metrics } : {}), collected: true };
-      await delay(this.pollIntervalMs);
+    state = await this.waitForState(unit, "absent", 2_000)
+      ?? await this.inspect(unit);
+    metrics = newerMetrics(metrics, await this.metricsForState(state));
+    return {
+      ...(metrics ? { metrics } : {}),
+      collected: state.loadState === "not-found",
+    };
+  }
+
+  private async control(
+    command: "kill-term" | "kill-kill" | "stop" | "reset-failed",
+    unit: string,
+  ): Promise<ProcessResult> {
+    if (!this.systemServiceOwner) {
+      return await this.userManager([command, unit], 5_000, true);
     }
-    return { ...(metrics ? { metrics } : {}), collected: false };
+    const args = command === "kill-term"
+      ? ["kill", "--kill-whom=all", "--signal=SIGTERM", unit]
+      : command === "kill-kill"
+        ? ["kill", "--kill-whom=all", "--signal=SIGKILL", unit]
+        : [command, unit];
+    return await this.systemctl(args, 5_000, true);
+  }
+
+  private async userManager(
+    args: readonly string[],
+    timeoutMs: number,
+    allowFailure = false,
+  ): Promise<ProcessResult> {
+    const result = await spawnResult(
+      this.userManagerPath,
+      args,
+      timeoutMs,
+    );
+    if (!allowFailure && result.code !== 0) {
+      throw new Error(
+        result.stderr.trim()
+        || `Workflow user systemd manager ${args[0]} failed`,
+      );
+    }
+    return result;
   }
 }
 
@@ -613,12 +711,13 @@ export class WorkflowUnitHandle {
   readonly stdout: NodeJS.ReadableStream | null;
   readonly stderr: NodeJS.ReadableStream | null;
   private readonly closed: Promise<ProcessResult>;
-  private stopped = false;
   private stopRequested = false;
-  private latestState: WorkflowUnitState;
   private latestMetrics?: CgroupMetrics;
   private observedMainPid?: number;
   private observedControlGroup?: string;
+  private terminalState?: Promise<WorkflowUnitState | undefined>;
+  private readonly metricWatchers: fs.FSWatcher[] = [];
+  private metricSamples: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly launcher: SystemdUserUnitLauncher,
@@ -631,9 +730,7 @@ export class WorkflowUnitHandle {
   ) {
     this.stdout = helper.stdout;
     this.stderr = helper.stderr;
-    this.latestState = missingState(unit);
     this.closed = childResult(helper, false);
-    void this.monitor();
   }
 
   get mainPid(): number | undefined {
@@ -644,38 +741,65 @@ export class WorkflowUnitHandle {
     return this.observedControlGroup ?? this.expectedControlGroup;
   }
 
-  async waitUntilStarted(timeoutMs: number, pollIntervalMs: number): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      const state = await this.launcher.inspect(this.unit);
-      this.observeState(state);
-      const metrics = await this.launcher.metricsForState(state);
-      if (metrics) this.latestMetrics = newerMetrics(this.latestMetrics, metrics);
-      if (state.loadState !== "not-found" && state.description !== this.expectedDescription) {
-        throw new WorkflowUnitClaimError(this.unit, `Another launcher claimed workflow unit ${this.unit}`);
+  async waitUntilStarted(timeoutMs: number): Promise<void> {
+    const controller = new AbortController();
+    const outcome = await Promise.race([
+      this.launcher.waitForState(
+        this.unit,
+        "started",
+        timeoutMs,
+        controller.signal,
+      ).then(state => ({ kind: "state" as const, state })),
+      this.closed.then(helper => ({ kind: "closed" as const, helper })),
+    ]);
+    controller.abort();
+    if (outcome.kind === "closed") {
+      if (outcome.helper.error || outcome.helper.code !== 0) {
+        throw new WorkflowUnitClaimError(this.unit);
       }
-      if (
-        state.loadState !== "not-found" &&
-        (state.mainPid !== undefined || ["inactive", "failed"].includes(state.activeState))
-      ) return;
-      const closed = await promiseState(this.closed);
-      if (closed.settled) {
-        if (closed.value.error || closed.value.code !== 0) throw new WorkflowUnitClaimError(this.unit);
-        return;
-      }
-      await delay(pollIntervalMs);
+      return;
     }
-    await this.launcher.stop(this.unit).catch(() => undefined);
-    throw new Error(`Timed out waiting for workflow unit ${this.unit}`);
-  }
-
-  async wait(): Promise<WorkflowUnitCompletion> {
-    const helper = await this.closed;
-    this.stopped = true;
-    const state = await this.launcher.inspect(this.unit);
+    const state = outcome.state;
+    if (!state) {
+      await this.launcher.stop(this.unit).catch(() => undefined);
+      throw new Error(`Timed out waiting for workflow unit ${this.unit}`);
+    }
     this.observeState(state);
     const metrics = await this.launcher.metricsForState(state);
     if (metrics) this.latestMetrics = newerMetrics(this.latestMetrics, metrics);
+    this.watchMetricEvents(state);
+    if (state.description !== this.expectedDescription) {
+      throw new WorkflowUnitClaimError(
+        this.unit,
+        `Another launcher claimed workflow unit ${this.unit}`,
+      );
+    }
+    if (this.kind !== "coordinator" && isActive(state)) {
+      this.terminalState = this.launcher.waitForState(
+        this.unit,
+        "terminal",
+        43_200_000,
+      ).catch(() => undefined);
+    } else if (!isActive(state)) {
+      this.terminalState = Promise.resolve(state);
+    }
+  }
+
+  async wait(): Promise<WorkflowUnitCompletion> {
+    let helper: ProcessResult;
+    let state: WorkflowUnitState;
+    if (this.terminalState) {
+      const watched = await this.terminalState;
+      state = watched ?? await this.launcher.inspect(this.unit);
+      helper = await this.closed;
+    } else {
+      helper = await this.closed;
+      state = await this.launcher.inspect(this.unit);
+    }
+    this.observeState(state);
+    const metrics = await this.launcher.metricsForState(state);
+    if (metrics) this.latestMetrics = newerMetrics(this.latestMetrics, metrics);
+    await this.settleMetricEvents();
     const exit = serviceExit(state, helper);
     return {
       unit: this.unit,
@@ -693,35 +817,67 @@ export class WorkflowUnitHandle {
   async stop(graceMs?: number): Promise<UnitCleanupResult> {
     this.stopRequested = true;
     const cleanup = await this.launcher.stop(this.unit, graceMs);
-    this.stopped = true;
+    await this.settleMetricEvents();
     if (cleanup.metrics) this.latestMetrics = newerMetrics(this.latestMetrics, cleanup.metrics);
     return { ...cleanup, ...(this.latestMetrics ? { metrics: this.latestMetrics } : {}) };
   }
 
   async collect(): Promise<UnitCleanupResult> {
     const cleanup = await this.launcher.collect(this.unit);
+    await this.settleMetricEvents();
     if (cleanup.metrics) this.latestMetrics = newerMetrics(this.latestMetrics, cleanup.metrics);
     return { ...cleanup, ...(this.latestMetrics ? { metrics: this.latestMetrics } : {}) };
-  }
-
-  private async monitor(): Promise<void> {
-    while (!this.stopped) {
-      const closed = await promiseState(this.closed);
-      const state = await this.launcher.inspect(this.unit).catch(() => undefined);
-      if (state) {
-        this.observeState(state);
-        const metrics = await this.launcher.metricsForState(state);
-        if (metrics) this.latestMetrics = newerMetrics(this.latestMetrics, metrics);
-      }
-      if (closed.settled) return;
-      await delay(25);
-    }
   }
 
   private observeState(state: WorkflowUnitState): void {
     this.observedMainPid ??= state.mainPid;
     this.observedControlGroup ??= state.controlGroup;
-    if (state.loadState !== "not-found" || this.latestState.loadState === "not-found") this.latestState = state;
+  }
+
+  private watchMetricEvents(state: WorkflowUnitState): void {
+    if (!state.controlGroup || this.metricWatchers.length > 0) return;
+    const root = path.resolve(this.launcher.cgroupRoot);
+    const group = path.resolve(root, state.controlGroup.slice(1));
+    const relative = path.relative(root, group);
+    if (
+      !relative
+      || relative === ".."
+      || relative.startsWith(`..${path.sep}`)
+      || path.isAbsolute(relative)
+    ) {
+      return;
+    }
+    for (const name of [
+      "cgroup.events",
+      "memory.events",
+      "pids.events",
+    ]) {
+      try {
+        const watcher = fs.watch(path.join(group, name), () => {
+          this.metricSamples = this.metricSamples.then(async () => {
+            const sample = await this.launcher.metricsForState(state);
+            if (sample) {
+              this.latestMetrics = newerMetrics(
+                this.latestMetrics,
+                sample,
+              );
+            }
+          }).catch(() => undefined);
+        });
+        watcher.unref();
+        this.metricWatchers.push(watcher);
+      } catch {
+        // A very short-lived service can disappear before watches attach.
+      }
+    }
+  }
+
+  private async settleMetricEvents(): Promise<void> {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await this.metricSamples;
+    for (const watcher of this.metricWatchers.splice(0)) {
+      watcher.close();
+    }
   }
 }
 
@@ -835,6 +991,56 @@ function parseProperties(text: string): Record<string, string> {
     result[line.slice(0, index)] = line.slice(index + 1);
   }
   return result;
+}
+
+function unitStateSatisfies(
+  state: WorkflowUnitState,
+  condition: "started" | "terminal" | "inactive" | "absent",
+): boolean {
+  const inactive = !isActive(state);
+  if (condition === "absent") return state.loadState === "not-found";
+  if (condition === "inactive") {
+    return state.loadState === "not-found" || inactive;
+  }
+  if (condition === "terminal") {
+    return state.loadState !== "not-found" && inactive;
+  }
+  return state.loadState !== "not-found"
+    && (state.mainPid !== undefined || inactive);
+}
+
+function defaultUserSystemdManagerPath(): string {
+  const releaseRoot = process.env.PI_WORKFLOW_RELEASE_ROOT;
+  if (
+    releaseRoot
+    && path.isAbsolute(releaseRoot)
+    && path.resolve(releaseRoot) === releaseRoot
+  ) {
+    return path.join(
+      releaseRoot,
+      "native",
+      "workflow-systemd-user-manager",
+    );
+  }
+  const moduleDirectory = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(
+      moduleDirectory,
+      "../../native/workflow-systemd-user-manager",
+    ),
+    path.resolve(
+      moduleDirectory,
+      "../../dist/native/workflow-systemd-user-manager",
+    ),
+  ];
+  return candidates.find(candidate => {
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  }) ?? candidates[0]!;
 }
 
 function stateFromManagerProperties(
@@ -1215,11 +1421,17 @@ function childResult(child: ChildProcess, captureOutput = true): Promise<Process
   });
 }
 
-async function spawnResult(command: string, args: readonly string[], timeoutMs: number): Promise<ProcessResult> {
+async function spawnResult(
+  command: string,
+  args: readonly string[],
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<ProcessResult> {
   const child = spawn(command, args, {
     cwd: "/",
     stdio: ["ignore", "pipe", "pipe"],
     env: serviceManagerEnvironment(),
+    ...(signal ? { signal, killSignal: "SIGKILL" as const } : {}),
   });
   const result = childResult(child);
   const timeout = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
@@ -1229,12 +1441,6 @@ async function spawnResult(command: string, args: readonly string[], timeoutMs: 
   } finally {
     clearTimeout(timeout);
   }
-}
-
-async function promiseState<T>(promise: Promise<T>): Promise<{ settled: false } | { settled: true; value: T }> {
-  const pending = Symbol("pending");
-  const value = await Promise.race([promise, Promise.resolve(pending)]);
-  return value === pending ? { settled: false } : { settled: true, value: value as T };
 }
 
 function delay(ms: number): Promise<void> {
