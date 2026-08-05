@@ -50,6 +50,8 @@ type PrivilegedLaunchStage =
   | "unit-reconciliation"
   | "coordinator-start";
 
+const terminalCleanupMonitors = new Map<string, Promise<void>>();
+
 export async function launchWorkflowPrivilegedProposalCoordinator(
   runId: string,
   options: {
@@ -136,6 +138,9 @@ export async function launchWorkflowPrivilegedProposalCoordinator(
     PI_WORKFLOW_RELEASE_HASH: policy.releaseHash,
     PI_WORKFLOW_RELEASE_ATTESTATION: policy.releaseAttestationPath,
     PI_WORKFLOW_RELEASE_ROOT: policy.releaseRoot,
+    XDG_RUNTIME_DIR: `/run/user/${policy.storageUid}`,
+    DBUS_SESSION_BUS_ADDRESS:
+      `unix:path=/run/user/${policy.storageUid}/bus`,
   };
   const args = [
     "--system",
@@ -149,22 +154,18 @@ export async function launchWorkflowPrivilegedProposalCoordinator(
     "--property=Type=exec",
     "--property=ExitType=cgroup",
     "--property=CollectMode=inactive-or-failed",
-    "--property=User=root",
-    "--property=Group=root",
+    `--property=User=${policy.storageUid}`,
+    `--property=Group=${policy.storageGid}`,
     "--property=SupplementaryGroups=",
     "--property=KillMode=control-group",
     "--property=TimeoutStopSec=10s",
     "--property=UMask=0027",
     "--property=NoNewPrivileges=yes",
-    // The coordinator crosses the storage-owned run tree, moves fixed tree
-    // parents into and out of root custody, and snapshots storage-owned
-    // subvolumes. Idmapped mounts and terminal deletion are delegated to the
-    // fixed physical broker, so semantic Node never receives CAP_SYS_ADMIN.
-    "--property=CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETGID CAP_SETPCAP CAP_SETUID",
-    "--property=AmbientCapabilities=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETGID CAP_SETPCAP CAP_SETUID",
+    "--property=CapabilityBoundingSet=",
+    "--property=AmbientCapabilities=",
     // Mount-namespace properties are intentionally absent. The coordinator
-    // creates fixed idmapped views under /run which PID 1 must see before it
-    // binds them into the UID-2000 writer service.
+    // requests fixed idmapped views under /run/user/1000 which PID 1 must see
+    // before it binds them into the UID-2000 writer service.
     "--property=ProtectClock=yes",
     "--property=ProtectHostname=yes",
     "--property=LockPersonality=yes",
@@ -199,8 +200,61 @@ export async function launchWorkflowPrivilegedProposalCoordinator(
     );
   }
   timing.mark("coordinator-start");
+  monitorTerminalCleanup({
+    runId,
+    policy,
+    releaseRoot: prepared.release.root,
+    systemctlPath,
+  });
   timing.finish("started");
   return { status: "started" };
+}
+
+function monitorTerminalCleanup(input: {
+  runId: string;
+  policy: WorkflowPrivilegedLaunchPolicy;
+  releaseRoot: string;
+  systemctlPath: string;
+}): void {
+  if (terminalCleanupMonitors.has(input.runId)) return;
+  const monitor = (async () => {
+    for (let attempt = 0; attempt < 172_800; attempt++) {
+      await delay(250);
+      const state = await inspectPrivilegedCoordinatorSystemUnit(
+        input.runId,
+        input.systemctlPath,
+      );
+      if (active(state.activeState)) continue;
+      const results =
+        await reconcileWorkflowProposalTerminalCleanupCatalog({
+          runRoot: input.policy.runRoot,
+          bindingRoot: input.policy.bindingRoot,
+          releaseRoot: input.releaseRoot,
+        });
+      const failed = results.find(result =>
+        result.runId === input.runId && result.status === "failed");
+      if (failed) {
+        process.stderr.write(
+          `Privileged terminal cleanup ${input.runId} failed: ${
+            failed.error ?? "unknown cleanup failure"
+          }\n`,
+        );
+      }
+      return;
+    }
+    process.stderr.write(
+      `Privileged terminal cleanup monitor expired for ${input.runId}\n`,
+    );
+  })().catch(error => {
+    process.stderr.write(
+      `Privileged terminal cleanup monitor ${input.runId} failed: ${
+        error instanceof Error ? error.message : String(error)
+      }\n`,
+    );
+  }).finally(() => {
+    terminalCleanupMonitors.delete(input.runId);
+  });
+  terminalCleanupMonitors.set(input.runId, monitor);
 }
 
 export async function workflowPrivilegedBrokerMain(): Promise<number> {
@@ -359,4 +413,8 @@ function launchTiming(runId: string): {
 
 function milliseconds(value: number): number {
   return Math.round(value * 1_000) / 1_000;
+}
+
+function delay(milliseconds: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, milliseconds));
 }

@@ -17,6 +17,16 @@
 	"/usr/lib/pi-workflows/launcher/workflow-idmap-mount-worker"
 #define SEND_WORKER_PATH \
 	"/usr/lib/pi-workflows/launcher/workflow-btrfs-send-broker-worker"
+#define BTRFS_WORKER_PATH \
+	"/usr/lib/pi-workflows/launcher/workflow-btrfs-helper-worker"
+#define WRITER_WORKER_PATH \
+	"/usr/lib/pi-workflows/launcher/workflow-writer-launcher-worker"
+#define INVENTORY_WORKER_PATH \
+	"/usr/lib/pi-workflows/launcher/workflow-proposal-inventory-runner-worker"
+#define PUBLISHER_WORKER_PATH \
+	"/usr/lib/pi-workflows/launcher/workflow-proposal-publisher-runner-worker"
+#define SYSTEMCTL_WORKER_PATH "/usr/bin/systemctl"
+#define MAXIMUM_DESCRIPTORS 8U
 
 struct retirement_request {
 	char *name;
@@ -122,9 +132,13 @@ static int exact_capabilities(void)
 	if (syscall(SYS_capget, &header, data) < 0)
 		return errno;
 	const uint32_t expected_capabilities[2] = {
-		CAP_TO_MASK(CAP_DAC_READ_SEARCH) |
+		CAP_TO_MASK(CAP_CHOWN) |
+			CAP_TO_MASK(CAP_DAC_OVERRIDE) |
+			CAP_TO_MASK(CAP_DAC_READ_SEARCH) |
+			CAP_TO_MASK(CAP_FOWNER) |
 			CAP_TO_MASK(CAP_SETGID) |
 			CAP_TO_MASK(CAP_SETFCAP) |
+			CAP_TO_MASK(CAP_SETPCAP) |
 			CAP_TO_MASK(CAP_SETUID) |
 			CAP_TO_MASK(CAP_SYS_ADMIN),
 		0U,
@@ -155,9 +169,46 @@ static int validate_peer(int fd)
 		    fd, SOL_SOCKET, SO_PEERCRED,
 		    &peer, &length) < 0)
 		return errno;
-	if (length != sizeof(peer) || peer.pid < 1 ||
-	    peer.uid != 0 || peer.gid != 0)
+	if (length != sizeof(peer) || peer.pid < 1)
 		return EPERM;
+	if (peer.uid == 0 && peer.gid == 0)
+		return 0;
+	if (peer.uid != 1000 || peer.gid != 1000)
+		return EPERM;
+	char target[64];
+	const int target_length = snprintf(
+		target, sizeof(target), "/proc/%ld/cgroup",
+		(long)peer.pid);
+	if (target_length < 1 ||
+	    (size_t)target_length >= sizeof(target))
+		return EOVERFLOW;
+	const int cgroup = open(
+		target, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (cgroup < 0)
+		return errno;
+	char bytes[512];
+	const ssize_t count = read(cgroup, bytes, sizeof(bytes) - 1);
+	const int saved = errno;
+	(void)close(cgroup);
+	if (count < 1)
+		return count < 0 ? saved : EPROTO;
+	bytes[count] = '\0';
+	static const char prefix[] =
+		"0::/system.slice/pi-workflow-proposal-coordinator-";
+	const size_t prefix_length = sizeof(prefix) - 1;
+	static const char suffix[] = ".service\n";
+	const size_t suffix_length = sizeof(suffix) - 1;
+	if ((size_t)count != prefix_length + 32 + suffix_length ||
+	    memcmp(bytes, prefix, prefix_length) != 0 ||
+	    memcmp(
+		    bytes + prefix_length + 32,
+		    suffix, suffix_length) != 0)
+		return EPERM;
+	for (size_t index = prefix_length;
+	     index < prefix_length + 32; index++)
+		if (!((bytes[index] >= '0' && bytes[index] <= '9') ||
+		      (bytes[index] >= 'a' && bytes[index] <= 'f')))
+			return EPERM;
 	return 0;
 }
 
@@ -165,10 +216,12 @@ static int receive_request(
 	int client,
 	char bytes[MAXIMUM_REQUEST_BYTES + 1],
 	size_t *length,
-	int descriptors[3],
+	int descriptors[MAXIMUM_DESCRIPTORS],
 	unsigned int *descriptor_count)
 {
-	char control[CMSG_SPACE(sizeof(int) * 3U)] = {0};
+	char control[
+		CMSG_SPACE(sizeof(int) * MAXIMUM_DESCRIPTORS)
+	] = {0};
 	struct iovec vector = {
 		.iov_base = bytes,
 		.iov_len = MAXIMUM_REQUEST_BYTES,
@@ -186,7 +239,8 @@ static int receive_request(
 	if (received < 0)
 		return errno;
 	unsigned int count = 0;
-	for (unsigned int index = 0; index < 3; index++)
+	for (unsigned int index = 0;
+	     index < MAXIMUM_DESCRIPTORS; index++)
 		descriptors[index] = -1;
 	bool invalid_control =
 		(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0;
@@ -210,7 +264,7 @@ static int receive_request(
 			(const int *)CMSG_DATA(header);
 		for (unsigned int index = 0;
 		     index < received_count; index++) {
-			if (count < 3) {
+			if (count < MAXIMUM_DESCRIPTORS) {
 				descriptors[count++] =
 					received_descriptors[index];
 			} else {
@@ -246,7 +300,8 @@ static bool exact_view_arguments(size_t argc, char **argv)
 		  strcmp(operation, "inspect-prefix") == 0) && argc == 13) ||
 		((strcmp(operation, "graft-prefix") == 0 ||
 		  strcmp(operation, "inspect-graft") == 0) && argc == 15) ||
-		(strcmp(operation, "detach") == 0 && argc == 5);
+		(strcmp(operation, "detach") == 0 && argc == 5) ||
+		(strcmp(operation, "retire-private-root") == 0 && argc == 4);
 }
 
 static int parse_view_request(
@@ -415,14 +470,267 @@ static int serve_send(
 		bytes, length, arguments);
 	uint8_t response[MAXIMUM_RESPONSE_BYTES];
 	size_t response_length = 0;
+	int root_descriptors[3] = {
+		descriptors[0], descriptors[1], descriptors[2],
+	};
+	if (!error) {
+		root_descriptors[0] = openat(
+			descriptors[0], ".",
+			O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+		root_descriptors[1] = openat(
+			descriptors[1], ".",
+			O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+		if (root_descriptors[0] < 0 || root_descriptors[1] < 0)
+			error = errno;
+	}
 	if (!error)
 		error = run_worker(
-			SEND_WORKER_PATH, arguments, descriptors, 3,
+			SEND_WORKER_PATH, arguments, root_descriptors, 3,
 			response, &response_length);
+	for (unsigned int index = 0; index < 2; index++)
+		if (root_descriptors[index] >= 0 &&
+		    root_descriptors[index] != descriptors[index])
+			(void)close(root_descriptors[index]);
 	if (error)
 		return worker_error(client, error);
 	return write_all(
 		client, (const char *)response, response_length);
+}
+
+static bool hexadecimal(const char *value, size_t length)
+{
+	for (size_t index = 0; index < length; index++)
+		if (!((value[index] >= '0' && value[index] <= '9') ||
+		      (value[index] >= 'a' && value[index] <= 'f')))
+			return false;
+	return true;
+}
+
+static bool proposal_system_unit(const char *unit)
+{
+	static const char writer[] = "pi-workflow-writer-";
+	static const char collector[] = "pi-workflow-collector-";
+	static const char publisher[] = "pi-workflow-publisher-";
+	const size_t length = strlen(unit);
+	static const char suffix[] = ".service";
+	const size_t suffix_length = sizeof(suffix) - 1;
+	if (length <= suffix_length ||
+	    memcmp(
+		    unit + length - suffix_length,
+		    suffix, suffix_length) != 0)
+		return false;
+	if (memcmp(unit, writer, sizeof(writer) - 1) == 0)
+		return length == sizeof(writer) - 1 + 32 + suffix_length &&
+		       hexadecimal(unit + sizeof(writer) - 1, 32);
+	if (memcmp(unit, collector, sizeof(collector) - 1) == 0)
+		return length == sizeof(collector) - 1 + 32 + suffix_length &&
+		       hexadecimal(unit + sizeof(collector) - 1, 32);
+	if (memcmp(unit, publisher, sizeof(publisher) - 1) == 0)
+		return length ==
+			       sizeof(publisher) - 1 + 32 + 1 + 8 +
+				       suffix_length &&
+		       unit[sizeof(publisher) - 1 + 32] == '-' &&
+		       hexadecimal(unit + sizeof(publisher) - 1, 32) &&
+		       hexadecimal(
+			       unit + sizeof(publisher) - 1 + 33, 8);
+	return false;
+}
+
+static bool exact_systemctl(size_t argc, char **argv)
+{
+	if (argc == 2 &&
+	    (strcmp(argv[0], "freeze") == 0 ||
+	     strcmp(argv[0], "thaw") == 0 ||
+	     strcmp(argv[0], "stop") == 0 ||
+	     strcmp(argv[0], "reset-failed") == 0))
+		return proposal_system_unit(argv[1]);
+	if (argc == 4 && strcmp(argv[0], "kill") == 0 &&
+	    strcmp(argv[1], "--kill-whom=all") == 0 &&
+	    (strcmp(argv[2], "--signal=SIGTERM") == 0 ||
+	     strcmp(argv[2], "--signal=SIGKILL") == 0))
+		return proposal_system_unit(argv[3]);
+	if (argc == 4 && strcmp(argv[0], "show") == 0 &&
+	    proposal_system_unit(argv[1]) &&
+	    strcmp(
+		    argv[2],
+		    "--property=Description,LoadState,ActiveState,SubState,"
+		    "Result,MainPID,ControlGroup,InvocationID,FreezerState,"
+		    "ExecMainCode,ExecMainStatus") == 0 &&
+	    strcmp(argv[3], "--no-pager") == 0)
+		return true;
+	return false;
+}
+
+struct exec_request {
+	const char *worker;
+	char *argv[65];
+	size_t argc;
+	unsigned int descriptors;
+};
+
+static int parse_exec_request(
+	char *bytes, size_t length, unsigned int descriptor_count,
+	struct exec_request *request)
+{
+	if (length < strlen("exec-v1") + 3 ||
+	    memcmp(bytes, "exec-v1", strlen("exec-v1") + 1) != 0 ||
+	    bytes[length - 1] != '\0')
+		return EPROTO;
+	size_t offset = strlen("exec-v1") + 1;
+	char *role = bytes + offset;
+	const size_t role_length = strnlen(role, length - offset);
+	if (role_length == length - offset)
+		return EPROTO;
+	offset += role_length + 1;
+	request->argc = 0;
+	while (offset < length) {
+		if (request->argc >= 64 || bytes[offset] == '\0')
+			return EPROTO;
+		request->argv[request->argc++] = bytes + offset;
+		const size_t token = strnlen(
+			bytes + offset, length - offset);
+		if (token == length - offset || token >= PATH_MAX)
+			return EPROTO;
+		offset += token + 1;
+	}
+	if (request->argc < 1)
+		return EINVAL;
+	if (strcmp(role, "btrfs") == 0) {
+		request->worker = BTRFS_WORKER_PATH;
+		if (descriptor_count < 4 ||
+		    descriptor_count > MAXIMUM_DESCRIPTORS)
+			return EPROTO;
+	} else if (strcmp(role, "writer") == 0) {
+		request->worker = WRITER_WORKER_PATH;
+		if (descriptor_count < 3 || descriptor_count > 4)
+			return EPROTO;
+	} else if (strcmp(role, "inventory") == 0) {
+		request->worker = INVENTORY_WORKER_PATH;
+		if (descriptor_count != 7)
+			return EPROTO;
+	} else if (strcmp(role, "publisher") == 0) {
+		request->worker = PUBLISHER_WORKER_PATH;
+		if (descriptor_count != 5)
+			return EPROTO;
+	} else if (strcmp(role, "systemctl") == 0) {
+		request->worker = SYSTEMCTL_WORKER_PATH;
+		if (descriptor_count != 3 ||
+		    !exact_systemctl(request->argc, request->argv))
+			return EPROTO;
+	} else {
+		return EINVAL;
+	}
+	request->descriptors = descriptor_count;
+	for (size_t index = request->argc; index > 0; index--)
+		request->argv[index] = request->argv[index - 1];
+	request->argv[0] = (char *)request->worker;
+	request->argc++;
+	request->argv[request->argc] = NULL;
+	return 0;
+}
+
+static int run_exec_worker(
+	const struct exec_request *request,
+	const int descriptors[MAXIMUM_DESCRIPTORS],
+	int *exit_status)
+{
+	const pid_t child = fork();
+	if (child < 0)
+		return errno;
+	if (child == 0) {
+		int copies[MAXIMUM_DESCRIPTORS];
+		for (unsigned int index = 0;
+		     index < request->descriptors; index++) {
+			copies[index] =
+				strcmp(
+					request->worker,
+					BTRFS_WORKER_PATH) == 0 &&
+						index >= 3
+					? openat(
+						descriptors[index], ".",
+						O_RDONLY | O_DIRECTORY |
+							O_CLOEXEC | O_NOFOLLOW)
+					: fcntl(
+						descriptors[index],
+						F_DUPFD_CLOEXEC, 16);
+			if (copies[index] < 0) {
+				(void)dprintf(
+					STDERR_FILENO,
+					"physical broker: %s descriptor %u: %d\n",
+					request->worker, index, errno);
+				_exit(126);
+			}
+		}
+		for (unsigned int index = 0;
+		     index < request->descriptors; index++) {
+			if (dup2(copies[index], (int)index) < 0) {
+				(void)dprintf(
+					STDERR_FILENO,
+					"physical broker: %s descriptor map %u: %d\n",
+					request->worker, index, errno);
+				_exit(126);
+			}
+			(void)close(copies[index]);
+		}
+		char *const environment[] = {
+			"PATH=/usr/bin",
+			"LANG=C.UTF-8",
+			"LC_ALL=C.UTF-8",
+			NULL,
+		};
+		execve(
+			request->worker,
+			(char *const *)request->argv,
+			environment);
+		(void)dprintf(
+			STDERR_FILENO,
+			"physical broker: %s exec: %d\n",
+			request->worker, errno);
+		_exit(127);
+	}
+	int status = 0;
+	if (waitpid(child, &status, 0) != child)
+		return errno;
+	*exit_status = WIFEXITED(status)
+		? WEXITSTATUS(status)
+		: WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 126;
+	return 0;
+}
+
+static int serve_exec(
+	int client, char *bytes, size_t length,
+	const int descriptors[MAXIMUM_DESCRIPTORS],
+	unsigned int descriptor_count)
+{
+	struct exec_request request = {0};
+	int error = parse_exec_request(
+		bytes, length, descriptor_count, &request);
+	int status = 126;
+	if (error)
+		(void)dprintf(
+			STDERR_FILENO,
+			"physical broker: exec request descriptors=%u error=%d\n",
+			descriptor_count, error);
+	if (!error)
+		error = run_exec_worker(
+			&request, descriptors, &status);
+	if (error) {
+		(void)dprintf(
+			STDERR_FILENO,
+			"physical broker: %s worker error=%d\n",
+			request.worker != NULL
+				? request.worker : "unknown",
+			error);
+		status = 126;
+	}
+	char response[32];
+	const int response_length = snprintf(
+		response, sizeof(response), "exit-v1 %d\n", status);
+	if (response_length < 1 ||
+	    (size_t)response_length >= sizeof(response))
+		return EOVERFLOW;
+	return write_all(
+		client, response, (size_t)response_length);
 }
 
 static int split_request(
@@ -487,17 +795,26 @@ static int retire_subvolume(
 	const struct retirement_request *request,
 	uint64_t *subvolume_id)
 {
-	struct stat parent_status;
-	if (fstat(parent_fd, &parent_status) < 0)
+	const int root_parent = openat(
+		parent_fd, ".",
+		O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+	if (root_parent < 0)
 		return errno;
+	parent_fd = root_parent;
+	int error = 0;
+	struct stat parent_status;
+	if (fstat(parent_fd, &parent_status) < 0) {
+		error = errno;
+		goto finish;
+	}
 	if (!S_ISDIR(parent_status.st_mode) ||
 	    (uint64_t)parent_status.st_dev != request->parent_device ||
 	    (uint64_t)parent_status.st_ino != request->parent_inode)
-		return ESTALE;
+		goto stale;
 
 	uint8_t parent_filesystem[BTRFS_FSID_SIZE];
 	uint8_t parent_metadata[BTRFS_FSID_SIZE];
-	int error = broker_inspect_filesystem(
+	error = broker_inspect_filesystem(
 		parent_fd, parent_filesystem, parent_metadata);
 	if (!error &&
 	    (memcmp(parent_filesystem, request->filesystem_uuid,
@@ -506,11 +823,11 @@ static int retire_subvolume(
 		    BTRFS_FSID_SIZE) != 0))
 		error = EXDEV;
 	if (error)
-		return error;
+		goto finish;
 
 	const int child_fd = broker_open_child(parent_fd, request->name);
 	if (child_fd < 0)
-		return errno;
+		goto finish_errno;
 	struct broker_subvolume child;
 	error = broker_inspect_subvolume(child_fd, &child);
 	if (!error &&
@@ -525,11 +842,11 @@ static int retire_subvolume(
 	if (!error && close_error)
 		error = close_error;
 	if (error)
-		return error;
+		goto finish;
 
 	const int named_fd = broker_open_child(parent_fd, request->name);
 	if (named_fd < 0)
-		return errno;
+		goto finish_errno;
 	struct broker_subvolume named;
 	error = broker_inspect_subvolume(named_fd, &named);
 	if (!error &&
@@ -542,11 +859,11 @@ static int retire_subvolume(
 	if (!error && named_close_error)
 		error = named_close_error;
 	if (error)
-		return error;
+		goto finish;
 
 	error = broker_start_deadline(request->deadline_ms);
 	if (error)
-		return error;
+		goto finish;
 	struct btrfs_ioctl_vol_args_v2 arguments = {0};
 	memcpy(
 		arguments.name, request->name,
@@ -572,7 +889,15 @@ static int retire_subvolume(
 		error = timer_error;
 	if (!error)
 		*subvolume_id = (uint64_t)child.subvolume.treeid;
+finish:
+	(void)close(root_parent);
 	return error;
+finish_errno:
+	error = errno;
+	goto finish;
+stale:
+	error = ESTALE;
+	goto finish;
 }
 
 static void serve_client(int client)
@@ -590,12 +915,30 @@ static void serve_client(int client)
 	int error = validate_peer(client);
 	char request_bytes[MAXIMUM_REQUEST_BYTES + 1];
 	size_t request_length = 0;
-	int descriptor_values[3] = {-1, -1, -1};
+	int descriptor_values[MAXIMUM_DESCRIPTORS];
 	unsigned int descriptor_count = 0;
 	if (!error)
 		error = receive_request(
 			client, request_bytes, &request_length,
 			descriptor_values, &descriptor_count);
+	if (!error &&
+	    request_length >= strlen("exec-v1") + 1 &&
+	    memcmp(
+		    request_bytes, "exec-v1",
+		    strlen("exec-v1") + 1) == 0) {
+		if (descriptor_count < 3)
+			error = EPROTO;
+		if (error)
+			(void)physical_error(client, error);
+		else
+			(void)serve_exec(
+				client, request_bytes, request_length,
+				descriptor_values, descriptor_count);
+		for (unsigned int index = 0;
+		     index < descriptor_count; index++)
+			(void)close(descriptor_values[index]);
+		return;
+	}
 	if (!error &&
 	    request_length >= strlen("view-v1") + 1 &&
 	    memcmp(
@@ -696,8 +1039,9 @@ int main(void)
 			errno);
 		return 1;
 	}
-
 	for (;;) {
+		while (waitpid(-1, NULL, WNOHANG) > 0)
+			;
 		const int client = accept4(
 			listener, NULL, NULL, SOCK_CLOEXEC);
 		if (client < 0) {
@@ -705,8 +1049,19 @@ int main(void)
 				continue;
 			return 1;
 		}
-		serve_client(client);
-		(void)shutdown(client, SHUT_RDWR);
+		const pid_t child = fork();
+		if (child < 0) {
+			(void)physical_error(client, errno);
+			(void)close(client);
+			continue;
+		}
+		if (child == 0) {
+			(void)close(listener);
+			serve_client(client);
+			(void)shutdown(client, SHUT_RDWR);
+			(void)close(client);
+			_exit(0);
+		}
 		(void)close(client);
 	}
 }

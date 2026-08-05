@@ -39,14 +39,13 @@ describe("proposal inventory native boundary", () => {
         protocolVersion: 1,
       },
       parser: {
-        mechanism: "reviewed-systemd-setpriv-bootstrap",
-        manager: "system",
+        mechanism: "capability-empty-semantic-child",
+        manager: "semantic-coordinator",
         uid: 1_000,
         gid: 1_000,
         supplementaryGroups: "empty",
         entry: "../src/agents/proposal-inventory-parser-entry.js",
         stateReader: "workflow-btrfs-helper",
-        setpriv: "/usr/bin/setpriv",
       },
       bounds: {
         pipeCapacityBytes: 1024 * 1024,
@@ -69,11 +68,6 @@ describe("proposal inventory native boundary", () => {
         crypto.createHash("sha256").update(bytes).digest("hex")
       }`).toBe(expected);
     }
-    expect(`sha256:${
-      crypto.createHash("sha256").update(
-        await fs.promises.readFile(manifest.parser.setpriv),
-      ).digest("hex")
-    }`).toBe(manifest.parser.setprivSha256);
   });
 
   it("keeps collection descriptor-only and selects no runtime fallback", async () => {

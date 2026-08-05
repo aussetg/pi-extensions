@@ -504,11 +504,44 @@ export async function assertCurrentWorkflowPrivilegedRunBinding(
   runDirectoryInput: string,
   run: WorkflowRunRecord,
 ): Promise<WorkflowPrivilegedRunBinding> {
-  if ((process.geteuid?.() ?? -1) !== 0) {
-    throw new Error("Proposal coordinator is not running as root");
+  return await assertWorkflowPrivilegedRunBinding(
+    runDirectoryInput,
+    run,
+    "semantic",
+  );
+}
+
+export async function assertWorkflowPrivilegedRunBindingForCleanup(
+  runDirectoryInput: string,
+  run: WorkflowRunRecord,
+): Promise<WorkflowPrivilegedRunBinding> {
+  return await assertWorkflowPrivilegedRunBinding(
+    runDirectoryInput,
+    run,
+    "cleanup",
+  );
+}
+
+async function assertWorkflowPrivilegedRunBinding(
+  runDirectoryInput: string,
+  run: WorkflowRunRecord,
+  role: "semantic" | "cleanup",
+): Promise<WorkflowPrivilegedRunBinding> {
+  if (role === "cleanup") {
+    if ((process.geteuid?.() ?? -1) !== 0) {
+      throw new Error("Proposal cleanup is not running as root");
+    }
+  } else {
+    if ((process.geteuid?.() ?? -1) !== STORAGE_UID
+      || (process.getegid?.() ?? -1) !== STORAGE_GID) {
+      throw new Error(
+        "Proposal coordinator is not running as the semantic storage identity",
+      );
+    }
+    await assertSemanticCoordinatorCredentials();
   }
   if (!isProposalNativeWorkflow(run.workflow.id)) {
-    throw new Error("Root coordinator received a non-proposal workflow");
+    throw new Error("Proposal boundary received a non-proposal workflow");
   }
   const policy = workflowPrivilegedLaunchPolicyFromEnvironment();
   const runDirectory = path.resolve(runDirectoryInput);
@@ -539,6 +572,26 @@ export async function assertCurrentWorkflowPrivilegedRunBinding(
     throw new Error("Proposal coordinator run changed after privileged binding");
   }
   return binding;
+}
+
+async function assertSemanticCoordinatorCredentials(): Promise<void> {
+  const status = await fs.promises.readFile("/proc/self/status", "utf8");
+  const fields = new Map(status.split("\n").flatMap(line => {
+    const at = line.indexOf(":");
+    return at > 0 ? [[line.slice(0, at), line.slice(at + 1).trim()]] : [];
+  }));
+  if (
+    fields.get("Uid") !== "1000\t1000\t1000\t1000"
+    || fields.get("Gid") !== "1000\t1000\t1000\t1000"
+    || fields.get("NoNewPrivs") !== "1"
+    || ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"].some(
+      name => !/^0+$/u.test(fields.get(name) ?? ""),
+    )
+  ) {
+    throw new Error(
+      "Proposal coordinator retained privileged process credentials",
+    );
+  }
 }
 
 export function workflowPrivilegedRunBindingPath(
@@ -704,7 +757,7 @@ async function validatePolicyDirectories(
     && (
       bindingRoot.uid !== 0
       || bindingRoot.gid !== 0
-      || (bindingRoot.mode & 0o077) !== 0
+      || (bindingRoot.mode & 0o7777) !== 0o711
       || !ownedByStorageOrRoot(runRoot, policy)
       || (runRoot.mode & 0o007) !== 0
     )
@@ -785,7 +838,7 @@ async function readOptionalBinding(
       || status.nlink !== 1
       || (requireRootOwnership && status.uid !== 0)
       || (requireRootOwnership && status.gid !== 0)
-      || (status.mode & 0o077) !== 0
+      || (status.mode & 0o022) !== 0
       || status.size < 2
       || status.size > 64 * 1024
     ) {
@@ -808,9 +861,10 @@ async function writeExclusiveBinding(
       | fs.constants.O_CREAT
       | fs.constants.O_EXCL
       | fs.constants.O_NOFOLLOW,
-    0o600,
+    0o644,
   );
   try {
+    await handle.chmod(0o644);
     await handle.writeFile(`${stableJson(binding)}\n`, "utf8");
     await handle.sync();
   } finally {

@@ -36,7 +36,8 @@ await ensureWriterIdentity();
 await Promise.all([
   controlledDirectory(FIXED_RELEASE_ROOT, 0o755),
   controlledDirectory(FIXED_LAUNCHER_ROOT, 0o755),
-  controlledDirectory(FIXED_BINDING_ROOT, 0o700),
+  controlledDirectory(path.dirname(FIXED_BINDING_ROOT), 0o711),
+  controlledDirectory(FIXED_BINDING_ROOT, 0o711),
   controlledDirectory(FIXED_CONFIG_ROOT, 0o700),
 ]);
 await installRelease(source, installedRelease, verifiedSource.manifest);
@@ -65,6 +66,18 @@ await installRegular(
   path.join(FIXED_LAUNCHER_ROOT, "workflow-privileged-launcher"),
   0o755,
 );
+for (const worker of [
+  "workflow-btrfs-helper-worker",
+  "workflow-writer-launcher-worker",
+  "workflow-proposal-inventory-runner-worker",
+  "workflow-proposal-publisher-runner-worker",
+]) {
+  await installRegular(
+    path.join(installedRelease, "native", worker),
+    path.join(FIXED_LAUNCHER_ROOT, worker),
+    0o755,
+  );
+}
 await installRegular(
   path.join(
     installedRelease,

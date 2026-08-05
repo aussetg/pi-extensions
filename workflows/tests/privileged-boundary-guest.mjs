@@ -207,10 +207,15 @@ async function materialize(input) {
 }
 
 async function mutate(input) {
-  if ((process.geteuid?.() ?? -1) !== 0) {
-    throw new Error("Guest physical acceptance requires root");
+  if (
+    (process.geteuid?.() ?? -1) !== 1_000
+    || (process.getegid?.() ?? -1) !== 1_000
+  ) {
+    throw new Error(
+      "Guest physical acceptance requires semantic UID/GID 1000",
+    );
   }
-  await assertEffectiveCapabilityAbsent(21, "CAP_SYS_ADMIN");
+  const semanticCredentials = await assertAllCapabilitySetsEmpty();
   const release = exactAbsolute(input.get("--release"), "release");
   const runId = input.get("--run-id");
   const conflict = input.get("--conflict");
@@ -229,10 +234,11 @@ async function mutate(input) {
     { WorkflowProposalCodingLifecycle },
     { WorkflowProposalCodingPhysicalBoundary },
     {
-      prepareWorkflowPrivilegedRun,
+      assertCurrentWorkflowPrivilegedRunBinding,
       workflowPrivilegedLaunchPolicyFromEnvironment,
     },
     { readWorkflowPrivilegedSourceSnapshot },
+    { BtrfsNativeHelper },
   ] = await Promise.all([
     load(release, "src/artifacts/store.js"),
     load(release, "src/persistence/run-database.js"),
@@ -242,10 +248,10 @@ async function mutate(input) {
     load(release, "src/proposals/coding-physical.js"),
     load(release, "src/runtime/privileged-run-binding.js"),
     load(release, "src/runtime/privileged-physical-broker.js"),
+    load(release, "src/workspaces/btrfs-native.js"),
   ]);
   const policy = workflowPrivilegedLaunchPolicyFromEnvironment();
-  const prepared = await prepareWorkflowPrivilegedRun(runId, policy);
-  const runDirectory = prepared.runDirectory;
+  const runDirectory = path.join(policy.runRoot, runId);
   const proposalContext = normalizeWorkflowProposalRunContext(JSON.parse(
     await fs.promises.readFile(
       path.join(runDirectory, "context", "proposal-project.json"),
@@ -259,14 +265,26 @@ async function mutate(input) {
   const project = await openWorkflowAncestorProposalProject({
     context: proposalContext,
     source,
+    helper: new BtrfsNativeHelper({
+      helperPath: path.join(
+        release,
+        "native",
+        "workflow-btrfs-helper-client",
+      ),
+    }),
     signal: new AbortController().signal,
   });
   const database = WorkflowRunDatabase.open(
     path.join(runDirectory, "run.sqlite"),
   );
   let physical;
+  let binding;
   try {
     const run = database.readRun();
+    binding = await assertCurrentWorkflowPrivilegedRunBinding(
+      runDirectory,
+      run,
+    );
     const resources = JSON.parse(await fs.promises.readFile(
       path.join(runDirectory, "context", "static-resources.json"),
       "utf8",
@@ -451,9 +469,10 @@ async function mutate(input) {
       format: "pi-workflow-privileged-guest-mutation",
       productionAdmission: false,
       testAdmission: policy.admission,
+      semanticCredentials,
       runId,
       releaseHash: policy.releaseHash,
-      bindingHash: prepared.binding.bindingHash,
+      bindingHash: binding.bindingHash,
       transitionId: state.reservation.transitionId,
       status: state.status,
       liveValue,
@@ -686,6 +705,37 @@ async function assertEffectiveCapabilityAbsent(number, name) {
   ) {
     throw new Error(`Guest acceptance unexpectedly retains ${name}`);
   }
+}
+
+async function assertAllCapabilitySetsEmpty() {
+  const status = await fs.promises.readFile("/proc/self/status", "utf8");
+  const capabilities = {};
+  const noNewPrivileges = /^NoNewPrivs:\s*1$/mu.test(status);
+  if (!noNewPrivileges) {
+    throw new Error("Guest semantic acceptance lacks no-new-privileges");
+  }
+  for (const name of [
+    "CapInh",
+    "CapPrm",
+    "CapEff",
+    "CapBnd",
+    "CapAmb",
+  ]) {
+    const value = new RegExp(`^${name}:\\s*([a-f0-9]+)$`, "imu")
+      .exec(status)?.[1];
+    if (!value || BigInt(`0x${value}`) !== 0n) {
+      throw new Error(
+        `Guest semantic acceptance retained ${name}`,
+      );
+    }
+    capabilities[name] = value;
+  }
+  return {
+    uid: process.geteuid(),
+    gid: process.getegid(),
+    noNewPrivileges,
+    capabilities,
+  };
 }
 
 async function load(root, relative) {

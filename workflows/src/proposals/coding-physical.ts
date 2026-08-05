@@ -143,11 +143,21 @@ export class WorkflowProposalCodingPhysicalBoundary
 implements ProposalCodingPhysicalBoundary {
   private readonly nativeRoot = nativeRuntimeRoot();
   private readonly helper = new BtrfsNativeHelper({
-    helperPath: path.join(this.nativeRoot, "native", "workflow-btrfs-helper"),
+    helperPath: path.join(
+      this.nativeRoot,
+      "native",
+      "workflow-btrfs-helper-client",
+    ),
   });
   private physicalClient?: Promise<WorkflowPrivilegedPhysicalClient>;
   private readonly command = new SandboxedCommandExecutor();
-  private readonly systemd = new SystemdSystemWriterController();
+  private readonly systemd = new SystemdSystemWriterController({
+    systemctlPath: path.join(
+      this.nativeRoot,
+      "native",
+      "workflow-systemctl-client",
+    ),
+  });
   private writerRuntime?: WriterRuntime;
   private readonly projections = new Map<
     string,
@@ -158,7 +168,6 @@ implements ProposalCodingPhysicalBoundary {
     WorkflowProposalVerificationService
   >();
   private treeSequestered = false;
-  private treeParentWasStorageOwned = false;
   private proposalView?: Awaited<
     ReturnType<typeof createWorkflowProjectPrefixView>
   >;
@@ -185,31 +194,11 @@ implements ProposalCodingPhysicalBoundary {
     if (
       !before.isDirectory()
       || before.isSymbolicLink()
-      || (before.mode & 0o7777) !== 0o700
-      || !(
-        (before.uid === 1_000 && before.gid === 1_000)
-        || (before.uid === 0 && before.gid === 0)
-      )
+      || before.uid !== 0
+      || before.gid !== 0
+      || (before.mode & 0o7777) !== 0o755
     ) {
-      throw new Error("Proposal tree parent cannot enter root custody");
-    }
-    if (before.uid === 1_000) {
-      this.treeParentWasStorageOwned = true;
-      await fs.promises.chown(target, 0, 0);
-      const parent = await fs.promises.open(path.dirname(target), "r");
-      try {
-        await parent.sync();
-      } finally {
-        await parent.close();
-      }
-    }
-    const after = await fs.promises.lstat(target);
-    if (
-      after.uid !== 0
-      || after.gid !== 0
-      || (after.mode & 0o7777) !== 0o700
-    ) {
-      throw new Error("Proposal tree parent root custody failed");
+      throw new Error("Proposal tree parent changed physical custody");
     }
     this.treeSequestered = true;
   }
@@ -243,7 +232,7 @@ implements ProposalCodingPhysicalBoundary {
       this.evidenceDirectory(input.state.reservation.transitionId),
     );
     const viewParent = path.join(
-      "/run",
+      "/run/user/1000",
       `pi-workflow-writer-${
         input.state.reservation.transitionId.slice("transition_".length)
       }`,
@@ -697,10 +686,6 @@ implements ProposalCodingPhysicalBoundary {
             sha256: parser.stateReaderSha256,
           },
         ),
-        setpriv: {
-          path: String(parser.setpriv),
-          sha256: String(parser.setprivSha256),
-        },
       }).run({
         request,
         collectorReceipt: native.collectorReceipt,
@@ -771,7 +756,7 @@ implements ProposalCodingPhysicalBoundary {
         ),
       );
       const publisherViewParent = path.join(
-        "/run",
+        "/run/user/1000",
         `pi-workflow-publisher-${
           state.reservation.transitionId.slice("transition_".length)
         }`,
@@ -1239,10 +1224,6 @@ implements ProposalCodingPhysicalBoundary {
 
   private async releaseTreeParent(): Promise<void> {
     if (!this.treeSequestered) return;
-    if (!this.treeParentWasStorageOwned) {
-      this.treeSequestered = false;
-      return;
-    }
     const target = this.options.project.storage.treesDir;
     const before = await fs.promises.lstat(target);
     if (
@@ -1250,19 +1231,11 @@ implements ProposalCodingPhysicalBoundary {
       || before.isSymbolicLink()
       || before.uid !== 0
       || before.gid !== 0
-      || (before.mode & 0o7777) !== 0o700
+      || (before.mode & 0o7777) !== 0o755
     ) {
       throw new Error("Proposal tree parent left root custody");
     }
-    await fs.promises.chown(target, 1_000, 1_000);
-    const parent = await fs.promises.open(path.dirname(target), "r");
-    try {
-      await parent.sync();
-    } finally {
-      await parent.close();
-    }
     this.treeSequestered = false;
-    this.treeParentWasStorageOwned = false;
   }
 
   private async retireMutableObjects(
@@ -1632,7 +1605,6 @@ async function storageDirectory(target: string): Promise<string> {
     current.startsWith(`${path.dirname(path.dirname(target))}${path.sep}`);
     current = path.dirname(current)
   ) {
-    await fs.promises.chown(current, 1_000, 1_000);
     await fs.promises.chmod(current, 0o700);
     if (current === path.dirname(target)) break;
   }
@@ -1660,8 +1632,8 @@ async function prepareWriterViews(target: string): Promise<void> {
   if (
     !status.isDirectory()
     || status.isSymbolicLink()
-    || status.uid !== 0
-    || status.gid !== 0
+    || status.uid !== 1_000
+    || status.gid !== 1_000
     || (status.mode & 0o7777) !== 0o711
     || await fs.promises.realpath(target) !== path.resolve(target)
   ) {
@@ -1674,8 +1646,8 @@ async function prepareWriterViews(target: string): Promise<void> {
     if (
       !childStatus.isDirectory()
       || childStatus.isSymbolicLink()
-      || childStatus.uid !== 0
-      || childStatus.gid !== 0
+      || childStatus.uid !== 1_000
+      || childStatus.gid !== 1_000
       || (childStatus.mode & 0o7777) !== 0o700
       || await fs.promises.realpath(child) !== child
     ) {
@@ -1717,6 +1689,8 @@ async function createInventoryReadViews(input: {
   ) => {
     const parent = path.join(
       "/run",
+      "user",
+      "1000",
       `pi-workflow-inventory-${input.token.slice(0, 32)}-${label}`,
     );
     await fs.promises.mkdir(parent, { mode: 0o711 });
@@ -1893,9 +1867,12 @@ function nativeRuntimeRoot(): string {
 }
 
 function assertPrivilegedProposalBoundary(): void {
-  if ((process.geteuid?.() ?? -1) !== 0) {
+  if (
+    (process.geteuid?.() ?? -1) !== 1_000
+    || (process.getegid?.() ?? -1) !== 1_000
+  ) {
     throw new Error(
-      "Proposal physical execution requires the reviewed privileged boundary; production admission remains disabled",
+      "Proposal semantics require the admitted UID-1000 coordinator; production admission remains disabled",
     );
   }
 }

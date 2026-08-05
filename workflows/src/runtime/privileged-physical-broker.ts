@@ -159,6 +159,7 @@ export class WorkflowPrivilegedPhysicalBroker {
     if (store.root !== ancestor.storeRoot) {
       throw new Error("Privileged Btrfs store changed derived location");
     }
+    await ensureRootDirectory(store.root, 0o711);
     return { ancestor, store };
   }
 
@@ -239,9 +240,9 @@ export class WorkflowPrivilegedPhysicalBroker {
     const runsRoot = path.join(prepared.store.root, "runs");
     const storageRoot = path.join(runsRoot, input.runId);
     const objectParent = path.join(storageRoot, "trees");
-    await ensureRootDirectory(runsRoot);
-    await ensureRootDirectory(storageRoot);
-    await ensureRootDirectory(objectParent);
+    await ensureRootDirectory(runsRoot, 0o711);
+    await ensureRootDirectory(storageRoot, 0o711);
+    await ensureRootDirectory(objectParent, 0o755);
     input.onStage?.("source-parent");
     const objectId = sourceObjectId(input.runId);
     const snapshotResult = await this.helper.snapshot({
@@ -409,6 +410,7 @@ export class WorkflowPrivilegedPhysicalBroker {
     if (store.root !== ancestor.storeRoot) {
       throw new Error("Privileged Btrfs store changed derived location");
     }
+    await ensureRootDirectory(store.root, 0o711);
     return store;
   }
 
@@ -425,15 +427,19 @@ export class WorkflowPrivilegedPhysicalBroker {
       prepared.semanticPath,
     );
     const objectParent = path.join(storageRoot, "trees");
-    await ensureRootDirectory(path.join(prepared.store.root, "runs"));
+    await ensureRootDirectory(
+      path.join(prepared.store.root, "runs"),
+      0o711,
+    );
     await ensureRootDirectory(path.join(
       prepared.store.root,
       "runs",
       input.runId,
-    ));
-    await ensureRootDirectory(path.dirname(storageRoot));
-    await ensureRootDirectory(storageRoot);
-    await ensureRootDirectory(objectParent);
+    ), 0o711);
+    await ensureRootDirectory(path.dirname(storageRoot), 0o711);
+    await ensureRootDirectory(storageRoot, 0o711);
+    await ensureRootDirectory(objectParent, 0o755);
+    await ensureStorageDirectory(path.join(storageRoot, "receipts"));
     const objectId = sourceObjectId(input.runId);
     const result = await this.helper.snapshot({
       sourcePath: prepared.ancestor.root,
@@ -727,19 +733,23 @@ function auxiliaryStorageRoot(
   );
 }
 
-async function ensureRootDirectory(directory: string): Promise<void> {
+async function ensureRootDirectory(
+  directory: string,
+  mode = 0o700,
+): Promise<void> {
   let created = true;
-  await fs.promises.mkdir(directory, { mode: 0o700 }).catch(error => {
+  await fs.promises.mkdir(directory, { mode }).catch(error => {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     created = false;
   });
+  await fs.promises.chmod(directory, mode);
   const status = await fs.promises.lstat(directory);
   if (
     !status.isDirectory()
     || status.isSymbolicLink()
     || status.uid !== 0
     || status.gid !== 0
-    || (status.mode & 0o7777) !== 0o700
+    || (status.mode & 0o7777) !== mode
   ) {
     throw new Error(`Unsafe privileged store directory ${directory}`);
   }
@@ -749,6 +759,34 @@ async function ensureRootDirectory(directory: string): Promise<void> {
       await handle.sync();
     } finally {
       await handle.close();
+    }
+  }
+}
+
+async function ensureStorageDirectory(directory: string): Promise<void> {
+  let created = true;
+  await fs.promises.mkdir(directory, { mode: 0o700 }).catch(error => {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    created = false;
+  });
+  await fs.promises.chown(directory, 1_000, 1_000);
+  await fs.promises.chmod(directory, 0o700);
+  const status = await fs.promises.lstat(directory);
+  if (
+    !status.isDirectory()
+    || status.isSymbolicLink()
+    || status.uid !== 1_000
+    || status.gid !== 1_000
+    || (status.mode & 0o7777) !== 0o700
+  ) {
+    throw new Error(`Unsafe semantic receipt directory ${directory}`);
+  }
+  if (created) {
+    const parent = await fs.promises.open(path.dirname(directory), "r");
+    try {
+      await parent.sync();
+    } finally {
+      await parent.close();
     }
   }
 }
@@ -792,7 +830,7 @@ async function readOptionalSourceSnapshot(
     || status.nlink !== 1
     || status.uid !== 0
     || status.gid !== 0
-    || (status.mode & 0o027) !== 0
+    || (status.mode & 0o022) !== 0
     || status.size < 2
     || status.size > 256 * 1024
   ) {
@@ -837,8 +875,9 @@ async function writeCanonicalNew(
   target: string,
   value: unknown,
 ): Promise<void> {
-  const handle = await fs.promises.open(target, "wx", 0o600);
+  const handle = await fs.promises.open(target, "wx", 0o644);
   try {
+    await handle.chmod(0o644);
     await handle.writeFile(`${stableJson(value)}\n`, "utf8");
     await handle.sync();
   } finally {

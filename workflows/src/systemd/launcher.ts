@@ -477,7 +477,7 @@ export class SystemdSystemWriterController {
     unit: string,
     expectedInvocationId?: string,
   ): Promise<FrozenWorkflowCgroup> {
-    assertRootWriterControl();
+    assertSemanticSystemControl();
     assertProposalSystemUnitName(unit);
     const before = await this.inspect(unit);
     assertFreezableState(before, expectedInvocationId);
@@ -513,7 +513,7 @@ export class SystemdSystemWriterController {
   }
 
   async thaw(unit: string, expectedInvocationId?: string): Promise<void> {
-    assertRootWriterControl();
+    assertSemanticSystemControl();
     assertProposalSystemUnitName(unit);
     const before = await this.inspect(unit);
     if (before.loadState === "not-found") return;
@@ -539,7 +539,7 @@ export class SystemdSystemWriterController {
     unit: string,
     expectedInvocationId?: string,
   ): Promise<void> {
-    assertRootWriterControl();
+    assertSemanticSystemControl();
     assertProposalSystemUnitName(unit);
     const before = await this.inspect(unit);
     if (before.loadState === "not-found") return;
@@ -941,10 +941,13 @@ async function frozenSystemCgroupEvidence(
   });
 }
 
-function assertRootWriterControl(): void {
-  if ((process.geteuid?.() ?? -1) !== 0) {
+function assertSemanticSystemControl(): void {
+  if (
+    (process.geteuid?.() ?? -1) !== 1_000
+    || (process.getegid?.() ?? -1) !== 1_000
+  ) {
     throw new Error(
-      "Proposal writer system control requires the reviewed root boundary",
+      "Proposal system control requires the admitted semantic coordinator",
     );
   }
 }

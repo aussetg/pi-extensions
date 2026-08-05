@@ -456,7 +456,7 @@ implements ProposalPublisher {
         }),
       };
       await writeStorageJsonExclusive(boundaryPath, boundaryEvidence);
-      await removePrivatePublisherRoot(privateRoot);
+      await this.retirePrivateRoot(idmap, privateRoot);
       privateRootRemoved = true;
       return { nativeReceipt, boundaryEvidence };
     } catch (error) {
@@ -481,7 +481,7 @@ implements ProposalPublisher {
           .catch(() => undefined);
       }
       if (!privateRootRemoved) {
-        await removePrivatePublisherRoot(privateRoot)
+        await this.retirePrivateRoot(idmap, privateRoot)
           .catch(() => undefined);
       }
     }
@@ -549,6 +549,37 @@ implements ProposalPublisher {
       || result.productionAdmission !== false
     ) {
       throw new Error(`Publisher ${view.role} view detach changed identity`);
+    }
+  }
+
+  private async retirePrivateRoot(
+    idmap: ReviewedProposalPublisherBinary,
+    target: string,
+  ): Promise<void> {
+    let result: Record<string, unknown> | undefined;
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      try {
+        result = await runNative(idmap.path, [
+          "retire-private-root",
+          path.dirname(target),
+          path.basename(target),
+        ]);
+        break;
+      } catch (error) {
+        lastError = error;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    }
+    if (!result) throw lastError;
+    if (
+      result.ok !== true
+      || result.operation !== "retire-private-root"
+      || !Number.isSafeInteger(result.entryCount)
+      || Number(result.entryCount) < 0
+      || result.productionAdmission !== false
+    ) {
+      throw new Error("Publisher private root retirement changed identity");
     }
   }
 }
@@ -819,7 +850,6 @@ async function ensureRootDirectory(
 ): Promise<void> {
   try {
     await fs.promises.mkdir(target, { mode });
-    await fs.promises.chown(target, 0, 0);
     await fs.promises.chmod(target, mode);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
@@ -832,8 +862,8 @@ async function ensureRootDirectory(
     !status.isDirectory()
     || status.isSymbolicLink()
     || real !== target
-    || status.uid !== 0
-    || status.gid !== 0
+    || status.uid !== STORAGE_UID
+    || status.gid !== STORAGE_UID
     || (status.mode & 0o7777) !== mode
   ) {
     throw new Error(`Publisher view directory is unsafe: ${target}`);
@@ -875,7 +905,6 @@ async function ensureRootEmptyFile(
   let handle: fs.promises.FileHandle | undefined;
   try {
     handle = await fs.promises.open(target, "wx", mode);
-    await handle.chown(0, 0);
     await handle.chmod(mode);
     await handle.sync();
   } catch (error) {
@@ -891,8 +920,8 @@ async function ensureRootEmptyFile(
     !status.isFile()
     || status.isSymbolicLink()
     || real !== target
-    || status.uid !== 0
-    || status.gid !== 0
+    || status.uid !== STORAGE_UID
+    || status.gid !== STORAGE_UID
     || status.nlink !== 1
     || status.size !== 0
     || (status.mode & 0o7777) !== mode
@@ -935,6 +964,7 @@ async function runNative(
   ) {
     throw new Error(
       Buffer.concat(stderr).toString("utf8").trim()
+      || Buffer.concat(stdout).toString("utf8").trim()
       || `Publisher native helper failed ${
         result.signal ?? result.code ?? "without status"
       }`,
@@ -1071,9 +1101,12 @@ async function processExists(pid: number): Promise<boolean> {
 }
 
 function assertRootBoundary(): void {
-  if (process.geteuid?.() !== 0) {
+  if (
+    process.geteuid?.() !== 1_000
+    || process.getegid?.() !== 1_000
+  ) {
     throw new Error(
-      "Proposal publisher native client requires its reviewed root boundary",
+      "Proposal publisher native client requires the admitted semantic coordinator",
     );
   }
 }

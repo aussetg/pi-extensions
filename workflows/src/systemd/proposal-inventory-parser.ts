@@ -24,15 +24,15 @@ const GID = 1_000;
 
 export interface ProposalInventoryParserAbsenceReceipt {
   format: "pi-workflow-proposal-parser-process-absence";
-  formatVersion: 1;
+  formatVersion: 2;
   transitionId: string;
-  unit: string;
   manifestPath: string;
+  processRole: "semantic-child";
+  processExited: true;
   parserAbsent: true;
   helperAbsent: true;
   launcherAbsent: true;
   temporaryPrivilegeAbsent: true;
-  unitCollected: true;
   checkedAt: string;
   productionAdmission: false;
   receiptHash: string;
@@ -51,18 +51,14 @@ export interface ProposalInventoryParserCompletion {
 }
 
 /**
- * Launches the parser through the system manager's reviewed root boundary.
- * The fixed setpriv bootstrap clears groups and all five capability masks
- * before the unprivileged parser starts.
+ * Launches the parser as a bounded child of the capability-empty semantic
+ * coordinator. No privileged bootstrap participates in semantic parsing.
  */
 export class WorkflowProposalInventoryParserClient {
   constructor(readonly binaries: {
     node: ReviewedProposalInventoryBinary;
     entry: ReviewedProposalInventoryBinary;
     stateReader: ReviewedProposalInventoryBinary;
-    setpriv: ReviewedProposalInventoryBinary;
-    systemdRunPath?: string;
-    systemctlPath?: string;
   }) {}
 
   async run(input: {
@@ -80,9 +76,12 @@ export class WorkflowProposalInventoryParserClient {
     completion: ProposalInventoryParserCompletion;
     absence: ProposalInventoryParserAbsenceReceipt;
   }> {
-    if ((process.geteuid?.() ?? -1) !== 0) {
+    if (
+      (process.geteuid?.() ?? -1) !== UID
+      || (process.getegid?.() ?? -1) !== GID
+    ) {
       throw new Error(
-        "Proposal parser launcher requires the reviewed root boundary",
+        "Proposal parser requires the admitted semantic coordinator",
       );
     }
     input.signal?.throwIfAborted();
@@ -91,11 +90,10 @@ export class WorkflowProposalInventoryParserClient {
       input.collectorReceipt,
       request,
     );
-    const [node, entry, stateReader, setpriv] = await Promise.all([
+    const [node, entry, stateReader] = await Promise.all([
       assertReviewed(this.binaries.node),
       assertReviewed(this.binaries.entry),
       assertReviewed(this.binaries.stateReader),
-      assertReviewed(this.binaries.setpriv),
     ]);
     const evidenceDirectory = safeAbsolute(
       input.evidenceDirectory,
@@ -112,9 +110,6 @@ export class WorkflowProposalInventoryParserClient {
     ) {
       throw new TypeError("Proposal parser evidence paths changed directory");
     }
-    const unit = `pi-workflow-inventory-parser-${
-      request.transitionId.slice("transition_".length)
-    }.service`;
     const manifest = {
       format: "pi-workflow-proposal-inventory-parser-manifest",
       formatVersion: 1,
@@ -129,74 +124,16 @@ export class WorkflowProposalInventoryParserClient {
       productionAdmission: false,
     };
     await writePrivateJson(manifestPath, manifest);
-    const systemdRun = path.resolve(
-      this.binaries.systemdRunPath ?? "/usr/bin/systemd-run",
-    );
-    const properties = [
-      "Type=exec",
-      "ExitType=cgroup",
-      "CollectMode=inactive-or-failed",
-      "Delegate=no",
-      "KillMode=control-group",
-      "TimeoutStopSec=5s",
-      "RuntimeMaxSec=10min",
-      "MemoryMax=1G",
-      "MemorySwapMax=0",
-      "MemoryZSwapMax=0",
-      "TasksMax=16",
-      "UMask=0077",
-      "NoNewPrivileges=yes",
-      "CapabilityBoundingSet=CAP_SETGID CAP_SETPCAP CAP_SETUID",
-      "AmbientCapabilities=",
-      "PrivateNetwork=yes",
-      "PrivateIPC=yes",
-      "PrivateDevices=yes",
-      "PrivateTmp=yes",
-      "ProtectSystem=strict",
-      "ProtectHome=read-only",
-      "ProtectControlGroups=yes",
-      "ProtectKernelTunables=yes",
-      "ProtectKernelModules=yes",
-      "ProtectKernelLogs=yes",
-      "ProtectClock=yes",
-      "ProtectHostname=yes",
-      "ProtectProc=invisible",
-      "ProcSubset=pid",
-      "RestrictNamespaces=yes",
-      "RestrictRealtime=yes",
-      "LockPersonality=yes",
-      "MemoryDenyWriteExecute=yes",
-      "KeyringMode=private",
-      `ReadWritePaths=${evidenceDirectory}`,
-    ];
-    const child = spawn(systemdRun, [
-      "--quiet",
-      "--wait",
-      "--pipe",
-      "--collect",
-      "--service-type=exec",
-      "--expand-environment=no",
-      `--unit=${unit}`,
-      ...properties.map(value => `--property=${value}`),
-      "--",
-      setpriv.path,
-      "--reuid=1000",
-      "--regid=1000",
-      "--clear-groups",
-      "--inh-caps=-all",
-      "--ambient-caps=-all",
-      "--bounding-set=-all",
-      "--no-new-privs",
-      "--reset-env",
-      node.path,
+    const child = spawn(node.path, [
       "--jitless",
       "--no-expose-wasm",
       entry.path,
       manifestPath,
     ], {
-      cwd: "/",
+      cwd: evidenceDirectory,
       stdio: ["ignore", "pipe", "pipe"],
       env: {
+        HOME: process.env.HOME,
         PATH: "/usr/bin",
         LANG: "C.UTF-8",
         LC_ALL: "C.UTF-8",
@@ -227,25 +164,21 @@ export class WorkflowProposalInventoryParserClient {
     ) {
       throw new Error("Proposal parser completion changed durable evidence");
     }
-    const systemctl = path.resolve(
-      this.binaries.systemctlPath ?? "/usr/bin/systemctl",
-    );
-    const collected = await waitUnitCollected(systemctl, unit);
     const processAbsent = await exactManifestProcessAbsent(manifestPath);
-    if (!collected || !processAbsent) {
+    if (!processAbsent) {
       throw new Error("Proposal parser process authority remains");
     }
     const absenceBody = {
       format: "pi-workflow-proposal-parser-process-absence" as const,
-      formatVersion: 1 as const,
+      formatVersion: 2 as const,
       transitionId: request.transitionId,
-      unit,
       manifestPath,
+      processRole: "semantic-child" as const,
+      processExited: true as const,
       parserAbsent: true as const,
       helperAbsent: true as const,
       launcherAbsent: true as const,
       temporaryPrivilegeAbsent: true as const,
-      unitCollected: true as const,
       checkedAt: exactTime(input.completedAt),
       productionAdmission: false as const,
     };
@@ -338,37 +271,6 @@ function parseCompletion(
     throw new Error("Proposal parser completion is invalid");
   }
   return structuredClone(value) as unknown as ProposalInventoryParserCompletion;
-}
-
-async function waitUnitCollected(
-  systemctl: string,
-  unit: string,
-): Promise<boolean> {
-  for (let attempt = 0; attempt < 50; attempt++) {
-    const child = spawn(systemctl, [
-      "show",
-      unit,
-      "--property=LoadState",
-      "--value",
-      "--no-pager",
-    ], {
-      stdio: ["ignore", "pipe", "ignore"],
-      env: {
-        PATH: "/usr/bin",
-        LANG: "C.UTF-8",
-        LC_ALL: "C.UTF-8",
-      },
-    });
-    const [code, output] = await Promise.all([
-      waitForExit(child),
-      collectBounded(child.stdout, child),
-    ]);
-    if (code !== 0 || output.toString("utf8").trim() === "not-found") {
-      return true;
-    }
-    await new Promise(resolve => setTimeout(resolve, 20));
-  }
-  return false;
 }
 
 async function exactManifestProcessAbsent(manifest: string): Promise<boolean> {

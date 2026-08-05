@@ -122,7 +122,15 @@ export async function executePreparedWorkflowRun(
   ) {
     throw new Error("Prepared workflow project source changed authority");
   }
-  const sourceHelper = proposalSource ? new BtrfsNativeHelper() : undefined;
+  const sourceHelper = proposalSource
+    ? new BtrfsNativeHelper({
+        helperPath: path.join(
+          exactReleaseRoot(),
+          "native",
+          "workflow-btrfs-helper-client",
+        ),
+      })
+    : undefined;
   const sourceView = proposalSource
     ? await createWorkflowProjectPrefixView({
         runId: run.runId,
@@ -444,6 +452,18 @@ function exactBindingRoot(): string {
     || path.resolve(value) !== value
   ) {
     throw new Error("Prepared proposal runtime lacks its binding root");
+  }
+  return value;
+}
+
+function exactReleaseRoot(): string {
+  const value = process.env.PI_WORKFLOW_RELEASE_ROOT;
+  if (
+    !value
+    || !path.isAbsolute(value)
+    || path.resolve(value) !== value
+  ) {
+    throw new Error("Prepared proposal runtime lacks its release root");
   }
   return value;
 }

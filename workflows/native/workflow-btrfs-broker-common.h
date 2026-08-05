@@ -185,10 +185,8 @@ static __attribute__((unused)) int broker_open_child(int parent_fd,
 	return (int)syscall(SYS_openat2, parent_fd, name, &how, sizeof(how));
 }
 
-static int broker_harden(unsigned int close_from)
+static int broker_harden_process(unsigned int close_from)
 {
-	if (geteuid() != 0)
-		return EPERM;
 	if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
 		return errno;
 	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
@@ -205,6 +203,37 @@ static int broker_harden(unsigned int close_from)
 		    CLOSE_RANGE_UNSHARE) < 0)
 		return errno;
 	return 0;
+}
+
+static __attribute__((unused)) int broker_harden(unsigned int close_from)
+{
+	if (geteuid() != 0)
+		return EPERM;
+	return broker_harden_process(close_from);
+}
+
+static __attribute__((unused)) int broker_harden_physical_client(
+	unsigned int close_from)
+{
+	uid_t real_uid = 0;
+	uid_t effective_uid = 0;
+	uid_t saved_uid = 0;
+	gid_t real_gid = 0;
+	gid_t effective_gid = 0;
+	gid_t saved_gid = 0;
+	if (getresuid(&real_uid, &effective_uid, &saved_uid) < 0 ||
+	    getresgid(&real_gid, &effective_gid, &saved_gid) < 0)
+		return errno;
+	const bool root =
+		real_uid == 0 && effective_uid == 0 && saved_uid == 0 &&
+		real_gid == 0 && effective_gid == 0 && saved_gid == 0;
+	const bool storage =
+		real_uid == 1000 && effective_uid == 1000 &&
+		saved_uid == 1000 && real_gid == 1000 &&
+		effective_gid == 1000 && saved_gid == 1000;
+	if (!root && !storage)
+		return EPERM;
+	return broker_harden_process(close_from);
 }
 
 static void broker_deadline_handler(int signal_number)

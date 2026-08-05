@@ -39,7 +39,7 @@ import {
   assertExactWorkflowRunId,
 } from "./privileged-launch-contract.js";
 import {
-  assertCurrentWorkflowPrivilegedRunBinding,
+  assertWorkflowPrivilegedRunBindingForCleanup,
 } from "./privileged-run-binding.js";
 import {
   WorkflowPrivilegedPhysicalClient,
@@ -159,7 +159,7 @@ export async function reconcileWorkflowProposalTerminalCleanup(input: {
   ) {
     return undefined;
   }
-  await assertCurrentWorkflowPrivilegedRunBinding(runDir, run);
+  await assertWorkflowPrivilegedRunBindingForCleanup(runDir, run);
   const context = normalizeWorkflowProposalRunContext(
     await readCanonical(path.join(
       runDir,
@@ -1185,8 +1185,8 @@ async function removeTerminalStorage(
         !status.isFile()
         || status.isSymbolicLink()
         || status.nlink !== 1
-        || status.uid !== 0
-        || status.gid !== 0
+        || status.uid !== 1_000
+        || status.gid !== 1_000
         || (status.mode & 0o7777) !== 0o600
       ) {
         throw new Error("Auxiliary terminal receipt is unsafe");

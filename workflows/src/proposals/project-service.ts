@@ -368,12 +368,25 @@ export async function openWorkflowAncestorProposalProject(input: {
     exactDirectory(context.hostProjectCwd, "proposal host cwd"),
   ]);
   await Promise.all([
-    exactControlledDirectory(storageRoot, 0, 0, "ancestor storage root"),
-    exactControlledDirectory(treesDir, 0, 0, "ancestor object parent"),
+    exactControlledDirectory(
+      storageRoot,
+      0,
+      0,
+      0o711,
+      "ancestor storage root",
+    ),
+    exactControlledDirectory(
+      treesDir,
+      0,
+      0,
+      0o755,
+      "ancestor object parent",
+    ),
     exactControlledDirectory(
       context.evidenceRoot,
       WORKFLOW_PROPOSAL_STORAGE_UID,
       WORKFLOW_PROPOSAL_STORAGE_GID,
+      0o700,
       "proposal evidence root",
     ),
   ]);
@@ -499,6 +512,7 @@ async function exactControlledDirectory(
   target: string,
   uid: number,
   gid: number,
+  mode: number,
   label: string,
 ): Promise<void> {
   const [status, real] = await Promise.all([
@@ -511,7 +525,7 @@ async function exactControlledDirectory(
     || real !== target
     || status.uid !== uid
     || status.gid !== gid
-    || (status.mode & 0o7777) !== 0o700
+    || (status.mode & 0o7777) !== mode
   ) {
     throw new Error(`Unsafe ${label}`);
   }

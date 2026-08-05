@@ -39,10 +39,11 @@ RestrictAddressFamilies=AF_UNIX
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
+# CAP_CHOWN publishes storage-owned semantic receipt directories.
 # CAP_FOWNER snapshots a declared nested subvolume owned by the storage UID.
 # Terminal Btrfs deletion is isolated in pi-workflow-physical-broker.
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_FOWNER
-AmbientCapabilities=CAP_FOWNER
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_READ_SEARCH CAP_FOWNER
+AmbientCapabilities=CAP_CHOWN CAP_FOWNER
 TasksMax=32
 MemoryMax=1G
 MemorySwapMax=0

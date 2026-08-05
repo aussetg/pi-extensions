@@ -27,7 +27,8 @@ static bool exact_arguments(int argc, char **argv)
 		  strcmp(operation, "inspect-prefix") == 0) && argc == 13) ||
 		((strcmp(operation, "graft-prefix") == 0 ||
 		  strcmp(operation, "inspect-graft") == 0) && argc == 15) ||
-		(strcmp(operation, "detach") == 0 && argc == 5);
+		(strcmp(operation, "detach") == 0 && argc == 5) ||
+		(strcmp(operation, "retire-private-root") == 0 && argc == 4);
 	if (!valid)
 		return false;
 	for (int index = 1; index < argc; index++) {

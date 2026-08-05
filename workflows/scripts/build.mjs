@@ -55,6 +55,38 @@ try {
     "workflow-btrfs-helper",
   );
   await compileNativeProgram(helperSource, helper);
+  const physicalWorkerClientSource = path.join(
+    root,
+    "native",
+    "workflow-physical-worker-client.c",
+  );
+  const privilegedHelperClient = path.join(
+    temporary,
+    "native",
+    "workflow-btrfs-helper-client",
+  );
+  const helperWorker = path.join(
+    temporary,
+    "native",
+    "workflow-btrfs-helper-worker",
+  );
+  const systemctlClient = path.join(
+    temporary,
+    "native",
+    "workflow-systemctl-client",
+  );
+  await compileNativeProgram(
+    physicalWorkerClientSource,
+    privilegedHelperClient,
+    ['-DWORKER_ROLE="btrfs"'],
+  );
+  await compileNativeProgram(
+    physicalWorkerClientSource,
+    systemctlClient,
+    ['-DWORKER_ROLE="systemctl"'],
+  );
+  await fs.promises.copyFile(helper, helperWorker);
+  await fs.promises.chmod(helperWorker, 0o755);
   await fs.promises.writeFile(
     path.join(temporary, "native", "btrfs-helper.json"),
     `${JSON.stringify({
@@ -144,6 +176,81 @@ try {
   await compileNativeProgram(physicalBrokerSource, physicalBroker);
   await compileNativeProgram(idmapClientSource, idmapHelper);
   await compileNativeProgram(idmapWorkerSource, idmapWorker);
+  const inventoryRunnerSource = path.join(
+    root,
+    "native",
+    "workflow-proposal-inventory-runner.c",
+  );
+  const inventoryRunner = path.join(
+    temporary,
+    "native",
+    "workflow-proposal-inventory-runner",
+  );
+  const inventoryRunnerWorker = path.join(
+    temporary,
+    "native",
+    "workflow-proposal-inventory-runner-worker",
+  );
+  const publisherRunnerSource = path.join(
+    root,
+    "native",
+    "workflow-proposal-publisher-runner.c",
+  );
+  const publisherRunner = path.join(
+    temporary,
+    "native",
+    "workflow-proposal-publisher-runner",
+  );
+  const publisherRunnerWorker = path.join(
+    temporary,
+    "native",
+    "workflow-proposal-publisher-runner-worker",
+  );
+  const writerLauncherSource = path.join(
+    root,
+    "native",
+    "workflow-writer-launcher.c",
+  );
+  const writerLauncher = path.join(
+    temporary,
+    "native",
+    "workflow-writer-launcher",
+  );
+  const writerLauncherWorker = path.join(
+    temporary,
+    "native",
+    "workflow-writer-launcher-worker",
+  );
+  await compileNativeProgram(
+    inventoryRunnerSource,
+    inventoryRunnerWorker,
+    ["-lsystemd"],
+  );
+  await compileNativeProgram(
+    physicalWorkerClientSource,
+    inventoryRunner,
+    ['-DWORKER_ROLE="inventory"'],
+  );
+  await compileNativeProgram(
+    publisherRunnerSource,
+    publisherRunnerWorker,
+    ["-lsystemd"],
+  );
+  await compileNativeProgram(
+    physicalWorkerClientSource,
+    publisherRunner,
+    ['-DWORKER_ROLE="publisher"'],
+  );
+  await compileNativeProgram(
+    writerLauncherSource,
+    writerLauncherWorker,
+    ["-lsystemd"],
+  );
+  await compileNativeProgram(
+    physicalWorkerClientSource,
+    writerLauncher,
+    ['-DWORKER_ROLE="writer"'],
+  );
   await fs.promises.writeFile(
     path.join(temporary, "native", "proposal-native-brokers.json"),
     `${JSON.stringify({
@@ -158,7 +265,7 @@ try {
         },
       ],
     }, null, 2)}\n`,
-    { encoding: "utf8", mode: 0o600 },
+    { encoding: "utf8", mode: 0o644 },
   );
   await fs.promises.writeFile(
     path.join(temporary, "native", "privileged-physical-api.json"),
@@ -169,7 +276,15 @@ try {
       socket: {
         path: "/run/pi-workflows/physical.sock",
         type: "SOCK_SEQPACKET",
-        peer: { uid: 0, gid: 0 },
+        peers: [
+          { uid: 0, gid: 0, cgroup: "root-physical-client" },
+          {
+            uid: 1000,
+            gid: 1000,
+            cgroup:
+              "system.slice/pi-workflow-proposal-coordinator-<run>.service",
+          },
+        ],
         maximumRequestBytes: 64 * 1024,
       },
       broker: {
@@ -182,9 +297,13 @@ try {
         file: "workflow-physical-broker",
         sha256: await sha256File(physicalBroker),
         capabilities: [
+          "CAP_CHOWN",
+          "CAP_DAC_OVERRIDE",
           "CAP_DAC_READ_SEARCH",
+          "CAP_FOWNER",
           "CAP_SETGID",
           "CAP_SETFCAP",
+          "CAP_SETPCAP",
           "CAP_SETUID",
           "CAP_SYS_ADMIN",
         ],
@@ -220,6 +339,7 @@ try {
             "graft-prefix",
             "inspect-graft",
             "detach",
+            "retire-private-root",
           ],
           callerCapabilities: [],
         },
@@ -235,9 +355,54 @@ try {
           inheritedDescriptors: ["source", "target", "output"],
           callerCapabilities: [],
         },
+        {
+          operation: "execute-reviewed-physical-worker",
+          protocol: "exec-v1-fixed-worker-and-inherited-fds",
+          clientSourceSha256: await sha256File(
+            physicalWorkerClientSource,
+          ),
+          clients: [
+            {
+              role: "btrfs",
+              file: "workflow-btrfs-helper-client",
+              sha256: await sha256File(privilegedHelperClient),
+              workerFile: "workflow-btrfs-helper-worker",
+              workerSha256: await sha256File(helperWorker),
+            },
+            {
+              role: "systemctl",
+              file: "workflow-systemctl-client",
+              sha256: await sha256File(systemctlClient),
+              workerFile: "/usr/bin/systemctl",
+              workerSha256: await sha256File("/usr/bin/systemctl"),
+            },
+            {
+              role: "writer",
+              file: "workflow-writer-launcher",
+              sha256: await sha256File(writerLauncher),
+              workerFile: "workflow-writer-launcher-worker",
+              workerSha256: await sha256File(writerLauncherWorker),
+            },
+            {
+              role: "inventory",
+              file: "workflow-proposal-inventory-runner",
+              sha256: await sha256File(inventoryRunner),
+              workerFile: "workflow-proposal-inventory-runner-worker",
+              workerSha256: await sha256File(inventoryRunnerWorker),
+            },
+            {
+              role: "publisher",
+              file: "workflow-proposal-publisher-runner",
+              sha256: await sha256File(publisherRunner),
+              workerFile: "workflow-proposal-publisher-runner-worker",
+              workerSha256: await sha256File(publisherRunnerWorker),
+            },
+          ],
+          callerCapabilities: [],
+        },
       ],
     })}\n`,
-    { encoding: "utf8", mode: 0o600 },
+    { encoding: "utf8", mode: 0o644 },
   );
   const collectorSource = path.join(
     root,
@@ -249,22 +414,7 @@ try {
     "native",
     "workflow-proposal-collector",
   );
-  const inventoryRunnerSource = path.join(
-    root,
-    "native",
-    "workflow-proposal-inventory-runner.c",
-  );
-  const inventoryRunner = path.join(
-    temporary,
-    "native",
-    "workflow-proposal-inventory-runner",
-  );
   await compileNativeProgram(collectorSource, collector, ["-lcrypto"]);
-  await compileNativeProgram(
-    inventoryRunnerSource,
-    inventoryRunner,
-    ["-lsystemd"],
-  );
   const parserEntry = path.join(
     temporary,
     "src",
@@ -290,6 +440,8 @@ try {
         sourceSha256: await sha256File(inventoryRunnerSource),
         file: "workflow-proposal-inventory-runner",
         sha256: await sha256File(inventoryRunner),
+        workerFile: "workflow-proposal-inventory-runner-worker",
+        workerSha256: await sha256File(inventoryRunnerWorker),
         manager: "system",
       },
       collector: {
@@ -315,8 +467,8 @@ try {
         privilegedWorkerSha256: await sha256File(sendWorker),
       },
       parser: {
-        mechanism: "reviewed-systemd-setpriv-bootstrap",
-        manager: "system",
+        mechanism: "capability-empty-semantic-child",
+        manager: "semantic-coordinator",
         uid: 1000,
         gid: 1000,
         supplementaryGroups: "empty",
@@ -324,8 +476,6 @@ try {
         entrySha256: await sha256File(parserEntry),
         stateReader: "workflow-btrfs-helper",
         stateReaderSha256: await sha256File(helper),
-        setpriv: "/usr/bin/setpriv",
-        setprivSha256: await sha256File("/usr/bin/setpriv"),
       },
       bounds: {
         pipeCapacityBytes: 1024 * 1024,
@@ -333,7 +483,7 @@ try {
         deadlineMilliseconds: 120000,
       },
     }, null, 2)}\n`,
-    { encoding: "utf8", mode: 0o600 },
+    { encoding: "utf8", mode: 0o644 },
   );
   const publisherSource = path.join(
     root,
@@ -345,38 +495,8 @@ try {
     "native",
     "workflow-proposal-publisher",
   );
-  const publisherRunnerSource = path.join(
-    root,
-    "native",
-    "workflow-proposal-publisher-runner.c",
-  );
-  const publisherRunner = path.join(
-    temporary,
-    "native",
-    "workflow-proposal-publisher-runner",
-  );
   await compileNativeProgram(publisherSource, publisher, ["-static-pie"]);
-  await compileNativeProgram(
-    publisherRunnerSource,
-    publisherRunner,
-    ["-lsystemd"],
-  );
   const idmapSource = idmapClientSource;
-  const writerLauncherSource = path.join(
-    root,
-    "native",
-    "workflow-writer-launcher.c",
-  );
-  const writerLauncher = path.join(
-    temporary,
-    "native",
-    "workflow-writer-launcher",
-  );
-  await compileNativeProgram(
-    writerLauncherSource,
-    writerLauncher,
-    ["-lsystemd"],
-  );
   const privilegedLauncherSource = path.join(
     root,
     "native",
@@ -420,6 +540,8 @@ try {
         sourceSha256: await sha256File(writerLauncherSource),
         file: "workflow-writer-launcher",
         sha256: await sha256File(writerLauncher),
+        workerFile: "workflow-writer-launcher-worker",
+        workerSha256: await sha256File(writerLauncherWorker),
         manager: "system",
         control: "anonymous-stdin-stdout-pipes",
       },
@@ -429,7 +551,7 @@ try {
         nodeFlags: ["--jitless", "--no-expose-wasm"],
       },
     }, null, 2)}\n`,
-    { encoding: "utf8", mode: 0o600 },
+    { encoding: "utf8", mode: 0o644 },
   );
   const privilegedLauncherEntry = path.join(
     temporary,
@@ -445,7 +567,11 @@ try {
       productionAdmission: false,
       protocol: "launch-v1-run-id-only",
       peer: { uid: 1000, gid: 1000 },
-      coordinator: { uid: 0, gid: 0 },
+      coordinator: {
+        uid: 1000,
+        gid: 1000,
+        capabilities: "all-five-empty",
+      },
       writer: { uid: 2000, gid: 2000 },
       socket: "/run/pi-workflows/launch.sock",
       launcher: {
@@ -492,6 +618,8 @@ try {
         sourceSha256: await sha256File(publisherRunnerSource),
         file: "workflow-proposal-publisher-runner",
         sha256: await sha256File(publisherRunner),
+        workerFile: "workflow-proposal-publisher-runner-worker",
+        workerSha256: await sha256File(publisherRunnerWorker),
         manager: "system",
         proposalMount: "/proposal",
         candidateMount: "/candidate",
@@ -522,7 +650,7 @@ try {
         runtimeMilliseconds: 120_000,
       },
     }, null, 2)}\n`,
-    { encoding: "utf8", mode: 0o600 },
+    { encoding: "utf8", mode: 0o644 },
   );
   await fs.promises.writeFile(
     path.join(temporary, "native", "proposal-workflows.json"),

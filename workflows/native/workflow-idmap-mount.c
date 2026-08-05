@@ -220,13 +220,14 @@ static int open_child_path(int parent, const char *name, bool cross_mount)
 	return (int)syscall(SYS_openat2, parent, name, &how, sizeof(how));
 }
 
-static int controlled_parent(int fd, mode_t mode)
+static int controlled_parent(
+	int fd, uid_t uid, gid_t gid, mode_t mode)
 {
 	struct stat status;
 	if (fstat(fd, &status) < 0)
 		return errno;
-	if (!S_ISDIR(status.st_mode) || status.st_uid != 0 ||
-	    status.st_gid != 0 || (status.st_mode & 07777) != mode)
+	if (!S_ISDIR(status.st_mode) || status.st_uid != uid ||
+	    status.st_gid != gid || (status.st_mode & 07777) != mode)
 		return EPERM;
 	return 0;
 }
@@ -583,7 +584,7 @@ static int graft_or_inspect(int argc, char **argv, bool create)
 		close(source_parent);
 		return saved;
 	}
-	int error = controlled_parent(source_parent, 0700);
+	int error = controlled_parent(source_parent, 0, 0, 0755);
 	const int source_object = error == 0
 		? open_child(source_parent, argv[4], false) : -1;
 	if (source_object < 0 && error == 0)
@@ -773,9 +774,10 @@ static int create_or_inspect(
 		return error;
 	}
 	bool attached = false;
-	int error = controlled_parent(source_parent, 0700);
+	int error = controlled_parent(source_parent, 0, 0, 0755);
 	if (error == 0)
-		error = controlled_parent(target_parent, 0711);
+		error = controlled_parent(
+			target_parent, STORAGE_UID, STORAGE_GID, 0711);
 	const int source_object = error == 0
 		? open_child(source_parent, argv[4], false) : -1;
 	if (source_object < 0 && error == 0)
@@ -830,7 +832,8 @@ static int create_or_inspect(
 		if (error == 0 && fstat(target, &target_status) < 0)
 			error = errno;
 		if (error == 0 &&
-		    (target_status.st_uid != 0 || target_status.st_gid != 0 ||
+		    (target_status.st_uid != STORAGE_UID ||
+		     target_status.st_gid != STORAGE_GID ||
 		     (target_status.st_mode & 07777) != 0700))
 			error = EPERM;
 		if (target >= 0)
@@ -937,7 +940,8 @@ static int detach_view(int argc, char **argv)
 	const int parent = open_beneath_root(argv[3]);
 	if (parent < 0)
 		return errno;
-	int error = controlled_parent(parent, 0711);
+	int error = controlled_parent(
+		parent, STORAGE_UID, STORAGE_GID, 0711);
 	const int view = error == 0
 		? open_child_path(parent, argv[2], true) : -1;
 	if (view < 0 && error == 0)
@@ -974,6 +978,158 @@ static int detach_view(int argc, char **argv)
 	return error;
 }
 
+static bool fixed_hexadecimal(const char *value, size_t length)
+{
+	for (size_t index = 0; index < length; index++)
+		if (!((value[index] >= '0' && value[index] <= '9') ||
+		      (value[index] >= 'a' && value[index] <= 'f')))
+			return false;
+	return true;
+}
+
+static bool fixed_private_id(
+	const char *value, const char *prefix, size_t hexadecimal_length)
+{
+	const size_t prefix_length = strlen(prefix);
+	return strlen(value) == prefix_length + hexadecimal_length &&
+	       memcmp(value, prefix, prefix_length) == 0 &&
+	       fixed_hexadecimal(value + prefix_length, hexadecimal_length);
+}
+
+static bool publisher_parent(const char *path)
+{
+	static const char prefix[] =
+		"/run/user/1000/pi-workflow-publisher-";
+	const size_t prefix_length = sizeof(prefix) - 1;
+	return strlen(path) == prefix_length + 32 &&
+	       memcmp(path, prefix, prefix_length) == 0 &&
+	       fixed_hexadecimal(path + prefix_length, 32);
+}
+
+static int remove_private_contents(
+	int directory, unsigned int depth, unsigned int *entries)
+{
+	if (depth > 64)
+		return EOVERFLOW;
+	const int copy = dup(directory);
+	if (copy < 0)
+		return errno;
+	DIR *stream = fdopendir(copy);
+	if (stream == NULL) {
+		const int error = errno;
+		close(copy);
+		return error;
+	}
+	int error = 0;
+	errno = 0;
+	for (struct dirent *entry = readdir(stream);
+	     entry != NULL;
+	     entry = readdir(stream)) {
+		if (strcmp(entry->d_name, ".") == 0 ||
+		    strcmp(entry->d_name, "..") == 0)
+			continue;
+		if (++*entries > 256) {
+			error = EOVERFLOW;
+			break;
+		}
+		struct stat state;
+		if (fstatat(
+			    directory, entry->d_name, &state,
+			    AT_SYMLINK_NOFOLLOW) < 0) {
+			error = errno;
+			break;
+		}
+		if (S_ISDIR(state.st_mode)) {
+			const int child = openat(
+				directory, entry->d_name,
+				O_RDONLY | O_DIRECTORY | O_CLOEXEC |
+					O_NOFOLLOW);
+			if (child < 0) {
+				error = errno;
+				break;
+			}
+			error = remove_private_contents(
+				child, depth + 1, entries);
+			const int close_error = close(child) < 0
+				? errno : 0;
+			if (!error && close_error)
+				error = close_error;
+			if (!error &&
+			    unlinkat(
+				    directory, entry->d_name,
+				    AT_REMOVEDIR) < 0)
+				error = errno;
+		} else if (
+			depth == 0 && S_ISREG(state.st_mode) &&
+			strcmp(entry->d_name, "publisher") == 0 &&
+			state.st_size == 0) {
+			if (unlinkat(directory, entry->d_name, 0) < 0)
+				error = errno;
+		} else {
+			error = EPERM;
+		}
+		if (error)
+			break;
+		errno = 0;
+	}
+	if (!error && errno != 0)
+		error = errno;
+	if (closedir(stream) < 0 && !error)
+		error = errno;
+	return error;
+}
+
+static int retire_private_root(int argc, char **argv)
+{
+	if (argc != 4 || !publisher_parent(argv[2]) ||
+	    !fixed_private_id(argv[3], "root-publication_", 32))
+		return EINVAL;
+	const int parent = open_beneath_root(argv[2]);
+	if (parent < 0)
+		return errno;
+	int error = controlled_parent(
+		parent, STORAGE_UID, STORAGE_GID, 0711);
+	const int root = error == 0
+		? open_child(parent, argv[3], false) : -1;
+	if (root < 0 && error == 0) {
+		if (errno == ENOENT) {
+			close(parent);
+			printf(
+				"{\"ok\":true,\"operation\":"
+				"\"retire-private-root\",\"entryCount\":0,"
+				"\"productionAdmission\":false}\n");
+			return 0;
+		}
+		error = errno;
+	}
+	struct statx parent_state;
+	struct statx root_state;
+	if (!error)
+		error = statx_fd(parent, &parent_state);
+	if (!error)
+		error = statx_fd(root, &root_state);
+	if (!error &&
+	    (root_state.stx_mnt_id != parent_state.stx_mnt_id ||
+	     root_state.stx_uid != STORAGE_UID ||
+	     root_state.stx_gid != STORAGE_GID ||
+	     (root_state.stx_mode & 07777U) != 0755U))
+		error = ESTALE;
+	unsigned int entries = 0;
+	if (!error)
+		error = remove_private_contents(root, 0, &entries);
+	if (root >= 0)
+		close(root);
+	if (!error && unlinkat(parent, argv[3], AT_REMOVEDIR) < 0)
+		error = errno;
+	close(parent);
+	if (!error) {
+		printf("{\"ok\":true,\"operation\":\"retire-private-root\","
+		       "\"entryCount\":%u,\"productionAdmission\":false}\n",
+		       entries);
+	}
+	return error;
+}
+
 int main(int argc, char **argv)
 {
 	if (geteuid() != 0 || argc < 2) {
@@ -996,6 +1152,8 @@ int main(int argc, char **argv)
 		error = graft_or_inspect(argc, argv, false);
 	else if (strcmp(operation, "detach") == 0)
 		error = detach_view(argc, argv);
+	else if (strcmp(operation, "retire-private-root") == 0)
+		error = retire_private_root(argc, argv);
 	else
 		error = EINVAL;
 	if (error != 0) {

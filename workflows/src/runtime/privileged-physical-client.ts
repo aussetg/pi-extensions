@@ -177,20 +177,32 @@ async function readPhysicalApi(
     || socket.path !== PHYSICAL_SOCKET
     || socket.type !== "SOCK_SEQPACKET"
     || socket.maximumRequestBytes !== 64 * 1024
-    || stableJson(socket.peer) !== stableJson({ uid: 0, gid: 0 })
+    || stableJson(socket.peers) !== stableJson([
+      { uid: 0, gid: 0, cgroup: "root-physical-client" },
+      {
+        uid: 1000,
+        gid: 1000,
+        cgroup:
+          "system.slice/pi-workflow-proposal-coordinator-<run>.service",
+      },
+    ])
     || typeof broker.file !== "string"
     || broker.file !== "workflow-physical-broker"
     || typeof broker.sha256 !== "string"
     || !HASH.test(broker.sha256)
     || stableJson(broker.capabilities) !== stableJson([
+      "CAP_CHOWN",
+      "CAP_DAC_OVERRIDE",
       "CAP_DAC_READ_SEARCH",
+      "CAP_FOWNER",
       "CAP_SETGID",
       "CAP_SETFCAP",
+      "CAP_SETPCAP",
       "CAP_SETUID",
       "CAP_SYS_ADMIN",
     ])
     || !Array.isArray(operations)
-    || operations.length !== 3
+    || operations.length !== 4
   ) {
     throw new Error("Privileged physical API changed authority");
   }
@@ -235,6 +247,7 @@ async function readPhysicalApi(
       "graft-prefix",
       "inspect-graft",
       "detach",
+      "retire-private-root",
     ])
     || stableJson(view.callerCapabilities) !== stableJson([])
   ) {
@@ -259,6 +272,64 @@ async function readPhysicalApi(
     || stableJson(send.callerCapabilities) !== stableJson([])
   ) {
     throw new Error("Privileged physical send operation changed authority");
+  }
+  const execution = record(
+    operations.find(entry =>
+      record(entry, "physical API operation").operation
+        === "execute-reviewed-physical-worker"),
+    "physical execution API operation",
+  );
+  if (
+    execution.protocol !== "exec-v1-fixed-worker-and-inherited-fds"
+    || typeof execution.clientSourceSha256 !== "string"
+    || !HASH.test(execution.clientSourceSha256)
+    || !Array.isArray(execution.clients)
+    || stableJson(
+      execution.clients.map(entry => {
+        const client = record(entry, "physical execution client");
+        return {
+          role: client.role,
+          file: client.file,
+          workerFile: client.workerFile,
+        };
+      }),
+    ) !== stableJson([
+      {
+        role: "btrfs",
+        file: "workflow-btrfs-helper-client",
+        workerFile: "workflow-btrfs-helper-worker",
+      },
+      {
+        role: "systemctl",
+        file: "workflow-systemctl-client",
+        workerFile: "/usr/bin/systemctl",
+      },
+      {
+        role: "writer",
+        file: "workflow-writer-launcher",
+        workerFile: "workflow-writer-launcher-worker",
+      },
+      {
+        role: "inventory",
+        file: "workflow-proposal-inventory-runner",
+        workerFile: "workflow-proposal-inventory-runner-worker",
+      },
+      {
+        role: "publisher",
+        file: "workflow-proposal-publisher-runner",
+        workerFile: "workflow-proposal-publisher-runner-worker",
+      },
+    ])
+    || execution.clients.some(entry => {
+      const client = record(entry, "physical execution client");
+      return typeof client.sha256 !== "string"
+        || !HASH.test(client.sha256)
+        || typeof client.workerSha256 !== "string"
+        || !HASH.test(client.workerSha256);
+    })
+    || stableJson(execution.callerCapabilities) !== stableJson([])
+  ) {
+    throw new Error("Privileged physical execution changed authority");
   }
   return {
     client: path.join(

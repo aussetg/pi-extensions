@@ -472,11 +472,14 @@ static int create_control_fifo(int argc, char **argv)
 	(void)umask(0077);
 	if (mkfifo(argv[2], 0600) < 0)
 		return errno;
+	if (chown(argv[2], PROVIDER_UID, PROVIDER_GID) < 0)
+		return errno;
 	struct stat status;
 	if (lstat(argv[2], &status) < 0)
 		return errno;
-	if (!S_ISFIFO(status.st_mode) || status.st_uid != 0 ||
-	    status.st_gid != 0 || status.st_nlink != 1 ||
+	if (!S_ISFIFO(status.st_mode) ||
+	    status.st_uid != PROVIDER_UID ||
+	    status.st_gid != PROVIDER_GID || status.st_nlink != 1 ||
 	    (status.st_mode & 07777) != 0600)
 		return EPERM;
 	printf("{\"ok\":true,\"operation\":\"create-control-fifo\","

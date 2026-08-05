@@ -423,8 +423,8 @@ function createWriterControlPipes(
       if (
         !status.isFIFO()
         || status.isSymbolicLink()
-        || status.uid !== 0
-        || status.gid !== 0
+        || status.uid !== 1_000
+        || status.gid !== 1_000
         || status.nlink !== 1
         || (status.mode & 0o7777) !== 0o600
       ) {
@@ -543,8 +543,8 @@ function assertControlPipe(target: string): void {
   if (
     !status.isFIFO()
     || status.isSymbolicLink()
-    || status.uid !== 0
-    || status.gid !== 0
+    || status.uid !== 1_000
+    || status.gid !== 1_000
     || status.nlink !== 1
     || (status.mode & 0o7777) !== 0o600
     || fs.realpathSync(target) !== path.resolve(target)
@@ -1151,9 +1151,12 @@ async function assertReviewedBinary(
 }
 
 function assertRootBoundary(): void {
-  if ((process.geteuid?.() ?? -1) !== 0) {
+  if (
+    (process.geteuid?.() ?? -1) !== 1_000
+    || (process.getegid?.() ?? -1) !== 1_000
+  ) {
     throw new Error(
-      "Writer native client requires the reviewed one-shot root boundary",
+      "Writer native client requires the admitted semantic coordinator",
     );
   }
 }

@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { spawn, type ChildProcess } from "node:child_process";
 import { zeroUsage } from "../runtime/durable-types.js";
 import { toResourceMeasurement, type CgroupMetrics } from "../systemd/cgroup-metrics.js";
 import {
@@ -352,29 +351,9 @@ export interface ProposalSystemdSdkCycleExecutorOptions {
 export class ProposalSystemdSdkCycleExecutor
 implements AgentWorkerCycleExecutor {
   private readonly standardCycle: AgentWorkerCycleExecutor;
-  private readonly nodePath: string;
-  private readonly entryPath: string;
-  private readonly agentDir: string;
-  private readonly systemdRunPath: string;
-  private readonly systemctlPath: string;
 
   constructor(readonly options: ProposalSystemdSdkCycleExecutorOptions) {
     this.standardCycle = new SystemdSdkCycleExecutor(options);
-    this.nodePath = path.resolve(options.nodePath ?? "/usr/bin/node");
-    this.entryPath = path.resolve(
-      options.entryPath ?? agentWorkerEntryPath(),
-    );
-    this.agentDir = path.resolve(
-      options.agentDir
-        ?? process.env.PI_CODING_AGENT_DIR
-        ?? path.join(process.env.HOME ?? "/", ".pi", "agent"),
-    );
-    this.systemdRunPath = path.resolve(
-      options.systemdRunPath ?? "/usr/bin/systemd-run",
-    );
-    this.systemctlPath = path.resolve(
-      options.systemctlPath ?? "/usr/bin/systemctl",
-    );
   }
 
   async start(
@@ -390,9 +369,12 @@ implements AgentWorkerCycleExecutor {
     ) {
       return await this.standardCycle.start(request, sink);
     }
-    if ((process.geteuid?.() ?? -1) !== 0) {
+    if (
+      (process.geteuid?.() ?? -1) !== 1_000
+      || (process.getegid?.() ?? -1) !== 1_000
+    ) {
       throw new Error(
-        "Proposal provider system service requires the reviewed privileged boundary",
+        "Proposal provider requires the admitted semantic coordinator",
       );
     }
     const plan = normalizeProposalWriterLaunchPlan(planInput);
@@ -403,116 +385,7 @@ implements AgentWorkerCycleExecutor {
     ) {
       throw new Error("Proposal provider request changed writer authority");
     }
-    const runDir = runDirectory(request);
-    const sessionRoot = path.join(
-      runDir,
-      "sessions",
-      request.executionId,
-    );
-    const outputRoot = path.join(
-      runDir,
-      "outputs",
-      request.executionId,
-    );
-    await Promise.all([
-      realDirectory(runDir, "proposal run"),
-      realDirectory(request.workspace.root, "proposal provider view"),
-      ensureRealDirectory(sessionRoot),
-      ensureRealDirectory(outputRoot),
-      fs.promises.access(this.nodePath, fs.constants.X_OK),
-      fs.promises.access(this.entryPath, fs.constants.R_OK),
-      fs.promises.access(this.systemdRunPath, fs.constants.X_OK),
-      fs.promises.access(this.systemctlPath, fs.constants.X_OK),
-    ]);
-    const configPath = path.join(sessionRoot, "worker-config.json");
-    const resultPath = path.join(sessionRoot, "worker-result.json");
-    const config: SdkAgentWorkerConfig = {
-      runDir,
-      agentDir: this.agentDir,
-      credentialMode: "read-only-snapshot",
-      resultPath,
-      request,
-    };
-    const unit = proposalProviderAgentUnitName(
-      plan.transitionId,
-      request.executionId,
-    );
-    if (await exists(resultPath)) {
-      return new SettledCycle(request, resultPath);
-    }
-    const state = await inspectSystemUnit(this.systemctlPath, unit);
-    if (state === "active" || state === "activating") {
-      return new ExistingProposalSystemdCycle(
-        this.systemctlPath,
-        unit,
-        request,
-        resultPath,
-      );
-    }
-    await collectSystemUnit(this.systemctlPath, unit);
-    await writeConfig(configPath, config);
-    await Promise.all([
-      fs.promises.chown(sessionRoot, 1_000, 1_000),
-      fs.promises.chown(outputRoot, 1_000, 1_000),
-      fs.promises.chown(configPath, 1_000, 1_000),
-    ]);
-    const launch = buildProposalProviderSystemdLaunch(
-      request,
-      plan,
-      {
-        nodePath: this.nodePath,
-        entryPath: this.entryPath,
-        configPath,
-      },
-    );
-    const providerEnvironment = operationalProviderEnvironment();
-    const properties = [
-      ...launch.unitProperties,
-      `MemoryMax=${request.safety.memoryBytes}`,
-      "MemorySwapMax=0",
-      "MemoryZSwapMax=0",
-      `TasksMax=${request.safety.tasks}`,
-      `CPUQuota=${request.safety.cpuQuotaPercent}%`,
-      `CPUWeight=${request.safety.cpuWeight}`,
-      `ReadWritePaths=${runDir}`,
-      `ReadOnlyPaths=${plan.providerViewPath}`,
-      `ReadOnlyPaths=${this.agentDir}`,
-    ];
-    const child = spawn(this.systemdRunPath, [
-      "--system",
-      "--quiet",
-      "--wait",
-      "--collect",
-      "--service-type=exec",
-      "--expand-environment=no",
-      `--unit=${unit}`,
-      ...properties.map(value => `--property=${value}`),
-      `--working-directory=${request.workspace.cwd}`,
-      ...Object.entries(providerEnvironment).map(
-        ([name, value]) => `--setenv=${name}=${value}`,
-      ),
-      "--",
-      this.nodePath,
-      "--experimental-transform-types",
-      this.entryPath,
-      "--config",
-      configPath,
-    ], {
-      cwd: "/",
-      stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        PATH: "/usr/bin",
-        LANG: "C.UTF-8",
-        LC_ALL: "C.UTF-8",
-      },
-    });
-    return new LaunchedProposalSystemdCycle(
-      child,
-      this.systemctlPath,
-      unit,
-      request,
-      resultPath,
-    );
+    return await this.standardCycle.start(request, sink);
   }
 }
 
@@ -601,67 +474,6 @@ class SettledCycle extends SystemdCycle {
     return this.resultOrFailure("Persisted SDK worker result is invalid");
   }
   async cancel(_reason: AgentCancellationReason): Promise<void> { this.cancelled = true; }
-}
-
-class LaunchedProposalSystemdCycle extends SystemdCycle {
-  private readonly completion: Promise<{
-    code: number | null;
-    stderr: string;
-  }>;
-
-  constructor(
-    private readonly child: ChildProcess,
-    private readonly systemctlPath: string,
-    private readonly unit: string,
-    request: AgentExecutionRequest,
-    resultPath: string,
-  ) {
-    super(request, resultPath);
-    this.completion = childCompletion(child);
-  }
-
-  async wait(): Promise<AgentExecutionResult> {
-    const result = await this.completion;
-    await collectSystemUnit(this.systemctlPath, this.unit);
-    return await this.resultOrFailure(
-      result.stderr
-      || `Proposal provider service exited ${result.code ?? "without status"}`,
-    );
-  }
-
-  async cancel(_reason: AgentCancellationReason): Promise<void> {
-    if (this.cancelled) return;
-    this.cancelled = true;
-    await stopSystemUnit(this.systemctlPath, this.unit);
-    this.child.kill("SIGTERM");
-  }
-}
-
-class ExistingProposalSystemdCycle extends SystemdCycle {
-  constructor(
-    private readonly systemctlPath: string,
-    private readonly unit: string,
-    request: AgentExecutionRequest,
-    resultPath: string,
-  ) {
-    super(request, resultPath);
-  }
-
-  async wait(): Promise<AgentExecutionResult> {
-    while (["active", "activating", "deactivating"].includes(
-      await inspectSystemUnit(this.systemctlPath, this.unit),
-    )) {
-      await delay(50);
-    }
-    await collectSystemUnit(this.systemctlPath, this.unit);
-    return await this.resultOrFailure(
-      "Recovered proposal provider emitted no result receipt",
-    );
-  }
-
-  async cancel(_reason: AgentCancellationReason): Promise<void> {
-    await stopSystemUnit(this.systemctlPath, this.unit);
-  }
 }
 
 function validateLogicalRequest(request: AgentExecutionRequest): void {
@@ -819,109 +631,3 @@ function portable(value: string): string { return value.split(path.sep).join("/"
 function active(state: string): boolean { return ["active", "activating", "deactivating", "reloading"].includes(state); }
 async function exists(filePath: string): Promise<boolean> { try { await fs.promises.access(filePath); return true; } catch { return false; } }
 function delay(milliseconds: number): Promise<void> { return new Promise((resolve) => setTimeout(resolve, milliseconds)); }
-
-function proposalProviderAgentUnitName(
-  transitionId: string,
-  executionId: string,
-): string {
-  const match = /^transition_([a-f0-9]{32})$/u.exec(transitionId);
-  if (!match) throw new Error("Invalid proposal provider transition id");
-  return `pi-workflow-provider-${match[1]}-${
-    stableHash({ transitionId, executionId }).slice(7, 15)
-  }.service`;
-}
-
-async function inspectSystemUnit(
-  systemctlPath: string,
-  unit: string,
-): Promise<string> {
-  const result = await systemCommand(systemctlPath, [
-    "show",
-    unit,
-    "--property=ActiveState",
-    "--value",
-    "--no-pager",
-  ]);
-  return result.code === 0
-    ? result.stdout.trim() || "inactive"
-    : "not-found";
-}
-
-async function collectSystemUnit(
-  systemctlPath: string,
-  unit: string,
-): Promise<void> {
-  const state = await inspectSystemUnit(systemctlPath, unit);
-  if (["active", "activating", "deactivating"].includes(state)) {
-    throw new Error(`Proposal provider unit ${unit} is still ${state}`);
-  }
-  await systemCommand(systemctlPath, ["stop", unit]);
-  await systemCommand(systemctlPath, ["reset-failed", unit]);
-}
-
-async function stopSystemUnit(
-  systemctlPath: string,
-  unit: string,
-): Promise<void> {
-  await systemCommand(systemctlPath, [
-    "kill",
-    "--kill-whom=all",
-    "--signal=SIGTERM",
-    unit,
-  ]);
-  await systemCommand(systemctlPath, ["stop", unit]);
-  await systemCommand(systemctlPath, ["reset-failed", unit]);
-}
-
-function childCompletion(child: ChildProcess): Promise<{
-  code: number | null;
-  stderr: string;
-}> {
-  let stderr = Buffer.alloc(0);
-  child.stderr?.on("data", chunk => {
-    const bytes = Buffer.from(chunk);
-    const remaining = Math.max(0, 64 * 1024 - stderr.length);
-    stderr = Buffer.concat([stderr, bytes.subarray(0, remaining)]);
-  });
-  return new Promise((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", code => resolve({
-      code,
-      stderr: stderr.toString("utf8").trim(),
-    }));
-  });
-}
-
-function systemCommand(
-  executable: string,
-  argv: string[],
-): Promise<{ code: number | null; stdout: string; stderr: string }> {
-  const child = spawn(executable, argv, {
-    cwd: "/",
-    stdio: ["ignore", "pipe", "pipe"],
-    env: { PATH: "/usr/bin", LANG: "C.UTF-8", LC_ALL: "C.UTF-8" },
-  });
-  let stdout = Buffer.alloc(0);
-  let stderr = Buffer.alloc(0);
-  const append = (current: Buffer, chunk: unknown) => Buffer.concat([
-    current,
-    Buffer.from(chunk as Uint8Array).subarray(
-      0,
-      Math.max(0, 64 * 1024 - current.length),
-    ),
-  ]);
-  child.stdout?.on("data", chunk => {
-    stdout = append(stdout, chunk);
-  });
-  child.stderr?.on("data", chunk => {
-    stderr = append(stderr, chunk);
-  });
-  return new Promise((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", code => resolve({
-      code,
-      stdout: stdout.toString("utf8"),
-      stderr: stderr.toString("utf8"),
-    }));
-  });
-}

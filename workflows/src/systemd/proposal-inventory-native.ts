@@ -276,8 +276,7 @@ export class WorkflowProposalInventoryNativeClient {
       );
       trace("native-receipt-validated");
       if (
-        parsedNative.runnerPid !== runnerPid
-        || streamAfter.dev !== streamStatus.dev
+        streamAfter.dev !== streamStatus.dev
         || streamAfter.ino !== streamStatus.ino
         || streamAfter.size !== BigInt(parsedNative.streamBytes)
         || streamAfter.uid !== BigInt(STORAGE_UID)
@@ -301,6 +300,7 @@ export class WorkflowProposalInventoryNativeClient {
         || absent.processes.length !== 0
         || absent.outsidePids.length !== 0
         || await processExists(Number(parsedNative.runnerPid))
+        || await processExists(Number(runnerPid))
         || await processExists(Number(parsedNative.brokerPid))
         || await processExists(state.mainPid)
       ) {
@@ -628,9 +628,12 @@ function requiredPid(value: number | undefined): number {
 }
 
 function assertRootBoundary(): void {
-  if ((process.geteuid?.() ?? -1) !== 0) {
+  if (
+    (process.geteuid?.() ?? -1) !== 1_000
+    || (process.getegid?.() ?? -1) !== 1_000
+  ) {
     throw new Error(
-      "Proposal inventory collection requires the reviewed root boundary",
+      "Proposal inventory collection requires the admitted semantic coordinator",
     );
   }
 }

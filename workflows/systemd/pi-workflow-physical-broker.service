@@ -25,9 +25,9 @@ SystemCallArchitectures=native
 # View requests admit only the fixed command grammar and execute only the
 # installed reviewed native worker. This is the only long-lived process that
 # retains host CAP_SYS_ADMIN.
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SETGID CAP_SETFCAP CAP_SETUID CAP_SYS_ADMIN
-AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_SETGID CAP_SETFCAP CAP_SETUID CAP_SYS_ADMIN
-TasksMax=4
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SETGID CAP_SETFCAP CAP_SETPCAP CAP_SETUID CAP_SYS_ADMIN
+AmbientCapabilities=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SETGID CAP_SETFCAP CAP_SETPCAP CAP_SETUID CAP_SYS_ADMIN
+TasksMax=64
 MemoryMax=64M
 MemorySwapMax=0
 MemoryZSwapMax=0

@@ -163,7 +163,7 @@ int main(int argc, char **argv)
 		broker_print_error(operation, errno);
 		return 1;
 	}
-	const int hardening_error = broker_harden(5);
+	const int hardening_error = broker_harden_physical_client(5);
 	if (hardening_error) {
 		broker_print_error(operation, hardening_error);
 		return 1;

@@ -247,9 +247,9 @@ export async function openWorkflowAuxiliaryProposalRoots(input: {
         `Auxiliary root ${source.semanticPath} changed source authority`,
       );
     }
-    await exactRootDirectory(source.storageRoot);
+    await exactRootDirectory(source.storageRoot, 0o711);
     const treesDir = path.join(source.storageRoot, "trees");
-    await exactRootDirectory(treesDir);
+    await exactRootDirectory(treesDir, 0o755);
     const authority = proposalPhysicalAuthority(inspection);
     return {
       semanticPath: source.semanticPath,
@@ -303,8 +303,8 @@ export async function readWorkflowAuxiliaryObjectRecord(
       !status.isFile()
       || status.isSymbolicLink()
       || status.nlink !== 1
-      || status.uid !== 0
-      || status.gid !== 0
+      || status.uid !== 1_000
+      || status.gid !== 1_000
       || (status.mode & 0o7777) !== 0o600
       || status.size < 2
       || status.size > 256 * 1024
@@ -375,8 +375,8 @@ async function writeCanonicalNew(
   if (
     !status.isDirectory()
     || status.isSymbolicLink()
-    || status.uid !== 0
-    || status.gid !== 0
+    || status.uid !== 1_000
+    || status.gid !== 1_000
     || (status.mode & 0o7777) !== 0o700
   ) {
     throw new Error("Auxiliary object receipt directory is unsafe");
@@ -396,7 +396,10 @@ async function writeCanonicalNew(
   }
 }
 
-async function exactRootDirectory(target: string): Promise<void> {
+async function exactRootDirectory(
+  target: string,
+  mode: number,
+): Promise<void> {
   const [status, real] = await Promise.all([
     fs.promises.lstat(target),
     fs.promises.realpath(target),
@@ -407,7 +410,7 @@ async function exactRootDirectory(target: string): Promise<void> {
     || real !== target
     || status.uid !== 0
     || status.gid !== 0
-    || (status.mode & 0o7777) !== 0o700
+    || (status.mode & 0o7777) !== mode
   ) {
     throw new Error(`Unsafe auxiliary storage directory ${target}`);
   }

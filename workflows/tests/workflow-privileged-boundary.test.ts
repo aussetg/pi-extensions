@@ -56,6 +56,15 @@ describe("privileged workflow boundary", () => {
       "native/workflow-btrfs-send-broker-worker",
     );
     expect(release.manifest.files.map(entry => entry.path)).toContain(
+      "native/workflow-btrfs-helper-client",
+    );
+    expect(release.manifest.files.map(entry => entry.path)).toContain(
+      "native/workflow-btrfs-helper-worker",
+    );
+    expect(release.manifest.files.map(entry => entry.path)).toContain(
+      "native/workflow-systemctl-client",
+    );
+    expect(release.manifest.files.map(entry => entry.path)).toContain(
       "systemd/pi-workflow-physical-broker.socket",
     );
     expect(release.manifest.files.map(entry => entry.path)).toContain(
@@ -110,7 +119,8 @@ describe("privileged workflow boundary", () => {
     expect(physicalSocketUnit).toContain(
       "ListenSequentialPacket=/run/pi-workflows/physical.sock",
     );
-    expect(physicalSocketUnit).toContain("SocketMode=0600");
+    expect(physicalSocketUnit).toContain("SocketGroup=1000");
+    expect(physicalSocketUnit).toContain("SocketMode=0660");
     const physicalBrokerUnit = await fs.promises.readFile(
       path.join(
         release.root,
@@ -120,7 +130,7 @@ describe("privileged workflow boundary", () => {
       "utf8",
     );
     expect(physicalBrokerUnit).toContain(
-      "CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SETGID CAP_SETFCAP CAP_SETUID CAP_SYS_ADMIN",
+      "CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SETGID CAP_SETFCAP CAP_SETPCAP CAP_SETUID CAP_SYS_ADMIN",
     );
     expect(physicalBrokerUnit).not.toContain("PrivateMounts=yes");
     expect(physicalBrokerUnit).not.toContain("ProtectSystem=");
@@ -141,9 +151,13 @@ describe("privileged workflow boundary", () => {
       }>;
     };
     expect(physicalApi.broker.capabilities).toEqual([
+      "CAP_CHOWN",
+      "CAP_DAC_OVERRIDE",
       "CAP_DAC_READ_SEARCH",
+      "CAP_FOWNER",
       "CAP_SETGID",
       "CAP_SETFCAP",
+      "CAP_SETPCAP",
       "CAP_SETUID",
       "CAP_SYS_ADMIN",
     ]);
@@ -165,6 +179,12 @@ describe("privileged workflow boundary", () => {
         callerCapabilities: [],
       }),
     );
+    expect(physicalApi.operations).toContainEqual(
+      expect.objectContaining({
+        operation: "execute-reviewed-physical-worker",
+        callerCapabilities: [],
+      }),
+    );
     const privilegedLauncher = await fs.promises.readFile(
       path.join(
         release.root,
@@ -178,10 +198,16 @@ describe("privileged workflow boundary", () => {
       '"--property=NoNewPrivileges=yes"',
     );
     expect(privilegedLauncher).toContain(
-      '"--property=AmbientCapabilities=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETGID CAP_SETPCAP CAP_SETUID"',
+      "`--property=User=${policy.storageUid}`",
+    );
+    expect(privilegedLauncher).toContain(
+      '"--property=AmbientCapabilities="',
     );
     expect(privilegedLauncher).not.toContain(
-      "CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETGID CAP_SETPCAP CAP_SETUID CAP_SYS_ADMIN",
+      '"--property=User=root"',
+    );
+    expect(privilegedLauncher).not.toContain(
+      '"--property=AmbientCapabilities=CAP_',
     );
     expect(privilegedLauncher).toContain(
       "physical.ensureProjectStores(prepared.proposalContext, prepared.projectBinding)",

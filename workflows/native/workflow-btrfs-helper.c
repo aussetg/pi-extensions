@@ -2629,7 +2629,7 @@ static int command_store(int argc, char **argv)
 	}
 	if (created &&
 	    (fchown(store_fd, 0, 0) < 0 ||
-	     fchmod(store_fd, 0700) < 0 ||
+	     fchmod(store_fd, 0711) < 0 ||
 	     fsync(store_fd) < 0 ||
 	     fsync(SOURCE_FD) < 0))
 		error = errno;
@@ -2650,7 +2650,7 @@ static int command_store(int argc, char **argv)
 	     store.subvolume_flags != 0 ||
 	     status.st_uid != 0 ||
 	     status.st_gid != 0 ||
-	     (status.st_mode & 07777U) != 0700))
+	     (status.st_mode & 07777U) != 0711))
 		error = ESTALE;
 	const int close_error = close(store_fd) < 0 ? errno : 0;
 	if (error || close_error) {

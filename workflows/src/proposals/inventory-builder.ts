@@ -407,7 +407,7 @@ export function validateProposalInventoryBuilderReceipt(
     || credentials.format !== "pi-workflow-proposal-parser-credentials"
     || credentials.uid !== "1000\t1000\t1000\t1000"
     || credentials.gid !== "1000\t1000\t1000\t1000"
-    || credentials.groups !== ""
+    || !validSemanticGroups(credentials.groups)
     || credentials.noNewPrivileges !== "1"
     || Object.keys(credentials.capabilityMasks).sort().join(",")
       !== "ambient,bounding,effective,inheritable,permitted"
@@ -462,7 +462,7 @@ async function assertParserCredentials(): Promise<
   if (
     fields.Uid !== "1000\t1000\t1000\t1000"
     || fields.Gid !== "1000\t1000\t1000\t1000"
-    || fields.Groups !== ""
+    || !validSemanticGroups(fields.Groups ?? "")
     || fields.NoNewPrivs !== "1"
     || ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"]
       .some(name => fields[name] !== zero)
@@ -487,6 +487,15 @@ async function assertParserCredentials(): Promise<
     ...body,
     evidenceHash: stableHash(body),
   };
+}
+
+function validSemanticGroups(value: string): boolean {
+  const groups = value ? value.split(/\s+/u).filter(Boolean) : [];
+  return groups.length <= 256
+    && groups.every((group, index) =>
+      /^(?:0|[1-9][0-9]{0,9})$/u.test(group)
+      && Number(group) <= 0xffff_ffff
+      && (index === 0 || Number(groups[index - 1]) < Number(group)));
 }
 
 async function assertReviewedHelper(

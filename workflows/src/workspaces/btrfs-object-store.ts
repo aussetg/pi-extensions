@@ -37,7 +37,6 @@ import type {
   ProposalPhysicalObservation,
 } from "../proposals/handoff-types.js";
 import {
-  PROPOSAL_SETTLEMENT_LIMITS,
 } from "../proposals/settlement-policy.js";
 import {
   createWorkflowProposalPhysicalAccounting,
@@ -743,10 +742,7 @@ export class WorkflowProposalBtrfsPhysicalObserver {
             ? receipt.receiptHash
             : observedObjectHash(binding.objectId, authority, inspection.readOnly),
         });
-        const measured = await measureProposalObject(
-          this.objects.objectPath(binding.objectId),
-          input.signal,
-        );
+        const measured = unmeasuredProposalObject();
         accounting.push(createWorkflowProposalPhysicalAccounting({
           objectId: binding.objectId,
           createdAt:
@@ -791,10 +787,7 @@ export class WorkflowProposalBtrfsPhysicalObserver {
           inspection.readOnly,
         ),
       });
-      const measured = await measureProposalObject(
-        objectPath,
-        input.signal,
-      );
+      const measured = unmeasuredProposalObject();
       accounting.push(createWorkflowProposalPhysicalAccounting({
         objectId,
         createdAt: objectCreationTime(status, measuredAt),
@@ -843,10 +836,7 @@ export class WorkflowProposalBtrfsPhysicalObserver {
         authorityHash,
       });
       if (!accountedIds.has(lineage.acceptedObjectId)) {
-        const measured = await measureProposalObject(
-          objectPath,
-          input.signal,
-        );
+        const measured = unmeasuredProposalObject();
         accounting.push(createWorkflowProposalPhysicalAccounting({
           objectId: lineage.acceptedObjectId,
           createdAt: lineage.acceptedAt,
@@ -965,57 +955,17 @@ async function readObjectNames(directory: string): Promise<string[]> {
     Buffer.compare(Buffer.from(left), Buffer.from(right)));
 }
 
-async function measureProposalObject(
-  root: string,
-  signal?: AbortSignal,
-): Promise<{ logicalBytes: string; complete: boolean }> {
-  const pending = [root];
-  let entries = 0;
-  let bytes = 0n;
-  const maximumEntries =
-    PROPOSAL_SETTLEMENT_LIMITS.maximumAccountingEntriesPerObject;
-  const maximumBytes = BigInt(
-    PROPOSAL_SETTLEMENT_LIMITS.maximumAccountingLogicalBytesPerObject,
-  );
-  while (pending.length) {
-    signal?.throwIfAborted();
-    const directory = pending.pop()!;
-    const names = await fs.promises.readdir(directory);
-    names.sort((left, right) =>
-      Buffer.compare(Buffer.from(left), Buffer.from(right)));
-    for (const name of names) {
-      signal?.throwIfAborted();
-      if (
-        !name
-        || name === "."
-        || name === ".."
-        || Buffer.from(name).toString("utf8") !== name
-      ) {
-        throw new WorkflowBtrfsObjectAuthorityError(
-          "Proposal accounting encountered an invalid path",
-        );
-      }
-      entries++;
-      if (entries > maximumEntries) {
-        return { logicalBytes: String(bytes), complete: false };
-      }
-      const target = path.join(directory, name);
-      const status = await fs.promises.lstat(target);
-      if (status.isDirectory()) {
-        pending.push(target);
-      } else if (status.isSymbolicLink()) {
-        bytes += BigInt(Buffer.byteLength(
-          await fs.promises.readlink(target),
-        ));
-      } else {
-        bytes += BigInt(status.size);
-      }
-      if (bytes > maximumBytes) {
-        return { logicalBytes: String(bytes), complete: false };
-      }
-    }
-  }
-  return { logicalBytes: String(bytes), complete: true };
+function unmeasuredProposalObject(): {
+  logicalBytes: "0";
+  complete: false;
+} {
+  /*
+   * Q/W/P/C/F are Btrfs snapshots of an ancestor subvolume. Walking them here
+   * would make settlement scale with every unrelated file in that ancestor.
+   * Retention treats incomplete accounting conservatively; physical identity
+   * and changed-path evidence provide the settlement authority.
+   */
+  return { logicalBytes: "0", complete: false };
 }
 
 function observedObjectHash(

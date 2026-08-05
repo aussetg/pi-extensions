@@ -46,7 +46,10 @@ export async function createWorkflowProjectPrefixView(input: {
     : "source";
   const parent = input.parentPath
     ? exactAbsolute(input.parentPath, "project view parent")
-    : path.join("/run", `pi-workflow-${suffix}-${token}`);
+    : path.join(
+        "/run/user/1000",
+        `pi-workflow-${suffix}-${token}`,
+      );
   const root = path.join(parent, "inventory");
   await fs.promises.mkdir(parent, { mode: 0o711 });
   await fs.promises.chmod(parent, 0o711);

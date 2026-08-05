@@ -382,7 +382,7 @@ describe("managed proposal bootstrap", () => {
     }]);
     expect(observed.accounting).toHaveLength(5);
     expect(observed.accounting?.every(entry =>
-      entry.sizeComplete && BigInt(entry.logicalBytes) > 0n)).toBe(true);
+      !entry.sizeComplete && entry.logicalBytes === "0")).toBe(true);
     expect(observed.storage?.exhausted).toBe(false);
     const reconciled = fixture.database.reconcileProposalStartup(
       observed,

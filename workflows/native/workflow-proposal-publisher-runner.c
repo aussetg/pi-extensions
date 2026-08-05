@@ -234,7 +234,8 @@ static int controlled_private_root(const char *path)
 	struct stat status;
 	int result = fstat(root, &status) < 0 ? errno : 0;
 	if (!result &&
-	    (status.st_uid != 0 || status.st_gid != 0 ||
+	    (status.st_uid != STORAGE_UID ||
+	     status.st_gid != STORAGE_GID ||
 	     (status.st_mode & 07777) != 0755))
 		result = EPERM;
 	const char *names[6] = {
@@ -248,7 +249,8 @@ static int controlled_private_root(const char *path)
 			result = errno;
 			break;
 		}
-		if (status.st_uid != 0 || status.st_gid != 0 ||
+		if (status.st_uid != STORAGE_UID ||
+		    status.st_gid != STORAGE_GID ||
 		    status.st_nlink < 1)
 			result = EPERM;
 		else if (index != 4 &&
