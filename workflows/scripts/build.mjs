@@ -831,30 +831,44 @@ async function bundlePrivilegedRuntime(releaseRoot) {
     .map(value => `${value}.js`)
     .sort();
   try {
-    await esbuild({
-      entryPoints,
-      outdir: output,
-      entryNames: "[dir]/[name]",
-      bundle: true,
-      format: "esm",
-      platform: "node",
-      target: "node22.19",
-      minify: true,
-      legalComments: "none",
-      treeShaking: true,
-      charset: "utf8",
-      logLevel: "warning",
-      banner: {
-        js: [
-          "import { createRequire as __piCreateRequire } from \"node:module\";",
-          "import { fileURLToPath as __piFileURLToPath } from \"node:url\";",
-          "import { dirname as __piDirname } from \"node:path\";",
-          "const require = __piCreateRequire(import.meta.url);",
-          "const __filename = __piFileURLToPath(import.meta.url);",
-          "const __dirname = __piDirname(__filename);",
-        ].join(""),
-      },
-    });
+    for (const [entryName, entryPoint] of Object.entries(entryPoints)) {
+      await esbuild({
+        entryPoints: { [entryName]: entryPoint },
+        outdir: output,
+        entryNames: "[dir]/[name]",
+        bundle: true,
+        format: "esm",
+        platform: "node",
+        target: "node22.19",
+        minify: true,
+        legalComments: "none",
+        treeShaking: true,
+        charset: "utf8",
+        logLevel: "warning",
+        define: {
+          "globalThis.PI_WORKFLOW_SEALED_PROPOSAL_RUNTIME": "true",
+        },
+        plugins: [{
+          name: "proposal-coordinator-ordinary-runtime-external",
+          setup(build) {
+            build.onResolve({
+              filter:
+                /^\.\.\/(persistence\/workflow-invocation|definition\/workflow-frontend)\.js(?:\?v=[a-f0-9]{32})?$/,
+            }, args => ({ path: args.path, external: true }));
+          },
+        }],
+        banner: {
+          js: [
+            "import { createRequire as __piCreateRequire } from \"node:module\";",
+            "import { fileURLToPath as __piFileURLToPath } from \"node:url\";",
+            "import { dirname as __piDirname } from \"node:path\";",
+            "const require = __piCreateRequire(import.meta.url);",
+            "const __filename = __piFileURLToPath(import.meta.url);",
+            "const __dirname = __piDirname(__filename);",
+          ].join(""),
+        },
+      });
+    }
     const photonSource = path.join(
       root,
       "node_modules",

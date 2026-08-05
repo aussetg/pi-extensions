@@ -6,7 +6,9 @@ import { canonicalJsonValue, deepFreezeJson } from "../definition/canonical-json
 import { DEFINITION_LIMITS } from "../definition/limits.js";
 import { WORKFLOW_RUNTIME_API_HASH } from "../definition/workflow-language.js";
 import type { WorkflowInvocationSnapshot } from "./workflow-invocation.js";
-import { assertWorkflowInvocationSnapshot } from "./workflow-invocation.js";
+import {
+  assertAdmittedWorkflowInvocationSnapshot,
+} from "./admitted-workflow-invocation.js";
 import type { JsonObject, JsonSchema, JsonValue } from "../types.js";
 import type {
   AgentProgress,
@@ -293,6 +295,8 @@ export interface CreateWorkflowRunDatabaseOptions {
   origin: WorkflowLaunchOrigin;
   safety: SafetyConfiguration;
   createdAt: string;
+  /** The unpublished caller will checkpoint and publish this database. */
+  deferredDurability?: boolean;
 }
 
 export interface TransitionWorkflowRunInput {
@@ -668,7 +672,7 @@ export function workflowWorkspaceMutationHead(input: {
 }
 
 export function workflowInvocationIdentityHash(snapshot: WorkflowInvocationSnapshot): string {
-  assertWorkflowInvocationSnapshot(snapshot);
+  assertAdmittedWorkflowInvocationSnapshot(snapshot);
   return stableHash({
     workflowId: snapshot.workflowId,
     definitionHash: snapshot.definitionHash,
@@ -2214,7 +2218,10 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       fs.closeSync(placeholder);
       placeholder = undefined;
       database = openConnection(databasePath, false, {}, true);
-      configureNewConnection(database);
+      configureNewConnection(
+        database,
+        options.deferredDurability ? "OFF" : "FULL",
+      );
       database.exec("BEGIN IMMEDIATE");
       try {
         database.exec(WORKFLOW_RUN_DATABASE_SQL);
@@ -5560,6 +5567,8 @@ extends WorkflowProposalDatabaseOpenOptions {
 export interface CreateWorkflowProposalDatabaseOptions
   extends WorkflowProposalDatabaseOpenOptions {
   createdAt?: string;
+  /** The unpublished caller will checkpoint and publish this database. */
+  deferredDurability?: boolean;
 }
 
 export interface RegisterWorkflowManagedProjectInput {
@@ -5674,7 +5683,10 @@ export class WorkflowProposalDatabase implements Disposable {
         true,
       );
       database = opened;
-      configureNewConnection(opened);
+      configureNewConnection(
+        opened,
+        options.deferredDurability ? "OFF" : "FULL",
+      );
       opened.exec("BEGIN IMMEDIATE");
       try {
         opened.exec(WORKFLOW_PROPOSAL_DATABASE_SQL);
@@ -5754,6 +5766,22 @@ export class WorkflowProposalDatabase implements Disposable {
 
   [Symbol.dispose](): void {
     this.close();
+  }
+
+  checkpointForHandoff(): void {
+    this.assertOpen();
+    const result = this.proposalDatabase.prepare(
+      "PRAGMA wal_checkpoint(TRUNCATE)",
+    ).get() as SqlRow;
+    if (
+      requiredNumber(result, "busy") !== 0
+      || requiredNumber(result, "log") !== 0
+      || requiredNumber(result, "checkpointed") !== 0
+    ) {
+      throw new WorkflowProposalDatabaseStateError(
+        "Proposal database could not checkpoint for handoff",
+      );
+    }
   }
 
   registerManagedProject(
@@ -11472,7 +11500,7 @@ function assertCreateOptions(
   origin: WorkflowLaunchOrigin,
 ): void {
   assertIdentifier(options.runId, "workflow run id");
-  assertWorkflowInvocationSnapshot(options.snapshot);
+  assertAdmittedWorkflowInvocationSnapshot(options.snapshot);
   if (options.snapshot.runtimeApiHash !== WORKFLOW_RUNTIME_API_HASH) {
     throw new TypeError("Workflow invocation uses another runtime API");
   }
@@ -13050,12 +13078,17 @@ function openConnection(
   }
 }
 
-function configureNewConnection(database: DatabaseSync): void {
+function configureNewConnection(
+  database: DatabaseSync,
+  synchronous: "FULL" | "NORMAL" | "OFF" = "FULL",
+): void {
   const row = database.prepare("PRAGMA journal_mode = WAL").get() as SqlRow | undefined;
   if (!row || requiredString(row, "journal_mode").toLowerCase() !== "wal") {
     throw corrupt("SQLite refused workflow WAL mode");
   }
-  database.exec("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL");
+  database.exec(
+    `PRAGMA foreign_keys = ON; PRAGMA synchronous = ${synchronous}`,
+  );
 }
 
 function pragmaNumber(database: DatabaseSync, name: string): number {

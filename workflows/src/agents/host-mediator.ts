@@ -1,12 +1,6 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import {
-  createFindTool,
-  createGrepTool,
-  createLsTool,
-  createReadTool,
-} from "@earendil-works/pi-coding-agent";
 import { resolveCommandExecutionLimits } from "../commands/run-safety.js";
 import {
   SystemdUserUnitLauncher,
@@ -21,10 +15,10 @@ import type {
   AgentMediatedToolExecutor,
   AgentMediatedToolRequest,
 } from "./mediation.js";
-import { toStableJsonValue } from "../utils/stable-json.js";
 import type {
   DurableWorkflowProposalWriter,
 } from "../systemd/proposal-writer.js";
+import { executeWorkspaceReadTool } from "./workspace-read-tools.js";
 
 export interface AgentWebMediator {
   search(input: { query: string; maxResults: number }, signal: AbortSignal): Promise<JsonValue>;
@@ -129,35 +123,12 @@ export class HostAgentMediatedToolExecutor implements AgentMediatedToolExecutor 
       request.workspace.cwd,
       requestedPath,
     );
-    const tool = request.toolName === "read"
-      ? createReadTool(request.workspace.cwd)
-      : request.toolName === "grep"
-        ? createGrepTool(request.workspace.cwd)
-        : request.toolName === "find"
-          ? createFindTool(request.workspace.cwd)
-          : createLsTool(request.workspace.cwd, {
-              operations: {
-                exists: async target => {
-                  try {
-                    await fs.promises.access(target);
-                    return true;
-                  } catch {
-                    return false;
-                  }
-                },
-                stat: async target => await fs.promises.stat(target),
-                readdir: async target =>
-                  (await fs.promises.readdir(target))
-                    .filter(entry => entry !== ".git"),
-              },
-            });
-    const result = await tool.execute(
-      request.toolCallId,
-      { ...payload, path: safePath } as any,
-      request.signal,
-      undefined,
-    );
-    return toStableJsonValue(result);
+    return await executeWorkspaceReadTool({
+      name: request.toolName as "read" | "grep" | "find" | "ls",
+      path: safePath,
+      payload,
+      signal: request.signal,
+    });
   }
 
   async cancel(request: AgentMediatedToolCancellation): Promise<void> {

@@ -5,6 +5,9 @@ import { Ajv } from "ajv";
 import type { MeasurementProfileSnapshot } from "../measurements/profiles.js";
 import { canonicalJsonObject, deepFreezeJson } from "../definition/canonical-json.js";
 import { DEFINITION_LIMITS, FLOW_NAME_PATTERN } from "../definition/limits.js";
+import {
+  workflowDefinitionHash,
+} from "../definition/workflow-identity.js";
 import { parseWorkflow } from "../definition/workflow-frontend.js";
 import { collectWorkflowSchemaResources } from "../definition/workflow-schema.js";
 import {
@@ -16,16 +19,17 @@ import type {
   ParsedWorkflow,
   WorkflowDescriptor,
   WorkflowDynamicResourceUse,
+  WorkflowHelperSummary,
+  WorkflowOperationSite,
   WorkflowReview,
   WorkflowSourceTransform,
 } from "../definition/workflow-types.js";
 import type { JsonObject, JsonSchema, JsonValue } from "../types.js";
 import { sha256, stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
-import {
-  workflowDefinitionHash,
-  type WorkflowDefinitionRef,
-  type WorkflowId,
+import type {
+  WorkflowDefinitionRef,
+  WorkflowId,
 } from "../registry/structured-workflows.js";
 import type {
   WorkflowExposure,
@@ -76,11 +80,14 @@ export interface PersistedWorkflowInvocation {
   };
   runtimeApiHash: string;
   sourceHash: string;
+  strippedSource: string;
   executableSourceHash: string;
   definitionHash: string;
   inputSchema: JsonSchema;
   outputSchema: JsonSchema;
   descriptors: WorkflowDescriptor[];
+  operations: WorkflowOperationSite[];
+  helpers: WorkflowHelperSummary[];
   review: WorkflowReview;
   transform: WorkflowSourceTransform;
   input: JsonObject;
@@ -178,8 +185,36 @@ export async function writeWorkflowInvocationSnapshot(
   runDirInput: string,
   snapshot: WorkflowInvocationSnapshot,
 ): Promise<void> {
+  await writeSnapshot(runDirInput, snapshot, true);
+}
+
+/**
+ * Persist a launch template that was reviewed by the live registry.
+ * Privileged proposal admission later binds it to the sealed built-in
+ * authority, so repeating the TypeScript frontend here adds latency but no
+ * authority.
+ */
+export async function writePreparedWorkflowInvocationSnapshot(
+  runDirInput: string,
+  snapshot: WorkflowInvocationSnapshot,
+  options: { deferredDurability?: boolean } = {},
+): Promise<void> {
+  await writeSnapshot(
+    runDirInput,
+    snapshot,
+    false,
+    options.deferredDurability === true,
+  );
+}
+
+async function writeSnapshot(
+  runDirInput: string,
+  snapshot: WorkflowInvocationSnapshot,
+  validateSource: boolean,
+  deferredDurability = false,
+): Promise<void> {
   assertWorkflowInvocationSnapshot(snapshot);
-  validateSnapshotAgainstSource(snapshot);
+  if (validateSource) validateSnapshotAgainstSource(snapshot);
   const paths = workflowInvocationFilesystemPaths(runDirInput);
   const parent = path.dirname(paths.root);
   await fs.promises.mkdir(parent, { recursive: true });
@@ -196,20 +231,38 @@ export async function writeWorkflowInvocationSnapshot(
   const persisted = persistedFromSnapshot(snapshot);
   try {
     await Promise.all([
-      writeExclusive(temporaryPaths.source, snapshot.source),
-      writeExclusive(temporaryPaths.executable, snapshot.executableSource),
-      writeExclusive(temporaryPaths.invocation, `${stableJson(persisted)}\n`),
-      writeExclusive(temporaryPaths.policy, `${stableJson(snapshot.policy)}\n`),
-      writeExclusive(temporaryPaths.resources, `${stableJson(snapshot.resources)}\n`),
+      writeExclusive(temporaryPaths.source, snapshot.source, !deferredDurability),
+      writeExclusive(
+        temporaryPaths.executable,
+        snapshot.executableSource,
+        !deferredDurability,
+      ),
+      writeExclusive(
+        temporaryPaths.invocation,
+        `${stableJson(persisted)}\n`,
+        !deferredDurability,
+      ),
+      writeExclusive(
+        temporaryPaths.policy,
+        `${stableJson(snapshot.policy)}\n`,
+        !deferredDurability,
+      ),
+      writeExclusive(
+        temporaryPaths.resources,
+        `${stableJson(snapshot.resources)}\n`,
+        !deferredDurability,
+      ),
       writeExclusive(temporaryPaths.runtimeApi, `${stableJson({
         hash: WORKFLOW_RUNTIME_API_HASH,
         descriptor: WORKFLOW_RUNTIME_API_DESCRIPTOR,
-      })}\n`),
+      })}\n`, !deferredDurability),
     ]);
-    await syncDirectory(temporaryPaths.context);
-    await syncDirectory(temporaryPaths.root);
+    if (!deferredDurability) {
+      await syncDirectory(temporaryPaths.context);
+      await syncDirectory(temporaryPaths.root);
+    }
     await fs.promises.rename(temporaryPaths.root, paths.root);
-    await syncDirectory(parent);
+    if (!deferredDurability) await syncDirectory(parent);
   } catch (error) {
     await fs.promises.rm(temporaryPaths.root, { recursive: true, force: true }).catch(() => undefined);
     if (["EEXIST", "ENOTEMPTY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw existsError(paths.root);
@@ -245,6 +298,33 @@ export async function readWorkflowInvocationSnapshot(
   return deepFreezeJson(snapshot as unknown as JsonValue) as unknown as WorkflowInvocationSnapshot;
 }
 
+function reviewedWorkflowBody(
+  snapshot: WorkflowInvocationSnapshot,
+): ParsedWorkflow {
+  return {
+    fileName: `${snapshot.name}.flow.ts`,
+    installedName: snapshot.name,
+    source: snapshot.source,
+    sourceHash: snapshot.sourceHash,
+    strippedSource: snapshot.strippedSource,
+    executableSource: snapshot.executableSource,
+    metadata: {
+      ...(snapshot.title ? { title: snapshot.title } : {}),
+      description: snapshot.description,
+      input: snapshot.inputSchema,
+      output: snapshot.outputSchema,
+      ...(snapshot.concurrency !== undefined
+        ? { concurrency: snapshot.concurrency }
+        : {}),
+    },
+    descriptors: snapshot.descriptors,
+    operations: snapshot.operations,
+    helpers: snapshot.helpers,
+    review: snapshot.review,
+    transform: snapshot.transform,
+  };
+}
+
 export function assertWorkflowInvocationSnapshot(
   snapshot: WorkflowInvocationSnapshot,
 ): void {
@@ -273,11 +353,17 @@ export function assertWorkflowInvocationSnapshot(
     throw new Error("A model launch cannot use a human-only workflow snapshot");
   }
   if (sha256(snapshot.source) !== snapshot.sourceHash
+    || sha256(snapshot.strippedSource) !== snapshot.transform.strippedSourceHash
     || sha256(snapshot.executableSource) !== snapshot.executableSourceHash
     || snapshot.transform.sourceHash !== snapshot.sourceHash
     || snapshot.transform.executableSourceHash !== snapshot.executableSourceHash
     || snapshot.transform.runtimeApiHash !== WORKFLOW_RUNTIME_API_HASH) {
     throw new Error("Workflow invocation source transform is corrupt");
+  }
+  const reviewed = reviewedWorkflowBody(snapshot);
+  if (workflowDefinitionHash(snapshot.workflowId, reviewed)
+    !== snapshot.definitionHash) {
+    throw new Error("Workflow invocation reviewed program is corrupt");
   }
   assertPolicy(snapshot.policy, snapshot.namespace, snapshot.launch.policyHash);
   if (workflowExposure(snapshot.policy, snapshot.name) !== snapshot.exposure) {
@@ -316,11 +402,14 @@ function persistedInvocationBody(
     launch: { authority, policyHash: ref.policy.hash, projectTrusted },
     runtimeApiHash: WORKFLOW_RUNTIME_API_HASH,
     sourceHash: ref.sourceHash,
+    strippedSource: ref.parsed.strippedSource,
     executableSourceHash: ref.parsed.transform.executableSourceHash,
     definitionHash: ref.definitionHash,
     inputSchema: ref.input,
     outputSchema: ref.output,
     descriptors: ref.parsed.descriptors,
+    operations: ref.parsed.operations,
+    helpers: ref.parsed.helpers,
     review: ref.parsed.review,
     transform: ref.parsed.transform,
     input,
@@ -499,9 +588,12 @@ function assertSnapshotFrontend(
     || parsed.metadata.title !== snapshot.title
     || parsed.metadata.description !== snapshot.description
     || parsed.metadata.concurrency !== snapshot.concurrency
+    || parsed.strippedSource !== snapshot.strippedSource
     || stableHash(parsed.metadata.input) !== stableHash(snapshot.inputSchema)
     || stableHash(parsed.metadata.output) !== stableHash(snapshot.outputSchema)
     || stableHash(parsed.descriptors) !== stableHash(snapshot.descriptors)
+    || stableHash(parsed.operations) !== stableHash(snapshot.operations)
+    || stableHash(parsed.helpers) !== stableHash(snapshot.helpers)
     || stableHash(parsed.review) !== stableHash(snapshot.review)
     || stableHash(parsed.transform) !== stableHash(snapshot.transform)) {
     throw new Error("Workflow invocation differs from its exact source review");
@@ -537,9 +629,10 @@ function persistedInvocationKeys(value: PersistedWorkflowInvocation): string[] {
   return [
     "workflowId", "namespace", "name", ...(value.title === undefined ? [] : ["title"]),
     "description", ...(value.concurrency === undefined ? [] : ["concurrency"]),
-    "exposure", "launch", "runtimeApiHash", "sourceHash",
+    "exposure", "launch", "runtimeApiHash", "sourceHash", "strippedSource",
     "executableSourceHash", "definitionHash", "inputSchema", "outputSchema", "descriptors", "review",
-    "transform", "input", "inputHash", "resourcesHash", "installedPath", "snapshotHash",
+    "operations", "helpers", "transform", "input", "inputHash",
+    "resourcesHash", "installedPath", "snapshotHash",
   ];
 }
 
@@ -633,9 +726,16 @@ async function readText(filePath: string, maximumBytes: number): Promise<string>
   return await fs.promises.readFile(filePath, "utf8");
 }
 
-async function writeExclusive(filePath: string, contents: string): Promise<void> {
+async function writeExclusive(
+  filePath: string,
+  contents: string,
+  durable = true,
+): Promise<void> {
   const handle = await fs.promises.open(filePath, "wx", 0o600);
-  try { await handle.writeFile(contents, "utf8"); await handle.sync(); }
+  try {
+    await handle.writeFile(contents, "utf8");
+    if (durable) await handle.sync();
+  }
   finally { await handle.close(); }
 }
 

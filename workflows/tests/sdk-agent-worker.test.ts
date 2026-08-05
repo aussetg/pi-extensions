@@ -3,6 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  createEditTool,
+  createFindTool,
+  createGrepTool,
+  createLsTool,
+  createReadTool,
+  createWriteTool,
   SessionManager,
   type CreateAgentSessionOptions,
 } from "@earendil-works/pi-coding-agent";
@@ -23,6 +29,10 @@ import {
 import {
   buildAgentSystemdLaunch,
 } from "../src/agents/sdk-executor.js";
+import { sdkAgentWorkerDescriptor } from "../src/agents/sdk-descriptor.js";
+import {
+  sdkMediatedFilesystemDefinitions,
+} from "../src/agents/sdk-semantic-tools.js";
 import type { JsonValue } from "../src/types.js";
 import { sha256, stableHash } from "../src/utils/hashes.js";
 
@@ -33,6 +43,30 @@ afterEach(async () => {
 });
 
 describe("SDK agent worker", () => {
+  it("pins the exact SDK built-in tool schemas without runtime package loading", () => {
+    const expected = [
+      createReadTool("/workspace"),
+      createGrepTool("/workspace"),
+      createFindTool("/workspace"),
+      createLsTool("/workspace"),
+      createEditTool("/workspace"),
+      createWriteTool("/workspace"),
+    ].map(tool => ({
+      name: tool.name,
+      schemaHash: stableHash(tool.parameters).slice(7),
+    }));
+    expect(sdkAgentWorkerDescriptor().toolCatalog.slice(0, expected.length))
+      .toEqual(expected.map(entry => ({
+        ...entry,
+        mutatesWorkspace: ["edit", "write"].includes(entry.name),
+        usesMediatedNetwork: false,
+      })));
+    expect([...sdkMediatedFilesystemDefinitions().values()].map(tool => ({
+      name: tool.name,
+      schemaHash: stableHash(tool.parameters).slice(7),
+    }))).toEqual(expected);
+  });
+
   it("builds one hardened systemd-native service over host authority paths", async () => {
     const parent = await fs.promises.mkdtemp(
       path.join(os.tmpdir(), "workflow-sdk-native-"),

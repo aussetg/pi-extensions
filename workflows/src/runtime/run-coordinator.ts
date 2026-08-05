@@ -1,9 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { workflowScheduleInboxRoot } from "../persistence/paths.js";
-import {
-  WorkflowScheduleInboxService,
-} from "../inbox/service.js";
 import {
   WorkflowRunDatabase,
   WorkflowRunDatabaseRevisionConflictError,
@@ -59,7 +55,7 @@ export class WorkflowRunCoordinator {
       await executePreparedWorkflowRun(this.runDir, database, signal));
     this.inbox = options.inbox === false
       ? undefined
-      : options.inbox ?? defaultInbox(this.runDir);
+      : options.inbox;
   }
 
   async run(signal?: AbortSignal): Promise<{ runId: string; status: string; processed: number }> {
@@ -201,14 +197,17 @@ async function failRun(database: WorkflowRunDatabase, error: unknown): Promise<v
   throw new Error("Could not settle coordinator setup failure after revision races");
 }
 
-export async function workflowCoordinatorMain(args: readonly string[]): Promise<number> {
+export async function workflowCoordinatorMain(
+  args: readonly string[],
+  options: Pick<WorkflowRunCoordinatorOptions, "inbox"> = {},
+): Promise<number> {
   const runDir = parseRunDirectory(args);
   const abort = new AbortController();
   const stop = () => abort.abort();
   process.once("SIGTERM", stop);
   process.once("SIGINT", stop);
   try {
-    await new WorkflowRunCoordinator(runDir).run(abort.signal);
+    await new WorkflowRunCoordinator(runDir, options).run(abort.signal);
     return 0;
   } finally {
     process.off("SIGTERM", stop);
@@ -253,15 +252,5 @@ async function delay(ms: number, signal: AbortSignal): Promise<void> {
     const timer = setTimeout(done, ms);
     signal.addEventListener("abort", done, { once: true });
     function done() { clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); }
-  });
-}
-
-function defaultInbox(
-  runDirectory: string,
-): WorkflowScheduleInboxService | undefined {
-  const catalogRoot = path.dirname(runDirectory);
-  if (path.basename(catalogRoot) !== "workflow-runs") return undefined;
-  return new WorkflowScheduleInboxService({
-    root: workflowScheduleInboxRoot(path.dirname(catalogRoot)),
   });
 }

@@ -14,8 +14,13 @@ import {
   createWorkflowInvocationSnapshot,
   readWorkflowInvocationSnapshot,
   workflowInvocationFilesystemPaths,
+  writePreparedWorkflowInvocationSnapshot,
   writeWorkflowInvocationSnapshot,
 } from "../src/persistence/workflow-invocation.js";
+import {
+  readAdmittedWorkflowInvocationSnapshot,
+  reviewedWorkflowFromInvocationSnapshot,
+} from "../src/persistence/admitted-workflow-invocation.js";
 import {
   MeasurementProfileRegistry,
   type MeasurementProfileDefinition,
@@ -24,6 +29,7 @@ import {
   WORKFLOW_RUNTIME_API_HASH,
 } from "../src/definition/workflow-language.js";
 import { stableHash } from "../src/utils/hashes.js";
+import { stableJson } from "../src/utils/stable-json.js";
 
 let root: string;
 let builtinDir: string;
@@ -337,6 +343,42 @@ describe("workflow invocation snapshots", () => {
     expect(restored.exposure).toBe("model");
     expect(Object.isFrozen(restored.resources)).toBe(true);
     await expect(writeWorkflowInvocationSnapshot(runDir, snapshot)).rejects.toMatchObject({ code: "EEXIST" });
+  }, 30_000);
+
+  test("reconstructs an admitted reviewed program without rerunning the frontend", async () => {
+    await writeFlow(userDir, "persisted-fast");
+    await writePolicy(userDir, ["persisted-fast"]);
+    const registry = new WorkflowRegistry();
+    await refresh(registry, false);
+    const definition = registry.resolve("user:persisted-fast");
+    const snapshot = createWorkflowInvocationSnapshot(
+      definition,
+      { objective: "persist quickly" },
+      { authority: "model" },
+    );
+    const runDir = path.join(root, "fast-run");
+    await writePreparedWorkflowInvocationSnapshot(runDir, snapshot);
+    const restored = await readAdmittedWorkflowInvocationSnapshot(runDir);
+    expect(reviewedWorkflowFromInvocationSnapshot(restored)).toMatchObject({
+      sourceHash: definition.parsed.sourceHash,
+      operations: definition.parsed.operations,
+      helpers: definition.parsed.helpers,
+      transform: definition.parsed.transform,
+    });
+
+    const invocationPath = path.join(runDir, "context", "invocation.json");
+    const persisted = JSON.parse(
+      await fs.promises.readFile(invocationPath, "utf8"),
+    );
+    persisted.review.capabilities.push("host-command");
+    const { snapshotHash: _snapshotHash, ...body } = persisted;
+    persisted.snapshotHash = stableHash(body);
+    await fs.promises.writeFile(
+      invocationPath,
+      `${stableJson(persisted)}\n`,
+    );
+    await expect(readAdmittedWorkflowInvocationSnapshot(runDir))
+      .rejects.toThrow(/reviewed program changed identity/iu);
   }, 30_000);
 
   test("rejects snapshot source or transform tampering", async () => {

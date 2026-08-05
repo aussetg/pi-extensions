@@ -1,4 +1,5 @@
-import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { defineTool } from "./tool-definition.js";
 import { Type, type TSchema } from "typebox";
 import type { AgentFinishRecord } from "../runtime/durable-types.js";
 import type { JsonObject, JsonSchema, JsonValue } from "../types.js";

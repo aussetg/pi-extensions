@@ -1,7 +1,7 @@
-import {
-  defineTool,
-  type ToolDefinition,
+import type {
+  ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { defineTool } from "./tool-definition.js";
 import { Type } from "typebox";
 import type { JsonValue } from "../types.js";
 import { stableJson, toStableJsonValue } from "../utils/stable-json.js";

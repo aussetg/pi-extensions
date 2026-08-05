@@ -1,13 +1,8 @@
-import {
-  createEditToolDefinition,
-  createFindToolDefinition,
-  createGrepToolDefinition,
-  createLsToolDefinition,
-  createReadToolDefinition,
-  createWriteToolDefinition,
-  defineTool,
-  type ToolDefinition,
+import type {
+  ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { defineTool } from "./tool-definition.js";
 import type { JsonValue } from "../types.js";
 import { stableJson } from "../utils/stable-json.js";
 import type { AgentExecutionRequest } from "./executor.js";
@@ -36,14 +31,7 @@ export function createSdkSemanticTools(
 ): ToolDefinition[] {
   const requested = new Set(request.tools.map((tool) => tool.name));
   const tools: ToolDefinition[] = [];
-  const builtin = new Map<string, ToolDefinition<any, any, any>>([
-    ["read", createReadToolDefinition(request.workspace.cwd)],
-    ["grep", createGrepToolDefinition(request.workspace.cwd)],
-    ["find", createFindToolDefinition(request.workspace.cwd)],
-    ["ls", createLsToolDefinition(request.workspace.cwd)],
-    ["edit", createEditToolDefinition(request.workspace.cwd)],
-    ["write", createWriteToolDefinition(request.workspace.cwd)],
-  ]);
+  const builtin = sdkMediatedFilesystemDefinitions();
   for (const [name, definition] of builtin) {
     if (requested.has(name)) {
       tools.push(mediatedDefinition(definition, protocol));
@@ -122,6 +110,105 @@ export function createSdkSemanticTools(
     }));
   }
   return tools;
+}
+
+export function sdkMediatedFilesystemDefinitions():
+Map<string, ToolDefinition<any, any, any>> {
+  const replaceEdit = Type.Object({
+    oldText: Type.String({
+      description:
+        "Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call.",
+    }),
+    newText: Type.String({
+      description: "Replacement text for this targeted edit.",
+    }),
+  }, {});
+  const definitions: Array<[string, string, string, any]> = [
+    ["read", "Read", "Read a text or image file.", Type.Object({
+      path: Type.String({
+        description: "Path to the file to read (relative or absolute)",
+      }),
+      offset: Type.Optional(Type.Number({
+        description: "Line number to start reading from (1-indexed)",
+      })),
+      limit: Type.Optional(Type.Number({
+        description: "Maximum number of lines to read",
+      })),
+    })],
+    ["grep", "Grep", "Search workspace file contents.", Type.Object({
+      pattern: Type.String({
+        description: "Search pattern (regex or literal string)",
+      }),
+      path: Type.Optional(Type.String({
+        description: "Directory or file to search (default: current directory)",
+      })),
+      glob: Type.Optional(Type.String({
+        description:
+          "Filter files by glob pattern, e.g. '*.ts' or '**/*.spec.ts'",
+      })),
+      ignoreCase: Type.Optional(Type.Boolean({
+        description: "Case-insensitive search (default: false)",
+      })),
+      literal: Type.Optional(Type.Boolean({
+        description: "Treat pattern as literal string instead of regex (default: false)",
+      })),
+      context: Type.Optional(Type.Number({
+        description: "Number of lines to show before and after each match (default: 0)",
+      })),
+      limit: Type.Optional(Type.Number({
+        description: "Maximum number of matches to return (default: 100)",
+      })),
+    })],
+    ["find", "Find", "Find workspace paths by glob.", Type.Object({
+      pattern: Type.String({
+        description:
+          "Glob pattern to match files, e.g. '*.ts', '**/*.json', or 'src/**/*.spec.ts'",
+      }),
+      path: Type.Optional(Type.String({
+        description: "Directory to search in (default: current directory)",
+      })),
+      limit: Type.Optional(Type.Number({
+        description: "Maximum number of results (default: 1000)",
+      })),
+    })],
+    ["ls", "List", "List one workspace directory.", Type.Object({
+      path: Type.Optional(Type.String({
+        description: "Directory to list (default: current directory)",
+      })),
+      limit: Type.Optional(Type.Number({
+        description: "Maximum number of entries to return (default: 500)",
+      })),
+    })],
+    ["edit", "Edit", "Replace exact text in one proposal file.", Type.Object({
+      path: Type.String({
+        description: "Path to the file to edit (relative or absolute)",
+      }),
+      edits: Type.Array(replaceEdit, {
+        description:
+          "One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.",
+      }),
+    }, {})],
+    ["write", "Write", "Write one proposal file.", Type.Object({
+      path: Type.String({
+        description: "Path to the file to write (relative or absolute)",
+      }),
+      content: Type.String({
+        description: "Content to write to the file",
+      }),
+    })],
+  ];
+  return new Map(definitions.map(([name, label, description, parameters]) => [
+    name,
+    defineTool({
+      name,
+      label,
+      description,
+      parameters,
+      async execute() {
+        throw new Error("Mediated filesystem definition was not bound");
+      },
+    }),
+  ]));
 }
 
 function mediatedDefinition(

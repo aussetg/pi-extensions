@@ -147,6 +147,7 @@ async function materialize(input) {
   const catalog = new WorkflowRunCatalog(
     path.join(agentDir, "workflow-runs"),
   );
+  const materializeStages = [];
   const materializeStarted = performance.now();
   const materialized = await materializeWorkflowRun({
     catalog,
@@ -169,6 +170,12 @@ async function materialize(input) {
       commandTimeoutMs: 120_000,
     },
     proposalAgentDir: agentDir,
+    onStage(stage) {
+      materializeStages.push({
+        stage,
+        milliseconds: performance.now() - materializeStarted,
+      });
+    },
   });
   const materializeMilliseconds = performance.now() - materializeStarted;
   if (kind === "paused") {
@@ -203,6 +210,7 @@ async function materialize(input) {
     fileCount,
     auxiliary: auxiliary ?? null,
     materializeMilliseconds,
+    materializeStages,
   };
 }
 

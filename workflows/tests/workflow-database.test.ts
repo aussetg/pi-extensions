@@ -882,7 +882,13 @@ describe("workflow run database", () => {
       id: "user:optimize",
       namespace: "user",
       name: "optimize",
+      ...(OPTIMIZE_PARSED.metadata.title === undefined
+        ? {}
+        : { title: OPTIMIZE_PARSED.metadata.title }),
       description: OPTIMIZE_PARSED.metadata.description,
+      ...(OPTIMIZE_PARSED.metadata.concurrency === undefined
+        ? {}
+        : { concurrency: OPTIMIZE_PARSED.metadata.concurrency }),
       input: OPTIMIZE_PARSED.metadata.input,
       output: OPTIMIZE_PARSED.metadata.output,
       exposure: "human",

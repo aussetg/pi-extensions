@@ -228,6 +228,7 @@ export async function buildAgentSystemdLaunch(
   const home = path.join(sessionRoot, "home");
   await ensureRealDirectory(home);
   const providerEnvironment = operationalProviderEnvironment();
+  const nodeCompileCache = await admittedNodeCompileCache();
   const protectedGit = path.join(request.workspace.root, ".git");
 
   const argv = [
@@ -239,6 +240,9 @@ export async function buildAgentSystemdLaunch(
     "LC_ALL=C.UTF-8",
     `PI_CODING_AGENT_DIR=${agentDir}`,
     "NODE_NO_WARNINGS=1",
+    ...(nodeCompileCache
+      ? [`NODE_COMPILE_CACHE=${nodeCompileCache}`]
+      : []),
     ...Object.entries(providerEnvironment).map(([name, value]) =>
       `${name}=${value}`
     ),
@@ -265,10 +269,37 @@ export async function buildAgentSystemdLaunch(
         inputRoot,
         agentDir,
         PACKAGE_ROOT,
+        ...(nodeCompileCache ? [nodeCompileCache] : []),
       ],
       readWritePaths: [sessionRoot, outputRoot],
     },
   };
+}
+
+async function admittedNodeCompileCache(): Promise<string | undefined> {
+  const releaseHash = process.env.PI_WORKFLOW_RELEASE_HASH;
+  if (!releaseHash || !/^sha256:[a-f0-9]{64}$/u.test(releaseHash)) {
+    return undefined;
+  }
+  const target = path.join(
+    "/var/cache/pi-workflows/node",
+    releaseHash.slice("sha256:".length),
+  );
+  const [status, real] = await Promise.all([
+    fs.promises.lstat(target),
+    fs.promises.realpath(target),
+  ]);
+  if (
+    real !== target
+    || !status.isDirectory()
+    || status.isSymbolicLink()
+    || status.uid !== 0
+    || status.gid !== 0
+    || (status.mode & 0o022) !== 0
+  ) {
+    throw new Error("Workflow Node compile cache has unsafe custody");
+  }
+  return target;
 }
 
 export class SystemdSdkCycleExecutor implements AgentWorkerCycleExecutor {

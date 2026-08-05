@@ -48,6 +48,11 @@ await Promise.all([
   controlledDirectory(FIXED_CONFIG_ROOT, 0o700),
 ]);
 await installRelease(source, installedRelease, verifiedSource.manifest);
+const nodeCompileCache = await installNodeCompileCache(
+  installedRelease,
+  releaseName,
+  options.userHome,
+);
 const verifiedInstalled = await verifier.verifyWorkflowRelease(
   installedRelease,
   releaseHash,
@@ -212,7 +217,82 @@ process.stdout.write(`${JSON.stringify({
   bindingRoot: FIXED_BINDING_ROOT,
   socket: "/run/pi-workflows/launch.sock",
   physicalSocket: "/run/pi-workflows/physical.sock",
+  nodeCompileCache,
 })}\n`);
+
+async function installNodeCompileCache(releaseRoot, releaseName, userHome) {
+  const parent = "/var/cache/pi-workflows/node";
+  const target = path.join(parent, releaseName);
+  await controlledDirectory("/var/cache/pi-workflows", 0o755);
+  await controlledDirectory(parent, 0o755);
+  await fs.promises.rm(target, { recursive: true, force: true });
+  await fs.promises.mkdir(target, { mode: 0o700 });
+  await fs.promises.chown(target, 1_000, 1_000);
+  const entry = path.join(
+    releaseRoot,
+    "src",
+    "agents",
+    "agent-worker-entry.js",
+  );
+  await new Promise((resolve, reject) => {
+    const child = spawn("/usr/bin/node", [
+      "--experimental-transform-types",
+      entry,
+      "--config",
+      "/nonexistent/pi-workflow-worker-config.json",
+    ], {
+      cwd: "/",
+      uid: 1_000,
+      gid: 1_000,
+      stdio: "ignore",
+      env: {
+        HOME: userHome,
+        PATH: "/usr/bin",
+        LANG: "C.UTF-8",
+        LC_ALL: "C.UTF-8",
+        NODE_COMPILE_CACHE: target,
+        NODE_NO_WARNINGS: "1",
+      },
+    });
+    child.once("error", reject);
+    child.once("close", () => resolve());
+  });
+  const cache = await rootOwnReadOnlyTree(target);
+  if (
+    cache.files < 1
+    || cache.files > 16
+    || cache.bytes < 1
+    || cache.bytes > 64 * 1024 * 1024
+  ) {
+    throw new Error("Node compile cache changed its bounded shape");
+  }
+  return target;
+}
+
+async function rootOwnReadOnlyTree(root) {
+  let files = 0;
+  let bytes = 0;
+  const entries = await fs.promises.readdir(root, { withFileTypes: true });
+  for (const entry of entries) {
+    const target = path.join(root, entry.name);
+    if (entry.isDirectory()) {
+      const child = await rootOwnReadOnlyTree(target);
+      files += child.files;
+      bytes += child.bytes;
+    } else if (!entry.isFile() || entry.isSymbolicLink()) {
+      throw new Error("Node compile cache produced an unsafe entry");
+    } else {
+      const status = await fs.promises.lstat(target);
+      files++;
+      bytes += status.size;
+      await fs.promises.chown(target, 0, 0);
+      await fs.promises.chmod(target, 0o444);
+    }
+  }
+  await fs.promises.chown(root, 0, 0);
+  await fs.promises.chmod(root, 0o555);
+  return { files, bytes };
+}
 
 function parseArguments(args) {
   const values = new Map();

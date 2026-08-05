@@ -1,9 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CONFIG_DIR_NAME } from "@earendil-works/pi-coding-agent";
 
-export const PROJECT_CONFIG_DIR_NAME = CONFIG_DIR_NAME;
+export const PROJECT_CONFIG_DIR_NAME = ".pi";
 
 export function getAgentDir(): string {
   return process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");

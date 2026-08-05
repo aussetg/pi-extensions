@@ -14,9 +14,11 @@ import {
   WorkflowLaunchAuthority,
 } from "./launch-authority.js";
 import { SandboxedCommandExecutor } from "../commands/executor.js";
-import { parseWorkflow } from "../definition/workflow-frontend.js";
 import { WorkflowRunDatabase } from "../persistence/run-database.js";
-import { readWorkflowInvocationSnapshot } from "../persistence/workflow-invocation.js";
+import {
+  readAdmittedWorkflowInvocationSnapshot,
+  reviewedWorkflowFromInvocationSnapshot,
+} from "../persistence/admitted-workflow-invocation.js";
 import { stableJson } from "../utils/stable-json.js";
 import { WorkflowBtrfsProjectStorage } from "../workspaces/btrfs-project-storage.js";
 import { WorkflowCausalReplay } from "./causal-replay.js";
@@ -57,6 +59,11 @@ import {
 } from "../workspaces/project-prefix-view.js";
 import { BtrfsNativeHelper } from "../workspaces/btrfs-native.js";
 
+const SEALED_PROPOSAL_RUNTIME =
+  (globalThis as {
+    PI_WORKFLOW_SEALED_PROPOSAL_RUNTIME?: boolean;
+  }).PI_WORKFLOW_SEALED_PROPOSAL_RUNTIME === true;
+
 export interface WorkflowReplayBinding {
   sourceRunId: string;
   sourceRunDir: string;
@@ -73,8 +80,17 @@ export async function executePreparedWorkflowRun(
   if (path.resolve(database.databasePath) !== path.join(runDir, "run.sqlite")) {
     throw new Error("Prepared workflow runtime and database directories differ");
   }
+  const run = database.readRun();
+  const proposalNative = isProposalNativeWorkflow(run.workflow.id);
+  if (SEALED_PROPOSAL_RUNTIME && !proposalNative) {
+    throw new Error(
+      "Sealed proposal coordinator received a non-proposal workflow",
+    );
+  }
   const [snapshot, resources, replayBinding, proposalRunContext] = await Promise.all([
-    readWorkflowInvocationSnapshot(runDir),
+    proposalNative || SEALED_PROPOSAL_RUNTIME
+      ? readAdmittedWorkflowInvocationSnapshot(runDir)
+      : readOrdinaryWorkflowInvocationSnapshot(runDir),
     readCanonical<WorkflowStaticEffectResources>(path.join(runDir, "context", "static-resources.json")),
     readOptional<WorkflowReplayBinding>(path.join(runDir, "context", "replay.json")),
     readOptional<WorkflowProposalRunContext>(
@@ -86,9 +102,10 @@ export async function executePreparedWorkflowRun(
   if (replayBinding && Object.keys(replayBinding).sort().join(",") !== "fresh,sourceRunDir,sourceRunId") {
     throw new Error("Prepared workflow replay binding has unexpected fields");
   }
-  const workflow = parseWorkflow(snapshot.source, { fileName: `${snapshot.name}.flow.ts` });
+  const workflow = proposalNative || SEALED_PROPOSAL_RUNTIME
+    ? reviewedWorkflowFromInvocationSnapshot(snapshot)
+    : await parseOrdinaryWorkflow(snapshot);
   assertWorkflowStaticEffectResources(workflow, resources);
-  const run = database.readRun();
   const projectBinding = database.readProjectBinding();
   if (
     !projectBinding
@@ -435,6 +452,27 @@ export async function executePreparedWorkflowRun(
   } finally {
     await sourceView?.close();
   }
+}
+
+async function readOrdinaryWorkflowInvocationSnapshot(
+  runDir: string,
+) {
+  const { readWorkflowInvocationSnapshot } = await import(
+    "../persistence/workflow-invocation.js"
+  );
+  return await readWorkflowInvocationSnapshot(runDir);
+}
+
+async function parseOrdinaryWorkflow(
+  snapshot: import("../persistence/workflow-invocation.js")
+    .WorkflowInvocationSnapshot,
+) {
+  const { parseWorkflow } = await import(
+    "../definition/workflow-frontend.js"
+  );
+  return parseWorkflow(snapshot.source, {
+    fileName: `${snapshot.name}.flow.ts`,
+  });
 }
 
 async function readCanonical<T>(file: string): Promise<T> {

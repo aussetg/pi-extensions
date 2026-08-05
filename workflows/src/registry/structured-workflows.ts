@@ -2,6 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFINITION_LIMITS } from "../definition/limits.js";
+import {
+  workflowDefinitionHash,
+} from "../definition/workflow-identity.js";
 import type { WorkflowNamespace } from "../definition/types.js";
 import {
   parseTypecheckedWorkflow,
@@ -178,20 +181,7 @@ export class WorkflowRegistry {
   }
 }
 
-export function workflowDefinitionHash(
-  workflowId: WorkflowId,
-  parsed: ParsedWorkflow,
-): string {
-  return stableHash({
-    workflowId,
-    sourceHash: parsed.sourceHash,
-    runtimeApiHash: WORKFLOW_RUNTIME_API_HASH,
-    metadata: parsed.metadata,
-    descriptors: parsed.descriptors,
-    review: parsed.review,
-    transform: parsed.transform,
-  });
-}
+export { workflowDefinitionHash };
 
 async function scanWorkflowRoot(root: RegistryRoot): Promise<WorkflowRootScan> {
   const directory = path.resolve(root.directory);

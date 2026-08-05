@@ -19,7 +19,10 @@ import {
   type WorkflowLaunchOriginInput,
 } from "../persistence/workflow-launch-origin.js";
 import { projectRoot } from "../persistence/paths.js";
-import { writeWorkflowInvocationSnapshot } from "../persistence/workflow-invocation.js";
+import {
+  writePreparedWorkflowInvocationSnapshot,
+  writeWorkflowInvocationSnapshot,
+} from "../persistence/workflow-invocation.js";
 import type { SafetyConfiguration } from "./durable-types.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
@@ -39,6 +42,7 @@ import {
   inspectWorkflowBtrfsAncestor,
 } from "../workspaces/btrfs-ancestor.js";
 import {
+  BtrfsNativeHelper,
   btrfsPhysicalAuthority,
 } from "../workspaces/btrfs-native.js";
 import {
@@ -64,7 +68,24 @@ export interface MaterializeWorkflowRunOptions {
   signal?: AbortSignal;
   /** Test/standalone callers may bind the machine-local proposal authority. */
   proposalAgentDir?: string;
+  /** Monotonic completion marks for startup measurement. */
+  onStage?: (stage: WorkflowRunMaterializationStage) => void;
 }
+
+export type WorkflowRunMaterializationStage =
+  | "run-root"
+  | "project-paths"
+  | "invocation-snapshot"
+  | "run-layout"
+  | "auxiliary-roots"
+  | "ancestor-authority"
+  | "context-files"
+  | "run-database"
+  | "workspace-source"
+  | "database-handoff"
+  | "durability-barrier"
+  | "catalog-publication"
+  | "run-readback";
 
 export const DEFAULT_WORKFLOW_SAFETY_CONFIGURATION: Readonly<SafetyConfiguration> =
   Object.freeze({
@@ -87,6 +108,7 @@ export async function materializeWorkflowRun(
   options: MaterializeWorkflowRunOptions,
 ): Promise<WorkflowRunCatalogEntry & { run: WorkflowRunRecord }> {
   await options.catalog.ensureRoot();
+  options.onStage?.("run-root");
   const sourceRoot = await fs.promises.realpath(projectRoot(options.cwd));
   const sourceCwd = await fs.promises.realpath(options.cwd);
   assertInside(sourceRoot, sourceCwd);
@@ -96,6 +118,7 @@ export async function materializeWorkflowRun(
       "Workflow launch origin authority differs from its launch template",
     );
   }
+  options.onStage?.("project-paths");
   const { runId, paths } = options.runId
     ? {
         runId: options.runId,
@@ -111,7 +134,22 @@ export async function materializeWorkflowRun(
   let published = false;
   let nativeObjectPresent = false;
   try {
-    await writeWorkflowInvocationSnapshot(temporary, options.template.invocation);
+    const proposalNative = isProposalNativeWorkflow(
+      options.template.invocation.workflowId,
+    );
+    await (
+      proposalNative
+        ? writePreparedWorkflowInvocationSnapshot(
+            temporary,
+            options.template.invocation,
+            { deferredDurability: true },
+          )
+        : writeWorkflowInvocationSnapshot(
+            temporary,
+            options.template.invocation,
+          )
+    );
+    options.onStage?.("invocation-snapshot");
     const temporaryPaths = temporaryRunPaths(temporary);
     for (const directory of [
       "sessions",
@@ -125,13 +163,12 @@ export async function materializeWorkflowRun(
         mode: 0o700,
       });
     }
+    options.onStage?.("run-layout");
     const createdAt = options.createdAt ?? new Date().toISOString();
-    const proposalNative = isProposalNativeWorkflow(
-      options.template.invocation.workflowId,
-    );
     const auxiliaryRoots = proposalNative
       ? await readWorkflowAuxiliaryRoots(sourceRoot)
       : undefined;
+    options.onStage?.("auxiliary-roots");
     const proposalContext = proposalNative
       ? createWorkflowProposalRunContext({
           hostProjectRoot: sourceRoot,
@@ -150,6 +187,7 @@ export async function materializeWorkflowRun(
         signal: options.signal ?? new AbortController().signal,
       })
       : undefined;
+    options.onStage?.("ancestor-authority");
     const admission = ancestor
       ? {
           root: ancestor.root,
@@ -192,17 +230,27 @@ export async function materializeWorkflowRun(
       launchObjectId: projectBinding.launchObjectId,
     });
     await Promise.all([
-      writeCanonical(temporaryPaths.staticResources, options.template.staticResources),
+      writeCanonical(
+        temporaryPaths.staticResources,
+        options.template.staticResources,
+        !proposalNative,
+      ),
       ...(proposalContext
         ? [writeCanonical(
             path.join(temporaryPaths.context, "proposal-project.json"),
             proposalContext,
+            false,
           )]
         : []),
       ...(options.replay
-        ? [writeCanonical(path.join(temporaryPaths.context, "replay.json"), options.replay)]
+        ? [writeCanonical(
+            path.join(temporaryPaths.context, "replay.json"),
+            options.replay,
+            !proposalNative,
+          )]
         : []),
     ]);
+    options.onStage?.("context-files");
     database = WorkflowRunDatabase.create(temporaryPaths.database, {
       runId,
       snapshot: options.template.invocation,
@@ -219,15 +267,18 @@ export async function materializeWorkflowRun(
       origin,
       safety: options.safety,
       createdAt,
+      deferredDurability: proposalNative,
     });
+    options.onStage?.("run-database");
     if (proposalNative) {
       await fs.promises.mkdir(path.join(temporary, "proposal-evidence"), {
         mode: 0o700,
       });
       proposalDatabase = WorkflowProposalDatabase.create(
         path.join(temporary, "proposal.sqlite"),
-        { createdAt },
+        { createdAt, deferredDurability: true },
       );
+      proposalDatabase.checkpointForHandoff();
       proposalDatabase.close();
       proposalDatabase = undefined;
     } else {
@@ -249,12 +300,25 @@ export async function materializeWorkflowRun(
         );
       }
     }
-    database.validateIntegrity();
+    options.onStage?.("workspace-source");
+    if (!proposalNative) database.validateIntegrity();
     database.checkpointForHandoff();
     database.close();
     database = undefined;
+    options.onStage?.("database-handoff");
+    if (proposalNative) {
+      await new BtrfsNativeHelper().sync(temporary, options.signal);
+    } else {
+      await Promise.all([
+        syncDirectory(temporaryPaths.context),
+        syncDirectory(temporary),
+      ]);
+    }
+    options.onStage?.("durability-barrier");
     await fs.promises.rename(temporary, paths.root);
+    await syncDirectory(options.catalog.root);
     published = true;
+    options.onStage?.("catalog-publication");
 
     const reader = WorkflowRunDatabaseReader.open(paths.database);
     try {
@@ -264,6 +328,7 @@ export async function materializeWorkflowRun(
         paths,
         run,
       };
+      options.onStage?.("run-readback");
       return entry;
     } finally {
       reader.close();
@@ -308,10 +373,23 @@ function temporaryRunPaths(root: string): WorkflowRunPaths {
   };
 }
 
-async function writeCanonical(file: string, value: unknown): Promise<void> {
+async function writeCanonical(
+  file: string,
+  value: unknown,
+  durable = true,
+): Promise<void> {
   const handle = await fs.promises.open(file, "wx", 0o600);
   try {
     await handle.writeFile(`${stableJson(value)}\n`, "utf8");
+    if (durable) await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+async function syncDirectory(directory: string): Promise<void> {
+  const handle = await fs.promises.open(directory, "r");
+  try {
     await handle.sync();
   } finally {
     await handle.close();

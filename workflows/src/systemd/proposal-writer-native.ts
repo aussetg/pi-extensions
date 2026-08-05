@@ -612,18 +612,31 @@ export class WorkflowProposalWriterLaunchController {
     let providerMount: WorkflowProposalWriterMountReceipt | undefined;
     let nativeLaunch: WorkflowProposalWriterNativeLaunch | undefined;
     try {
-      writerMount = await this.native.createView({
-        plan,
-        role: "writer",
-        checkedAt: input.checkedAt,
-        ...(input.signal ? { signal: input.signal } : {}),
-      });
-      providerMount = await this.native.createView({
-        plan,
-        role: "provider",
-        checkedAt: input.checkedAt,
-        ...(input.signal ? { signal: input.signal } : {}),
-      });
+      const views = await Promise.allSettled([
+        this.native.createView({
+          plan,
+          role: "writer",
+          checkedAt: input.checkedAt,
+          ...(input.signal ? { signal: input.signal } : {}),
+        }),
+        this.native.createView({
+          plan,
+          role: "provider",
+          checkedAt: input.checkedAt,
+          ...(input.signal ? { signal: input.signal } : {}),
+        }),
+      ]);
+      writerMount = views[0].status === "fulfilled"
+        ? views[0].value
+        : undefined;
+      providerMount = views[1].status === "fulfilled"
+        ? views[1].value
+        : undefined;
+      const failedView = views.find(view => view.status === "rejected");
+      if (failedView?.status === "rejected") throw failedView.reason;
+      if (!writerMount || !providerMount) {
+        throw new Error("Writer view creation returned incomplete evidence");
+      }
       await input.prepareViews?.({
         plan,
         writerMount,
@@ -685,25 +698,23 @@ export class WorkflowProposalWriterLaunchController {
       ) {
         throw new Error("Writer did not launch with one sole supervisor");
       }
-      const credentials = await inspectFrozenWriterCgroupCredentials(
-        frozen,
-        { uid: 2_000, gid: 2_000 },
-        "/proc",
-        this.systemd.cgroupRoot,
-      );
-      const population = await inspectUidProcessPopulation({
-        uid: 2_000,
-        expectedControlGroup: frozen.controlGroup,
-        checkedAt: input.checkedAt,
-      });
-      if (
-        !population.complete
-        || population.processes.length !== 1
-        || population.processes[0]?.pid !== frozen.mainPid
-      ) {
-        throw new Error("Writer UID has unexpected pre-release population");
-      }
-      const [revalidatedWriter, revalidatedProvider] = await Promise.all([
+      const [
+        credentials,
+        population,
+        revalidatedWriter,
+        revalidatedProvider,
+      ] = await Promise.all([
+        inspectFrozenWriterCgroupCredentials(
+          frozen,
+          { uid: 2_000, gid: 2_000 },
+          "/proc",
+          this.systemd.cgroupRoot,
+        ),
+        inspectUidProcessPopulation({
+          uid: 2_000,
+          expectedControlGroup: frozen.controlGroup,
+          checkedAt: input.checkedAt,
+        }),
         this.native.inspectView({
           plan,
           role: "writer",
@@ -715,6 +726,13 @@ export class WorkflowProposalWriterLaunchController {
           checkedAt: input.checkedAt,
         }),
       ]);
+      if (
+        !population.complete
+        || population.processes.length !== 1
+        || population.processes[0]?.pid !== frozen.mainPid
+      ) {
+        throw new Error("Writer UID has unexpected pre-release population");
+      }
       if (
         revalidatedWriter.device !== writerMount.device
         || revalidatedWriter.inode !== writerMount.inode
