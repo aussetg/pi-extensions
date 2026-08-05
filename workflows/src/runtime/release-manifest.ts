@@ -14,6 +14,19 @@ const MAXIMUM_RELEASE_FILES = 2_048;
 const MAXIMUM_MANIFEST_BYTES = 4 * 1024 * 1024;
 const MAXIMUM_DEPENDENCY_PACKAGES = 512;
 const MAXIMUM_DEPENDENCY_FILES = 32_768;
+const BUNDLED_RUNTIME_ENTRYPOINTS = [
+  "src/agents/agent-worker-entry.js",
+  "src/agents/image-resize-worker.js",
+  "src/agents/proposal-inventory-parser-entry.js",
+  "src/agents/writer-supervisor-entry.js",
+  "src/runtime/control-worker.js",
+  "src/runtime/coordinator-entry.js",
+  "src/runtime/privileged-launcher-entry.js",
+] as const;
+const BUNDLED_RUNTIME_ASSETS = [
+  "runtime/typescript-libs.json",
+  "src/agents/photon_rs_bg.wasm",
+] as const;
 
 export interface WorkflowReleaseFile {
   path: string;
@@ -24,13 +37,29 @@ export interface WorkflowReleaseFile {
 
 export interface WorkflowReleaseManifest {
   format: "pi-workflow-release";
-  formatVersion: 1;
+  formatVersion: 2;
   productionAdmission: false;
   sourceHash: string;
   runtimeVersion: string;
+  bundledRuntime: WorkflowBundledRuntime;
   dependencies: WorkflowReleaseDependencies;
   files: WorkflowReleaseFile[];
   releaseHash: string;
+}
+
+export interface WorkflowBundledRuntime {
+  format: "pi-workflow-bundled-runtime";
+  formatVersion: 1;
+  bundler: {
+    name: "esbuild";
+    version: string;
+    optionsHash: string;
+  };
+  entrypoints: string[];
+  assets: string[];
+  artifactCount: number;
+  bytes: number;
+  treeHash: string;
 }
 
 export interface WorkflowReleaseDependencies {
@@ -50,11 +79,18 @@ export interface VerifiedWorkflowRelease {
 
 export interface WorkflowInstalledReleaseAttestation {
   format: "pi-workflow-installed-release";
-  formatVersion: 1;
+  formatVersion: 2;
   productionAdmission: false;
   releaseRoot: string;
   releaseHash: string;
   manifestSha256: string;
+  releaseManifestFsVerityDigest: string;
+  sealedFileCount: number;
+  sealedBytes: number;
+  sealCatalogHash: string;
+  bundledRuntimeTreeHash: string;
+  bundledRuntimeArtifactCount: number;
+  bundledRuntimeBytes: number;
   dependencyTreeHash: string;
   dependencyFileCount: number;
   dependencyBytes: number;
@@ -69,7 +105,11 @@ export interface WorkflowInstalledReleaseAttestation {
 export async function verifyWorkflowRelease(
   releaseRootInput: string,
   expectedReleaseHash?: string,
-  options: { requireRootOwnership?: boolean } = {},
+  options: {
+    requireRootOwnership?: boolean;
+    dependencyRoot?: string;
+    requireDependencyRootOwnership?: boolean;
+  } = {},
 ): Promise<VerifiedWorkflowRelease> {
   const releaseRoot = path.resolve(releaseRootInput);
   const manifestPath = path.join(releaseRoot, "release.json");
@@ -144,10 +184,11 @@ export async function verifyWorkflowRelease(
   ) {
     throw new Error("Workflow release contains unmanifested files");
   }
-  if (options.requireRootOwnership) {
+  if (options.dependencyRoot) {
     await verifyWorkflowReleaseDependencies(
-      releaseRoot,
+      path.resolve(options.dependencyRoot),
       manifest.dependencies,
+      options.requireDependencyRootOwnership === true,
     );
   }
   const proposalAuthority = await readWorkflowProposalReleaseAuthority(
@@ -163,17 +204,43 @@ export async function verifyWorkflowRelease(
 
 export async function createWorkflowInstalledReleaseAttestation(
   release: VerifiedWorkflowRelease,
+  seal: {
+    releaseManifestFsVerityDigest: string;
+    sealedFileCount: number;
+    sealedBytes: number;
+    sealCatalogHash: string;
+  },
   installedAtInput = new Date().toISOString(),
 ): Promise<WorkflowInstalledReleaseAttestation> {
   const installedAt = exactIsoTime(installedAtInput, "installation time");
   const manifestSource = await fs.promises.readFile(release.manifestPath);
+  const expectedSealedBytes = release.manifest.files.reduce(
+    (total, entry) => total + entry.bytes,
+    manifestSource.byteLength,
+  );
+  if (
+    !HASH.test(seal.releaseManifestFsVerityDigest)
+    || !HASH.test(seal.sealCatalogHash)
+    || seal.sealedFileCount !== release.manifest.files.length + 1
+    || seal.sealedBytes !== expectedSealedBytes
+  ) {
+    throw new TypeError("Installed release seal summary changed identity");
+  }
   const body = {
     format: "pi-workflow-installed-release" as const,
-    formatVersion: 1 as const,
+    formatVersion: 2 as const,
     productionAdmission: false as const,
     releaseRoot: path.resolve(release.root),
     releaseHash: release.manifest.releaseHash,
     manifestSha256: sha256Bytes(manifestSource),
+    releaseManifestFsVerityDigest: seal.releaseManifestFsVerityDigest,
+    sealedFileCount: seal.sealedFileCount,
+    sealedBytes: seal.sealedBytes,
+    sealCatalogHash: seal.sealCatalogHash,
+    bundledRuntimeTreeHash: release.manifest.bundledRuntime.treeHash,
+    bundledRuntimeArtifactCount:
+      release.manifest.bundledRuntime.artifactCount,
+    bundledRuntimeBytes: release.manifest.bundledRuntime.bytes,
     dependencyTreeHash: release.manifest.dependencies.treeHash,
     dependencyFileCount: release.manifest.dependencies.fileCount,
     dependencyBytes: release.manifest.dependencies.bytes,
@@ -263,6 +330,16 @@ export async function verifyInstalledWorkflowRelease(
     || attestation.releaseRoot !== releaseRoot
     || attestation.releaseHash !== expectedReleaseHash
     || attestation.manifestSha256 !== sha256Bytes(manifestSource)
+    || attestation.sealedFileCount !== manifest.files.length + 1
+    || attestation.sealedBytes !== manifest.files.reduce(
+      (total, entry) => total + entry.bytes,
+      manifestSource.byteLength,
+    )
+    || attestation.bundledRuntimeTreeHash
+      !== manifest.bundledRuntime.treeHash
+    || attestation.bundledRuntimeArtifactCount
+      !== manifest.bundledRuntime.artifactCount
+    || attestation.bundledRuntimeBytes !== manifest.bundledRuntime.bytes
     || attestation.dependencyTreeHash !== manifest.dependencies.treeHash
     || attestation.dependencyFileCount !== manifest.dependencies.fileCount
     || attestation.dependencyBytes !== manifest.dependencies.bytes
@@ -289,6 +366,9 @@ export function normalizeWorkflowInstalledReleaseAttestation(
   const value = input as Record<string, unknown>;
   const keys = [
     "attestationHash",
+    "bundledRuntimeArtifactCount",
+    "bundledRuntimeBytes",
+    "bundledRuntimeTreeHash",
     "dependencyBytes",
     "dependencyFileCount",
     "dependencyTreeHash",
@@ -298,12 +378,16 @@ export function normalizeWorkflowInstalledReleaseAttestation(
     "manifestSha256",
     "productionAdmission",
     "releaseHash",
+    "releaseManifestFsVerityDigest",
     "releaseRoot",
+    "sealCatalogHash",
+    "sealedBytes",
+    "sealedFileCount",
   ];
   if (
     Object.keys(value).sort().join(",") !== keys.sort().join(",")
     || value.format !== "pi-workflow-installed-release"
-    || value.formatVersion !== 1
+    || value.formatVersion !== 2
     || value.productionAdmission !== false
     || typeof value.releaseRoot !== "string"
     || !path.isAbsolute(value.releaseRoot)
@@ -311,10 +395,25 @@ export function normalizeWorkflowInstalledReleaseAttestation(
     || ![
       value.releaseHash,
       value.manifestSha256,
+      value.releaseManifestFsVerityDigest,
+      value.sealCatalogHash,
+      value.bundledRuntimeTreeHash,
       value.dependencyTreeHash,
       value.attestationHash,
     ].every(item => typeof item === "string" && HASH.test(item))
     || path.basename(value.releaseRoot) !== String(value.releaseHash).slice(7)
+    || !Number.isSafeInteger(value.sealedFileCount)
+    || (value.sealedFileCount as number) < 2
+    || (value.sealedFileCount as number) > MAXIMUM_RELEASE_FILES + 1
+    || !Number.isSafeInteger(value.sealedBytes)
+    || (value.sealedBytes as number) < 1
+    || (value.sealedBytes as number) > 2 * 1024 * 1024 * 1024
+    || !Number.isSafeInteger(value.bundledRuntimeArtifactCount)
+    || (value.bundledRuntimeArtifactCount as number) < 1
+    || (value.bundledRuntimeArtifactCount as number) > 64
+    || !Number.isSafeInteger(value.bundledRuntimeBytes)
+    || (value.bundledRuntimeBytes as number) < 1
+    || (value.bundledRuntimeBytes as number) > 1024 * 1024 * 1024
     || !Number.isSafeInteger(value.dependencyFileCount)
     || (value.dependencyFileCount as number) < 1
     || (value.dependencyFileCount as number) > MAXIMUM_DEPENDENCY_FILES
@@ -331,6 +430,14 @@ export function normalizeWorkflowInstalledReleaseAttestation(
     releaseRoot: value.releaseRoot,
     releaseHash: value.releaseHash,
     manifestSha256: value.manifestSha256,
+    releaseManifestFsVerityDigest:
+      value.releaseManifestFsVerityDigest,
+    sealedFileCount: value.sealedFileCount,
+    sealedBytes: value.sealedBytes,
+    sealCatalogHash: value.sealCatalogHash,
+    bundledRuntimeTreeHash: value.bundledRuntimeTreeHash,
+    bundledRuntimeArtifactCount: value.bundledRuntimeArtifactCount,
+    bundledRuntimeBytes: value.bundledRuntimeBytes,
     dependencyTreeHash: value.dependencyTreeHash,
     dependencyFileCount: value.dependencyFileCount,
     dependencyBytes: value.dependencyBytes,
@@ -353,6 +460,7 @@ export function normalizeWorkflowReleaseManifest(
   }
   const value = input as Record<string, unknown>;
   const keys = [
+    "bundledRuntime",
     "files",
     "dependencies",
     "format",
@@ -365,9 +473,10 @@ export function normalizeWorkflowReleaseManifest(
   if (
     Object.keys(value).sort().join(",") !== keys.sort().join(",")
     || value.format !== "pi-workflow-release"
-    || value.formatVersion !== 1
+    || value.formatVersion !== 2
     || value.productionAdmission !== false
     || !value.dependencies
+    || !value.bundledRuntime
     || typeof value.sourceHash !== "string"
     || !HASH.test(value.sourceHash)
     || typeof value.runtimeVersion !== "string"
@@ -381,6 +490,7 @@ export function normalizeWorkflowReleaseManifest(
     throw new TypeError("Workflow release manifest changed authority");
   }
   const files = value.files.map(normalizeReleaseFile);
+  const bundledRuntime = normalizeBundledRuntime(value.bundledRuntime);
   const dependencies = normalizeReleaseDependencies(value.dependencies);
   for (let index = 0; index < files.length; index++) {
     if (
@@ -390,12 +500,38 @@ export function normalizeWorkflowReleaseManifest(
       throw new TypeError("Workflow release files are not uniquely sorted");
     }
   }
+  const bundledPaths = [
+    ...bundledRuntime.entrypoints,
+    ...bundledRuntime.assets,
+  ].sort();
+  const bundledArtifacts = bundledPaths.map(runtimePath => {
+    const entry = files.find(candidate => candidate.path === runtimePath);
+    if (!entry) {
+      throw new TypeError("Bundled runtime artifact is absent from release");
+    }
+    return {
+      path: entry.path,
+      sha256: entry.sha256,
+      bytes: entry.bytes,
+    };
+  });
+  if (
+    bundledArtifacts.reduce((total, entry) => total + entry.bytes, 0)
+      !== bundledRuntime.bytes
+    || stableHash({
+      format: "pi-workflow-runtime-artifact-tree",
+      artifacts: bundledArtifacts,
+    }) !== bundledRuntime.treeHash
+  ) {
+    throw new TypeError("Bundled runtime artifact tree changed identity");
+  }
   const body = {
     format: "pi-workflow-release" as const,
-    formatVersion: 1 as const,
+    formatVersion: 2 as const,
     productionAdmission: false as const,
     sourceHash: value.sourceHash,
     runtimeVersion: value.runtimeVersion,
+    bundledRuntime,
     dependencies,
     files,
   };
@@ -406,6 +542,95 @@ export function normalizeWorkflowReleaseManifest(
     ...body,
     releaseHash: value.releaseHash,
   });
+}
+
+function normalizeBundledRuntime(input: unknown): WorkflowBundledRuntime {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new TypeError("Workflow bundled runtime is invalid");
+  }
+  const value = input as Record<string, unknown>;
+  const bundler = value.bundler;
+  if (
+    Object.keys(value).sort().join(",")
+      !== "artifactCount,assets,bundler,bytes,entrypoints,format,formatVersion,treeHash"
+    || value.format !== "pi-workflow-bundled-runtime"
+    || value.formatVersion !== 1
+    || !bundler
+    || typeof bundler !== "object"
+    || Array.isArray(bundler)
+    || Object.keys(bundler).sort().join(",")
+      !== "name,optionsHash,version"
+    || (bundler as Record<string, unknown>).name !== "esbuild"
+    || (bundler as Record<string, unknown>).version !== "0.28.1"
+    || typeof (bundler as Record<string, unknown>).optionsHash !== "string"
+    || !HASH.test(
+      (bundler as Record<string, unknown>).optionsHash as string,
+    )
+    || !Array.isArray(value.entrypoints)
+    || value.entrypoints.length < 1
+    || value.entrypoints.length > 16
+    || !Array.isArray(value.assets)
+    || value.assets.length > 16
+    || !Number.isSafeInteger(value.artifactCount)
+    || (value.artifactCount as number) < 1
+    || (value.artifactCount as number) > 32
+    || !Number.isSafeInteger(value.bytes)
+    || (value.bytes as number) < 1
+    || (value.bytes as number) > 1024 * 1024 * 1024
+    || typeof value.treeHash !== "string"
+    || !HASH.test(value.treeHash)
+  ) {
+    throw new TypeError("Workflow bundled runtime changed authority");
+  }
+  const entrypoints = normalizedRuntimePaths(
+    value.entrypoints,
+    "entrypoint",
+  );
+  const assets = normalizedRuntimePaths(value.assets, "asset");
+  const paths = [...entrypoints, ...assets].sort();
+  if (
+    entrypoints.join(",") !== BUNDLED_RUNTIME_ENTRYPOINTS.join(",")
+    || assets.join(",") !== BUNDLED_RUNTIME_ASSETS.join(",")
+    || new Set(paths).size !== paths.length
+    || value.artifactCount !== paths.length
+  ) {
+    throw new TypeError("Workflow bundled runtime artifacts overlap");
+  }
+  return {
+    format: "pi-workflow-bundled-runtime",
+    formatVersion: 1,
+    bundler: {
+      name: "esbuild",
+      version: "0.28.1",
+      optionsHash:
+        (bundler as Record<string, unknown>).optionsHash as string,
+    },
+    entrypoints,
+    assets,
+    artifactCount: value.artifactCount as number,
+    bytes: value.bytes as number,
+    treeHash: value.treeHash,
+  };
+}
+
+function normalizedRuntimePaths(
+  input: unknown[],
+  label: string,
+): string[] {
+  const values = input.map(item => {
+    if (typeof item !== "string" || !safeRelative(item)) {
+      throw new TypeError(`Workflow runtime ${label} path is invalid`);
+    }
+    return item;
+  });
+  for (let index = 1; index < values.length; index++) {
+    if (values[index - 1]!.localeCompare(values[index]!) >= 0) {
+      throw new TypeError(
+        `Workflow runtime ${label} paths are not uniquely sorted`,
+      );
+    }
+  }
+  return values;
 }
 
 async function assertRootControlledPath(
@@ -515,13 +740,14 @@ function normalizeReleaseDependencies(
 }
 
 async function verifyWorkflowReleaseDependencies(
-  releaseRoot: string,
+  dependencyRoot: string,
   expected: WorkflowReleaseDependencies,
+  requireRootOwnership: boolean,
 ): Promise<void> {
   const actual = await inspectWorkflowReleaseDependencies(
-    path.join(releaseRoot, "node_modules"),
+    dependencyRoot,
     expected.packages,
-    true,
+    requireRootOwnership,
   );
   if (
     actual.fileCount !== expected.fileCount

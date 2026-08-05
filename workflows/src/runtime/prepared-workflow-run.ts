@@ -212,7 +212,16 @@ export async function executePreparedWorkflowRun(
   } else if (isProposalNativeWorkflow(snapshot.workflowId)) {
     throw new Error("Proposal-native workflow lacks prepared proposal authority");
   }
-  const launchAuthority = new WorkflowLaunchAuthority(database, authority);
+  const launchAuthority = new WorkflowLaunchAuthority(
+    database,
+    authority,
+    proposalSource
+      ? {
+          objectId: proposalSource.objectId,
+          authorityHash: proposalSource.receiptHash,
+        }
+      : undefined,
+  );
   const commandExecutor = new SandboxedCommandExecutor();
   const webKey = process.env.PI_WORKFLOW_KAGI_API_KEY ?? process.env.KAGI_API_KEY;
   const mediated = new HostAgentMediatedToolExecutor({

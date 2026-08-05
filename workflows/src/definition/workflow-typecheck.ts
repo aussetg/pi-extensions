@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -6,6 +7,10 @@ import { stableHash } from "../utils/hashes.js";
 import { WORKFLOW_MODULE } from "./workflow-language.js";
 
 const DEFAULT_API_PATH = fileURLToPath(new URL("../../workflow-api.d.ts", import.meta.url));
+const TYPESCRIPT_LIBRARY = /^lib(?:\.[a-z0-9]+)*\.d\.ts$/u;
+let releaseTypeScriptLibraries:
+  | ReadonlyMap<string, string>
+  | undefined;
 
 export interface WorkflowTypecheckOptions {
   fileName: string;
@@ -140,13 +145,18 @@ export function typecheckWorkflowSources(
 
   host.fileExists = (candidate): boolean => {
     const key = canonicalFileName(candidate);
-    return sources.has(key) || (options.apiSource !== undefined && key === apiKey) || originalFileExists(candidate);
+    return sources.has(key)
+      || (options.apiSource !== undefined && key === apiKey)
+      || bundledTypeScriptLibrary(candidate) !== undefined
+      || originalFileExists(candidate);
   };
   host.readFile = (candidate): string | undefined => {
     const key = canonicalFileName(candidate);
     if (options.apiSource !== undefined && key === apiKey) return options.apiSource;
     const source = sources.get(key);
-    return source ? source.source : originalReadFile(candidate);
+    return source
+      ? source.source
+      : bundledTypeScriptLibrary(candidate) ?? originalReadFile(candidate);
   };
   host.getSourceFile = (candidate, languageVersion, onError, shouldCreateNewSourceFile) => {
     const key = canonicalFileName(candidate);
@@ -156,6 +166,16 @@ export function typecheckWorkflowSources(
     const source = sources.get(key);
     if (source) {
       return ts.createSourceFile(source.fileName, source.source, languageVersion, true, ts.ScriptKind.TS);
+    }
+    const library = bundledTypeScriptLibrary(candidate);
+    if (library !== undefined) {
+      return ts.createSourceFile(
+        candidate,
+        library,
+        languageVersion,
+        true,
+        ts.ScriptKind.TS,
+      );
     }
     return originalGetSourceFile(candidate, languageVersion, onError, shouldCreateNewSourceFile);
   };
@@ -179,6 +199,95 @@ export function typecheckWorkflowSources(
       ...(error ? { error: diagnosticError(error) } : {}),
     };
   });
+}
+
+function bundledTypeScriptLibrary(candidate: string): string | undefined {
+  const name = path.basename(candidate);
+  if (!TYPESCRIPT_LIBRARY.test(name)) return undefined;
+  const releaseRoot = process.env.PI_WORKFLOW_RELEASE_ROOT;
+  const releaseHash = process.env.PI_WORKFLOW_RELEASE_HASH;
+  if (
+    !releaseRoot
+    || !releaseHash
+    || !/^sha256:[a-f0-9]{64}$/u.test(releaseHash)
+    || !path.isAbsolute(releaseRoot)
+    || path.resolve(releaseRoot) !== releaseRoot
+    || path.basename(releaseRoot) !== releaseHash.slice(7)
+  ) {
+    return undefined;
+  }
+  if (!releaseTypeScriptLibraries) {
+    const target = path.join(
+      releaseRoot,
+      "runtime",
+      "typescript-libs.json",
+    );
+    const status = fs.lstatSync(target);
+    if (
+      !status.isFile()
+      || status.isSymbolicLink()
+      || status.nlink !== 1
+      || status.uid !== 0
+      || status.gid !== 0
+      || status.size < 2
+      || status.size > 8 * 1024 * 1024
+      || (status.mode & 0o022) !== 0
+    ) {
+      throw new Error("Bundled TypeScript libraries are unsafe");
+    }
+    const parsed = JSON.parse(fs.readFileSync(target, "utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Bundled TypeScript library catalog is invalid");
+    }
+    const value = parsed as Record<string, unknown>;
+    if (
+      Object.keys(value).sort().join(",")
+        !== "catalogHash,files,format,formatVersion,typescriptVersion"
+      || value.format !== "pi-workflow-typescript-libraries"
+      || value.formatVersion !== 1
+      || value.typescriptVersion !== ts.version
+      || !Array.isArray(value.files)
+      || value.files.length < 100
+      || value.files.length > 128
+      || typeof value.catalogHash !== "string"
+      || !/^sha256:[a-f0-9]{64}$/u.test(value.catalogHash)
+    ) {
+      throw new Error("Bundled TypeScript library catalog changed shape");
+    }
+    const libraries = new Map<string, string>();
+    for (const entry of value.files) {
+      if (
+        !entry
+        || typeof entry !== "object"
+        || Array.isArray(entry)
+        || Object.keys(entry).sort().join(",") !== "name,source"
+      ) {
+        throw new Error("Bundled TypeScript library entry is invalid");
+      }
+      const library = entry as Record<string, unknown>;
+      if (
+        typeof library.name !== "string"
+        || !TYPESCRIPT_LIBRARY.test(library.name)
+        || typeof library.source !== "string"
+        || Buffer.byteLength(library.source) > 3 * 1024 * 1024
+        || libraries.has(library.name)
+      ) {
+        throw new Error("Bundled TypeScript library entry changed identity");
+      }
+      libraries.set(library.name, library.source);
+    }
+    const body = {
+      format: value.format,
+      formatVersion: value.formatVersion,
+      typescriptVersion: value.typescriptVersion,
+      files: value.files,
+    };
+    if (stableHash(body) !== value.catalogHash) {
+      throw new Error("Bundled TypeScript library catalog hash changed");
+    }
+    releaseTypeScriptLibraries = libraries;
+  }
+  return releaseTypeScriptLibraries.get(name);
 }
 
 function runtimeCompilerOptions(): ts.CompilerOptions {

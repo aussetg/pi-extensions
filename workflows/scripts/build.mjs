@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { build as esbuild } from "esbuild";
 import ts from "typescript";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -44,6 +45,7 @@ try {
     path.join(temporary, "systemd"),
     { recursive: true },
   );
+  const bundledRuntime = await bundlePrivilegedRuntime(temporary);
   const helperSource = path.join(
     root,
     "native",
@@ -575,6 +577,17 @@ try {
     privilegedLauncher,
     ["-lsystemd"],
   );
+  const fsveritySource = path.join(
+    root,
+    "native",
+    "workflow-fsverity.c",
+  );
+  const fsverity = path.join(
+    temporary,
+    "native",
+    "workflow-fsverity",
+  );
+  await compileNativeProgram(fsveritySource, fsverity);
   const writerSupervisor = path.join(
     temporary,
     "src",
@@ -731,10 +744,11 @@ try {
   );
   const releaseBody = {
     format: "pi-workflow-release",
-    formatVersion: 1,
+    formatVersion: 2,
     productionAdmission: false,
     sourceHash,
     runtimeVersion,
+    bundledRuntime,
     dependencies: await (await import(pathToFileURL(path.join(
       temporary,
       "src",
@@ -760,6 +774,197 @@ try {
 } catch (error) {
   await fs.promises.rm(temporary, { recursive: true, force: true });
   throw error;
+}
+
+async function bundlePrivilegedRuntime(releaseRoot) {
+  const output = path.join(root, `.bundle-${process.pid}`);
+  await fs.promises.rm(output, { recursive: true, force: true });
+  await fs.promises.mkdir(output, { recursive: true });
+  const entryPoints = {
+    "src/runtime/coordinator-entry": path.join(
+      releaseRoot,
+      "src",
+      "runtime",
+      "coordinator-release-entry.js",
+    ),
+    "src/runtime/privileged-launcher-entry": path.join(
+      releaseRoot,
+      "src",
+      "runtime",
+      "privileged-launcher-release-entry.js",
+    ),
+    "src/runtime/control-worker": path.join(
+      releaseRoot,
+      "src",
+      "runtime",
+      "control-worker.js",
+    ),
+    "src/agents/agent-worker-entry": path.join(
+      releaseRoot,
+      "src",
+      "agents",
+      "agent-worker-release-entry.js",
+    ),
+    "src/agents/proposal-inventory-parser-entry": path.join(
+      releaseRoot,
+      "src",
+      "agents",
+      "proposal-inventory-parser-entry.js",
+    ),
+    "src/agents/writer-supervisor-entry": path.join(
+      releaseRoot,
+      "src",
+      "agents",
+      "writer-supervisor-entry.js",
+    ),
+    "src/agents/image-resize-worker": path.join(
+      root,
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "utils",
+      "image-resize-worker.js",
+    ),
+  };
+  const entrypaths = Object.keys(entryPoints)
+    .map(value => `${value}.js`)
+    .sort();
+  try {
+    await esbuild({
+      entryPoints,
+      outdir: output,
+      entryNames: "[dir]/[name]",
+      bundle: true,
+      format: "esm",
+      platform: "node",
+      target: "node22.19",
+      minify: true,
+      legalComments: "none",
+      treeShaking: true,
+      charset: "utf8",
+      logLevel: "warning",
+      banner: {
+        js: [
+          "import { createRequire as __piCreateRequire } from \"node:module\";",
+          "import { fileURLToPath as __piFileURLToPath } from \"node:url\";",
+          "import { dirname as __piDirname } from \"node:path\";",
+          "const require = __piCreateRequire(import.meta.url);",
+          "const __filename = __piFileURLToPath(import.meta.url);",
+          "const __dirname = __piDirname(__filename);",
+        ].join(""),
+      },
+    });
+    const photonSource = path.join(
+      root,
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "node_modules",
+      "@silvia-odwyer",
+      "photon-node",
+      "photon_rs_bg.wasm",
+    );
+    const photonRelative = "src/agents/photon_rs_bg.wasm";
+    await copy(photonSource, path.join(output, photonRelative));
+    const typeScriptLibRelative = "runtime/typescript-libs.json";
+    const typeScriptLibRoot = path.join(
+      root,
+      "node_modules",
+      "typescript",
+      "lib",
+    );
+    const typeScriptLibFiles = [];
+    for (const source of (await files(typeScriptLibRoot)).filter(file =>
+      /^lib(?:\.[a-z0-9]+)*\.d\.ts$/u.test(path.basename(file))
+    ).sort()) {
+      typeScriptLibFiles.push({
+        name: path.basename(source),
+        source: await fs.promises.readFile(source, "utf8"),
+      });
+    }
+    if (typeScriptLibFiles.length < 100 || typeScriptLibFiles.length > 128) {
+      throw new Error("TypeScript runtime library set changed shape");
+    }
+    const typeScriptLibBody = {
+      format: "pi-workflow-typescript-libraries",
+      formatVersion: 1,
+      typescriptVersion: ts.version,
+      files: typeScriptLibFiles,
+    };
+    await fs.promises.mkdir(
+      path.dirname(path.join(output, typeScriptLibRelative)),
+      { recursive: true },
+    );
+    await fs.promises.writeFile(
+      path.join(output, typeScriptLibRelative),
+      `${stableJson({
+        ...typeScriptLibBody,
+        catalogHash: stableHash(typeScriptLibBody),
+      })}\n`,
+      "utf8",
+    );
+    const bundledFiles = await files(output);
+    const artifacts = [];
+    for (const source of bundledFiles) {
+      const relative = path.relative(output, source);
+      const target = path.join(releaseRoot, relative);
+      await copy(source, target);
+      await fs.promises.chmod(target, 0o644);
+      const status = await fs.promises.lstat(target);
+      artifacts.push({
+        path: relative,
+        sha256: await sha256File(target),
+        bytes: status.size,
+      });
+    }
+    artifacts.sort((left, right) => left.path.localeCompare(right.path));
+    if (
+      artifacts.length !== entrypaths.length + 2
+      || entrypaths.some(entry =>
+        !artifacts.some(artifact => artifact.path === entry))
+      || !artifacts.some(artifact => artifact.path === photonRelative)
+      || !artifacts.some(artifact =>
+        artifact.path === typeScriptLibRelative)
+    ) {
+      throw new Error("Privileged runtime bundle changed artifact shape");
+    }
+    for (const relative of [
+      "src/runtime/coordinator-release-entry.js",
+      "src/runtime/privileged-launcher-release-entry.js",
+      "src/agents/agent-worker-release-entry.js",
+    ]) {
+      await fs.promises.rm(path.join(releaseRoot, relative));
+    }
+    const artifactBody = {
+      format: "pi-workflow-runtime-artifact-tree",
+      artifacts,
+    };
+    return {
+      format: "pi-workflow-bundled-runtime",
+      formatVersion: 1,
+      bundler: {
+        name: "esbuild",
+        version: "0.28.1",
+        optionsHash: stableHash({
+          bundle: true,
+          format: "esm",
+          platform: "node",
+          target: "node22.19",
+          minify: true,
+          splitting: false,
+        }),
+      },
+      entrypoints: entrypaths,
+      assets: [photonRelative, typeScriptLibRelative].sort(),
+      artifactCount: artifacts.length,
+      bytes: artifacts.reduce((total, artifact) =>
+        total + artifact.bytes, 0),
+      treeHash: stableHash(artifactBody),
+    };
+  } finally {
+    await fs.promises.rm(output, { recursive: true, force: true });
+  }
 }
 
 async function compileNativeProgram(sourcePath, targetPath, libraries = []) {

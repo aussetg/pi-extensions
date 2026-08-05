@@ -5,6 +5,11 @@ import type { JsonObject } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 import { WorkflowControlAuthorityRegistry } from "./control-authority.js";
 
+interface WorkflowLaunchSemanticAuthority extends JsonObject {
+  objectId: string;
+  authorityHash: string;
+}
+
 /**
  * The workspace authority exposed by the runtime.
  *
@@ -13,28 +18,22 @@ import { WorkflowControlAuthorityRegistry } from "./control-authority.js";
  */
 export class WorkflowLaunchAuthority {
   readonly snapshot: object;
-  private readonly semanticAuthority: JsonObject;
+  private readonly semanticAuthority: WorkflowLaunchSemanticAuthority;
 
   constructor(
     readonly database: WorkflowRunDatabase,
     readonly authority: WorkflowControlAuthorityRegistry,
+    proposalSource?: {
+      objectId: string;
+      authorityHash: string;
+    },
   ) {
     const run = database.readRun();
     const project = requireProjectBinding(database, run.runId);
-    const launch = database.readSubvolumeObject(project.launchObjectId);
-    if (
-      !launch
-      || launch.runId !== run.runId
-      || launch.role !== "launch"
-      || launch.lifecycle === "deleted"
-      || launch.lifecycle === "quarantined"
-    ) {
-      throw new Error("Workflow launch object is unavailable");
-    }
-    this.semanticAuthority = {
-      objectId: launch.objectId,
-      authorityHash: launch.bindingHash,
-    };
+    const launch = proposalSource
+      ? exactProposalSource(project.bootstrapFormat, proposalSource)
+      : exactManagedLaunch(database, run.runId, project.launchObjectId);
+    this.semanticAuthority = launch;
     const privateAuthority = Object.freeze({
       runId: run.runId,
       launchObjectId: launch.objectId,
@@ -55,6 +54,44 @@ export class WorkflowLaunchAuthority {
   launchAuthority(): JsonObject {
     return structuredClone(this.semanticAuthority);
   }
+}
+
+function exactManagedLaunch(
+  database: WorkflowRunDatabase,
+  runId: string,
+  objectId: string,
+): WorkflowLaunchSemanticAuthority {
+  const launch = database.readSubvolumeObject(objectId);
+  if (
+    !launch
+    || launch.runId !== runId
+    || launch.role !== "launch"
+    || launch.lifecycle === "deleted"
+    || launch.lifecycle === "quarantined"
+  ) {
+    throw new Error("Workflow launch object is unavailable");
+  }
+  return {
+    objectId: launch.objectId,
+    authorityHash: launch.bindingHash,
+  };
+}
+
+function exactProposalSource(
+  bootstrapFormat: string,
+  source: { objectId: string; authorityHash: string },
+): WorkflowLaunchSemanticAuthority {
+  if (
+    bootstrapFormat !== "pi-workflow-ancestor-source"
+    || !/^obj_[a-f0-9]{32}$/u.test(source.objectId)
+    || !/^sha256:[a-f0-9]{64}$/u.test(source.authorityHash)
+  ) {
+    throw new Error("Workflow proposal launch source is unavailable");
+  }
+  return {
+    objectId: source.objectId,
+    authorityHash: source.authorityHash,
+  };
 }
 
 function requireProjectBinding(

@@ -3,12 +3,15 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/fsverity.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -23,6 +26,12 @@
 #define REQUEST_BYTES 48U
 #define RESPONSE_BYTES 64U
 #define LISTEN_FD 3
+
+struct workflow_fsverity_digest {
+	uint16_t digest_algorithm;
+	uint16_t digest_size;
+	uint8_t bytes[64];
+};
 
 static int write_all(int fd, const char *value, size_t length)
 {
@@ -111,6 +120,55 @@ static int root_regular(const char *path, bool executable)
 		const int saved = errno != 0 ? errno : EPERM;
 		close(fd);
 		errno = saved;
+		return -1;
+	}
+	return fd;
+}
+
+static int root_fsverity_regular(const char *path, bool executable)
+{
+	const int fd = root_regular(path, executable);
+	if (fd < 0)
+		return -1;
+	struct workflow_fsverity_digest digest = {
+		.digest_size = sizeof(digest.bytes),
+	};
+	if (ioctl(fd, FS_IOC_MEASURE_VERITY, &digest) < 0 ||
+	    digest.digest_algorithm != FS_VERITY_HASH_ALG_SHA256 ||
+	    digest.digest_size != 32) {
+		const int saved = errno != 0 ? errno : EPERM;
+		close(fd);
+		errno = saved;
+		return -1;
+	}
+	return fd;
+}
+
+static int root_fsverity_digest(
+	const char *path, const char *expected_digest)
+{
+	const int fd = root_fsverity_regular(path, false);
+	if (fd < 0)
+		return -1;
+	struct workflow_fsverity_digest digest = {
+		.digest_size = sizeof(digest.bytes),
+	};
+	if (ioctl(fd, FS_IOC_MEASURE_VERITY, &digest) < 0) {
+		const int saved = errno;
+		close(fd);
+		errno = saved;
+		return -1;
+	}
+	char actual[72];
+	memcpy(actual, "sha256:", 7);
+	for (uint16_t index = 0; index < digest.digest_size; index++)
+		(void)snprintf(
+			actual + 7 + (size_t)index * 2, 3,
+			"%02x", digest.bytes[index]);
+	actual[71] = '\0';
+	if (strcmp(actual, expected_digest) != 0) {
+		close(fd);
+		errno = EPERM;
 		return -1;
 	}
 	return fd;
@@ -229,6 +287,8 @@ static pid_t spawn_launcher(
 	const char *release_hash = getenv("PI_WORKFLOW_RELEASE_HASH");
 	const char *release_attestation =
 		getenv("PI_WORKFLOW_RELEASE_ATTESTATION");
+	const char *release_manifest_verity =
+		getenv("PI_WORKFLOW_RELEASE_MANIFEST_VERITY");
 	const char *run_root = getenv("PI_WORKFLOW_PRIVILEGED_RUN_ROOT");
 	const char *binding_root =
 		getenv("PI_WORKFLOW_PRIVILEGED_BINDING_ROOT");
@@ -243,6 +303,7 @@ static pid_t spawn_launcher(
 	    !safe_absolute_path(agent_dir) ||
 	    !safe_absolute_path(home) ||
 	    !fixed_hash(release_hash) ||
+	    !fixed_hash(release_manifest_verity) ||
 	    !exact_admission(admission))
 		return -1;
 	if (strlen(release_root) < 65)
@@ -259,17 +320,34 @@ static pid_t spawn_launcher(
 		release_root);
 	if (entry_length < 1 || (size_t)entry_length >= sizeof(entry))
 		return -1;
+	char manifest[PATH_MAX];
+	const int manifest_length = snprintf(
+		manifest, sizeof(manifest), "%s/release.json", release_root);
+	if (manifest_length < 1 ||
+	    (size_t)manifest_length >= sizeof(manifest))
+		return -1;
 	const int node = root_regular("/usr/bin/node", true);
-	const int launcher = root_regular(entry, false);
-	if (node < 0 || launcher < 0) {
+	const int launcher = root_fsverity_regular(entry, false);
+	const int attestation = root_fsverity_regular(
+		release_attestation, false);
+	const int release_manifest = root_fsverity_digest(
+		manifest, release_manifest_verity);
+	if (node < 0 || launcher < 0 || attestation < 0 ||
+	    release_manifest < 0) {
 		if (node >= 0)
 			close(node);
 		if (launcher >= 0)
 			close(launcher);
+		if (attestation >= 0)
+			close(attestation);
+		if (release_manifest >= 0)
+			close(release_manifest);
 		return -1;
 	}
 	close(node);
 	close(launcher);
+	close(attestation);
+	close(release_manifest);
 
 	char *const arguments[] = {
 		"/usr/bin/node",
@@ -280,6 +358,7 @@ static pid_t spawn_launcher(
 	char release_root_environment[PATH_MAX + 32];
 	char release_hash_environment[128];
 	char release_attestation_environment[PATH_MAX + 40];
+	char release_manifest_verity_environment[128];
 	char run_root_environment[PATH_MAX + 48];
 	char binding_root_environment[PATH_MAX + 56];
 	char agent_dir_environment[PATH_MAX + 32];
@@ -302,6 +381,10 @@ static pid_t spawn_launcher(
 		release_attestation_environment,
 		"PI_WORKFLOW_RELEASE_ATTESTATION", release_attestation);
 	ENVIRONMENT(
+		release_manifest_verity_environment,
+		"PI_WORKFLOW_RELEASE_MANIFEST_VERITY",
+		release_manifest_verity);
+	ENVIRONMENT(
 		run_root_environment,
 		"PI_WORKFLOW_PRIVILEGED_RUN_ROOT", run_root);
 	ENVIRONMENT(
@@ -320,6 +403,7 @@ static pid_t spawn_launcher(
 		release_root_environment,
 		release_hash_environment,
 		release_attestation_environment,
+		release_manifest_verity_environment,
 		run_root_environment,
 		binding_root_environment,
 		agent_dir_environment,

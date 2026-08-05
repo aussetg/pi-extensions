@@ -47,14 +47,44 @@ describe("privileged workflow boundary", () => {
     const release = await verifyWorkflowRelease(path.resolve("dist"));
     expect(release.manifest).toMatchObject({
       format: "pi-workflow-release",
-      formatVersion: 1,
+      formatVersion: 2,
       productionAdmission: false,
       sourceHash: expect.stringMatching(/^sha256:[a-f0-9]{64}$/u),
       runtimeVersion: expect.stringMatching(/^[a-f0-9]{32}$/u),
       releaseHash: expect.stringMatching(/^sha256:[a-f0-9]{64}$/u),
+      bundledRuntime: {
+        format: "pi-workflow-bundled-runtime",
+        formatVersion: 1,
+        bundler: {
+          name: "esbuild",
+          version: "0.28.1",
+          optionsHash: expect.stringMatching(/^sha256:[a-f0-9]{64}$/u),
+        },
+        artifactCount: 9,
+        entrypoints: expect.arrayContaining([
+          "src/agents/agent-worker-entry.js",
+          "src/runtime/coordinator-entry.js",
+          "src/runtime/privileged-launcher-entry.js",
+        ]),
+        assets: [
+          "runtime/typescript-libs.json",
+          "src/agents/photon_rs_bg.wasm",
+        ],
+        bytes: expect.any(Number),
+        treeHash: expect.stringMatching(/^sha256:[a-f0-9]{64}$/u),
+      },
     });
     expect(release.manifest.files.map(entry => entry.path)).toContain(
       "native/workflow-privileged-launcher",
+    );
+    expect(release.manifest.files.map(entry => entry.path)).toContain(
+      "native/workflow-fsverity",
+    );
+    expect(release.manifest.files.map(entry => entry.path)).not.toContain(
+      "node_modules",
+    );
+    expect(release.manifest.bundledRuntime.bytes).toBeLessThan(
+      release.manifest.dependencies.bytes,
     );
     expect(release.manifest.files.map(entry => entry.path)).toContain(
       "systemd/pi-workflow-privileged-launch.socket",
@@ -316,8 +346,25 @@ describe("privileged workflow boundary", () => {
     );
     const attestation = await createWorkflowInstalledReleaseAttestation(
       installed,
+      {
+        releaseManifestFsVerityDigest: `sha256:${"1".repeat(64)}`,
+        sealedFileCount: installed.manifest.files.length + 1,
+        sealedBytes: installed.manifest.files.reduce(
+          (total, entry) => total + entry.bytes,
+          (await fs.promises.lstat(installed.manifestPath)).size,
+        ),
+        sealCatalogHash: `sha256:${"2".repeat(64)}`,
+      },
       "2026-08-04T00:00:00.000Z",
     );
+    expect(attestation).toMatchObject({
+      format: "pi-workflow-installed-release",
+      formatVersion: 2,
+      productionAdmission: false,
+      bundledRuntimeArtifactCount: 9,
+      bundledRuntimeTreeHash: installed.manifest.bundledRuntime.treeHash,
+      sealedFileCount: installed.manifest.files.length + 1,
+    });
     await fs.promises.writeFile(
       attestationPath,
       `${stableJson(attestation)}\n`,
@@ -345,6 +392,24 @@ describe("privileged workflow boundary", () => {
       copied,
       release.manifest.releaseHash,
     )).rejects.toThrow("changed");
+  });
+
+  it("requires fs-verity for the installed manifest and runtime entry", async () => {
+    const [launcher, installer] = await Promise.all([
+      fs.promises.readFile(
+        path.resolve("native/workflow-privileged-launcher.c"),
+        "utf8",
+      ),
+      fs.promises.readFile(
+        path.resolve("scripts/install-privileged-boundary.mjs"),
+        "utf8",
+      ),
+    ]);
+    expect(launcher).toContain("FS_IOC_MEASURE_VERITY");
+    expect(launcher).toContain("PI_WORKFLOW_RELEASE_MANIFEST_VERITY");
+    expect(installer).toContain("sealInstalledRelease");
+    expect(installer).toContain("workflow-fsverity");
+    expect(installer).not.toContain("installDependencies(");
   });
 
   it("exchanges one exact bounded frame without relying on a client half-close", async () => {

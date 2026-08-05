@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -25,7 +26,13 @@ const verifier = await import(pathToFileURL(path.join(
   "runtime",
   "release-manifest.js",
 )).href);
-const verifiedSource = await verifier.verifyWorkflowRelease(source);
+const verifiedSource = await verifier.verifyWorkflowRelease(
+  source,
+  undefined,
+  {
+    dependencyRoot: path.join(path.dirname(source), "node_modules"),
+  },
+);
 const releaseHash = verifiedSource.manifest.releaseHash;
 const releaseName = releaseHash.slice("sha256:".length);
 const installedRelease = path.join(FIXED_RELEASE_ROOT, releaseName);
@@ -41,22 +48,29 @@ await Promise.all([
   controlledDirectory(FIXED_CONFIG_ROOT, 0o700),
 ]);
 await installRelease(source, installedRelease, verifiedSource.manifest);
-await installDependencies(
-  path.join(path.dirname(source), "node_modules"),
-  path.join(installedRelease, "node_modules"),
-  verifiedSource.manifest.dependencies.packages,
-);
 const verifiedInstalled = await verifier.verifyWorkflowRelease(
   installedRelease,
   releaseHash,
   { requireRootOwnership: true },
 );
+const fsverity = path.join(
+  installedRelease,
+  "native",
+  "workflow-fsverity",
+);
+const sealSummary = await sealInstalledRelease(
+  fsverity,
+  verifiedInstalled,
+);
 await installReleaseAttestation(
   FIXED_RELEASE_ATTESTATION,
   await verifier.createWorkflowInstalledReleaseAttestation(
     verifiedInstalled,
+    sealSummary,
   ),
 );
+await sealRegular(fsverity, FIXED_RELEASE_ATTESTATION);
+const installedBoundaryFiles = [];
 await installRegular(
   path.join(
     installedRelease,
@@ -65,6 +79,9 @@ await installRegular(
   ),
   path.join(FIXED_LAUNCHER_ROOT, "workflow-privileged-launcher"),
   0o755,
+);
+installedBoundaryFiles.push(
+  path.join(FIXED_LAUNCHER_ROOT, "workflow-privileged-launcher"),
 );
 for (const worker of [
   "workflow-btrfs-helper-worker",
@@ -78,6 +95,7 @@ for (const worker of [
     path.join(FIXED_LAUNCHER_ROOT, worker),
     0o755,
   );
+  installedBoundaryFiles.push(path.join(FIXED_LAUNCHER_ROOT, worker));
 }
 await installRegular(
   path.join(
@@ -91,6 +109,12 @@ await installRegular(
   ),
   0o755,
 );
+installedBoundaryFiles.push(
+  path.join(
+    FIXED_LAUNCHER_ROOT,
+    "workflow-btrfs-send-broker-worker",
+  ),
+);
 await installRegular(
   path.join(
     installedRelease,
@@ -103,6 +127,9 @@ await installRegular(
   ),
   0o755,
 );
+installedBoundaryFiles.push(
+  path.join(FIXED_LAUNCHER_ROOT, "workflow-idmap-mount-worker"),
+);
 await installRegular(
   path.join(
     installedRelease,
@@ -111,6 +138,9 @@ await installRegular(
   ),
   path.join(FIXED_LAUNCHER_ROOT, "workflow-physical-broker"),
   0o755,
+);
+installedBoundaryFiles.push(
+  path.join(FIXED_LAUNCHER_ROOT, "workflow-physical-broker"),
 );
 for (const name of [
   "pi-workflow-physical-broker.socket",
@@ -123,9 +153,10 @@ for (const name of [
     path.join(FIXED_SYSTEMD_ROOT, name),
     0o644,
   );
+  installedBoundaryFiles.push(path.join(FIXED_SYSTEMD_ROOT, name));
 }
 await prepareRunRoot(runRoot);
-await installEnvironment({
+const environmentPath = await installEnvironment({
   HOME: options.userHome,
   PI_CODING_AGENT_DIR: options.agentDir,
   PI_WORKFLOW_PRIVILEGED_ADMISSION: options.admission,
@@ -133,8 +164,14 @@ await installEnvironment({
   PI_WORKFLOW_PRIVILEGED_RUN_ROOT: runRoot,
   PI_WORKFLOW_RELEASE_HASH: releaseHash,
   PI_WORKFLOW_RELEASE_ATTESTATION: FIXED_RELEASE_ATTESTATION,
+  PI_WORKFLOW_RELEASE_MANIFEST_VERITY:
+    sealSummary.releaseManifestFsVerityDigest,
   PI_WORKFLOW_RELEASE_ROOT: installedRelease,
 });
+installedBoundaryFiles.push(environmentPath);
+for (const target of installedBoundaryFiles) {
+  await sealRegular(fsverity, target);
+}
 await command("/usr/bin/systemctl", ["daemon-reload"]);
 await command("/usr/bin/systemctl", [
   "stop",
@@ -343,51 +380,6 @@ async function chownDirectories(root) {
   }
 }
 
-async function installDependencies(source, target, packages) {
-  await fs.promises.mkdir(target, { recursive: true, mode: 0o755 });
-  for (const packagePath of packages) {
-    const from = path.join(source, packagePath);
-    const to = path.join(target, packagePath);
-    try {
-      await fs.promises.lstat(to);
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-      await fs.promises.mkdir(path.dirname(to), {
-        recursive: true,
-        mode: 0o755,
-      });
-      await fs.promises.cp(from, to, {
-        recursive: true,
-        verbatimSymlinks: true,
-      });
-    }
-  }
-  await controlDependencyTree(target);
-}
-
-async function controlDependencyTree(root) {
-  const pending = [root];
-  while (pending.length > 0) {
-    const target = pending.pop();
-    const status = await fs.promises.lstat(target);
-    if (status.isSymbolicLink()) {
-      await fs.promises.lchown(target, 0, 0);
-      continue;
-    }
-    await fs.promises.chown(target, 0, 0);
-    if (status.isDirectory()) {
-      await fs.promises.chmod(target, (status.mode & 0o755) || 0o755);
-      for (const entry of await fs.promises.readdir(target)) {
-        pending.push(path.join(target, entry));
-      }
-    } else if (status.isFile()) {
-      await fs.promises.chmod(target, status.mode & 0o755);
-    } else {
-      throw new Error(`Runtime dependency is a special file: ${target}`);
-    }
-  }
-}
-
 async function installRegular(source, target, mode) {
   const temporary = `${target}.install-${process.pid}`;
   await fs.promises.rm(temporary, { force: true });
@@ -419,6 +411,7 @@ async function installEnvironment(values) {
   });
   await fs.promises.chown(temporary, 0, 0);
   await fs.promises.rename(temporary, target);
+  return target;
 }
 
 async function installReleaseAttestation(target, attestation) {
@@ -446,6 +439,61 @@ async function prepareRunRoot(runRoot) {
   }
   await fs.promises.chown(runRoot, 0, 1000);
   await fs.promises.chmod(runRoot, 0o1770);
+}
+
+async function sealInstalledRelease(executable, release) {
+  const catalog = [];
+  for (const entry of [
+    ...release.manifest.files,
+    {
+      path: "release.json",
+      bytes: (await fs.promises.lstat(release.manifestPath)).size,
+    },
+  ].sort((left, right) => left.path.localeCompare(right.path))) {
+    const target = path.join(release.root, entry.path);
+    const measured = await sealRegular(executable, target);
+    if (measured.bytes !== entry.bytes) {
+      throw new Error(`fs-verity changed release size: ${entry.path}`);
+    }
+    catalog.push({
+      path: entry.path,
+      digest: measured.digest,
+      bytes: measured.bytes,
+    });
+  }
+  const manifest = catalog.find(entry => entry.path === "release.json");
+  if (!manifest) {
+    throw new Error("fs-verity omitted the release manifest");
+  }
+  return {
+    releaseManifestFsVerityDigest: manifest.digest,
+    sealedFileCount: catalog.length,
+    sealedBytes: catalog.reduce((total, entry) => total + entry.bytes, 0),
+    sealCatalogHash: `sha256:${crypto.createHash("sha256")
+      .update(stableJson({
+        format: "pi-workflow-fsverity-catalog",
+        formatVersion: 1,
+        files: catalog,
+      }))
+      .digest("hex")}`,
+  };
+}
+
+async function sealRegular(executable, target) {
+  const result = await command(executable, ["seal", target]);
+  const match = result.stdout.match(
+    /^fsverity-v1 (sha256:[a-f0-9]{64}) (0|[1-9][0-9]*)$/u,
+  );
+  const bytes = Number(match?.[2]);
+  if (
+    !match
+    || !Number.isSafeInteger(bytes)
+    || bytes < 0
+    || bytes > 1024 * 1024 * 1024
+  ) {
+    throw new Error(`Invalid fs-verity result for ${target}`);
+  }
+  return { digest: match[1], bytes };
 }
 
 async function controlledDirectory(target, mode) {
