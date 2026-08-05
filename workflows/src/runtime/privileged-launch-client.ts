@@ -102,6 +102,42 @@ implements WorkflowPrivilegedCoordinatorInspector {
     }
     return unitState(unit, result.stdout);
   }
+
+  async waitForInactive(
+    runId: string,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<WorkflowUnitState | undefined> {
+    const timeout = boundedInteger(
+      timeoutMs,
+      "privileged coordinator wait timeout",
+      1,
+      43_200_000,
+    );
+    const unit = proposalCoordinatorUnitName(runId);
+    const before = await this.inspect(runId);
+    if (!active(before.activeState)) return before;
+    let result: CommandResult;
+    try {
+      result = await commandResult(
+        this.managerPath,
+        ["wait", unit, "inactive", String(timeout)],
+        timeout + 1_000,
+        signal,
+      );
+    } catch (error) {
+      if (signal?.aborted) return undefined;
+      throw error;
+    }
+    if (signal?.aborted || result.code === 3) return undefined;
+    if (result.code !== 0) {
+      throw new Error(
+        result.stderr.trim()
+        || `Could not wait for privileged coordinator ${unit}`,
+      );
+    }
+    return unitState(unit, result.stdout);
+  }
 }
 
 export async function inspectPrivilegedCoordinatorSystemUnit(
@@ -132,6 +168,7 @@ async function commandResult(
   command: string,
   args: readonly string[],
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<CommandResult> {
   const child = spawn(command, args, {
     cwd: "/",
@@ -141,6 +178,7 @@ async function commandResult(
       LANG: "C.UTF-8",
       LC_ALL: "C.UTF-8",
     },
+    ...(signal ? { signal, killSignal: "SIGKILL" as const } : {}),
   });
   let stdout = "";
   let stderr = "";
@@ -210,6 +248,11 @@ function nonnegative(
   return Number.isSafeInteger(parsed) && parsed >= 0
     ? { [key]: parsed }
     : {};
+}
+
+function active(value: string): boolean {
+  return ["active", "activating", "deactivating", "reloading"]
+    .includes(value);
 }
 
 function boundedInteger(

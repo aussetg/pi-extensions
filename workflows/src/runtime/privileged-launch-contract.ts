@@ -46,6 +46,11 @@ export interface WorkflowPrivilegedLaunchTransport {
  */
 export interface WorkflowPrivilegedCoordinatorInspector {
   inspect(runId: string): Promise<WorkflowUnitState>;
+  waitForInactive(
+    runId: string,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<WorkflowUnitState | undefined>;
 }
 
 export function encodeWorkflowPrivilegedLaunchRequest(

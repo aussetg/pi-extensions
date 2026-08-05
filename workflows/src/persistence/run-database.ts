@@ -724,6 +724,11 @@ export class WorkflowRunDatabaseReader implements Disposable {
     };
   }
 
+  dataVersion(): number {
+    this.assertOpen();
+    return pragmaNumber(this.database, "data_version");
+  }
+
   readSnapshot<T>(read: (reader: this) => T): T {
     this.assertOpen();
     this.database.exec("BEGIN");

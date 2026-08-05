@@ -4,6 +4,7 @@ import {
   WorkflowRunDatabase,
   WorkflowRunDatabaseRevisionConflictError,
 } from "../persistence/run-database.js";
+import { SqliteChangeWaiter } from "../persistence/sqlite-change-waiter.js";
 import {
   assertCurrentCoordinatorProcessIdentity,
   coordinatorUnitNameForWorkflow,
@@ -20,7 +21,6 @@ import {
 const SETTLED = new Set(["waiting", "paused", "completed", "failed", "stopped"]);
 
 export interface WorkflowRunCoordinatorOptions {
-  pollIntervalMs?: number;
   processIdentityCheck?: false | ((
     runId: string,
     workflowId: string,
@@ -34,7 +34,6 @@ export interface WorkflowRunCoordinatorOptions {
 /** Short-lived owner. Control requests are durable; systemd owns process lifetime. */
 export class WorkflowRunCoordinator {
   readonly runDir: string;
-  private readonly pollIntervalMs: number;
   private readonly identityCheck: WorkflowRunCoordinatorOptions["processIdentityCheck"];
   private readonly execute: NonNullable<WorkflowRunCoordinatorOptions["execute"]>;
   private readonly inbox:
@@ -45,7 +44,6 @@ export class WorkflowRunCoordinator {
 
   constructor(runDir: string, options: WorkflowRunCoordinatorOptions = {}) {
     this.runDir = path.resolve(runDir);
-    this.pollIntervalMs = options.pollIntervalMs ?? 100;
     this.identityCheck = options.processIdentityCheck === undefined
       ? async (runId, workflowId) => {
           await assertCurrentCoordinatorProcessIdentity(runId, workflowId);
@@ -60,7 +58,15 @@ export class WorkflowRunCoordinator {
 
   async run(signal?: AbortSignal): Promise<{ runId: string; status: string; processed: number }> {
     await assertRunDirectory(this.runDir);
-    const database = WorkflowRunDatabase.open(path.join(this.runDir, "run.sqlite"));
+    const databasePath = path.join(this.runDir, "run.sqlite");
+    const database = WorkflowRunDatabase.open(databasePath);
+    let changes: SqliteChangeWaiter;
+    try {
+      changes = new SqliteChangeWaiter(databasePath);
+    } catch (error) {
+      database.close();
+      throw error;
+    }
     let processed = 0;
     let observation: { unit: string; pid: number } | undefined;
     try {
@@ -92,7 +98,13 @@ export class WorkflowRunCoordinator {
           observation = coordinator;
         }
       } catch { /* health evidence never controls workflow execution */ }
-      processed += await drain(database);
+      let observedDataVersion = database.dataVersion();
+      const initialDrain = await drainUntilStable(
+        database,
+        observedDataVersion,
+      );
+      processed += initialDrain.processed;
+      observedDataVersion = initialDrain.dataVersion;
       let current = database.readRun();
       if (SETTLED.has(current.status)) {
         await this.publishAttention();
@@ -108,32 +120,57 @@ export class WorkflowRunCoordinator {
       signal?.addEventListener("abort", external, { once: true });
       if (signal?.aborted) external();
       let pumping = true;
-      let lastHeartbeat = Date.now();
+      let nextHeartbeat = Date.now()
+        + COORDINATOR_TELEMETRY_LIMITS.heartbeatMs;
+      let pumpFailure: unknown;
       const pump = (async () => {
         while (pumping && !execution.signal.aborted) {
-          await delay(this.pollIntervalMs, execution.signal);
-          if (!pumping || execution.signal.aborted) break;
-          if (observation
-            && Date.now() - lastHeartbeat
-              >= COORDINATOR_TELEMETRY_LIMITS.heartbeatMs) {
+          const remaining = Math.max(1, nextHeartbeat - Date.now());
+          const wake = await changes.waitForCommit(
+            database,
+            observedDataVersion,
+            {
+              timeoutMs: remaining,
+              signal: execution.signal,
+            },
+          );
+          if (wake.kind === "aborted"
+            || !pumping
+            || execution.signal.aborted) {
+            break;
+          }
+          if (wake.kind === "changed") {
+            observedDataVersion = wake.dataVersion;
+          }
+          if (Date.now() >= nextHeartbeat) {
             try {
-              database.heartbeatCoordinatorTelemetry({
-                ...observation,
-                at: new Date().toISOString(),
-              });
+              if (observation) {
+                database.heartbeatCoordinatorTelemetry({
+                  ...observation,
+                  at: new Date().toISOString(),
+                });
+              }
             } catch {
               observation = undefined;
             }
-            lastHeartbeat = Date.now();
+            nextHeartbeat = Date.now()
+              + COORDINATOR_TELEMETRY_LIMITS.heartbeatMs;
           }
-          const count = await drain(database);
-          processed += count;
-          if (count > 0) {
+          const drained = await drainUntilStable(
+            database,
+            observedDataVersion,
+          );
+          observedDataVersion = drained.dataVersion;
+          processed += drained.processed;
+          if (drained.processed > 0) {
             const status = database.readRun().status;
             if (status === "paused" || status === "stopped") execution.abort(new Error(`Workflow control set ${status}`));
           }
         }
-      })();
+      })().catch(error => {
+        pumpFailure = error;
+        execution.abort(error);
+      });
       try {
         try {
           await this.execute(database, execution.signal);
@@ -151,7 +188,12 @@ export class WorkflowRunCoordinator {
         await pump;
         signal?.removeEventListener("abort", external);
       }
-      processed += await drain(database);
+      if (pumpFailure) throw pumpFailure;
+      const finalDrain = await drainUntilStable(
+        database,
+        observedDataVersion,
+      );
+      processed += finalDrain.processed;
       current = database.readRun();
       await this.publishAttention();
       return { runId: current.runId, status: current.status, processed };
@@ -166,6 +208,7 @@ export class WorkflowRunCoordinator {
           });
         } catch { /* health evidence must never replace the execution outcome */ }
       }
+      changes.close();
       database.close();
     }
   }
@@ -230,6 +273,20 @@ async function drain(database: WorkflowRunDatabase): Promise<number> {
   }
 }
 
+async function drainUntilStable(
+  database: WorkflowRunDatabase,
+  observedDataVersion: number,
+): Promise<{ processed: number; dataVersion: number }> {
+  let processed = 0;
+  let dataVersion = observedDataVersion;
+  for (;;) {
+    processed += await drain(database);
+    const current = database.dataVersion();
+    if (current === dataVersion) return { processed, dataVersion };
+    dataVersion = current;
+  }
+}
+
 async function assertRunDirectory(runDir: string): Promise<void> {
   const databasePath = path.join(runDir, "run.sqlite");
   const [root, database, real] = await Promise.all([
@@ -244,13 +301,4 @@ function parseRunDirectory(args: readonly string[]): string {
     throw new Error("Usage: coordinator-entry.js --run-dir ABSOLUTE_RUN_DIRECTORY");
   }
   return path.resolve(args[1]);
-}
-
-async function delay(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return;
-  await new Promise<void>(resolve => {
-    const timer = setTimeout(done, ms);
-    signal.addEventListener("abort", done, { once: true });
-    function done() { clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); }
-  });
 }

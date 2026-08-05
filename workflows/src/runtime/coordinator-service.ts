@@ -61,6 +61,11 @@ export interface WorkflowCoordinatorInspection extends WorkflowUnitState {
 export interface WorkflowCoordinatorRuntime {
   launch(runDirectory: string): Promise<WorkflowCoordinatorLaunchResult>;
   inspect(runDirectory: string): Promise<WorkflowCoordinatorInspection>;
+  waitForInactive(
+    runDirectory: string,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<WorkflowCoordinatorInspection | undefined>;
 }
 
 export interface WorkflowCoordinatorBackend {
@@ -71,6 +76,11 @@ export interface WorkflowCoordinatorBackend {
   inspect(
     target: WorkflowCoordinatorTarget,
   ): Promise<WorkflowCoordinatorInspection>;
+  waitForInactive(
+    target: WorkflowCoordinatorTarget,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<WorkflowCoordinatorInspection | undefined>;
 }
 
 export type WorkflowCoordinatorTargetResolver = (
@@ -172,6 +182,32 @@ implements WorkflowCoordinatorBackend {
       unit,
     };
   }
+
+  async waitForInactive(
+    target: WorkflowCoordinatorTarget,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<WorkflowCoordinatorInspection | undefined> {
+    assertTargetRoute(target, this.route);
+    const unit = coordinatorUnitName(target.runId);
+    const before = await this.launcher.inspect(unit);
+    const state = active(before.activeState)
+      ? await this.launcher.waitForState(
+          unit,
+          "inactive",
+          timeoutMs,
+          signal,
+        )
+      : before;
+    return state
+      ? {
+          ...state,
+          ...targetIdentity(target),
+          route: this.route,
+          unit,
+        }
+      : undefined;
+  }
 }
 
 export class PrivilegedProposalCoordinatorService
@@ -234,6 +270,32 @@ implements WorkflowCoordinatorBackend {
       unit,
     };
   }
+
+  async waitForInactive(
+    target: WorkflowCoordinatorTarget,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<WorkflowCoordinatorInspection | undefined> {
+    assertTargetRoute(target, this.route);
+    const unit = proposalCoordinatorUnitName(target.runId);
+    const state = await this.inspector.waitForInactive(
+      target.runId,
+      timeoutMs,
+      signal,
+    );
+    if (!state) return undefined;
+    if (state.unit !== unit) {
+      throw new Error(
+        "Privileged coordinator wait changed exact run identity",
+      );
+    }
+    return {
+      ...state,
+      ...targetIdentity(target),
+      route: this.route,
+      unit,
+    };
+  }
 }
 
 export interface WorkflowCoordinatorServiceOptions
@@ -277,6 +339,19 @@ implements WorkflowCoordinatorRuntime {
   ): Promise<WorkflowCoordinatorInspection> {
     const target = await this.resolve(runDirectory);
     return await this.backend(target).inspect(target);
+  }
+
+  async waitForInactive(
+    runDirectory: string,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<WorkflowCoordinatorInspection | undefined> {
+    const target = await this.resolve(runDirectory);
+    return await this.backend(target).waitForInactive(
+      target,
+      timeoutMs,
+      signal,
+    );
   }
 
   private async resolve(

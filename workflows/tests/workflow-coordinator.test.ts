@@ -7,8 +7,12 @@ import { SdkAgentWorkerExecutor } from "../src/agents/sdk-executor.js";
 import { SandboxedCommandExecutor } from "../src/commands/executor.js";
 import { HostMeasurementEnvironmentProvider } from "../src/measurements/environment.js";
 import { createWorkflowInvocationSnapshot } from "../src/persistence/workflow-invocation.js";
-import { WorkflowRunDatabase } from "../src/persistence/run-database.js";
+import {
+  WorkflowRunDatabase,
+  WorkflowRunDatabaseReader,
+} from "../src/persistence/run-database.js";
 import { WorkflowRunCatalog } from "../src/persistence/run-catalog.js";
+import { SqliteChangeWaiter } from "../src/persistence/sqlite-change-waiter.js";
 import { WorkflowRegistry } from "../src/registry/structured-workflows.js";
 import { prepareWorkflowResources } from "../src/runtime/prepare-resources.js";
 import {
@@ -116,9 +120,16 @@ describe("production workflow coordinator", () => {
       subState: "running",
       result: "success",
     }));
+    const waitForInactive = vi.fn(async (inspectedRunId: string) => ({
+      unit: proposalCoordinatorUnitName(inspectedRunId),
+      loadState: "loaded",
+      activeState: "inactive",
+      subState: "dead",
+      result: "success",
+    }));
     const service = new PrivilegedProposalCoordinatorService({
       transport: { exchange },
-      inspector: { inspect },
+      inspector: { inspect, waitForInactive },
     });
     const target = {
       runId,
@@ -171,6 +182,7 @@ describe("production workflow coordinator", () => {
         unit: coordinatorUnitName(target.runId),
       })),
       inspect: vi.fn(),
+      waitForInactive: vi.fn(),
     };
     const privileged = {
       route: "privileged-proposal" as const,
@@ -181,6 +193,7 @@ describe("production workflow coordinator", () => {
         unit: proposalCoordinatorUnitName(target.runId),
       })),
       inspect: vi.fn(),
+      waitForInactive: vi.fn(),
     };
     const targetResolver = vi.fn(async (runDirectory: string) => {
       const runId = path.basename(runDirectory);
@@ -510,7 +523,17 @@ describe("production workflow coordinator", () => {
     });
     const controls = new WorkflowControlClient(
       new WorkflowRunCatalog(fixture.root),
-      { launcher: {}, launch } as never,
+      {
+        launcher: {},
+        launch,
+        waitForInactive: vi.fn(async () => ({
+          unit: coordinatorUnitName(fixture.runId),
+          loadState: "loaded",
+          activeState: "inactive",
+          subState: "dead",
+          result: "success",
+        })),
+      } as never,
     );
 
     const result = await controls.pause(
@@ -520,6 +543,126 @@ describe("production workflow coordinator", () => {
 
     expect(launch).toHaveBeenCalledTimes(2);
     expect(result.status).toBe("paused");
+  });
+
+  it("observes external SQLite commits without polling", async () => {
+    const fixture = await createPreparedRun(`
+      import { workflow, schema as s } from "pi/workflows";
+      export default workflow({
+        description: "SQLite notification fixture",
+        input: s.object({ value: s.string() }),
+        output: s.object({ value: s.string() }),
+        async run(_flow, args) { return { value: args.value }; },
+      });
+    `, { value: "notification" });
+    const reader = WorkflowRunDatabaseReader.open(fixture.databasePath);
+    const writer = WorkflowRunDatabase.open(fixture.databasePath);
+    const changes = new SqliteChangeWaiter(fixture.databasePath);
+    try {
+      const observed = reader.dataVersion();
+      const waiting = changes.waitForCommit(reader, observed, {
+        timeoutMs: 2_000,
+      });
+      writer.enqueueControlRequest({
+        requestId: "request_notification_000000000001",
+        runId: fixture.runId,
+        kind: "pause",
+        actor: "human:test",
+        status: "pending",
+        requestedAt: new Date().toISOString(),
+      });
+      await expect(waiting).resolves.toMatchObject({
+        kind: "changed",
+      });
+      const ownVersion = writer.dataVersion();
+      const ownCommit = changes.waitForCommit(writer, ownVersion, {
+        timeoutMs: 75,
+      });
+      writer.processControlRequest(
+        "request_notification_000000000001",
+        new Date().toISOString(),
+      );
+      await expect(ownCommit).resolves.toEqual({ kind: "timeout" });
+    } finally {
+      changes.close();
+      writer.close();
+      reader.close();
+    }
+  });
+
+  it("does not scan SQLite repeatedly while execution is idle", async () => {
+    const fixture = await createPreparedRun(`
+      import { workflow, schema as s } from "pi/workflows";
+      export default workflow({
+        description: "Idle coordinator fixture",
+        input: s.object({ value: s.string() }),
+        output: s.object({ value: s.string() }),
+        async run(_flow, args) { return { value: args.value }; },
+      });
+    `, { value: "idle" });
+    const scans = vi.spyOn(
+      WorkflowRunDatabase.prototype,
+      "listPendingControlRequests",
+    );
+    try {
+      await new WorkflowRunCoordinator(fixture.runDir, {
+        processIdentityCheck: false,
+        execute: async () => {
+          await new Promise(resolve => setTimeout(resolve, 350));
+        },
+      }).run();
+      expect(scans.mock.calls.length).toBeLessThanOrEqual(3);
+    } finally {
+      scans.mockRestore();
+    }
+  });
+
+  it("interrupts active execution on an externally committed control request", async () => {
+    const fixture = await createPreparedRun(`
+      import { workflow, schema as s } from "pi/workflows";
+      export default workflow({
+        description: "Active control notification fixture",
+        input: s.object({ value: s.string() }),
+        output: s.object({ value: s.string() }),
+        async run(_flow, args) { return { value: args.value }; },
+      });
+    `, { value: "active" });
+    let started!: () => void;
+    const executing = new Promise<void>(resolve => {
+      started = resolve;
+    });
+    const coordinator = new WorkflowRunCoordinator(fixture.runDir, {
+      processIdentityCheck: false,
+      execute: async (_database, signal) => {
+        started();
+        await new Promise<void>(resolve => {
+          signal.addEventListener("abort", () => resolve(), {
+            once: true,
+          });
+        });
+      },
+    });
+    const running = coordinator.run();
+    await executing;
+
+    const writer = WorkflowRunDatabase.open(fixture.databasePath);
+    try {
+      writer.enqueueControlRequest({
+        requestId: "request_active_pause_000000000001",
+        runId: fixture.runId,
+        kind: "pause",
+        actor: "human:test",
+        status: "pending",
+        requestedAt: new Date().toISOString(),
+      });
+    } finally {
+      writer.close();
+    }
+
+    await expect(running).resolves.toMatchObject({
+      status: "paused",
+      processed: 1,
+    });
   });
 
   it("rejects cross-project replay and host-incompatible replay modes before launch", async () => {

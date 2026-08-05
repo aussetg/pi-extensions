@@ -1,7 +1,11 @@
 import crypto from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { WorkflowRunCatalog, workflowShortRunIds, type WorkflowRunCatalogEntry } from "../persistence/run-catalog.js";
-import { WorkflowRunDatabase } from "../persistence/run-database.js";
+import {
+  WorkflowRunDatabase,
+  WorkflowRunDatabaseReader,
+} from "../persistence/run-database.js";
+import { SqliteChangeWaiter } from "../persistence/sqlite-change-waiter.js";
 import type { JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 import {
@@ -11,8 +15,6 @@ import {
 import type { WorkflowDeletionChallenge, WorkflowHumanChallenge, WorkflowRunSummary } from "./named-workflow-types.js";
 
 const CONTROL_WAIT_TIMEOUT_MS = 10_000;
-const CONTROL_POLL_INTERVAL_MS = 50;
-const CONTROL_WAKE_RETRY_MS = 250;
 
 export class WorkflowControlClient {
   constructor(
@@ -152,29 +154,112 @@ export class WorkflowControlClient {
     signal?: AbortSignal,
   ): Promise<void> {
     const deadline = Date.now() + CONTROL_WAIT_TIMEOUT_MS;
-    let nextWakeAt = 0;
-    for (;;) {
-      const database = WorkflowRunDatabase.open(entry.paths.database);
-      let request;
-      try { request = database.readControlRequest(requestId); }
-      finally { database.close(); }
-      if (!request) throw new Error(`Workflow control request ${requestId} disappeared`);
-      if (request.status === "processed") return;
-      if (request.status === "rejected") {
-        throw new Error(
-          typeof request.reason?.summary === "string"
-            ? request.reason.summary
-            : `Workflow ${request.kind} request was rejected`,
+    const changes = new SqliteChangeWaiter(entry.paths.database);
+    let database: WorkflowRunDatabaseReader;
+    try {
+      database = WorkflowRunDatabaseReader.open(entry.paths.database);
+    } catch (error) {
+      changes.close();
+      throw error;
+    }
+    let dataVersion = database.dataVersion();
+    try {
+      let launched = false;
+      for (;;) {
+        const request = database.readControlRequest(requestId);
+        if (!request) {
+          throw new Error(
+            `Workflow control request ${requestId} disappeared`,
+          );
+        }
+        if (request.status === "processed") return;
+        if (request.status === "rejected") {
+          throw new Error(
+            typeof request.reason?.summary === "string"
+              ? request.reason.summary
+              : `Workflow ${request.kind} request was rejected`,
+          );
+        }
+        if (signal?.aborted) {
+          throw signal.reason
+            ?? new Error("Workflow control wait aborted");
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw new Error(
+            `Workflow ${request.kind} request did not settle`,
+          );
+        }
+        if (!launched) {
+          await this.wake(entry);
+          launched = true;
+          continue;
+        }
+
+        const controller = new AbortController();
+        const abort = () => controller.abort(
+          signal?.reason ?? new Error("Workflow control wait aborted"),
         );
-      }
-      if (signal?.aborted) throw signal.reason ?? new Error("Workflow control wait aborted");
-      const now = Date.now();
-      if (now >= deadline) throw new Error(`Workflow ${request.kind} request did not settle`);
-      if (now >= nextWakeAt) {
+        signal?.addEventListener("abort", abort, { once: true });
+        if (signal?.aborted) abort();
+        let progress:
+          | {
+              kind: "database";
+              wait: Awaited<
+                ReturnType<SqliteChangeWaiter["waitForCommit"]>
+              >;
+            }
+          | {
+              kind: "coordinator";
+              inactive: Awaited<
+                ReturnType<WorkflowCoordinatorRuntime["waitForInactive"]>
+              >;
+            };
+        try {
+          progress = await Promise.race([
+            changes.waitForCommit(database, dataVersion, {
+              timeoutMs: remaining,
+              signal: controller.signal,
+            }).then(wait => ({ kind: "database" as const, wait })),
+            this.coordinator.waitForInactive(
+              entry.paths.root,
+              remaining,
+              controller.signal,
+            ).then(inactive => ({
+              kind: "coordinator" as const,
+              inactive,
+            })),
+          ]);
+        } finally {
+          controller.abort();
+          signal?.removeEventListener("abort", abort);
+        }
+        if (signal?.aborted) {
+          throw signal.reason
+            ?? new Error("Workflow control wait aborted");
+        }
+        if (progress.kind === "database") {
+          if (progress.wait.kind === "changed") {
+            dataVersion = progress.wait.dataVersion;
+            continue;
+          }
+          if (progress.wait.kind === "aborted") {
+            throw new Error("Workflow control wait aborted");
+          }
+          throw new Error(
+            `Workflow ${request.kind} request did not settle`,
+          );
+        }
+        if (!progress.inactive) {
+          throw new Error(
+            `Workflow ${request.kind} request did not settle`,
+          );
+        }
         await this.wake(entry);
-        nextWakeAt = Date.now() + CONTROL_WAKE_RETRY_MS;
       }
-      await delay(CONTROL_POLL_INTERVAL_MS, signal);
+    } finally {
+      database.close();
+      changes.close();
     }
   }
 
@@ -218,16 +303,4 @@ function resolveOperation(database: WorkflowRunDatabase, reference: string) {
 
 function safeActor(value: string): string {
   return Array.from(value.replace(/[^A-Za-z0-9._:@+-]/gu, "-")).slice(0, 128).join("") || "primary-session";
-}
-
-async function delay(milliseconds: number, signal?: AbortSignal): Promise<void> {
-  await new Promise<void>(resolve => {
-    const timer = setTimeout(done, milliseconds);
-    signal?.addEventListener("abort", done, { once: true });
-    function done() {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", done);
-      resolve();
-    }
-  });
 }
