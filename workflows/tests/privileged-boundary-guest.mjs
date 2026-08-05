@@ -506,9 +506,13 @@ async function sourceSnapshot(input) {
   const [
     { workflowPrivilegedLaunchPolicyFromEnvironment },
     { normalizeWorkflowPrivilegedSourceSnapshot },
+    { BtrfsNativeHelper },
+    { stableJson },
   ] = await Promise.all([
     load(release, "src/runtime/privileged-run-binding.js"),
     load(release, "src/runtime/privileged-physical-broker.js"),
+    load(release, "src/workspaces/btrfs-native.js"),
+    load(release, "src/utils/stable-json.js"),
   ]);
   const policy = workflowPrivilegedLaunchPolicyFromEnvironment();
   const receiptPath = path.join(
@@ -519,6 +523,41 @@ async function sourceSnapshot(input) {
   const receipt = normalizeWorkflowPrivilegedSourceSnapshot(
     JSON.parse(source),
   );
+  const helper = new BtrfsNativeHelper({
+    helperPath: path.join(
+      release,
+      "native",
+      "workflow-btrfs-helper-client",
+    ),
+  });
+  const snapshotRoots = [{
+    objectRoot: receipt.objectRoot,
+    snapshot: receipt.snapshot,
+  }, ...receipt.auxiliaryRoots.map(root => ({
+    objectRoot: root.objectRoot,
+    snapshot: root.snapshot,
+  }))];
+  const filesystems = new Map();
+  for (const root of snapshotRoots) {
+    filesystems.set(
+      [
+        root.snapshot.filesystemUuid,
+        root.snapshot.metadataUuid,
+      ].join("\0"),
+      root.objectRoot,
+    );
+  }
+  await Promise.all([...filesystems.values()].map(root =>
+    helper.sync(root)));
+  const settledSnapshots = await Promise.all(snapshotRoots.map(root =>
+    helper.inspect(root.objectRoot)));
+  if (settledSnapshots.some((inspection, index) =>
+    stableJson(inspection) !== stableJson(snapshotRoots[index].snapshot)
+  )) {
+    throw new Error(
+      "Guest source snapshot inspection changed after filesystem sync",
+    );
+  }
   const liveValuePath = path.join(
     receipt.ancestorRoot,
     receipt.projectRelative === "."
@@ -567,6 +606,9 @@ async function sourceSnapshot(input) {
     cwdRelative: receipt.cwdRelative,
     snapshotValue: snapshotAfter,
     receiptHash: receipt.receiptHash,
+    settledGenerations: settledSnapshots.map(
+      inspection => inspection.generation,
+    ),
     auxiliarySnapshots,
   };
 }

@@ -255,9 +255,8 @@ export class WorkflowPrivilegedPhysicalBroker {
     });
     const {
       snapshotIoctlErrno,
-      ...snapshot
+      ...createdSnapshot
     } = snapshotResult;
-    input.onStage?.("source-q");
     const objectRoot = path.join(objectParent, objectId);
     const projectRoot = semanticRoot(
       objectRoot,
@@ -267,6 +266,35 @@ export class WorkflowPrivilegedPhysicalBroker {
       projectRoot,
       prepared.ancestor.cwdRelative,
     );
+    const createdAuxiliaryRoots = await Promise.all(
+      input.projectStores.auxiliary.map(auxiliary =>
+        this.snapshotAuxiliarySource(input, auxiliary)),
+    );
+    const settledSnapshots = await this.settleSourceSnapshots([
+      {
+        label: "primary",
+        objectRoot,
+        snapshot: createdSnapshot,
+      },
+      ...createdAuxiliaryRoots.map(root => ({
+        label: `auxiliary ${root.semanticPath}`,
+        objectRoot: root.objectRoot,
+        snapshot: root.snapshot,
+      })),
+    ], input.signal);
+    const snapshot = settledSnapshots[0]!;
+    const auxiliaryRoots = createdAuxiliaryRoots.map((root, index) => {
+      const { rootHash: _rootHash, ...createdBody } = root;
+      const body = {
+        ...createdBody,
+        snapshot: settledSnapshots[index + 1]!,
+      };
+      return {
+        ...body,
+        rootHash: stableHash(body),
+      };
+    });
+    input.onStage?.("source-q");
     await Promise.all([
       assertExactDirectory(projectRoot, "snapshotted project root"),
       assertExactDirectory(projectCwd, "snapshotted project cwd"),
@@ -293,10 +321,7 @@ export class WorkflowPrivilegedPhysicalBroker {
       ),
       snapshot,
       snapshotIoctlErrno,
-      auxiliaryRoots: await Promise.all(
-        input.projectStores.auxiliary.map(auxiliary =>
-          this.snapshotAuxiliarySource(input, auxiliary)),
-      ),
+      auxiliaryRoots,
       createdAt: (input.now?.() ?? new Date()).toISOString(),
     };
     const receipt = normalizeWorkflowPrivilegedSourceSnapshot({
@@ -306,6 +331,25 @@ export class WorkflowPrivilegedPhysicalBroker {
     await writeCanonicalNew(receiptPath, receipt);
     input.onStage?.("source-receipt");
     return receipt;
+  }
+
+  private async settleSourceSnapshots(
+    snapshots: Array<{
+      label: string;
+      objectRoot: string;
+      snapshot: BtrfsSubvolumeInspection;
+    }>,
+    signal?: AbortSignal,
+  ): Promise<BtrfsSubvolumeInspection[]> {
+    // Snapshot creation commits its transaction before the ioctl returns, but
+    // a later Q on the same filesystem can advance an earlier Q's root-item
+    // generation. Seal every inspection only after all primary and auxiliary
+    // Q snapshots have finished.
+    return await Promise.all(snapshots.map(async entry => {
+      const settled = await this.helper.inspect(entry.objectRoot, signal);
+      assertSettledSourceSnapshot(entry.snapshot, settled, entry.label);
+      return settled;
+    }));
   }
 
   private async validateSourceSnapshot(
@@ -528,6 +572,24 @@ export class WorkflowPrivilegedPhysicalBroker {
     await assertExactDirectory(
       receipt.projectRoot,
       `auxiliary source ${prepared.semanticPath}`,
+    );
+  }
+}
+
+function assertSettledSourceSnapshot(
+  created: BtrfsSubvolumeInspection,
+  settled: BtrfsSubvolumeInspection,
+  label: string,
+): void {
+  if (
+    BigInt(settled.generation) < BigInt(created.generation)
+    || stableJson(settled) !== stableJson({
+      ...created,
+      generation: settled.generation,
+    })
+  ) {
+    throw new Error(
+      `Privileged ${label} source changed while synchronizing Q`,
     );
   }
 }
