@@ -575,6 +575,7 @@ async function terminalCleanup(input) {
   if ((process.geteuid?.() ?? -1) !== 0) {
     throw new Error("Guest terminal cleanup acceptance requires root");
   }
+  await assertEffectiveCapabilityAbsent(1, "CAP_DAC_OVERRIDE");
   await assertEffectiveCapabilityAbsent(21, "CAP_SYS_ADMIN");
   const release = exactAbsolute(input.get("--release"), "release");
   const runId = input.get("--run-id");

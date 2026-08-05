@@ -251,6 +251,7 @@ export async function reconcileWorkflowProposalTerminalCleanup(input: {
     const physical = await WorkflowPrivilegedPhysicalClient.open(
       exactReleaseRoot(input.releaseRoot),
     );
+    await retireTerminalAuxiliaryReceipts(evidence, source);
     await retireTerminalObjects({
       evidence,
       source,
@@ -258,7 +259,7 @@ export async function reconcileWorkflowProposalTerminalCleanup(input: {
       physical,
       signal: input.signal,
     });
-    await removeTerminalStorage(evidence, source);
+    await removeTerminalStorage(source);
     const body = {
       format: "pi-workflow-proposal-terminal-cleanup" as const,
       formatVersion: 1 as const,
@@ -1155,46 +1156,122 @@ async function assertNoUnknownObjects(
   }
 }
 
-async function removeTerminalStorage(
+/**
+ * Auxiliary receipts are written by the storage identity while a proposal is
+ * active. Once root-owned terminal evidence is durable, transfer the receipt
+ * directory to root before removing its exact entries. The ownership transfer
+ * is the durable boundary between active semantic state and terminal physical
+ * retirement.
+ *
+ * Both accepted ownership states are intentional: storage ownership is the
+ * initial state, while root ownership means an earlier cleanup stopped after
+ * claiming some or all receipt directories. No DAC override is required in
+ * either case.
+ */
+async function retireTerminalAuxiliaryReceipts(
   evidence: WorkflowProposalTerminalEvidence,
   source: WorkflowPrivilegedSourceSnapshot,
 ): Promise<void> {
   for (const auxiliary of source.auxiliaryRoots) {
     const receipts = path.join(auxiliary.storageRoot, "receipts");
-    const expected = new Set(
-      evidence.objects.filter(object =>
-        object.semanticRoot === auxiliary.semanticPath
-        && object.role !== "Q")
-        .map(object => `${object.objectId}.json`),
-    );
-    let names: string[] = [];
+    let directory: fs.promises.FileHandle;
     try {
-      names = await fs.promises.readdir(receipts);
+      directory = await fs.promises.open(
+        receipts,
+        fs.constants.O_RDONLY
+          | fs.constants.O_DIRECTORY
+          | fs.constants.O_NOFOLLOW,
+      );
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
     }
-    for (const name of names) {
-      if (!/^obj_[a-f0-9]{32}\.json$/u.test(name) || !expected.has(name)) {
+    try {
+      let status = await directory.stat();
+      const storageOwned = exactDirectoryStatus(
+        status,
+        1_000,
+        1_000,
+        0o700,
+      );
+      if (
+        !storageOwned
+        && !exactDirectoryStatus(status, 0, 0, 0o700)
+      ) {
         throw new Error(
-          `Auxiliary terminal receipt directory contains unknown ${name}`,
+          "Auxiliary terminal receipt directory has unsafe custody",
         );
       }
-      const target = path.join(receipts, name);
-      const status = await fs.promises.lstat(target);
-      if (
-        !status.isFile()
-        || status.isSymbolicLink()
-        || status.nlink !== 1
-        || status.uid !== 1_000
-        || status.gid !== 1_000
-        || (status.mode & 0o7777) !== 0o600
-      ) {
-        throw new Error("Auxiliary terminal receipt is unsafe");
+      if (storageOwned) {
+        await directory.chown(0, 0);
+        await directory.chmod(0o700);
+        await directory.sync();
+        status = await directory.stat();
+        if (!exactDirectoryStatus(status, 0, 0, 0o700)) {
+          throw new Error(
+            "Auxiliary terminal receipt directory custody did not transfer",
+          );
+        }
       }
-      await fs.promises.unlink(target);
+
+      const expected = new Map(
+        evidence.objects.filter(object =>
+          object.semanticRoot === auxiliary.semanticPath
+          && object.role !== "Q")
+          .map(object => [`${object.objectId}.json`, object]),
+      );
+      const names = await fs.promises.readdir(receipts);
+      for (const name of names) {
+        const object = expected.get(name);
+        if (!object || !/^obj_[a-f0-9]{32}\.json$/u.test(name)) {
+          throw new Error(
+            `Auxiliary terminal receipt directory contains unknown ${name}`,
+          );
+        }
+        const target = path.join(receipts, name);
+        const record = await readWorkflowAuxiliaryObjectRecord(target);
+        if (
+          !record
+          || record.semanticPath !== auxiliary.semanticPath
+          || record.binding.objectId !== object.objectId
+          || record.binding.role !== object.role
+          || record.binding.bindingHash !== object.bindingHash
+          || record.receipt.receiptHash !== object.receiptHash
+          || record.receipt.authorityHash !== object.authorityHash
+          || record.receipt.inspectionHash !== object.inspectionHash
+          || record.receipt.readOnly !== object.readOnly
+          || stableJson(record.receipt.authority)
+            !== stableJson(object.authority)
+        ) {
+          throw new Error(
+            `Auxiliary terminal receipt ${name} changed authority`,
+          );
+        }
+        await fs.promises.unlink(target);
+      }
+      await directory.sync();
+    } finally {
+      await directory.close();
     }
   }
+}
 
+function exactDirectoryStatus(
+  status: fs.Stats,
+  uid: number,
+  gid: number,
+  mode: number,
+): boolean {
+  return status.isDirectory()
+    && !status.isSymbolicLink()
+    && status.uid === uid
+    && status.gid === gid
+    && (status.mode & 0o7777) === mode;
+}
+
+async function removeTerminalStorage(
+  source: WorkflowPrivilegedSourceSnapshot,
+): Promise<void> {
   const directories = new Set<string>();
   for (const storageRoot of terminalStorageRoots(source)) {
     directories.add(path.join(storageRoot, "receipts"));
