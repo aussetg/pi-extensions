@@ -168,27 +168,35 @@ capabilities fail closed.
 ## Agent execution and credentials
 
 Each logical agent has a pinned profile, exact provider/model/thinking route,
-fixed tool schemas, workspace authority, and network authority. The visible
-tools are the intersection of:
+fixed mediated tool schemas, workspace authority, and network authority. The
+core visible tools are the intersection of:
 
 1. the profile's maximum tool set;
 2. admitted snapshot/proposal and mediated-network authority; and
 3. the executor's fixed catalog.
 
-Agent sessions never receive the `workflow` tool. The SDK worker uses
-in-memory Pi settings, an explicit resource loader, and a run-owned parentless
-session. It does not discover ambient extensions, skills, prompts, themes, or
-project context.
+The worker also loads enabled trusted user and project Pi extensions from
+read-only resources. Their event handlers and registered tools are active;
+fixed mediated tools win name collisions. The workflow extension and the
+reserved `workflow` and `workflow_draft` tools are always excluded. Skills,
+prompts, themes, and project context are not discovered.
+
+Extension code is trusted arbitrary code, not model capability data. An
+extension can broaden shell, network, and read behavior within the hardened
+agent service. Extension selection is not yet an immutable per-profile
+allowlist or semantic replay identity. Do not enable an extension for workers
+unless its authority is acceptable for every workflow profile.
 
 Workers run in hardened systemd services. Proposal providers receive only a
 read-only semantic workspace; mutation crosses a bounded coordinator protocol
 to UID-2000 writer service. Local read tools are bounded mediators.
 `workspace_command` starts a separate networkless service.
 
-The agent service retains network access for provider transport. The model
-does not receive an arbitrary network or shell tool. Kagi search/fetch is
-coordinator-mediated. This is capability containment, not a general outbound
-firewall for trusted provider runtime code.
+The agent service retains network access for provider transport. The fixed
+workflow catalog exposes only coordinator-mediated Kagi search/fetch and a
+separate networkless `workspace_command`; trusted extensions can add broader
+tools. This is capability containment for the fixed catalog, not a general
+outbound firewall or an extension sandbox.
 
 The coordinator forwards only a fixed set of provider environment variables.
 The worker mounts the agent directory read-only and copies the selected

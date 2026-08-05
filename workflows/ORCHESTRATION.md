@@ -236,15 +236,19 @@ Each agent operation pins:
 - output schema and artifact limits; and
 - cgroup and process policy.
 
-The SDK worker uses in-memory Pi settings, an explicit resource loader, and a
-run-owned parentless session. It does not discover ambient extensions, skills,
-prompts, themes, or project context.
+The SDK worker uses in-memory execution settings, an explicit Pi resource
+loader, and a run-owned parentless session. It loads enabled trusted user and
+project extensions, including their handlers and tools, from read-only
+resources. It excludes the workflow extension and the reserved `workflow` and
+`workflow_draft` tools. It does not discover skills, prompts, themes, or
+project context. Extension selection is currently global rather than a
+profile-specific immutable allowlist.
 
 Proposal providers receive a read-only project view. Mutation goes through the
 separate writer service. Local `read`, `grep`, `find`, and `ls` are bounded
 workspace mediators. `workspace_command` starts a separate networkless
-service. Web tools are coordinator-mediated; there is no arbitrary network or
-shell tool in the model catalog.
+service. Fixed web tools are coordinator-mediated. Trusted extensions can add
+broader shell, network, or read tools within the hardened agent service.
 
 Success requires a committed `finish_work` receipt whose payload validates
 against the admitted schema. Progress, logs, and artifacts are evidence but
