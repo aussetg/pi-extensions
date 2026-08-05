@@ -220,6 +220,14 @@ Pause, resume, stop, stop-effect, and `flow.ask()` responses are database
 requests. The coordinator drains them and exits at a durable
 waiting/paused/terminal boundary.
 
+SQLite remains the durable control authority. The coordinator watches the
+database directory through Linux `inotify` and compares
+`PRAGMA data_version`, so commits from another connection wake it while its
+own persistence does not cause control-queue scans. The 60-second coordinator
+heartbeat includes a recovery drain for a lost filesystem notification.
+Control clients wait on the same commit edge and race it against event-driven
+systemd inactivity, relaunching a coordinator only after its prior unit exits.
+
 Human control belongs to the primary Pi session or exact RPC challenge. Model
 tools cannot promote drafts, create schedules, answer questions, or delete
 runs.
