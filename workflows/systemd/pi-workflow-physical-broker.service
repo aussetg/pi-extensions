@@ -23,8 +23,9 @@ RestrictAddressFamilies=AF_UNIX
 SystemCallArchitectures=native
 # Retirement receives one descriptor for an already-open exact object parent.
 # View requests admit only the fixed command grammar and execute only the
-# installed reviewed native worker. This is the only long-lived process that
-# retains host CAP_SYS_ADMIN.
+# installed reviewed native worker. The systemd worker drops all capabilities
+# before making fixed direct D-Bus calls. This is the only long-lived process
+# that retains host CAP_SYS_ADMIN.
 CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SETGID CAP_SETFCAP CAP_SETPCAP CAP_SETUID CAP_SYS_ADMIN
 AmbientCapabilities=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SETGID CAP_SETFCAP CAP_SETPCAP CAP_SETUID CAP_SYS_ADMIN
 TasksMax=64

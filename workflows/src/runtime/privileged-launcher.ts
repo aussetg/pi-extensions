@@ -56,8 +56,7 @@ export async function launchWorkflowPrivilegedProposalCoordinator(
   runId: string,
   options: {
     policy?: WorkflowPrivilegedLaunchPolicy;
-    systemdRunPath?: string;
-    systemctlPath?: string;
+    systemdManagerPath?: string;
     nodePath?: string;
     release?: VerifiedWorkflowRelease;
     physical?: WorkflowPrivilegedPhysicalBroker;
@@ -66,16 +65,13 @@ export async function launchWorkflowPrivilegedProposalCoordinator(
   const timing = launchTiming(runId);
   const policy = options.policy
     ?? workflowPrivilegedLaunchPolicyFromEnvironment();
-  const systemdRunPath = path.resolve(
-    options.systemdRunPath ?? "/usr/bin/systemd-run",
-  );
-  const systemctlPath = path.resolve(
-    options.systemctlPath ?? "/usr/bin/systemctl",
+  const systemdManagerPath = path.resolve(
+    options.systemdManagerPath
+      ?? "/usr/lib/pi-workflows/launcher/workflow-systemd-manager-worker",
   );
   const nodePath = path.resolve(options.nodePath ?? "/usr/bin/node");
   await Promise.all([
-    assertRootExecutable(systemdRunPath),
-    assertRootExecutable(systemctlPath),
+    assertRootExecutable(systemdManagerPath),
     assertRootExecutable(nodePath),
   ]);
   timing.mark("runtime-custody");
@@ -100,7 +96,7 @@ export async function launchWorkflowPrivilegedProposalCoordinator(
   const unit = proposalCoordinatorUnitName(runId);
   const existing = await inspectPrivilegedCoordinatorSystemUnit(
     runId,
-    systemctlPath,
+    systemdManagerPath,
   );
   timing.mark("unit-inspection");
   if (active(existing.activeState)) {
@@ -108,11 +104,11 @@ export async function launchWorkflowPrivilegedProposalCoordinator(
     return { status: "already-active" };
   }
   if (existing.loadState !== "not-found") {
-    await privilegedSystemCommand(systemctlPath, [
+    await privilegedSystemCommand(systemdManagerPath, [
       "stop",
       unit,
     ], 5_000);
-    await privilegedSystemCommand(systemctlPath, [
+    await privilegedSystemCommand(systemdManagerPath, [
       "reset-failed",
       unit,
     ], 5_000);
@@ -124,71 +120,23 @@ export async function launchWorkflowPrivilegedProposalCoordinator(
     "runtime",
     "coordinator-entry.js",
   );
-  const environment: Record<string, string> = {
-    HOME: policy.userHome,
-    LANG: "C.UTF-8",
-    LC_ALL: "C.UTF-8",
-    NODE_NO_WARNINGS: "1",
-    PATH: "/usr/bin",
-    PI_CODING_AGENT_DIR: policy.agentDir,
-    PI_WORKFLOW_COORDINATOR_UNIT: unit,
-    PI_WORKFLOW_PRIVILEGED_ADMISSION: policy.admission,
-    PI_WORKFLOW_PRIVILEGED_BINDING_ROOT: policy.bindingRoot,
-    PI_WORKFLOW_PRIVILEGED_RUN_ROOT: policy.runRoot,
-    PI_WORKFLOW_RELEASE_HASH: policy.releaseHash,
-    PI_WORKFLOW_RELEASE_ATTESTATION: policy.releaseAttestationPath,
-    PI_WORKFLOW_RELEASE_ROOT: policy.releaseRoot,
-    XDG_RUNTIME_DIR: `/run/user/${policy.storageUid}`,
-    DBUS_SESSION_BUS_ADDRESS:
-      `unix:path=/run/user/${policy.storageUid}/bus`,
-  };
   const args = [
-    "--system",
-    "--quiet",
-    "--no-block",
-    "--collect",
-    "--service-type=exec",
-    "--expand-environment=no",
-    `--unit=${unit}`,
-    `--description=pi workflow privileged proposal coordinator ${runId}`,
-    "--property=Type=exec",
-    "--property=ExitType=cgroup",
-    "--property=CollectMode=inactive-or-failed",
-    `--property=User=${policy.storageUid}`,
-    `--property=Group=${policy.storageGid}`,
-    "--property=SupplementaryGroups=",
-    "--property=KillMode=control-group",
-    "--property=TimeoutStopSec=10s",
-    "--property=UMask=0027",
-    "--property=NoNewPrivileges=yes",
-    "--property=CapabilityBoundingSet=",
-    "--property=AmbientCapabilities=",
-    // Mount-namespace properties are intentionally absent. The coordinator
-    // requests fixed idmapped views under /run/user/1000 which PID 1 must see
-    // before it binds them into the UID-2000 writer service.
-    "--property=ProtectClock=yes",
-    "--property=ProtectHostname=yes",
-    "--property=LockPersonality=yes",
-    // RestrictSUIDSGID is intentionally absent. systemd 261 implements it
-    // with a BPF restriction that makes descriptor-safe openat2 return ENOSYS.
-    // NoNewPrivileges still makes set-ID execution inert.
-    "--property=TasksMax=2048",
-    "--property=MemoryMax=8G",
-    "--property=MemorySwapMax=0",
-    "--property=MemoryZSwapMax=0",
-    "--property=CPUQuota=800%",
-    ...Object.entries(environment)
-      .sort(([left], [right]) => left.localeCompare(right))
-      .map(([name, value]) => `--setenv=${name}=${value}`),
-    "--working-directory=/",
-    "--",
+    "launch-coordinator",
+    runId,
     nodePath,
     entryPath,
-    "--run-dir",
     prepared.runDirectory,
+    policy.userHome,
+    policy.agentDir,
+    policy.bindingRoot,
+    policy.runRoot,
+    policy.releaseRoot,
+    policy.releaseHash,
+    policy.releaseAttestationPath,
+    policy.admission,
   ];
   const launched = await privilegedSystemCommand(
-    systemdRunPath,
+    systemdManagerPath,
     args,
     10_000,
   );
@@ -204,7 +152,7 @@ export async function launchWorkflowPrivilegedProposalCoordinator(
     runId,
     policy,
     releaseRoot: prepared.release.root,
-    systemctlPath,
+    systemdManagerPath,
   });
   timing.finish("started");
   return { status: "started" };
@@ -214,17 +162,17 @@ function monitorTerminalCleanup(input: {
   runId: string;
   policy: WorkflowPrivilegedLaunchPolicy;
   releaseRoot: string;
-  systemctlPath: string;
+  systemdManagerPath: string;
 }): void {
   if (terminalCleanupMonitors.has(input.runId)) return;
   const monitor = (async () => {
-    for (let attempt = 0; attempt < 172_800; attempt++) {
-      await delay(250);
-      const state = await inspectPrivilegedCoordinatorSystemUnit(
-        input.runId,
-        input.systemctlPath,
-      );
-      if (active(state.activeState)) continue;
+    const unit = proposalCoordinatorUnitName(input.runId);
+    const settled = await privilegedSystemCommand(
+      input.systemdManagerPath,
+      ["wait", unit, "inactive", "43200000"],
+      43_201_000,
+    );
+    if (settled.code === 0) {
       const results =
         await reconcileWorkflowProposalTerminalCleanupCatalog({
           runRoot: input.policy.runRoot,
@@ -243,7 +191,9 @@ function monitorTerminalCleanup(input: {
       return;
     }
     process.stderr.write(
-      `Privileged terminal cleanup monitor expired for ${input.runId}\n`,
+      `Privileged terminal cleanup monitor expired for ${input.runId}: ${
+        settled.stderr.trim() || `manager status ${String(settled.code)}`
+      }\n`,
     );
   })().catch(error => {
     process.stderr.write(
@@ -413,8 +363,4 @@ function launchTiming(runId: string): {
 
 function milliseconds(value: number): number {
   return Math.round(value * 1_000) / 1_000;
-}
-
-function delay(milliseconds: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, milliseconds));
 }

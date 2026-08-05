@@ -81,31 +81,36 @@ implements WorkflowPrivilegedLaunchTransport {
 
 export class SystemdWorkflowPrivilegedCoordinatorInspector
 implements WorkflowPrivilegedCoordinatorInspector {
-  private readonly systemctlPath: string;
+  private readonly managerPath: string;
 
-  constructor(options: { systemctlPath?: string } = {}) {
-    this.systemctlPath = options.systemctlPath ?? "/usr/bin/systemctl";
+  constructor(options: { managerPath?: string } = {}) {
+    this.managerPath = options.managerPath
+      ?? "/usr/lib/pi-workflows/launcher/workflow-systemd-manager-worker";
   }
 
   async inspect(runId: string): Promise<WorkflowUnitState> {
     const unit = proposalCoordinatorUnitName(runId);
-    const result = await commandResult(this.systemctlPath, [
-      "show",
+    const result = await commandResult(this.managerPath, [
+      "inspect",
       unit,
-      "--property=Description,LoadState,ActiveState,SubState,Result,MainPID,ControlGroup,InvocationID,ExecMainCode,ExecMainStatus",
-      "--no-pager",
     ], 2_000);
-    if (result.code !== 0) return missingState(unit);
+    if (result.code !== 0) {
+      throw new Error(
+        result.stderr.trim()
+        || `Could not inspect privileged coordinator ${unit}`,
+      );
+    }
     return unitState(unit, result.stdout);
   }
 }
 
 export async function inspectPrivilegedCoordinatorSystemUnit(
   runId: string,
-  systemctlPath = "/usr/bin/systemctl",
+  managerPath =
+    "/usr/lib/pi-workflows/launcher/workflow-systemd-manager-worker",
 ): Promise<WorkflowUnitState> {
   return await new SystemdWorkflowPrivilegedCoordinatorInspector({
-    systemctlPath,
+    managerPath,
   }).inspect(runId);
 }
 
@@ -205,16 +210,6 @@ function nonnegative(
   return Number.isSafeInteger(parsed) && parsed >= 0
     ? { [key]: parsed }
     : {};
-}
-
-function missingState(unit: string): WorkflowUnitState {
-  return {
-    unit,
-    loadState: "not-found",
-    activeState: "inactive",
-    subState: "dead",
-    result: "success",
-  };
 }
 
 function boundedInteger(

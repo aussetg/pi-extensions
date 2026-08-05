@@ -152,10 +152,10 @@ implements ProposalCodingPhysicalBoundary {
   private physicalClient?: Promise<WorkflowPrivilegedPhysicalClient>;
   private readonly command = new SandboxedCommandExecutor();
   private readonly systemd = new SystemdSystemWriterController({
-    systemctlPath: path.join(
+    managerPath: path.join(
       this.nativeRoot,
       "native",
-      "workflow-systemctl-client",
+      "workflow-systemd-client",
     ),
   });
   private writerRuntime?: WriterRuntime;

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { spawn } from "node:child_process";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   UnixWorkflowPrivilegedLaunchTransport,
@@ -27,6 +28,21 @@ afterEach(async () => {
 });
 
 describe("privileged workflow boundary", () => {
+  it("uses the reviewed direct D-Bus manager for typed read-only inspection", async () => {
+    const manager = path.resolve(
+      "dist/native/workflow-systemd-manager-worker",
+    );
+    const unit =
+      "pi-workflow-proposal-coordinator-00000000000000000000000000000000.service";
+    const inspected = await command(manager, ["inspect", unit]);
+    expect(inspected).toMatchObject({ code: 0, stderr: "" });
+    expect(inspected.stdout).toContain(`Unit=${unit}\n`);
+    expect(inspected.stdout).toContain("LoadState=not-found\n");
+    expect(inspected.stdout).toContain("ActiveState=inactive\n");
+    const rejected = await command(manager, ["stop", unit]);
+    expect(rejected.code).toBe(2);
+  });
+
   it("verifies one complete deterministic release inventory", async () => {
     const release = await verifyWorkflowRelease(path.resolve("dist"));
     expect(release.manifest).toMatchObject({
@@ -62,7 +78,13 @@ describe("privileged workflow boundary", () => {
       "native/workflow-btrfs-helper-worker",
     );
     expect(release.manifest.files.map(entry => entry.path)).toContain(
-      "native/workflow-systemctl-client",
+      "native/workflow-systemd-client",
+    );
+    expect(release.manifest.files.map(entry => entry.path)).toContain(
+      "native/workflow-systemd-manager-worker",
+    );
+    expect(release.manifest.files.map(entry => entry.path)).toContain(
+      "native/systemd-manager.json",
     );
     expect(release.manifest.files.map(entry => entry.path)).toContain(
       "systemd/pi-workflow-physical-broker.socket",
@@ -148,6 +170,11 @@ describe("privileged workflow boundary", () => {
       operations: Array<{
         operation: string;
         callerCapabilities: string[];
+        clients?: Array<{
+          role: string;
+          file: string;
+          workerFile: string;
+        }>;
       }>;
     };
     expect(physicalApi.broker.capabilities).toEqual([
@@ -185,6 +212,53 @@ describe("privileged workflow boundary", () => {
         callerCapabilities: [],
       }),
     );
+    const execution = physicalApi.operations.find(
+      operation =>
+        operation.operation === "execute-reviewed-physical-worker",
+    );
+    expect(execution?.clients).toContainEqual(
+      expect.objectContaining({
+        role: "systemd",
+        file: "workflow-systemd-client",
+        workerFile: "workflow-systemd-manager-worker",
+      }),
+    );
+    expect(execution?.clients).not.toContainEqual(
+      expect.objectContaining({ workerFile: "/usr/bin/systemctl" }),
+    );
+    const systemdManager = JSON.parse(await fs.promises.readFile(
+      path.join(release.root, "native", "systemd-manager.json"),
+      "utf8",
+    )) as {
+      bus: { transport: string };
+      methods: string[];
+      coordinator: {
+        uid: number;
+        gid: number;
+        capabilities: string[];
+        noNewPrivileges: boolean;
+        productionAdmission: boolean;
+      };
+    };
+    expect(systemdManager).toMatchObject({
+      bus: { transport: "sd-bus-system" },
+      coordinator: {
+        uid: 1000,
+        gid: 1000,
+        capabilities: [],
+        noNewPrivileges: true,
+        productionAdmission: false,
+      },
+    });
+    expect(systemdManager.methods).toEqual([
+      "FreezeUnit",
+      "GetUnit",
+      "KillUnit",
+      "ResetFailedUnit",
+      "StartTransientUnit",
+      "StopUnit",
+      "ThawUnit",
+    ]);
     const privilegedLauncher = await fs.promises.readFile(
       path.join(
         release.root,
@@ -194,39 +268,16 @@ describe("privileged workflow boundary", () => {
       ),
       "utf8",
     );
+    expect(privilegedLauncher).toContain('"launch-coordinator"');
     expect(privilegedLauncher).toContain(
-      '"--property=NoNewPrivileges=yes"',
+      "workflow-systemd-manager-worker",
     );
-    expect(privilegedLauncher).toContain(
-      "`--property=User=${policy.storageUid}`",
-    );
-    expect(privilegedLauncher).toContain(
-      '"--property=AmbientCapabilities="',
-    );
-    expect(privilegedLauncher).not.toContain(
-      '"--property=User=root"',
-    );
-    expect(privilegedLauncher).not.toContain(
-      '"--property=AmbientCapabilities=CAP_',
-    );
+    expect(privilegedLauncher).not.toContain("/usr/bin/systemd-run");
+    expect(privilegedLauncher).not.toContain("/usr/bin/systemctl");
+    expect(privilegedLauncher).not.toContain('"--property=');
     expect(privilegedLauncher).toContain(
       "physical.ensureProjectStores(prepared.proposalContext, prepared.projectBinding)",
     );
-    expect(privilegedLauncher).not.toContain(
-      '"--property=RestrictSUIDSGID=yes"',
-    );
-    for (const property of [
-      "PrivateIPC",
-      "PrivateTmp",
-      "ProtectControlGroups",
-      "ProtectKernelLogs",
-      "ProtectKernelModules",
-      "ProtectKernelTunables",
-    ]) {
-      expect(privilegedLauncher).not.toContain(
-        `"--property=${property}=yes"`,
-      );
-    }
 
     const root = await fs.promises.mkdtemp(
       path.join(os.tmpdir(), "workflow-release-"),
@@ -341,3 +392,28 @@ describe("privileged workflow boundary", () => {
     }
   });
 });
+
+async function command(
+  executable: string,
+  argv: string[],
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  const child = spawn(executable, argv, {
+    cwd: "/",
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { PATH: "/usr/bin", LANG: "C.UTF-8", LC_ALL: "C.UTF-8" },
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", chunk => {
+    stdout += chunk;
+  });
+  child.stderr.on("data", chunk => {
+    stderr += chunk;
+  });
+  return await new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", code => resolve({ code, stdout, stderr }));
+  });
+}

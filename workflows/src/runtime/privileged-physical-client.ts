@@ -300,9 +300,9 @@ async function readPhysicalApi(
         workerFile: "workflow-btrfs-helper-worker",
       },
       {
-        role: "systemctl",
-        file: "workflow-systemctl-client",
-        workerFile: "/usr/bin/systemctl",
+        role: "systemd",
+        file: "workflow-systemd-client",
+        workerFile: "workflow-systemd-manager-worker",
       },
       {
         role: "writer",

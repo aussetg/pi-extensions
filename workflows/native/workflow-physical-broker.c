@@ -25,7 +25,8 @@
 	"/usr/lib/pi-workflows/launcher/workflow-proposal-inventory-runner-worker"
 #define PUBLISHER_WORKER_PATH \
 	"/usr/lib/pi-workflows/launcher/workflow-proposal-publisher-runner-worker"
-#define SYSTEMCTL_WORKER_PATH "/usr/bin/systemctl"
+#define SYSTEMD_WORKER_PATH \
+	"/usr/lib/pi-workflows/launcher/workflow-systemd-manager-worker"
 #define MAXIMUM_DESCRIPTORS 8U
 
 struct retirement_request {
@@ -536,28 +537,26 @@ static bool proposal_system_unit(const char *unit)
 	return false;
 }
 
-static bool exact_systemctl(size_t argc, char **argv)
+static bool exact_systemd(size_t argc, char **argv)
 {
 	if (argc == 2 &&
-	    (strcmp(argv[0], "freeze") == 0 ||
+	    (strcmp(argv[0], "inspect") == 0 ||
+	     strcmp(argv[0], "freeze") == 0 ||
 	     strcmp(argv[0], "thaw") == 0 ||
 	     strcmp(argv[0], "stop") == 0 ||
-	     strcmp(argv[0], "reset-failed") == 0))
+	     strcmp(argv[0], "reset-failed") == 0 ||
+	     strcmp(argv[0], "kill-term") == 0 ||
+	     strcmp(argv[0], "kill-kill") == 0))
 		return proposal_system_unit(argv[1]);
-	if (argc == 4 && strcmp(argv[0], "kill") == 0 &&
-	    strcmp(argv[1], "--kill-whom=all") == 0 &&
-	    (strcmp(argv[2], "--signal=SIGTERM") == 0 ||
-	     strcmp(argv[2], "--signal=SIGKILL") == 0))
-		return proposal_system_unit(argv[3]);
-	if (argc == 4 && strcmp(argv[0], "show") == 0 &&
+	if (argc == 4 && strcmp(argv[0], "wait") == 0 &&
 	    proposal_system_unit(argv[1]) &&
-	    strcmp(
-		    argv[2],
-		    "--property=Description,LoadState,ActiveState,SubState,"
-		    "Result,MainPID,ControlGroup,InvocationID,FreezerState,"
-		    "ExecMainCode,ExecMainStatus") == 0 &&
-	    strcmp(argv[3], "--no-pager") == 0)
-		return true;
+	    (strcmp(argv[2], "inactive") == 0 ||
+	     strcmp(argv[2], "absent") == 0 ||
+	     strcmp(argv[2], "frozen") == 0)) {
+		uint64_t timeout = 0;
+		return broker_parse_u64(
+			argv[3], 1, UINT64_C(30000), &timeout);
+	}
 	return false;
 }
 
@@ -612,10 +611,10 @@ static int parse_exec_request(
 		request->worker = PUBLISHER_WORKER_PATH;
 		if (descriptor_count != 5)
 			return EPROTO;
-	} else if (strcmp(role, "systemctl") == 0) {
-		request->worker = SYSTEMCTL_WORKER_PATH;
+	} else if (strcmp(role, "systemd") == 0) {
+		request->worker = SYSTEMD_WORKER_PATH;
 		if (descriptor_count != 3 ||
-		    !exact_systemctl(request->argc, request->argv))
+		    !exact_systemd(request->argc, request->argv))
 			return EPROTO;
 	} else {
 		return EINVAL;

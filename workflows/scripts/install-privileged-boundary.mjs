@@ -68,6 +68,7 @@ await installRegular(
 );
 for (const worker of [
   "workflow-btrfs-helper-worker",
+  "workflow-systemd-manager-worker",
   "workflow-writer-launcher-worker",
   "workflow-proposal-inventory-runner-worker",
   "workflow-proposal-publisher-runner-worker",

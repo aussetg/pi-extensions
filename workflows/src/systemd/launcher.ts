@@ -110,9 +110,8 @@ export interface SystemdUserUnitLauncherOptions {
 }
 
 export interface SystemdSystemWriterControllerOptions {
-  systemctlPath?: string;
+  managerPath?: string;
   cgroupRoot?: string;
-  pollIntervalMs?: number;
   timeoutMs?: number;
 }
 
@@ -431,27 +430,22 @@ export class SystemdUserUnitLauncher {
 }
 
 /**
- * Root-side lifecycle control for dedicated proposal writer and collector
- * system units. It contains no launch or privilege-acquisition path.
+ * Reviewed direct-D-Bus lifecycle control for proposal system units.
+ * A capless semantic caller reaches the fixed root worker through the
+ * descriptor-bound physical broker.
  */
 export class SystemdSystemWriterController {
-  readonly systemctlPath: string;
+  readonly managerPath: string;
   readonly cgroupRoot: string;
-  private readonly pollIntervalMs: number;
   private readonly timeoutMs: number;
 
   constructor(options: SystemdSystemWriterControllerOptions = {}) {
-    this.systemctlPath = path.resolve(
-      options.systemctlPath ?? "/usr/bin/systemctl",
+    this.managerPath = path.resolve(
+      options.managerPath
+        ?? "/usr/lib/pi-workflows/launcher/workflow-systemd-manager-worker",
     );
     this.cgroupRoot = path.resolve(
       options.cgroupRoot ?? "/sys/fs/cgroup",
-    );
-    this.pollIntervalMs = boundedInteger(
-      options.pollIntervalMs ?? 20,
-      "system writer poll interval",
-      5,
-      1_000,
     );
     this.timeoutMs = boundedInteger(
       options.timeoutMs ?? 5_000,
@@ -463,14 +457,17 @@ export class SystemdSystemWriterController {
 
   async inspect(unit: string): Promise<WorkflowUnitState> {
     assertProposalSystemUnitName(unit);
-    const result = await spawnResult(this.systemctlPath, [
-      "show",
+    const result = await spawnResult(this.managerPath, [
+      "inspect",
       unit,
-      "--property=Description,LoadState,ActiveState,SubState,Result,MainPID,ControlGroup,InvocationID,FreezerState,ExecMainCode,ExecMainStatus",
-      "--no-pager",
     ], 2_000);
-    if (result.code !== 0) return missingState(unit);
-    return stateFromSystemctlProperties(unit, result.stdout);
+    if (result.code !== 0) {
+      throw new Error(
+        result.stderr.trim()
+        || `Could not inspect proposal system unit ${unit}`,
+      );
+    }
+    return stateFromManagerProperties(unit, result.stdout);
   }
 
   async freeze(
@@ -482,7 +479,7 @@ export class SystemdSystemWriterController {
     const before = await this.inspect(unit);
     assertFreezableState(before, expectedInvocationId);
     const result = await spawnResult(
-      this.systemctlPath,
+      this.managerPath,
       ["freeze", unit],
       this.timeoutMs,
     );
@@ -491,25 +488,29 @@ export class SystemdSystemWriterController {
         result.stderr.trim() || `Could not freeze proposal writer ${unit}`,
       );
     }
-    const deadline = Date.now() + this.timeoutMs;
-    while (Date.now() < deadline) {
-      const state = await this.inspect(unit);
-      if (
-        state.invocationId !== before.invocationId
-        || state.controlGroup !== before.controlGroup
-      ) {
-        throw new Error(`Proposal writer ${unit} changed while freezing`);
-      }
-      if (state.freezerState === "frozen") {
-        return await frozenSystemCgroupEvidence(
-          state,
-          this.cgroupRoot,
-          () => this.inspect(unit),
-        );
-      }
-      await delay(this.pollIntervalMs);
+    const frozen = await spawnResult(
+      this.managerPath,
+      ["wait", unit, "frozen", String(this.timeoutMs)],
+      this.timeoutMs + 1_000,
+    );
+    if (frozen.code !== 0) {
+      throw new Error(
+        frozen.stderr.trim()
+        || `Timed out freezing proposal writer ${unit}`,
+      );
     }
-    throw new Error(`Timed out freezing proposal writer ${unit}`);
+    const state = stateFromManagerProperties(unit, frozen.stdout);
+    if (
+      state.invocationId !== before.invocationId
+      || state.controlGroup !== before.controlGroup
+    ) {
+      throw new Error(`Proposal writer ${unit} changed while freezing`);
+    }
+    return await frozenSystemCgroupEvidence(
+      state,
+      this.cgroupRoot,
+      () => this.inspect(unit),
+    );
   }
 
   async thaw(unit: string, expectedInvocationId?: string): Promise<void> {
@@ -524,7 +525,7 @@ export class SystemdSystemWriterController {
       throw new Error(`Proposal writer ${unit} changed before thaw`);
     }
     const result = await spawnResult(
-      this.systemctlPath,
+      this.managerPath,
       ["thaw", unit],
       this.timeoutMs,
     );
@@ -550,32 +551,35 @@ export class SystemdSystemWriterController {
       throw new Error(`Proposal writer ${unit} changed before stop`);
     }
     await spawnResult(
-      this.systemctlPath,
+      this.managerPath,
       ["thaw", unit],
       this.timeoutMs,
     );
-    await spawnResult(this.systemctlPath, [
-      "kill", "--kill-whom=all", "--signal=SIGTERM", unit,
+    await spawnResult(this.managerPath, [
+      "kill-term", unit,
     ], this.timeoutMs);
     if (!await this.waitInactive(unit, 2_000, expectedInvocationId)) {
-      await spawnResult(this.systemctlPath, [
-        "kill", "--kill-whom=all", "--signal=SIGKILL", unit,
+      await spawnResult(this.managerPath, [
+        "kill-kill", unit,
       ], this.timeoutMs);
     }
     await spawnResult(
-      this.systemctlPath,
+      this.managerPath,
       ["stop", unit],
       this.timeoutMs,
     );
     await spawnResult(
-      this.systemctlPath,
+      this.managerPath,
       ["reset-failed", unit],
       this.timeoutMs,
     );
-    const deadline = Date.now() + this.timeoutMs;
-    while (Date.now() < deadline) {
-      if ((await this.inspect(unit)).loadState === "not-found") return;
-      await delay(this.pollIntervalMs);
+    const absent = await spawnResult(
+      this.managerPath,
+      ["wait", unit, "absent", String(this.timeoutMs)],
+      this.timeoutMs + 1_000,
+    );
+    if (absent.code === 0) {
+      return;
     }
     throw new Error(`Proposal writer ${unit} was not collected`);
   }
@@ -585,20 +589,23 @@ export class SystemdSystemWriterController {
     timeoutMs: number,
     expectedInvocationId?: string,
   ): Promise<boolean> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      const state = await this.inspect(unit);
-      if (
-        expectedInvocationId !== undefined
-        && state.invocationId !== undefined
-        && state.invocationId !== expectedInvocationId
-      ) {
-        throw new Error(`Proposal writer ${unit} changed while stopping`);
-      }
-      if (!isActive(state)) return true;
-      await delay(this.pollIntervalMs);
+    const result = await spawnResult(
+      this.managerPath,
+      ["wait", unit, "inactive", String(timeoutMs)],
+      timeoutMs + 1_000,
+    );
+    if (result.code !== 0) {
+      return false;
     }
-    return !isActive(await this.inspect(unit));
+    const state = stateFromManagerProperties(unit, result.stdout);
+    if (
+      expectedInvocationId !== undefined
+      && state.invocationId !== undefined
+      && state.invocationId !== expectedInvocationId
+    ) {
+      throw new Error(`Proposal writer ${unit} changed while stopping`);
+    }
+    return true;
   }
 }
 
@@ -830,7 +837,7 @@ function parseProperties(text: string): Record<string, string> {
   return result;
 }
 
-function stateFromSystemctlProperties(
+function stateFromManagerProperties(
   unit: string,
   text: string,
 ): WorkflowUnitState {

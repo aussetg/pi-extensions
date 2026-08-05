@@ -70,10 +70,10 @@ try {
     "native",
     "workflow-btrfs-helper-worker",
   );
-  const systemctlClient = path.join(
+  const systemdClient = path.join(
     temporary,
     "native",
-    "workflow-systemctl-client",
+    "workflow-systemd-client",
   );
   await compileNativeProgram(
     physicalWorkerClientSource,
@@ -82,8 +82,8 @@ try {
   );
   await compileNativeProgram(
     physicalWorkerClientSource,
-    systemctlClient,
-    ['-DWORKER_ROLE="systemctl"'],
+    systemdClient,
+    ['-DWORKER_ROLE="systemd"'],
   );
   await fs.promises.copyFile(helper, helperWorker);
   await fs.promises.chmod(helperWorker, 0o755);
@@ -144,6 +144,16 @@ try {
     "native",
     "workflow-physical-broker",
   );
+  const systemdManagerSource = path.join(
+    root,
+    "native",
+    "workflow-systemd-manager.c",
+  );
+  const systemdManagerWorker = path.join(
+    temporary,
+    "native",
+    "workflow-systemd-manager-worker",
+  );
   const idmapWorkerSource = path.join(
     root,
     "native",
@@ -172,6 +182,11 @@ try {
   await compileNativeProgram(
     path.join(root, "native", "workflow-btrfs-delete-broker.c"),
     deleteBroker,
+  );
+  await compileNativeProgram(
+    systemdManagerSource,
+    systemdManagerWorker,
+    ["-lsystemd"],
   );
   await compileNativeProgram(physicalBrokerSource, physicalBroker);
   await compileNativeProgram(idmapClientSource, idmapHelper);
@@ -370,11 +385,11 @@ try {
               workerSha256: await sha256File(helperWorker),
             },
             {
-              role: "systemctl",
-              file: "workflow-systemctl-client",
-              sha256: await sha256File(systemctlClient),
-              workerFile: "/usr/bin/systemctl",
-              workerSha256: await sha256File("/usr/bin/systemctl"),
+              role: "systemd",
+              file: "workflow-systemd-client",
+              sha256: await sha256File(systemdClient),
+              workerFile: "workflow-systemd-manager-worker",
+              workerSha256: await sha256File(systemdManagerWorker),
             },
             {
               role: "writer",
@@ -401,6 +416,54 @@ try {
           callerCapabilities: [],
         },
       ],
+    })}\n`,
+    { encoding: "utf8", mode: 0o644 },
+  );
+  await fs.promises.writeFile(
+    path.join(temporary, "native", "systemd-manager.json"),
+    `${stableJson({
+      format: "pi-workflow-reviewed-systemd-manager",
+      formatVersion: 1,
+      productionAdmission: false,
+      sourceSha256: await sha256File(systemdManagerSource),
+      workerFile: "workflow-systemd-manager-worker",
+      workerSha256: await sha256File(systemdManagerWorker),
+      clientFile: "workflow-systemd-client",
+      clientSha256: await sha256File(systemdClient),
+      bus: {
+        destination: "org.freedesktop.systemd1",
+        managerPath: "/org/freedesktop/systemd1",
+        managerInterface: "org.freedesktop.systemd1.Manager",
+        transport: "sd-bus-system",
+      },
+      methods: [
+        "FreezeUnit",
+        "GetUnit",
+        "KillUnit",
+        "ResetFailedUnit",
+        "StartTransientUnit",
+        "StopUnit",
+        "ThawUnit",
+      ],
+      commands: [
+        "freeze",
+        "inspect",
+        "kill-kill",
+        "kill-term",
+        "launch-coordinator",
+        "reset-failed",
+        "stop",
+        "thaw",
+        "wait",
+      ],
+      coordinator: {
+        uid: 1000,
+        gid: 1000,
+        supplementaryGroups: [],
+        capabilities: [],
+        noNewPrivileges: true,
+        productionAdmission: false,
+      },
     })}\n`,
     { encoding: "utf8", mode: 0o644 },
   );
