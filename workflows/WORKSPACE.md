@@ -145,11 +145,12 @@ records the exact Q-relative inventory. Evaluators receive only a confined
 read-only checkpoint view.
 
 An accepted experiment leaves its measured state in W and becomes the next
-best-state authority. Rejecting an experiment restores only the caller-admitted
-write prefixes through the mediated writer, captures a fresh verification
-checkpoint, and requires its complete Q-relative inventory hash to match the
-prior accepted checkpoint. A mismatch fails closed. Experiment checkpoints
-are not P, C, F, or accepted source; terminal cleanup retires them.
+best-state authority. Rejecting an experiment restores only changed state
+inside the caller-admitted write prefixes through the mediated writer,
+captures a fresh verification checkpoint, and requires its complete
+Q-relative inventory hash to match the prior accepted checkpoint. A mismatch
+fails closed. Experiment checkpoints are not P, C, F, or accepted source;
+the host retires them before P capture.
 
 ### P — immutable proposal
 

@@ -270,6 +270,12 @@ select only statically reviewed safe write prefixes and a pinned measurement
 profile. It cannot select snapshot paths, restore sources, executables,
 environment, identities, or systemd properties.
 
+Each measurement must be settled exactly once and without an intervening
+workflow operation. Restore staging grants the writer read-only access to one
+host-created archive, restores only Q-relative changed paths within admitted
+prefixes, verifies the resulting immutable inventory, and retires every
+experiment object before P capture.
+
 Any third live state remains untouched and becomes a durable conflict. Live
 apply is serialized, descriptor-confined, and uses no-replace or exchange
 semantics.

@@ -221,11 +221,17 @@ commits `producer_handoff`; intermediate workers cannot settle or capture P.
   best authority or restores the prior accepted checkpoint through the
   mediated writer and verifies the restored Q-relative inventory exactly.
 
+Measurements and settlements are a linear pair: a second measurement cannot
+start while one is unsettled, and no intervening workflow operation may
+separate a measurement from its disposition. Rollback copies only the bounded
+Q-relative paths changed by the candidate or accepted-best checkpoint.
+
 Metric policy, sampling, evaluator, environment, admitted write paths,
 observations, checkpoint authority, disposition, and rollback receipt are
 durable operation evidence. Experiment checkpoints are internal siblings of
-W, never alternate proposal lifecycles. They are retired during physical
-cleanup. The accepted best remains in W for the one final P capture.
+W, never alternate proposal lifecycles. They are retired before P capture,
+with terminal close as a recovery fallback. The accepted best remains in W
+for the one final P capture.
 
 An explicit empty producer handoff is allowed only with
 `intendedPaths: []`. The host then captures and inventories P. Completion
