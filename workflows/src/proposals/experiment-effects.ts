@@ -36,6 +36,7 @@ import {
   WorkflowProposalCodingLifecycle,
 } from "./coding-lifecycle.js";
 import {
+  normalizeExperimentCheckpoint as normalizeProposalCheckpoint,
   normalizeExperimentWritePaths,
   WorkflowProposalCodingPhysicalBoundary,
   type ProposalExperimentCheckpoint,
@@ -174,10 +175,16 @@ implements WorkflowSemanticEffectAdapter {
   ): Promise<JsonValue> {
     const resolved = this.resolve(context.input);
     await this.options.lifecycle.prepareProducer(context.signal);
-    const prior = acceptedMeasurements(
+    const history = proposalExperimentHistory(
       this.options.database,
       context.operation.ordinal,
     );
+    if (history.pending) {
+      throw new Error(
+        "Proposal measurement requires the prior experiment to be settled",
+      );
+    }
+    const prior = history.accepted;
     const baseline = prior[0];
     const reference = prior.at(-1);
     if (baseline) {
@@ -194,6 +201,7 @@ implements WorkflowSemanticEffectAdapter {
     const workspace =
       await this.options.physical.experimentCheckpointView(
         checkpoint,
+        this.options.lifecycle.state(),
         context.signal,
       );
     const commandProfile = measurementCommandProfile(
@@ -414,10 +422,15 @@ implements WorkflowSemanticEffectAdapter {
     context: WorkflowEffectRestoreContext,
   ): Promise<unknown> {
     const result = measurementResult(context.result);
-    await this.options.physical.restoreExperimentCheckpoint(
-      result.checkpoint,
-      context.signal,
-    );
+    const state = await this.options.lifecycle.initialize(context.signal);
+    if (!state.messages.some(message =>
+      message.kind === "producer-handoff")) {
+      await this.options.physical.restoreExperimentCheckpoint(
+        result.checkpoint,
+        state,
+        context.signal,
+      );
+    }
     requireArtifact(this.options.database, result.artifactDigest);
     return structuredClone(result);
   }
@@ -507,11 +520,21 @@ implements WorkflowSemanticEffectAdapter {
       this.options.database,
       input.measurement,
     );
-    const accepted = acceptedMeasurements(
+    const history = proposalExperimentHistory(
       this.options.database,
       context.operation.ordinal,
     );
-    const reference = accepted.at(-1);
+    if (
+      !history.pending
+      || history.pending.measurement.measurementId
+        !== measurement.measurementId
+      || history.intervening.length > 0
+    ) {
+      throw new Error(
+        "Proposal experiment must immediately settle its latest measurement",
+      );
+    }
+    const reference = history.accepted.at(-1);
     let stateHash = measurement.checkpoint.stateHash;
     let receiptHash: string;
     if (input.disposition === "accepted") {
@@ -533,6 +556,7 @@ implements WorkflowSemanticEffectAdapter {
       const restored = await this.options.physical.restoreExperiment({
         state: this.options.lifecycle.state(),
         reference: reference.checkpoint,
+        candidate: measurement.checkpoint,
         writePaths: measurement.writePaths,
         operationId: context.operation.operationId,
         signal: context.signal,
@@ -803,7 +827,8 @@ function improves(
     ? gain > 0 ? Number.POSITIVE_INFINITY : 0
     : gain / Math.abs(reference);
   const required = definition.improvement;
-  if (!required) return gain > 0;
+  if (gain <= 0) return false;
+  if (!required) return true;
   return (
     required.minimumAbsolute === undefined
     || gain >= required.minimumAbsolute
@@ -858,38 +883,76 @@ function targetReached(
   return relative >= target.value;
 }
 
-function acceptedMeasurements(
+function proposalExperimentHistory(
   database: WorkflowRunDatabase,
   beforeOrdinal: number,
-): ProposalMeasurementResult[] {
-  const measurements = new Map<string, ProposalMeasurementResult>();
+): {
+  accepted: ProposalMeasurementResult[];
+  pending?: {
+    measurement: ProposalMeasurementResult;
+    ordinal: number;
+  };
+  intervening: WorkflowOperationRecord[];
+} {
   const accepted: ProposalMeasurementResult[] = [];
-  for (const operation of database.listOperations()) {
+  let pending: {
+    measurement: ProposalMeasurementResult;
+    ordinal: number;
+  } | undefined;
+  const intervening: WorkflowOperationRecord[] = [];
+  const operations = database.listOperations()
+    .filter(operation => operation.ordinal < beforeOrdinal)
+    .sort((left, right) => left.ordinal - right.ordinal);
+  for (const operation of operations) {
     if (
-      operation.ordinal >= beforeOrdinal
-      || operation.status !== "completed"
-      || operation.result === undefined
-    ) continue;
-    if (operation.kind === "measure") {
-      const result = measurementResult(operation.result);
-      measurements.set(result.measurementId, result);
-    }
-    if (operation.kind === "record-experiment") {
-      const experiment = experimentResult(operation.result);
-      if (experiment.disposition === "accepted") {
-        const measurement = measurements.get(
-          experiment.measurementId,
+      operation.kind === "measure"
+      && operation.status === "completed"
+      && operation.result !== undefined
+    ) {
+      if (pending) {
+        throw new Error(
+          "Proposal measurement history contains an unsettled experiment",
         );
-        if (!measurement) {
-          throw new Error(
-            "Accepted experiment lost its measurement evidence",
-          );
-        }
-        accepted.push(measurement);
       }
+      pending = {
+        measurement: measurementResult(operation.result),
+        ordinal: operation.ordinal,
+      };
+      continue;
     }
+    if (
+      operation.kind === "record-experiment"
+      && operation.status === "completed"
+      && operation.result !== undefined
+    ) {
+      if (!pending) {
+        throw new Error(
+          "Proposal experiment history lacks a measured predecessor",
+        );
+      }
+      const experiment = experimentResult(operation.result);
+      if (
+        experiment.measurementId
+          !== pending.measurement.measurementId
+      ) {
+        throw new Error(
+          "Proposal experiment settled another measurement",
+        );
+      }
+      if (experiment.disposition === "accepted") {
+        accepted.push(pending.measurement);
+      }
+      pending = undefined;
+      intervening.length = 0;
+      continue;
+    }
+    if (pending) intervening.push(operation);
   }
-  return accepted;
+  return {
+    accepted,
+    ...(pending ? { pending } : {}),
+    intervening,
+  };
 }
 
 function requireMeasurement(
@@ -1018,51 +1081,207 @@ function measurementResult(
   value: unknown,
 ): ProposalMeasurementResult {
   const result = object(value, "proposal measurement result");
+  exactKeys(result, [
+    "artifactDigest",
+    "baselineMeasurementId",
+    "checkpoint",
+    "commandHash",
+    "environmentHash",
+    "evaluation",
+    "format",
+    "measurementId",
+    "observations",
+    "operationId",
+    "policyHash",
+    "profileHash",
+    "profileId",
+    "referenceMeasurementId",
+    "sampleArtifactDigests",
+    "samplingHash",
+    "writePaths",
+    "writePathsHash",
+  ], [
+    "artifactDigest",
+    "baselineMeasurementId",
+    "checkpoint",
+    "commandHash",
+    "environmentHash",
+    "evaluation",
+    "format",
+    "measurementId",
+    "observations",
+    "operationId",
+    "policyHash",
+    "profileHash",
+    "profileId",
+    "referenceMeasurementId",
+    "sampleArtifactDigests",
+    "samplingHash",
+    "writePaths",
+    "writePathsHash",
+  ]);
+  const hashes = [
+    result.profileHash,
+    result.environmentHash,
+    result.commandHash,
+    result.policyHash,
+    result.samplingHash,
+    result.writePathsHash,
+    result.artifactDigest,
+  ];
   if (
     result.format !== "pi-workflow-proposal-measurement"
     || typeof result.measurementId !== "string"
     || !/^measurement_[a-f0-9]{32}$/u.test(result.measurementId)
     || typeof result.operationId !== "string"
+    || !/^operation_[a-f0-9]{32}$/u.test(result.operationId)
     || typeof result.profileId !== "string"
-    || typeof result.profileHash !== "string"
-    || typeof result.environmentHash !== "string"
-    || typeof result.commandHash !== "string"
-    || typeof result.policyHash !== "string"
-    || typeof result.samplingHash !== "string"
-    || typeof result.writePathsHash !== "string"
-    || typeof result.artifactDigest !== "string"
+    || !/^(?:builtin|user|project):[a-z][a-z0-9_-]{0,63}$/u
+      .test(result.profileId)
+    || hashes.some(hash =>
+      typeof hash !== "string"
+      || !/^sha256:[a-f0-9]{64}$/u.test(hash))
     || !Array.isArray(result.sampleArtifactDigests)
-    || !result.evaluation
-    || typeof result.evaluation !== "object"
+    || result.sampleArtifactDigests.length > 160
+    || result.sampleArtifactDigests.some(digest =>
+      typeof digest !== "string"
+      || !/^sha256:[a-f0-9]{64}$/u.test(digest))
+    || typeof result.baselineMeasurementId !== "string"
+    || !/^measurement_[a-f0-9]{32}$/u
+      .test(result.baselineMeasurementId)
+    || (
+      result.referenceMeasurementId !== null
+      && (
+        typeof result.referenceMeasurementId !== "string"
+        || !/^measurement_[a-f0-9]{32}$/u
+          .test(result.referenceMeasurementId)
+      )
+    )
   ) {
     throw new TypeError("Proposal measurement result is invalid");
   }
-  return structuredClone(result) as unknown as
-    ProposalMeasurementResult;
+  const checkpoint = normalizeProposalCheckpoint(result.checkpoint);
+  const observations = canonicalJsonObject(
+    result.observations,
+    limits(),
+  );
+  const writePaths = normalizeExperimentWritePaths(result.writePaths);
+  const evaluation = measurementEvaluation(result.evaluation);
+  if (
+    checkpoint.operationId !== result.operationId
+    || result.writePathsHash !== stableHash(writePaths)
+    || (
+      evaluation.baseline
+        ? result.baselineMeasurementId !== result.measurementId
+          || result.referenceMeasurementId !== null
+        : result.baselineMeasurementId === result.measurementId
+          || result.referenceMeasurementId === null
+    )
+    || result.measurementId !== `measurement_${stableHash({
+      operationId: result.operationId,
+      checkpointHash: checkpoint.checkpointHash,
+      observations,
+      environmentHash: result.environmentHash,
+    }).slice(7, 39)}`
+  ) {
+    throw new TypeError("Proposal measurement result changed identity");
+  }
+  return structuredClone({
+    ...result,
+    checkpoint,
+    observations,
+    writePaths,
+    evaluation,
+  }) as unknown as ProposalMeasurementResult;
 }
 
 function experimentResult(
   value: unknown,
 ): ProposalExperimentResult {
   const result = object(value, "proposal experiment result");
+  exactKeys(result, [
+    "artifactDigest",
+    "disposition",
+    "experimentId",
+    "format",
+    "learned",
+    "measurementId",
+    "receiptHash",
+    "stateHash",
+  ], [
+    "artifactDigest",
+    "disposition",
+    "experimentId",
+    "format",
+    "learned",
+    "measurementId",
+    "receiptHash",
+    "stateHash",
+  ]);
   if (
     result.format !== "pi-workflow-proposal-experiment"
     || typeof result.experimentId !== "string"
     || !/^experiment_[a-f0-9]{32}$/u.test(result.experimentId)
     || typeof result.measurementId !== "string"
+    || !/^measurement_[a-f0-9]{32}$/u.test(result.measurementId)
     || (
       result.disposition !== "accepted"
       && result.disposition !== "rejected"
     )
     || typeof result.learned !== "string"
+    || !result.learned.trim()
+    || Buffer.byteLength(result.learned) > 8_000
     || typeof result.stateHash !== "string"
+    || !/^sha256:[a-f0-9]{64}$/u.test(result.stateHash)
     || typeof result.receiptHash !== "string"
+    || !/^sha256:[a-f0-9]{64}$/u.test(result.receiptHash)
     || typeof result.artifactDigest !== "string"
+    || !/^sha256:[a-f0-9]{64}$/u.test(result.artifactDigest)
   ) {
     throw new TypeError("Proposal experiment result is invalid");
   }
   return structuredClone(result) as unknown as
     ProposalExperimentResult;
+}
+
+function measurementEvaluation(
+  value: unknown,
+): ProposalMeasurementResult["evaluation"] {
+  const evaluation = object(value, "proposal measurement evaluation");
+  exactKeys(evaluation, [
+    "acceptable",
+    "baseline",
+    "scopeValid",
+    "summary",
+    "targetReached",
+    "violations",
+  ], [
+    "acceptable",
+    "baseline",
+    "scopeValid",
+    "summary",
+    "targetReached",
+    "violations",
+  ]);
+  if (
+    typeof evaluation.acceptable !== "boolean"
+    || typeof evaluation.baseline !== "boolean"
+    || typeof evaluation.scopeValid !== "boolean"
+    || typeof evaluation.targetReached !== "boolean"
+    || typeof evaluation.summary !== "string"
+    || !evaluation.summary
+    || Buffer.byteLength(evaluation.summary) > 8_000
+    || !Array.isArray(evaluation.violations)
+    || evaluation.violations.length > 16
+    || evaluation.violations.some(violation =>
+      typeof violation !== "string"
+      || !violation
+      || Buffer.byteLength(violation) > 2_000)
+  ) {
+    throw new TypeError("Proposal measurement evaluation is invalid");
+  }
+  return structuredClone(evaluation) as
+    ProposalMeasurementResult["evaluation"];
 }
 
 function normalizeSampling(value: unknown): {
