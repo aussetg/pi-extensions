@@ -90,7 +90,7 @@ export interface ArtifactRef {
 }
 
 export interface WorkspaceRef {
-  kind: "snapshot" | "candidate" | "proposal";
+  kind: "checkpoint" | "workspace";
   workspaceId: string;
   objectId: string;
   authorityHash: string;
@@ -129,8 +129,12 @@ export interface AgentProgress {
 /** Durable acknowledgement of the terminating finish_work call. */
 export interface AgentFinishRecord {
   toolCallId: string;
+  /** Hash of the complete finish_work wrapper schema. */
   schemaHash: string;
+  /** Hash of the workflow-authored output schema inside the wrapper. */
+  outputSchemaHash: string;
   value?: JsonValue;
+  handoff: string;
   artifacts: ArtifactRef[];
   committedAt: string;
 }
@@ -142,31 +146,8 @@ export type AgentTerminalToolName =
   | "publish_artifact";
 
 export type AgentMediatedToolName =
-  | "read"
-  | "grep"
-  | "find"
-  | "ls"
-  | "edit"
-  | "write"
-  | "delete_file"
   | "web_search"
-  | "web_fetch"
-  | "workspace_command"
-  | "changes_list"
-  | "changes_stat"
-  | "changes_read"
-  | "changes_diff"
-  | "changes_promote"
-  | "changes_publish_artifact"
-  | "changes_discard"
-  | "changes_defer"
-  | "clarification_request"
-  | "changes_finalize"
-  | "producer_handoff"
-  | "clarification_answer"
-  | "proposal_acknowledge"
-  | "proposal_reject"
-  | "proposal_revise";
+  | "web_fetch";
 export type AgentProtocolToolName = AgentTerminalToolName | AgentMediatedToolName;
 
 /** Minimal durable agent-session shape used by the restart supervisor. */

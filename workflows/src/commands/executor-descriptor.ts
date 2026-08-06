@@ -7,7 +7,7 @@ export interface CommandExecutableDiagnostic {
 
 export interface HostCommandExecutorDescriptor {
   id: string;
-  sandbox: "systemd-native" | "systemd-writer-supervisor" | "fake";
+  sandbox: "systemd-native" | "fake";
   executables?: {
     systemdRun: CommandExecutableDiagnostic;
     systemctl: CommandExecutableDiagnostic;

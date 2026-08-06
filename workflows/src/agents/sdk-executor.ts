@@ -9,7 +9,6 @@ import {
   type WorkflowUnitHandle,
 } from "../systemd/launcher.js";
 import {
-  proposalProviderUnitPropertyAssignments,
   unitResourcePolicy,
 } from "../systemd/unit-properties.js";
 import { stableHash } from "../utils/hashes.js";
@@ -31,10 +30,6 @@ import {
   type AgentSupervisionStore,
   type AgentWorkerCycleExecutor,
 } from "./supervisor.js";
-import {
-  normalizeProposalWriterLaunchPlan,
-  type WorkflowProposalWriterLaunchPlan,
-} from "../systemd/proposal-writer-lifecycle.js";
 
 const MAX_WORKER_RESULT_BYTES = 1024 * 1024;
 const MODULE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -96,90 +91,14 @@ export interface AgentSystemdLaunch {
     inaccessiblePaths: string[];
     readOnlyPaths: string[];
     readWritePaths: string[];
-  };
-}
-
-export interface ProposalProviderSystemdLaunch {
-  format: "pi-workflow-proposal-provider-launch";
-  unitId: string;
-  argv: string[];
-  workingDirectory: string;
-  workspaceMount: {
-    source: string;
-    destination: "/workspace";
-    readOnly: true;
-    mountReceiptRequired: true;
-  };
-  unitProperties: readonly string[];
-  writerPlanHash: string;
-  launchHash: string;
-}
-
-/**
- * Proposal provider shape. This plan has one system service and never names
- * raw W. A reviewed system-service
- * launcher consumes it after revalidating the exact provider idmapped mount.
- */
-export function buildProposalProviderSystemdLaunch(
-  request: AgentExecutionRequest,
-  writerPlanInput: WorkflowProposalWriterLaunchPlan,
-  options: {
-    nodePath?: string;
-    entryPath?: string;
-    configPath: string;
-  },
-): ProposalProviderSystemdLaunch {
-  validateLogicalRequest(request);
-  const writerPlan = normalizeProposalWriterLaunchPlan(writerPlanInput);
-  if (
-    request.workspace.mode !== "proposal"
-    || path.resolve(request.workspace.root) !== writerPlan.providerViewPath
-  ) {
-    throw new Error(
-      "Proposal provider launch requires the exact read-only W view",
-    );
-  }
-  const nodePath = path.resolve(options.nodePath ?? "/usr/bin/node");
-  const entryPath = path.resolve(
-    options.entryPath ?? agentWorkerEntryPath(),
-  );
-  const configPath = path.resolve(options.configPath);
-  const relativeCwd = containedRelative(
-    request.workspace.root,
-    request.workspace.cwd,
-    "proposal provider cwd",
-  );
-  const workingDirectory = relativeCwd
-    ? `/workspace/${portable(relativeCwd)}`
-    : "/workspace";
-  const unitId = agentUnitIdentity(request.runId, request.executionId);
-  const unitProperties = proposalProviderUnitPropertyAssignments({
-    uid: 1_000,
-    gid: 1_000,
-  });
-  const body = {
-    format: "pi-workflow-proposal-provider-launch" as const,
-    unitId,
-    argv: [
-      nodePath,
-      "--experimental-transform-types",
-      entryPath,
-      "--config",
-      configPath,
-    ],
-    workingDirectory,
-    workspaceMount: {
-      source: writerPlan.providerViewPath,
-      destination: "/workspace" as const,
-      readOnly: true as const,
-      mountReceiptRequired: true as const,
-    },
-    unitProperties,
-    writerPlanHash: writerPlan.planHash,
-  };
-  return {
-    ...body,
-    launchHash: stableHash(body),
+    bindReadOnlyPaths: Array<{
+      source: string;
+      destination: string;
+    }>;
+    bindReadWritePaths: Array<{
+      source: string;
+      destination: string;
+    }>;
   };
 }
 
@@ -200,20 +119,24 @@ export async function buildAgentSystemdLaunch(
   const runDir = runDirectory(request);
   const sessionRoot = path.join(runDir, "sessions", request.executionId);
   const outputRoot = path.join(runDir, "outputs", request.executionId);
-  const inputRoot = path.resolve(request.inputs.root);
+  const evidenceRoot = path.resolve(request.evidence.hostRoot);
+  const evidenceNotes = path.resolve(request.evidence.hostCurrentNotes);
   await Promise.all([
     realDirectory(runDir, "run"),
-    realDirectory(request.workspace.root, "workspace"),
+    realDirectory(request.workspace.hostRoot, "workspace"),
     ensureRealDirectory(sessionRoot),
     ensureRealDirectory(outputRoot),
-    ensureRealDirectory(inputRoot),
+    realDirectory(evidenceRoot, "evidence"),
+    realDirectory(evidenceNotes, "evidence notes"),
+    ...request.evidence.workspaceMounts.map(mount =>
+      realDirectory(mount.source, "evidence workspace")),
     fs.promises.access(nodePath, fs.constants.X_OK),
     fs.promises.access(entryPath, fs.constants.R_OK),
   ]);
 
   containedRelative(
-    request.workspace.root,
-    request.workspace.cwd,
+    request.workspace.hostRoot,
+    request.workspace.hostCwd,
     "workspace cwd",
   );
   const configPath = path.join(sessionRoot, "worker-config.json");
@@ -229,7 +152,8 @@ export async function buildAgentSystemdLaunch(
   await ensureRealDirectory(home);
   const providerEnvironment = operationalProviderEnvironment();
   const nodeCompileCache = await admittedNodeCompileCache();
-  const protectedGit = path.join(request.workspace.root, ".git");
+  const protectedGit = path.join(request.workspace.hostRoot, ".git");
+  const gitPresent = await exists(protectedGit);
 
   const argv = [
     "/usr/bin/env",
@@ -238,6 +162,8 @@ export async function buildAgentSystemdLaunch(
     "PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/bin",
     "LANG=C.UTF-8",
     "LC_ALL=C.UTF-8",
+    "GIT_OPTIONAL_LOCKS=0",
+    "GIT_CONFIG_NOSYSTEM=1",
     `PI_CODING_AGENT_DIR=${agentDir}`,
     "NODE_NO_WARNINGS=1",
     ...(nodeCompileCache
@@ -261,17 +187,58 @@ export async function buildAgentSystemdLaunch(
     workingDirectory: request.workspace.cwd,
     sandbox: {
       network: "host",
-      inaccessiblePaths: await exists(protectedGit)
-        ? [protectedGit]
-        : [],
+      inaccessiblePaths: [],
       readOnlyPaths: [
-        request.workspace.root,
-        inputRoot,
+        ...(request.workspace.mode === "read-only"
+          ? [request.workspace.hostRoot]
+          : []),
+        evidenceRoot,
+        ...(gitPresent ? [protectedGit] : []),
         agentDir,
         PACKAGE_ROOT,
         ...(nodeCompileCache ? [nodeCompileCache] : []),
       ],
-      readWritePaths: [sessionRoot, outputRoot],
+      readWritePaths: [
+        sessionRoot,
+        outputRoot,
+        evidenceNotes,
+        ...(request.workspace.mode === "read-write"
+          ? [request.workspace.hostRoot]
+          : []),
+      ],
+      bindReadOnlyPaths: [{
+        source: evidenceRoot,
+        destination: "/evidence",
+      }, ...request.evidence.workspaceMounts.map(mount => ({
+        source: mount.source,
+        destination: mount.destination,
+      })), ...(gitPresent
+        ? [{
+            source: protectedGit,
+            destination: "/workspace/.git",
+          }]
+        : []), ...(request.workspace.mode === "read-only"
+        ? [{
+            source: request.workspace.hostRoot,
+            destination: "/workspace",
+          }]
+        : [])],
+      bindReadWritePaths: [
+        {
+          source: evidenceNotes,
+          destination: "/evidence/current/notes",
+        },
+        {
+          source: outputRoot,
+          destination: "/outputs",
+        },
+        ...(request.workspace.mode === "read-write"
+          ? [{
+              source: request.workspace.hostRoot,
+              destination: "/workspace",
+            }]
+          : []),
+      ],
     },
   };
 }
@@ -346,7 +313,7 @@ export class SystemdSdkCycleExecutor implements AgentWorkerCycleExecutor {
           { uid: 1_000, gid: 1_000 },
         ),
         chownTree(
-          request.inputs.root,
+          launch.config.request.evidence.hostCurrentNotes,
           { uid: 1_000, gid: 1_000 },
         ),
       ]);
@@ -361,62 +328,6 @@ export class SystemdSdkCycleExecutor implements AgentWorkerCycleExecutor {
       sandbox: launch.sandbox,
     });
     return new LaunchedSystemdCycle(service, request, launch.resultPath);
-  }
-}
-
-export interface ProposalSystemdSdkCycleExecutorOptions {
-  writerPlan: () => WorkflowProposalWriterLaunchPlan | undefined;
-  nodePath?: string;
-  entryPath?: string;
-  agentDir?: string;
-  systemdRunPath?: string;
-  systemctlPath?: string;
-}
-
-/**
- * Proposal provider cycle. Producer model execution is a system service under
- * the storage UID with only the exact read-only provider view. Receiver and
- * read-only cycles use the same systemd-native executor with their immutable
- * workspace authority.
- */
-export class ProposalSystemdSdkCycleExecutor
-implements AgentWorkerCycleExecutor {
-  private readonly standardCycle: AgentWorkerCycleExecutor;
-
-  constructor(readonly options: ProposalSystemdSdkCycleExecutorOptions) {
-    this.standardCycle = new SystemdSdkCycleExecutor(options);
-  }
-
-  async start(
-    request: AgentExecutionRequest,
-    sink: AgentEventSink,
-  ): Promise<AgentExecutionHandle> {
-    const planInput = this.options.writerPlan();
-    if (
-      !planInput
-      || request.workspace.mode !== "proposal"
-      || request.workspace.workspace.objectId
-        !== planInput.writableObjectId
-    ) {
-      return await this.standardCycle.start(request, sink);
-    }
-    if (
-      (process.geteuid?.() ?? -1) !== 1_000
-      || (process.getegid?.() ?? -1) !== 1_000
-    ) {
-      throw new Error(
-        "Proposal provider requires the admitted semantic coordinator",
-      );
-    }
-    const plan = normalizeProposalWriterLaunchPlan(planInput);
-    if (
-      path.resolve(request.workspace.root) !== plan.providerViewPath
-      || request.workspace.authorityHash
-        !== plan.writableAuthorityHash
-    ) {
-      throw new Error("Proposal provider request changed writer authority");
-    }
-    return await this.standardCycle.start(request, sink);
   }
 }
 
@@ -521,9 +432,6 @@ function validateLogicalRequest(request: AgentExecutionRequest): void {
   }
   const expectedSession = `sessions/${request.executionId}/session.jsonl`;
   if (request.session.piSessionPath !== expectedSession) throw new Error(`Pi session path must be ${expectedSession}`);
-  if (request.workspace.mode === "read-only" && request.tools.some((tool) => tool.mutatesWorkspace)) {
-    throw new Error("Read-only SDK agent received a mutating tool");
-  }
   if (request.network === "none" && request.tools.some((tool) => tool.usesMediatedNetwork)) {
     throw new Error("Networkless SDK agent received a mediated network tool");
   }
@@ -662,6 +570,5 @@ function containedRelative(rootInput: string, targetInput: string, label: string
   return relative === "." ? "" : relative;
 }
 
-function portable(value: string): string { return value.split(path.sep).join("/"); }
 function active(state: string): boolean { return ["active", "activating", "deactivating", "reloading"].includes(state); }
 async function exists(filePath: string): Promise<boolean> { try { await fs.promises.access(filePath); return true; } catch { return false; } }

@@ -154,6 +154,7 @@ import type {
   CreateWorkflowChildScopeSpec,
   SettleWorkflowEffectInput,
   WorkflowAgentActivityRecord,
+  WorkflowAgentHandoffRecord,
   WorkflowAgentTelemetryRecord,
   WorkflowArtifactRecord,
   WorkflowAttemptRecord,
@@ -185,6 +186,7 @@ import type {
   WorkflowRunStatus,
   WorkflowScopeCallRecord,
   WorkflowScopeRecord,
+  WorkflowScopeWorkspaceRecord,
   WorkflowStructuralJoinLaneRecord,
   WorkflowStructuralJoinRecord,
   WorkflowBtrfsPhysicalAuthorityRecord,
@@ -198,6 +200,9 @@ import type {
   WorkflowWorkspaceEpochRecord,
   WorkflowWorkspaceMutationRecord,
   WorkflowWorkspaceCheckpointRecord,
+  WorkflowPhysicalWorkspaceCheckpointRecord,
+  WorkflowPhysicalWorkspaceCheckpointRootRecord,
+  WorkflowWorkspaceEdgeRecord,
 } from "./run-database-types.js";
 import type {
   WorkflowAcceptedLineageRecord,
@@ -1219,6 +1224,17 @@ export class WorkflowRunDatabaseReader implements Disposable {
     return row ? agentTelemetryFromRow(row) : undefined;
   }
 
+  readAgentHandoff(
+    operationId: string,
+  ): WorkflowAgentHandoffRecord | undefined {
+    this.assertOpen();
+    assertIdentifier(operationId, "agent handoff operation id");
+    const row = this.database.prepare(
+      "SELECT * FROM agent_handoffs WHERE operation_id = ?",
+    ).get(operationId) as SqlRow | undefined;
+    return row ? agentHandoffFromRow(row) : undefined;
+  }
+
   listRecentAgentActivities(
     attemptId: string,
     limit: number = AGENT_TELEMETRY_LIMITS.overviewActivities,
@@ -2204,6 +2220,457 @@ export class WorkflowRunDatabaseReader implements Disposable {
 export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
   private constructor(database: DatabaseSync, databasePath: string) {
     super(database, databasePath);
+  }
+
+  recordAgentHandoff(input: Omit<
+    WorkflowAgentHandoffRecord,
+    | "runId"
+    | "outputHash"
+    | "handoffHash"
+    | "recordHash"
+  >): WorkflowAgentHandoffRecord {
+    this.assertOpen();
+    assertIdentifier(input.operationId, "agent handoff operation id");
+    assertIdentifier(input.attemptId, "agent handoff attempt id");
+    assertIdentifier(input.executionId, "agent handoff execution id");
+    if (!isAgentToolCallId(input.toolCallId)) {
+      throw new TypeError("Agent handoff tool call id is invalid");
+    }
+    for (const [value, label] of [
+      [input.instructionHash, "instruction hash"],
+      [input.outputSchemaHash, "output schema hash"],
+      [input.finishSchemaHash, "finish schema hash"],
+    ] as const) {
+      assertHash(value, `agent handoff ${label}`);
+    }
+    canonicalJsonValue(input.output, jsonLimits());
+    assertText(input.handoff, "agent handoff", 8_192);
+    assertIsoDate(input.committedAt, "agent handoff commit time");
+    const run = this.readRun();
+    const outputHash = stableHash(input.output);
+    const handoffHash = stableHash({
+      format: "pi-workflow-agent-handoff-text",
+      handoff: input.handoff,
+    });
+    const body = {
+      operationId: input.operationId,
+      runId: run.runId,
+      attemptId: input.attemptId,
+      executionId: input.executionId,
+      toolCallId: input.toolCallId,
+      instructionHash: input.instructionHash,
+      outputSchemaHash: input.outputSchemaHash,
+      finishSchemaHash: input.finishSchemaHash,
+      output: structuredClone(input.output),
+      outputHash,
+      handoff: input.handoff,
+      handoffHash,
+      committedAt: input.committedAt,
+    };
+    const record: WorkflowAgentHandoffRecord = {
+      ...body,
+      recordHash: stableHash({
+        format: "pi-workflow-agent-handoff",
+        ...body,
+      }),
+    };
+    this.database.exec("BEGIN IMMEDIATE");
+    try {
+      const operation = this.requireOperation(input.operationId);
+      const attempt = this.readAttempt(input.attemptId);
+      if (
+        operation.runId !== run.runId
+        || operation.kind !== "agent"
+        || !attempt
+        || attempt.runId !== run.runId
+        || attempt.operationId !== operation.operationId
+        || attempt.executionId !== input.executionId
+      ) {
+        throw state("Agent handoff differs from its operation attempt");
+      }
+      const existing = this.database.prepare(
+        "SELECT * FROM agent_handoffs WHERE operation_id = ?",
+      ).get(input.operationId) as SqlRow | undefined;
+      if (existing) {
+        const current = agentHandoffFromRow(existing);
+        if (stableJson(current) !== stableJson(record)) {
+          throw state("Agent handoff changed durable identity");
+        }
+      } else {
+        this.database.prepare(`
+          INSERT INTO agent_handoffs(
+            operation_id, run_id, attempt_id, execution_id, tool_call_id,
+            instruction_hash, output_schema_hash, finish_schema_hash,
+            output_json, output_hash, handoff, handoff_hash, committed_at,
+            record_hash
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          record.operationId,
+          record.runId,
+          record.attemptId,
+          record.executionId,
+          record.toolCallId,
+          record.instructionHash,
+          record.outputSchemaHash,
+          record.finishSchemaHash,
+          json(record.output),
+          record.outputHash,
+          record.handoff,
+          record.handoffHash,
+          record.committedAt,
+          record.recordHash,
+        );
+      }
+      this.database.exec("COMMIT");
+    } catch (error) {
+      try {
+        this.database.exec("ROLLBACK");
+      } catch {
+        // Preserve the original failure.
+      }
+      throw normalizeConstraint(error);
+    }
+    return record;
+  }
+
+  recordScopeWorkspace(input: Omit<
+    WorkflowScopeWorkspaceRecord,
+    "runId" | "recordHash"
+  >): WorkflowScopeWorkspaceRecord {
+    this.assertOpen();
+    assertIdentifier(input.scopeId, "scope workspace scope id");
+    assertIdentifier(input.objectId, "scope workspace object id");
+    if (input.forkCheckpointId) {
+      assertIdentifier(
+        input.forkCheckpointId,
+        "scope workspace fork checkpoint id",
+      );
+    }
+    assertHash(input.authorityHash, "scope workspace authority hash");
+    assertIsoDate(input.createdAt, "scope workspace creation time");
+    assertIsoDate(input.updatedAt, "scope workspace update time");
+    if (!["mutable", "dormant", "retired"].includes(input.state)) {
+      throw new TypeError("Scope workspace state is invalid");
+    }
+    const run = this.readRun();
+    const body = { ...input, runId: run.runId };
+    const record: WorkflowScopeWorkspaceRecord = {
+      ...body,
+      recordHash: stableHash({
+        format: "pi-workflow-scope-workspace",
+        ...body,
+      }),
+    };
+    const scope = this.readScope(input.scopeId);
+    if (!scope || scope.runId !== run.runId) {
+      throw state("Scope workspace names another run");
+    }
+    const existing = this.database.prepare(
+      "SELECT * FROM scope_workspaces WHERE scope_id = ?",
+    ).get(input.scopeId) as SqlRow | undefined;
+    if (existing) {
+      const current = scopeWorkspaceFromRow(existing);
+      if (
+        current.scopeId !== record.scopeId
+        || current.runId !== record.runId
+        || current.objectId !== record.objectId
+        || current.forkCheckpointId !== record.forkCheckpointId
+        || current.authorityHash !== record.authorityHash
+        || current.createdAt !== record.createdAt
+      ) {
+        throw state("Scope workspace changed durable identity");
+      }
+      return current;
+    }
+    this.database.prepare(`
+      INSERT INTO scope_workspaces(
+        scope_id, run_id, object_id, fork_checkpoint_id, state,
+        authority_hash, created_at, updated_at, record_hash
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      record.scopeId,
+      record.runId,
+      record.objectId,
+      record.forkCheckpointId ?? null,
+      record.state,
+      record.authorityHash,
+      record.createdAt,
+      record.updatedAt,
+      record.recordHash,
+    );
+    return record;
+  }
+
+  updateScopeWorkspaceState(input: {
+    scopeId: string;
+    state: WorkflowScopeWorkspaceRecord["state"];
+    at: string;
+  }): WorkflowScopeWorkspaceRecord {
+    this.assertOpen();
+    assertIdentifier(input.scopeId, "scope workspace scope id");
+    assertIsoDate(input.at, "scope workspace state time");
+    const row = this.database.prepare(
+      "SELECT * FROM scope_workspaces WHERE scope_id = ?",
+    ).get(input.scopeId) as SqlRow | undefined;
+    if (!row) throw state("Scope workspace state lacks a workspace");
+    const current = scopeWorkspaceFromRow(row);
+    if (current.state === input.state) return current;
+    const allowed = current.state === "mutable"
+      ? input.state === "dormant" || input.state === "retired"
+      : current.state === "dormant"
+      ? input.state === "mutable" || input.state === "retired"
+      : false;
+    if (!allowed) {
+      throw state(
+        `Scope workspace cannot transition ${current.state} → ${input.state}`,
+      );
+    }
+    const body = {
+      scopeId: current.scopeId,
+      runId: current.runId,
+      objectId: current.objectId,
+      ...(current.forkCheckpointId
+        ? { forkCheckpointId: current.forkCheckpointId }
+        : {}),
+      state: input.state,
+      authorityHash: current.authorityHash,
+      createdAt: current.createdAt,
+      updatedAt: input.at,
+    };
+    const updated: WorkflowScopeWorkspaceRecord = {
+      ...body,
+      recordHash: stableHash({
+        format: "pi-workflow-scope-workspace",
+        ...body,
+      }),
+    };
+    assertOneChange(this.database.prepare(`
+      UPDATE scope_workspaces
+      SET state = ?, updated_at = ?, record_hash = ?
+      WHERE scope_id = ? AND record_hash = ?
+    `).run(
+      updated.state,
+      updated.updatedAt,
+      updated.recordHash,
+      updated.scopeId,
+      current.recordHash,
+    ), "scope workspace state transition");
+    return updated;
+  }
+
+  recordPhysicalWorkspaceCheckpoint(input: Omit<
+    WorkflowPhysicalWorkspaceCheckpointRecord,
+    "runId" | "roots"
+  > & {
+    roots: Array<Omit<
+      WorkflowPhysicalWorkspaceCheckpointRootRecord,
+      "checkpointId" | "ordinal" | "rootHash"
+    >>;
+  }): WorkflowPhysicalWorkspaceCheckpointRecord {
+    this.assertOpen();
+    for (const [value, label] of [
+      [input.checkpointId, "checkpoint id"],
+      [input.ownerOperationId, "owner operation id"],
+      [input.operationId, "operation id"],
+      [input.scopeId, "scope id"],
+      [input.objectId, "object id"],
+      [input.transitionId, "transition id"],
+    ] as const) {
+      assertIdentifier(value, `physical workspace ${label}`);
+    }
+    for (const [value, label] of [
+      [input.stateHash, "state hash"],
+      [input.inventoryHash, "inventory hash"],
+      [input.checkpointHash, "checkpoint hash"],
+    ] as const) {
+      assertHash(value, `physical workspace ${label}`);
+    }
+    assertIsoDate(input.createdAt, "physical workspace checkpoint time");
+    if (
+      input.changedPaths.length > 10_000
+      || input.roots.length < 1
+      || input.roots.length > 64
+    ) {
+      throw new TypeError("Physical workspace checkpoint exceeds its bounds");
+    }
+    const run = this.readRun();
+    const operation = this.readOperation(input.ownerOperationId);
+    const scope = this.readScope(input.scopeId);
+    if (
+      !operation
+      || !scope
+      || operation.runId !== run.runId
+      || operation.scopeId !== scope.scopeId
+      || scope.runId !== run.runId
+    ) {
+      throw state("Physical workspace checkpoint changed semantic scope");
+    }
+    const roots = input.roots.map((root, ordinal) => {
+      assertText(root.semanticPath, "checkpoint semantic path", 4_096);
+      assertText(root.projectRelative, "checkpoint project path", 4_096);
+      for (const [value, label] of [
+        [root.authorityHash, "authority hash"],
+        [root.receiptHash, "receipt hash"],
+      ] as const) {
+        assertHash(value, `checkpoint root ${label}`);
+      }
+      if (
+        !path.isAbsolute(root.objectParent)
+        || path.resolve(root.objectParent) !== root.objectParent
+        || !path.isAbsolute(root.objectPath)
+        || path.resolve(root.objectPath) !== root.objectPath
+        || path.dirname(root.objectPath) !== root.objectParent
+        || path.basename(root.objectPath) !== input.objectId
+      ) {
+        throw new TypeError("Checkpoint root path changed authority");
+      }
+      canonicalJsonValue(root.inspection, jsonLimits());
+      const body = {
+        checkpointId: input.checkpointId,
+        ordinal,
+        ...root,
+      };
+      return {
+        ...body,
+        rootHash: stableHash({
+          format: "pi-workflow-workspace-checkpoint-root",
+          ...body,
+        }),
+      };
+    });
+    const record: WorkflowPhysicalWorkspaceCheckpointRecord = {
+      ...input,
+      runId: run.runId,
+      changedPaths: [...input.changedPaths],
+      roots,
+    };
+    const existing = this.database.prepare(
+      "SELECT * FROM physical_workspace_checkpoints WHERE checkpoint_id = ?",
+    ).get(input.checkpointId) as SqlRow | undefined;
+    if (existing) {
+      const current = physicalWorkspaceCheckpointFromRow(
+        this.database,
+        existing,
+      );
+      if (stableJson(current) !== stableJson(record)) {
+        throw state("Physical workspace checkpoint changed durable identity");
+      }
+      return current;
+    }
+    this.database.exec("BEGIN IMMEDIATE");
+    try {
+      this.database.prepare(`
+        INSERT INTO physical_workspace_checkpoints(
+          checkpoint_id, run_id, owner_operation_id,
+          checkpoint_operation_id, scope_id, object_id,
+          transition_id, state_hash, inventory_hash, changed_paths_json,
+          created_at, checkpoint_hash
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        record.checkpointId,
+        record.runId,
+        record.ownerOperationId,
+        record.operationId,
+        record.scopeId,
+        record.objectId,
+        record.transitionId,
+        record.stateHash,
+        record.inventoryHash,
+        json(record.changedPaths),
+        record.createdAt,
+        record.checkpointHash,
+      );
+      const insertRoot = this.database.prepare(`
+        INSERT INTO workspace_checkpoint_roots(
+          checkpoint_id, ordinal, semantic_path, object_parent,
+          project_relative, object_path, inspection_json, authority_hash,
+          receipt_hash, root_hash
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const root of roots) {
+        insertRoot.run(
+          root.checkpointId,
+          root.ordinal,
+          root.semanticPath,
+          root.objectParent,
+          root.projectRelative,
+          root.objectPath,
+          json(root.inspection),
+          root.authorityHash,
+          root.receiptHash,
+          root.rootHash,
+        );
+      }
+      this.database.exec("COMMIT");
+    } catch (error) {
+      try {
+        this.database.exec("ROLLBACK");
+      } catch {
+        // Preserve the original failure.
+      }
+      throw normalizeConstraint(error);
+    }
+    return record;
+  }
+
+  recordWorkspaceEdge(input: Omit<
+    WorkflowWorkspaceEdgeRecord,
+    "runId" | "edgeHash"
+  >): WorkflowWorkspaceEdgeRecord {
+    this.assertOpen();
+    for (const [value, label] of [
+      [input.edgeId, "edge id"],
+      [input.operationId, "operation id"],
+      [input.parentScopeId, "parent scope id"],
+    ] as const) {
+      assertIdentifier(value, `workspace ${label}`);
+    }
+    for (const value of [
+      input.childScopeId,
+      input.sourceCheckpointId,
+      input.targetCheckpointId,
+    ]) {
+      if (value) assertIdentifier(value, "workspace edge reference");
+    }
+    assertIsoDate(input.createdAt, "workspace edge time");
+    const run = this.readRun();
+    const body = { ...input, runId: run.runId };
+    const record: WorkflowWorkspaceEdgeRecord = {
+      ...body,
+      edgeHash: stableHash({
+        format: "pi-workflow-workspace-edge",
+        ...body,
+      }),
+    };
+    const existing = this.database.prepare(
+      "SELECT * FROM workspace_edges WHERE edge_id = ?",
+    ).get(input.edgeId) as SqlRow | undefined;
+    if (existing) {
+      const current = workspaceEdgeFromRow(existing);
+      if (stableJson(current) !== stableJson(record)) {
+        throw state("Workspace edge changed durable identity");
+      }
+      return current;
+    }
+    this.database.prepare(`
+      INSERT INTO workspace_edges(
+        edge_id, run_id, kind, operation_id, parent_scope_id,
+        child_scope_id, source_checkpoint_id, target_checkpoint_id,
+        created_at, edge_hash
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      record.edgeId,
+      record.runId,
+      record.kind,
+      record.operationId,
+      record.parentScopeId,
+      record.childScopeId ?? null,
+      record.sourceCheckpointId ?? null,
+      record.targetCheckpointId ?? null,
+      record.createdAt,
+      record.edgeHash,
+    );
+    return record;
   }
 
   static create(
@@ -4838,6 +5305,57 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         throw state("Cross-run replay evidence does not retain an eligible source call key");
       }
       const terminalValue = input.outcome === "success" ? input.result! : input.failure!;
+      if (operation.kind === "agent" && input.outcome === "success") {
+        const result = input.result;
+        if (
+          !result
+          || typeof result !== "object"
+          || Array.isArray(result)
+        ) {
+          throw state("Agent completion lacks a structured result");
+        }
+        const handoffRow = this.database.prepare(
+          "SELECT * FROM agent_handoffs WHERE operation_id = ?",
+        ).get(operation.operationId) as SqlRow | undefined;
+        if (!handoffRow) {
+          throw state("Agent completion lacks its durable handoff");
+        }
+        const handoff = agentHandoffFromRow(handoffRow);
+        if (
+          stableHash((result as JsonObject).output)
+            !== handoff.outputHash
+          || (result as JsonObject).handoff !== handoff.handoff
+        ) {
+          throw state("Agent completion differs from its durable handoff");
+        }
+        const checkpoint = (result as JsonObject).checkpoint;
+        if (checkpoint !== undefined) {
+          if (
+            !checkpoint
+            || typeof checkpoint !== "object"
+            || Array.isArray(checkpoint)
+            || typeof (checkpoint as JsonObject).checkpointId !== "string"
+          ) {
+            throw state("Agent completion checkpoint is malformed");
+          }
+          const physical = this.database.prepare(`
+            SELECT checkpoint_hash FROM physical_workspace_checkpoints
+            WHERE checkpoint_id = ? AND owner_operation_id = ?
+          `).get(
+            (checkpoint as JsonObject).checkpointId,
+            operation.operationId,
+          ) as SqlRow | undefined;
+          if (
+            !physical
+            || requiredString(physical, "checkpoint_hash")
+              !== (checkpoint as JsonObject).checkpointHash
+          ) {
+            throw state(
+              "Agent completion lacks its exact physical checkpoint",
+            );
+          }
+        }
+      }
       const settlement = this.readEffectSettlement(operation.operationId);
       if (settlement && (
         settlement.semanticKey !== input.semanticKey
@@ -6705,22 +7223,6 @@ export class WorkflowProposalDatabase implements Disposable {
           "Proposal curation requires complete durable O and H",
         );
       }
-      const handoff = state.messages.find(
-        message => message.kind === "producer-handoff",
-      );
-      const handoffDelivered = handoff
-        && this.listProposalMessageDeliveries(proposed.transitionId).some(
-          delivery =>
-            delivery.messageId === handoff.messageId
-            && delivery.recipientRole === "receiver"
-            && delivery.recipientSessionId === proposed.actorSessionId
-            && delivery.status === "delivered",
-        );
-      if (!handoffDelivered) {
-        throw proposalState(
-          "Proposal curation requires delivered durable producer intent",
-        );
-      }
       if (!["proposal-ready", "curating", "physical-ready"].includes(
         state.status,
       )) {
@@ -8151,8 +8653,6 @@ export class WorkflowProposalDatabase implements Disposable {
           entry.selectionId === selection.selectionId
           && entry.disposition === "acknowledge")
       : undefined;
-    const producer = accepted.messages.find(entry =>
-      entry.kind === "producer-handoff");
     const artifactRow = this.proposalDatabase.prepare(`
       SELECT inventory_artifact_digest, protected_artifact_digest
       FROM proposal_transitions WHERE transition_id = ?
@@ -8167,7 +8667,6 @@ export class WorkflowProposalDatabase implements Disposable {
       || !verification
       || !processAbsence
       || !acknowledgement
-      || !producer
       || !artifactRow
     ) {
       throw proposalCorrupt(
@@ -8202,7 +8701,7 @@ export class WorkflowProposalDatabase implements Disposable {
         artifactRow,
         "protected_artifact_digest",
       ),
-      producerMessageId: producer.messageId,
+      producerMessageId: settlement.producerMessageId,
       messageHashes,
       messageDeliveryHashes,
       curationReceiptHashes,
@@ -11029,6 +11528,111 @@ function attemptFromRow(row: SqlRow): WorkflowAttemptRecord {
     createdAt: requiredString(row, "created_at"),
     updatedAt: requiredString(row, "updated_at"),
     ...(optionalString(row, "ended_at") ? { endedAt: optionalString(row, "ended_at")! } : {}),
+  };
+}
+
+function agentHandoffFromRow(row: SqlRow): WorkflowAgentHandoffRecord {
+  return {
+    operationId: requiredString(row, "operation_id"),
+    runId: requiredString(row, "run_id"),
+    attemptId: requiredString(row, "attempt_id"),
+    executionId: requiredString(row, "execution_id"),
+    toolCallId: requiredString(row, "tool_call_id"),
+    instructionHash: requiredString(row, "instruction_hash"),
+    outputSchemaHash: requiredString(row, "output_schema_hash"),
+    finishSchemaHash: requiredString(row, "finish_schema_hash"),
+    output: jsonColumnRequired<JsonObject>(row, "output_json"),
+    outputHash: requiredString(row, "output_hash"),
+    handoff: requiredString(row, "handoff"),
+    handoffHash: requiredString(row, "handoff_hash"),
+    committedAt: requiredString(row, "committed_at"),
+    recordHash: requiredString(row, "record_hash"),
+  };
+}
+
+function scopeWorkspaceFromRow(row: SqlRow): WorkflowScopeWorkspaceRecord {
+  return {
+    scopeId: requiredString(row, "scope_id"),
+    runId: requiredString(row, "run_id"),
+    objectId: requiredString(row, "object_id"),
+    ...(optionalString(row, "fork_checkpoint_id")
+      ? { forkCheckpointId: optionalString(row, "fork_checkpoint_id")! }
+      : {}),
+    state: requiredString(row, "state") as WorkflowScopeWorkspaceRecord["state"],
+    authorityHash: requiredString(row, "authority_hash"),
+    createdAt: requiredString(row, "created_at"),
+    updatedAt: requiredString(row, "updated_at"),
+    recordHash: requiredString(row, "record_hash"),
+  };
+}
+
+function physicalWorkspaceCheckpointFromRow(
+  database: DatabaseSync,
+  row: SqlRow,
+): WorkflowPhysicalWorkspaceCheckpointRecord {
+  const checkpointId = requiredString(row, "checkpoint_id");
+  const roots = (database.prepare(`
+    SELECT * FROM workspace_checkpoint_roots
+    WHERE checkpoint_id = ? ORDER BY ordinal
+  `).all(checkpointId) as SqlRow[]).map(
+    (root): WorkflowPhysicalWorkspaceCheckpointRootRecord => ({
+      checkpointId,
+      ordinal: requiredNumber(root, "ordinal"),
+      semanticPath: requiredString(root, "semantic_path"),
+      objectParent: requiredString(root, "object_parent"),
+      projectRelative: requiredString(root, "project_relative"),
+      objectPath: requiredString(root, "object_path"),
+      inspection: jsonColumnRequired<JsonObject>(root, "inspection_json"),
+      authorityHash: requiredString(root, "authority_hash"),
+      receiptHash: requiredString(root, "receipt_hash"),
+      rootHash: requiredString(root, "root_hash"),
+    }),
+  );
+  return {
+    checkpointId,
+    runId: requiredString(row, "run_id"),
+    ownerOperationId: requiredString(row, "owner_operation_id"),
+    operationId: requiredString(row, "checkpoint_operation_id"),
+    scopeId: requiredString(row, "scope_id"),
+    objectId: requiredString(row, "object_id"),
+    transitionId: requiredString(row, "transition_id"),
+    stateHash: requiredString(row, "state_hash"),
+    inventoryHash: requiredString(row, "inventory_hash"),
+    changedPaths: jsonColumnRequired<string[]>(row, "changed_paths_json"),
+    createdAt: requiredString(row, "created_at"),
+    checkpointHash: requiredString(row, "checkpoint_hash"),
+    roots,
+  };
+}
+
+function workspaceEdgeFromRow(row: SqlRow): WorkflowWorkspaceEdgeRecord {
+  return {
+    edgeId: requiredString(row, "edge_id"),
+    runId: requiredString(row, "run_id"),
+    kind: requiredString(row, "kind") as WorkflowWorkspaceEdgeRecord["kind"],
+    operationId: requiredString(row, "operation_id"),
+    parentScopeId: requiredString(row, "parent_scope_id"),
+    ...(optionalString(row, "child_scope_id")
+      ? { childScopeId: optionalString(row, "child_scope_id")! }
+      : {}),
+    ...(optionalString(row, "source_checkpoint_id")
+      ? {
+          sourceCheckpointId: optionalString(
+            row,
+            "source_checkpoint_id",
+          )!,
+        }
+      : {}),
+    ...(optionalString(row, "target_checkpoint_id")
+      ? {
+          targetCheckpointId: optionalString(
+            row,
+            "target_checkpoint_id",
+          )!,
+        }
+      : {}),
+    createdAt: requiredString(row, "created_at"),
+    edgeHash: requiredString(row, "edge_hash"),
   };
 }
 

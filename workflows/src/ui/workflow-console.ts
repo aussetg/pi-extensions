@@ -576,7 +576,7 @@ export class WorkflowConsoleComponent implements Component {
         ? definition.authority.descriptors.map(descriptor =>
           `  ${humanizeWorkflowName(descriptor.binding)} · ${descriptor.profile} · ${
             descriptor.kind === "agent-task"
-              ? `${descriptor.workspace} · network ${descriptor.network}`
+              ? `${descriptor.access} · network ${descriptor.network}`
               : descriptor.effect
           }`)
         : [this.theme.fg("dim", "  No agent or command descriptors.")]),

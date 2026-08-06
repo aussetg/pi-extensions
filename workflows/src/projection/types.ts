@@ -64,7 +64,7 @@ export interface WorkflowOperationProjection {
     binding: string;
     kind: "agent-task" | "command-task";
     profile: string;
-    workspace?: "snapshot" | "candidate" | "proposal";
+    access?: "read" | "write";
     network?: "none" | "research";
     effect?: "read-only" | "temporary" | "candidate";
   };
@@ -342,7 +342,7 @@ export interface WorkflowDefinitionReviewProjection {
       binding: string;
       kind: "agent-task" | "command-task";
       profile: string;
-      workspace?: "snapshot" | "proposal";
+      access?: "read" | "write";
       network?: "none" | "research";
       effect?: "read-only" | "temporary";
       sourceSite: string;

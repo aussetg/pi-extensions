@@ -12,6 +12,7 @@ import {
   WorkflowSemanticEngineCrashError,
   type WorkflowSemanticEffectAdapter,
   type WorkflowSemanticEngineFaultPoint,
+  type WorkflowSemanticEngineOptions,
   type WorkflowSemanticRunOutcome,
   type WorkflowSequentialFlow,
 } from "./semantic-engine.js";
@@ -23,7 +24,6 @@ import {
 import type { WorkflowInvocationSnapshot } from "../persistence/workflow-invocation.js";
 import type { JsonSchema, JsonValue } from "../types.js";
 import { WorkflowEffectProductFactory } from "../artifacts/products.js";
-import { workflowArtifactManifest } from "../artifacts/manifest.js";
 import { WorkflowLaunchAuthority } from "./launch-authority.js";
 import {
   WorkflowAgentEffectAdapter,
@@ -62,6 +62,12 @@ export interface WorkflowExecutableRuntimeOptions {
     point: WorkflowSemanticEngineFaultPoint,
     operation?: import("../persistence/run-database-types.js").WorkflowOperationRecord,
   ) => void | Promise<void>;
+  workspaceStructure?: NonNullable<
+    WorkflowSemanticEngineOptions["workspaceStructure"]
+  >;
+  beforeComplete?: NonNullable<
+    WorkflowSemanticEngineOptions["beforeComplete"]
+  >;
 }
 
 /** Connect the reviewed control process to the cursor engine and effect adapters. */
@@ -102,6 +108,12 @@ export class WorkflowExecutableRuntime {
         ? { operationAdmissionLimit: this.options.operationAdmissionLimit } : {}),
       ...(this.options.now ? { now: this.options.now } : {}),
       ...(this.options.faultInjector ? { faultInjector: this.options.faultInjector } : {}),
+      ...(this.options.workspaceStructure
+        ? { workspaceStructure: this.options.workspaceStructure }
+        : {}),
+      ...(this.options.beforeComplete
+        ? { beforeComplete: this.options.beforeComplete }
+        : {}),
     });
     const outcome = await engine.run(async semantic => {
       const result = await evaluateWorkflowControl({
@@ -170,7 +182,6 @@ export class WorkflowExecutableRuntime {
       agent: async (sourceSite, task, invocationValue) => {
         const descriptor = this.descriptor(task, sourceSite, "agent-task");
         const invocation = plainRecord(invocationValue, "workflow agent invocation");
-        const manifest = workflowArtifactManifest(this.options.products, invocation.artifacts ?? {});
         return await semantic.effect("agent", {
           sourceSite,
           descriptorSourceSite: descriptor.identity.sourceSite,
@@ -178,7 +189,6 @@ export class WorkflowExecutableRuntime {
           input: {
             descriptorSourceSite: descriptor.identity.sourceSite,
             prompt: invocation.prompt,
-            artifacts: manifest,
           },
         });
       },

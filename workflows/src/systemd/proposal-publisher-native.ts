@@ -7,9 +7,9 @@ import {
 } from "node:child_process";
 import { createInterface } from "node:readline";
 import {
-  inspectFrozenWriterCgroupCredentials,
+  inspectFrozenServiceCgroupCredentials,
   inspectUidProcessPopulation,
-  SystemdSystemWriterController,
+  ProposalSystemServiceController,
 } from "./launcher.js";
 import {
   normalizeNativePublicationReceipt,
@@ -46,7 +46,7 @@ export interface WorkflowProposalPublisherNativeOptions {
     idmap: ReviewedProposalPublisherBinary;
   };
   viewParent: string;
-  systemd?: SystemdSystemWriterController;
+  systemd?: ProposalSystemServiceController;
 }
 
 interface PublisherViewReceipt {
@@ -85,11 +85,11 @@ interface PublisherReady {
  */
 export class WorkflowProposalPublisherNativeClient
 implements ProposalPublisher {
-  readonly systemd: SystemdSystemWriterController;
+  readonly systemd: ProposalSystemServiceController;
   readonly viewParent: string;
 
   constructor(readonly options: WorkflowProposalPublisherNativeOptions) {
-    this.systemd = options.systemd ?? new SystemdSystemWriterController();
+    this.systemd = options.systemd ?? new ProposalSystemServiceController();
     this.viewParent = path.resolve(options.viewParent);
   }
 
@@ -314,7 +314,7 @@ implements ProposalPublisher {
         throw new Error("Publisher is not the sole frozen cgroup resident");
       }
       const [credentials, population] = await Promise.all([
-        inspectFrozenWriterCgroupCredentials(
+        inspectFrozenServiceCgroupCredentials(
           frozen,
           { uid: PUBLISHER_UID, gid: PUBLISHER_UID },
           "/proc",

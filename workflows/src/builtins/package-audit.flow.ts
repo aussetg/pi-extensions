@@ -65,21 +65,18 @@ export default workflow({
 
   async run(flow, { packages }) {
     async function auditPackage(pkg: (typeof packages)[number]) {
-      const files = await flow.command(trackedFiles, { args: { path: pkg.path } });
+      await flow.command(trackedFiles, { args: { path: pkg.path } });
 
       const inventory = await flow.agent(inventoryPackage, {
-        prompt: `Inspect package ${pkg.id} at ${pkg.path} using the exact tracked-file inventory.`,
-        artifacts: { trackedFiles: files },
+        prompt: `Inspect package ${pkg.id} at ${pkg.path} using the exact tracked-file command evidence.`,
       });
 
       const risks = await flow.agent(analyzeRisks, {
-        prompt: `Analyze failure modes for package ${pkg.id} from the exact inventory.`,
-        artifacts: { inventory },
+        prompt: `Analyze failure modes for package ${pkg.id} from mounted incoming evidence.`,
       });
 
       const tests = await flow.agent(proposeTests, {
-        prompt: `Propose high-value tests for package ${pkg.id} from the inventory and risks.`,
-        artifacts: { inventory, risks },
+        prompt: `Propose high-value tests for package ${pkg.id} from mounted incoming evidence.`,
       });
 
       return { packageId: pkg.id, inventory, risks, tests };
@@ -94,12 +91,8 @@ export default workflow({
       prompt: [
         "Synthesize a cross-package audit and ranked priorities.",
         `Package order: ${analyses.map(result => result.packageId).join(", ")}`,
+        "Use the complete mounted branch filesystems and handoffs as evidence.",
       ].join("\n\n"),
-      artifacts: {
-        inventories: analyses.map(result => result.inventory),
-        risks: analyses.map(result => result.risks),
-        tests: analyses.map(result => result.tests),
-      },
     })).output;
   },
 });

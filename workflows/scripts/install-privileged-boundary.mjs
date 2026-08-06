@@ -39,7 +39,6 @@ const installedRelease = path.join(FIXED_RELEASE_ROOT, releaseName);
 const runRoot = path.join(options.agentDir, "workflow-runs");
 
 await validateStorageIdentity(options.userHome, options.agentDir);
-await ensureWriterIdentity();
 await Promise.all([
   controlledDirectory(FIXED_RELEASE_ROOT, 0o755),
   controlledDirectory(FIXED_LAUNCHER_ROOT, 0o755),
@@ -91,7 +90,6 @@ installedBoundaryFiles.push(
 for (const worker of [
   "workflow-btrfs-helper-worker",
   "workflow-systemd-manager-worker",
-  "workflow-writer-launcher-worker",
   "workflow-proposal-inventory-runner-worker",
   "workflow-proposal-publisher-runner-worker",
 ]) {
@@ -357,48 +355,6 @@ async function validateStorageIdentity(userHome, agentDir) {
     throw new Error("Storage user home and agent directory must belong to UID/GID 1000");
   }
   await fs.promises.chmod(agentDir, 0o700);
-}
-
-async function ensureWriterIdentity() {
-  const passwd = await command("/usr/bin/getent", ["passwd", "2000"], true);
-  const group = await command("/usr/bin/getent", ["group", "2000"], true);
-  if (group.code !== 0) {
-    await command("/usr/bin/groupadd", [
-      "--system",
-      "--gid",
-      "2000",
-      "pi-workflow-writer",
-    ]);
-  }
-  if (passwd.code !== 0) {
-    await command("/usr/bin/useradd", [
-      "--system",
-      "--uid",
-      "2000",
-      "--gid",
-      "2000",
-      "--home-dir",
-      "/nonexistent",
-      "--shell",
-      "/usr/bin/nologin",
-      "pi-workflow-writer",
-    ]);
-  }
-  const verifiedPasswd = await command(
-    "/usr/bin/getent",
-    ["passwd", "2000"],
-  );
-  const verifiedGroup = await command(
-    "/usr/bin/getent",
-    ["group", "2000"],
-  );
-  if (
-    !verifiedPasswd.stdout.split(":")[2]?.startsWith("2000")
-    || verifiedPasswd.stdout.split(":")[3] !== "2000"
-    || verifiedGroup.stdout.split(":")[2] !== "2000"
-  ) {
-    throw new Error("Dedicated writer UID/GID 2000 is invalid");
-  }
 }
 
 async function installRelease(source, target, manifest) {

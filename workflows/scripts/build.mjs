@@ -243,21 +243,6 @@ try {
     "native",
     "workflow-proposal-publisher-runner-worker",
   );
-  const writerLauncherSource = path.join(
-    root,
-    "native",
-    "workflow-writer-launcher.c",
-  );
-  const writerLauncher = path.join(
-    temporary,
-    "native",
-    "workflow-writer-launcher",
-  );
-  const writerLauncherWorker = path.join(
-    temporary,
-    "native",
-    "workflow-writer-launcher-worker",
-  );
   await compileNativeProgram(
     inventoryRunnerSource,
     inventoryRunnerWorker,
@@ -277,16 +262,6 @@ try {
     physicalWorkerClientSource,
     publisherRunner,
     ['-DWORKER_ROLE="publisher"'],
-  );
-  await compileNativeProgram(
-    writerLauncherSource,
-    writerLauncherWorker,
-    ["-lsystemd"],
-  );
-  await compileNativeProgram(
-    physicalWorkerClientSource,
-    writerLauncher,
-    ['-DWORKER_ROLE="writer"'],
   );
   await fs.promises.writeFile(
     path.join(temporary, "native", "proposal-native-brokers.json"),
@@ -412,13 +387,6 @@ try {
               sha256: await sha256File(systemdClient),
               workerFile: "workflow-systemd-manager-worker",
               workerSha256: await sha256File(systemdManagerWorker),
-            },
-            {
-              role: "writer",
-              file: "workflow-writer-launcher",
-              sha256: await sha256File(writerLauncher),
-              workerFile: "workflow-writer-launcher-worker",
-              workerSha256: await sha256File(writerLauncherWorker),
             },
             {
               role: "inventory",
@@ -647,47 +615,6 @@ try {
     "workflow-fsverity",
   );
   await compileNativeProgram(fsveritySource, fsverity);
-  const writerSupervisor = path.join(
-    temporary,
-    "src",
-    "agents",
-    "writer-supervisor-entry.js",
-  );
-  await fs.promises.writeFile(
-    path.join(temporary, "native", "proposal-writer.json"),
-    `${JSON.stringify({
-      format: "pi-workflow-proposal-writer-native",
-      productionAdmission: false,
-      writer: {
-        uid: 2000,
-        gid: 2000,
-        supplementaryGroups: "primary-only",
-      },
-      storage: { uid: 1000, gid: 1000 },
-      idmap: {
-        sourceSha256: await sha256File(idmapSource),
-        file: "workflow-idmap-mount",
-        sha256: await sha256File(idmapHelper),
-        writer: "1000:2000:1-read-write",
-        provider: "1000:1000:1-read-only",
-      },
-      launcher: {
-        sourceSha256: await sha256File(writerLauncherSource),
-        file: "workflow-writer-launcher",
-        sha256: await sha256File(writerLauncher),
-        workerFile: "workflow-writer-launcher-worker",
-        workerSha256: await sha256File(writerLauncherWorker),
-        manager: "system",
-        control: "anonymous-stdin-stdout-pipes",
-      },
-      supervisor: {
-        file: "../src/agents/writer-supervisor-entry.js",
-        sha256: await sha256File(writerSupervisor),
-        nodeFlags: ["--jitless", "--no-expose-wasm"],
-      },
-    }, null, 2)}\n`,
-    { encoding: "utf8", mode: 0o644 },
-  );
   const privilegedLauncherEntry = path.join(
     temporary,
     "src",
@@ -707,7 +634,6 @@ try {
         gid: 1000,
         capabilities: "all-five-empty",
       },
-      writer: { uid: 2000, gid: 2000 },
       socket: "/run/pi-workflows/launch.sock",
       launcher: {
         sourceSha256: await sha256File(privilegedLauncherSource),
@@ -870,12 +796,6 @@ async function bundlePrivilegedRuntime(releaseRoot) {
       "agents",
       "proposal-inventory-parser-entry.js",
     ),
-    "src/agents/writer-supervisor-entry": path.join(
-      releaseRoot,
-      "src",
-      "agents",
-      "writer-supervisor-entry.js",
-    ),
     "src/agents/image-resize-worker": path.join(
       root,
       "node_modules",
@@ -915,7 +835,9 @@ async function bundlePrivilegedRuntime(releaseRoot) {
                 /^\.\.\/(persistence\/workflow-invocation|definition\/workflow-frontend)\.js(?:\?v=[a-f0-9]{32})?$/,
             }, args => ({ path: args.path, external: true }));
           },
-        }, sealedExtensionVirtualModulesPlugin()],
+        }, sealedExtensionVirtualModulesPlugin(
+          entryName === "src/agents/agent-worker-entry",
+        )],
         banner: {
           js: [
             "import { createRequire as __piCreateRequire } from \"node:module\";",
@@ -1040,13 +962,18 @@ async function bundlePrivilegedRuntime(releaseRoot) {
   }
 }
 
-function sealedExtensionVirtualModulesPlugin() {
+function sealedExtensionVirtualModulesPlugin(required) {
+  let patched = false;
   return {
     name: "sealed-extension-virtual-modules",
     setup(build) {
       build.onLoad({ filter: /[/\\]core[/\\]extensions[/\\]loader\.js$/ },
         async args => {
-          if (path.resolve(args.path) !== path.resolve(piExtensionLoader)) {
+          const [loadedPath, expectedPath] = await Promise.all([
+            fs.promises.realpath(args.path),
+            fs.promises.realpath(piExtensionLoader),
+          ]);
+          if (loadedPath !== expectedPath) {
             return undefined;
           }
           const source = await fs.promises.readFile(args.path, "utf8");
@@ -1059,11 +986,24 @@ function sealedExtensionVirtualModulesPlugin() {
               "Pi extension loader virtual-module boundary changed shape",
             );
           }
+          if (patched) {
+            throw new Error(
+              "Pi extension loader virtual-module boundary was patched twice",
+            );
+          }
+          patched = true;
           return {
             contents: source.replace(needle, replacement),
             loader: "js",
           };
         });
+      build.onEnd(() => {
+        if (required && !patched) {
+          throw new Error(
+            "Sealed build did not patch the real Pi extension loader",
+          );
+        }
+      });
     },
   };
 }

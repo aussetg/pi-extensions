@@ -112,7 +112,7 @@ export async function reviewWorkflowDraft(
       kind: descriptor.kind,
       profile: descriptor.profile,
       ...(descriptor.kind === "agent-task" ? {
-        workspace: descriptor.workspace,
+        access: descriptor.access,
         network: descriptor.network,
       } : { effect: descriptor.effect }),
       sourceSite: descriptor.identity.sourceSite,
@@ -182,11 +182,11 @@ async function validateResources(
     const selections = [
       ...parsed.descriptors.filter(value => value.kind === "agent-task").map(descriptor => ({
         selector: descriptor.profile,
-        workspace: descriptor.workspace,
+        access: descriptor.access,
         network: descriptor.network,
       })),
       ...resolvedVerifications.flatMap(verification => "profile" in verification.adversarialReview
-        ? [{ selector: verification.adversarialReview.profile, workspace: "snapshot" as const, network: "none" as const }]
+        ? [{ selector: verification.adversarialReview.profile, access: "read" as const, network: "none" as const }]
         : []),
     ];
     const resolved = selections.map(selection => ({ ...selection, profile: profiles.resolve(selection.selector) }));
@@ -205,7 +205,7 @@ async function validateResources(
     const routeByProfile = new Map(routeSnapshot.routes.map(route => [route.profileId, route]));
     for (const selection of resolved) {
       resolveAgentTools(snapshotAgentProfile(selection.profile), {
-        workspace: selection.workspace,
+        access: selection.access,
         network: selection.network,
       }, options.executorDescriptor);
     }

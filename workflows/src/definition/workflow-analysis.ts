@@ -199,11 +199,9 @@ export function analyzeWorkflowSource(
       humanInteractionSites,
     });
   }
-  if (
-    input.descriptors.some(descriptor =>
-      descriptor.kind === "agent-task"
-      && descriptor.workspace === "proposal")
-  ) {
+  if (input.descriptors.some(descriptor =>
+    descriptor.kind === "agent-task" && descriptor.access === "write"
+  )) {
     verificationProfiles.add("builtin:coding");
   }
 
@@ -413,20 +411,12 @@ function validateSiteConcurrency(input: AnalyzeWorkflowSourceInput, site: Intern
 }
 
 function validateAgentContext(
-  descriptor: WorkflowAgentDescriptor,
-  signature: ContextSignature,
-  node: WorkflowAstNode,
+  _descriptor: WorkflowAgentDescriptor,
+  _signature: ContextSignature,
+  _node: WorkflowAstNode,
 ): void {
-  if (descriptor.workspace === "proposal") {
-    if (
-      signature.some(entry => entry.kind === "concurrent")
-    ) {
-      throw new WorkflowScriptError(
-        "Proposal workspace authority must execute once in the root serialized lane",
-        location(node),
-      );
-    }
-  }
+  // Workspace isolation follows semantic scopes. A write-capable agent in a
+  // concurrent scope receives a branch-local workspace, never the parent's W.
 }
 
 function requireDescriptor<K extends WorkflowDescriptor["kind"]>(
@@ -1201,7 +1191,7 @@ function deriveCapabilities(
   for (const descriptor of descriptors) {
     if (descriptor.kind === "agent-task") {
       result.add("read-project");
-      if (descriptor.workspace === "proposal") {
+      if (descriptor.access === "write") {
         result.add("proposal-write");
       }
       if (descriptor.network === "research") result.add("mediated-network");

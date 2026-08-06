@@ -258,12 +258,12 @@ export function createWorkflowControlRealm(context, options) {
         return value;
       };
       const normalizeAgent = definition => {
-        exactKeys(definition, ["profile", "output", "workspace", "network", "instructions", "title"], ["profile", "output"], "agent descriptor");
+        exactKeys(definition, ["profile", "output", "access", "network", "instructions", "title"], ["profile", "output"], "agent descriptor");
         schemaRecord(definition.output, "agent output");
         return {
           profile: definition.profile,
           output: definition.output,
-          workspace: definition.workspace ?? "snapshot",
+          access: definition.access ?? "read",
           network: definition.network ?? "none",
           ...(definition.instructions !== undefined ? { instructions: definition.instructions } : {}),
           ...(definition.title !== undefined ? { title: definition.title } : {}),

@@ -16,9 +16,9 @@ import {
   type BtrfsNoDataSendRequest,
 } from "../proposals/btrfs-send-request.js";
 import {
-  inspectFrozenWriterCgroupCredentials,
+  inspectFrozenServiceCgroupCredentials,
   inspectUidProcessPopulation,
-  SystemdSystemWriterController,
+  ProposalSystemServiceController,
 } from "./launcher.js";
 
 const MAXIMUM_CONTROL_LINE_BYTES = 32 * 1024;
@@ -48,7 +48,7 @@ export interface ProposalNativeCollectionResult {
  * boundary.
  */
 export class WorkflowProposalInventoryNativeClient {
-  readonly systemd: SystemdSystemWriterController;
+  readonly systemd: ProposalSystemServiceController;
 
   constructor(
     readonly binaries: {
@@ -56,7 +56,7 @@ export class WorkflowProposalInventoryNativeClient {
       collector: ReviewedProposalInventoryBinary;
       broker: ReviewedProposalInventoryBinary;
     },
-    systemd = new SystemdSystemWriterController(),
+    systemd = new ProposalSystemServiceController(),
   ) {
     this.systemd = systemd;
   }
@@ -198,7 +198,7 @@ export class WorkflowProposalInventoryNativeClient {
         throw new Error("Proposal collector is not the sole cgroup resident");
       }
       const [credentials, population] = await Promise.all([
-        inspectFrozenWriterCgroupCredentials(
+        inspectFrozenServiceCgroupCredentials(
           frozen,
           { uid: COLLECTOR_UID, gid: COLLECTOR_UID },
           "/proc",

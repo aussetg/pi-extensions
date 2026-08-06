@@ -1,5 +1,4 @@
 import { Ajv } from "ajv";
-import path from "node:path";
 import {
   canonicalJsonObject,
   canonicalJsonValue,
@@ -37,12 +36,6 @@ import {
   type WorkflowSemanticEffectAdapter,
 } from "./semantic-engine.js";
 import { WorkflowEffectProductFactory } from "../artifacts/products.js";
-import { materializeWorkflowAgentInputs } from "../artifacts/agent-inputs.js";
-import type { AgentInputBundleHandle } from "../agents/executor.js";
-import {
-  workflowArtifactManifestHash,
-  type WorkflowArtifactManifest,
-} from "../artifacts/manifest.js";
 import { WorkflowLaunchAuthority } from "./launch-authority.js";
 
 export interface WorkflowStaticEffectBinding {
@@ -296,8 +289,6 @@ export interface WorkflowAgentExecutionRequest {
   descriptor: WorkflowAgentDescriptor;
   binding: WorkflowStaticEffectBinding;
   prompt: string;
-  artifacts: WorkflowArtifactManifest;
-  inputs: AgentInputBundleHandle;
   signal: AbortSignal;
 }
 
@@ -306,10 +297,12 @@ export interface WorkflowAgentExecutionResult {
     receiptId: string;
     outputSchemaHash: string;
     output: JsonObject;
+    handoff: string;
   };
   published?: WorkflowArtifactRecord[];
   usage?: JsonObject;
   resources?: JsonObject;
+  checkpoint?: JsonObject;
 }
 
 export interface WorkflowAgentEffectExecutor {
@@ -374,13 +367,14 @@ interface AdapterOptions {
 interface AgentInput {
   descriptorSourceSite: string;
   prompt: string;
-  artifacts: WorkflowArtifactManifest;
 }
 
 interface StoredAgentResult {
   authorityId: string;
   finishReceiptId: string;
   output: JsonObject;
+  handoff: string;
+  checkpoint?: JsonObject;
   artifactDigest: string;
   publishedDigests: string[];
 }
@@ -432,16 +426,6 @@ export class WorkflowAgentEffectAdapter implements WorkflowSemanticEffectAdapter
     let observedUsage: JsonObject | undefined;
     let observedResources: JsonObject | undefined;
     try {
-      const inputs = await materializeWorkflowAgentInputs({
-        store: this.options.products.store,
-        root: path.join(
-          this.options.products.store.runDir,
-          "sessions",
-          context.operation.operationId,
-          "inputs",
-        ),
-        manifest: resolved.artifacts,
-      });
       const executed = await this.options.executor.execute({
         run: context.run,
         operation: context.operation,
@@ -449,8 +433,6 @@ export class WorkflowAgentEffectAdapter implements WorkflowSemanticEffectAdapter
         descriptor: resolved.descriptor,
         binding: resolved.binding,
         prompt: resolved.prompt,
-        artifacts: resolved.artifacts,
-        inputs,
         signal: context.signal,
       });
       observedUsage = executed.usage;
@@ -473,6 +455,19 @@ export class WorkflowAgentEffectAdapter implements WorkflowSemanticEffectAdapter
         authorityId,
         finishReceiptId: executed.finish.receiptId,
         output: canonicalJsonObject(executed.finish.output, limits()),
+        handoff: boundedText(
+          executed.finish.handoff,
+          "agent handoff",
+          16_000,
+        ),
+        ...(executed.checkpoint
+          ? {
+              checkpoint: canonicalJsonObject(
+                executed.checkpoint,
+                limits(),
+              ),
+            }
+          : {}),
         artifactDigest: this.options.products.artifactRecord(product.artifact).digest,
         publishedDigests: published.map(value =>
           this.options.products.artifactRecord(value).digest),
@@ -513,14 +508,6 @@ export class WorkflowAgentEffectAdapter implements WorkflowSemanticEffectAdapter
     },
   ) {
     const result = storedAgent(context.result);
-    const resolved = this.resolved.get(context.operation.operationId)
-      ?? this.resolve(context.input);
-    const inputs = resolved.artifacts.entries.map((entry, ordinal) => ({
-      role: "input" as const,
-      name: entry.path,
-      ordinal,
-      artifact: entry.artifact,
-    }));
     const outputs = artifactLinks(this.options.database, [result.artifactDigest]);
     const evidence = artifactLinks(
       this.options.database,
@@ -530,7 +517,7 @@ export class WorkflowAgentEffectAdapter implements WorkflowSemanticEffectAdapter
       role: "evidence" as const,
       ordinal,
     }));
-    return { artifacts: [...inputs, ...outputs, ...evidence] };
+    return { artifacts: [...outputs, ...evidence] };
   }
 
   async restore(context: WorkflowEffectRestoreContext): Promise<unknown> {
@@ -554,7 +541,7 @@ export class WorkflowAgentEffectAdapter implements WorkflowSemanticEffectAdapter
     const input = plainRecord(value, "workflow agent input") as unknown as AgentInput;
     exactKeys(
       input as unknown as object,
-      ["descriptorSourceSite", "prompt", "artifacts"],
+      ["descriptorSourceSite", "prompt"],
       "workflow agent input",
     );
     const descriptor = requireDescriptor(
@@ -567,18 +554,15 @@ export class WorkflowAgentEffectAdapter implements WorkflowSemanticEffectAdapter
       throw new Error("Workflow agent binding is unavailable");
     }
     const prompt = boundedText(input.prompt, "agent prompt", 128 * 1024);
-    assertManifest(input.artifacts);
     return {
       descriptor,
       binding,
       prompt,
-      artifacts: input.artifacts,
       semanticInput: canonicalJsonValue({
         descriptorSourceSite: descriptor.identity.sourceSite,
         descriptorHash: descriptor.identity.definitionHash,
         bindingHash: binding.hash,
         prompt,
-        artifactManifestHash: input.artifacts.hash,
         workspace: this.options.launchAuthority.launchAuthority(),
       }, limits()),
     };
@@ -587,10 +571,9 @@ export class WorkflowAgentEffectAdapter implements WorkflowSemanticEffectAdapter
 
 export function workflowAgentReplayPolicy(
   descriptor: WorkflowAgentDescriptor,
-  binding: WorkflowStaticEffectBinding,
+  _binding: WorkflowStaticEffectBinding,
 ): "immutable" | "never" {
-  return descriptor.workspace === "proposal"
-    || binding.selector === "builtin:proposal-receiver"
+  return descriptor.access === "write"
     ? "never"
     : "immutable";
 }
@@ -920,27 +903,17 @@ function artifactLinks(
   });
 }
 
-function assertManifest(value: WorkflowArtifactManifest): void {
-  if (
-    !value
-    || !Array.isArray(value.entries)
-    || Object.keys(value).sort().join(",") !== "entries,hash"
-    || value.hash !== workflowArtifactManifestHash(value.entries)
-  ) {
-    throw new TypeError("Workflow agent artifact manifest is invalid");
-  }
-}
-
 function storedAgent(value: JsonValue): StoredAgentResult {
   const result = plainRecord(value, "workflow stored agent result") as unknown as StoredAgentResult;
   exactKeys(
     result,
-    ["authorityId", "finishReceiptId", "output", "artifactDigest", "publishedDigests"],
+    ["authorityId", "finishReceiptId", "output", "handoff", "checkpoint", "artifactDigest", "publishedDigests"],
     "workflow stored agent result",
   );
   if (
     typeof result.authorityId !== "string"
     || typeof result.finishReceiptId !== "string"
+    || typeof result.handoff !== "string"
     || typeof result.artifactDigest !== "string"
     || !Array.isArray(result.publishedDigests)
     || !result.output

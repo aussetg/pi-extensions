@@ -423,8 +423,7 @@ implements WorkflowSemanticEffectAdapter {
   ): Promise<unknown> {
     const result = measurementResult(context.result);
     const state = await this.options.lifecycle.initialize(context.signal);
-    if (!state.messages.some(message =>
-      message.kind === "producer-handoff")) {
+    if (state.status !== "accepted" && state.status !== "rejected") {
       await this.options.physical.restoreExperimentCheckpoint(
         result.checkpoint,
         state,

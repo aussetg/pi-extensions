@@ -452,14 +452,17 @@ static int validate_view(
 		error = errno;
 	const bool provider = strcmp(role, "provider") == 0;
 	const bool inventory = strcmp(role, "inventory") == 0;
+	const bool workspace = strcmp(role, "workspace") == 0;
 	const uid_t expected_uid =
 		source_status.stx_uid == 0
 			? source_status.stx_uid
-			: provider || inventory ? STORAGE_UID : WRITER_UID;
+			: provider || inventory || workspace
+				? STORAGE_UID : WRITER_UID;
 	const gid_t expected_gid =
 		source_status.stx_gid == 0
 			? source_status.stx_gid
-			: provider || inventory ? STORAGE_GID : WRITER_GID;
+			: provider || inventory || workspace
+				? STORAGE_GID : WRITER_GID;
 	const bool expected_read_only =
 		provider || inventory || strcmp(role, "proposal") == 0;
 	if (error == 0) {
@@ -559,8 +562,7 @@ static int graft_or_inspect(int argc, char **argv, bool create)
 {
 	const char *operation = create ? "graft-prefix" : "inspect-graft";
 	if (argc != 15 ||
-	    (strcmp(argv[2], "writer") != 0 &&
-	     strcmp(argv[2], "provider") != 0 &&
+	    (strcmp(argv[2], "workspace") != 0 &&
 	     strcmp(argv[2], "inventory") != 0 &&
 	     strcmp(argv[2], "proposal") != 0 &&
 	     strcmp(argv[2], "candidate") != 0) ||
@@ -663,10 +665,13 @@ static int graft_or_inspect(int argc, char **argv, bool create)
 	if (create && error == 0) {
 		const bool provider = strcmp(argv[2], "provider") == 0;
 		const bool inventory = strcmp(argv[2], "inventory") == 0;
+		const bool workspace = strcmp(argv[2], "workspace") == 0;
 		const uid_t view_uid =
-			provider || inventory ? STORAGE_UID : WRITER_UID;
+			provider || inventory || workspace
+				? STORAGE_UID : WRITER_UID;
 		const gid_t view_gid =
-			provider || inventory ? STORAGE_GID : WRITER_GID;
+			provider || inventory || workspace
+				? STORAGE_GID : WRITER_GID;
 		failure_stage = "graft-user-namespace";
 		const int userns = user_namespace(
 			view_uid, STORAGE_UID, view_gid, STORAGE_GID,
@@ -752,8 +757,7 @@ static int create_or_inspect(
 		: (prefixed ? "inspect-prefix" : "inspect");
 	const int authority_index = prefixed ? 7 : 6;
 	if (argc != (prefixed ? 13 : 12) ||
-	    (strcmp(argv[2], "writer") != 0 &&
-	     strcmp(argv[2], "provider") != 0 &&
+	    (strcmp(argv[2], "workspace") != 0 &&
 	     strcmp(argv[2], "inventory") != 0 &&
 	     strcmp(argv[2], "proposal") != 0 &&
 	     strcmp(argv[2], "candidate") != 0) ||
@@ -844,10 +848,14 @@ static int create_or_inspect(
 		const bool provider = strcmp(argv[2], "provider") == 0;
 		const bool inventory =
 			strcmp(argv[2], "inventory") == 0;
+		const bool workspace =
+			strcmp(argv[2], "workspace") == 0;
 		const uid_t view_uid =
-			provider || inventory ? STORAGE_UID : WRITER_UID;
+			provider || inventory || workspace
+				? STORAGE_UID : WRITER_UID;
 		const gid_t view_gid =
-			provider || inventory ? STORAGE_GID : WRITER_GID;
+			provider || inventory || workspace
+				? STORAGE_GID : WRITER_GID;
 		const int userns = user_namespace(
 			view_uid, STORAGE_UID, view_gid, STORAGE_GID,
 			source_status.st_uid == 0 &&
@@ -929,8 +937,7 @@ static int detach_view(int argc, char **argv)
 {
 	uint64_t expected_mount = 0;
 	if (argc != 5 ||
-	    (strcmp(argv[2], "writer") != 0 &&
-	     strcmp(argv[2], "provider") != 0 &&
+	    (strcmp(argv[2], "workspace") != 0 &&
 	     strcmp(argv[2], "inventory") != 0 &&
 	     strcmp(argv[2], "proposal") != 0 &&
 	     strcmp(argv[2], "candidate") != 0) ||

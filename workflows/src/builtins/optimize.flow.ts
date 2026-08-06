@@ -62,32 +62,18 @@ const ProducerResult = s.object({
   summary: s.string({ minLength: 1, maxLength: 8_000 }),
 });
 
-const ReceiverResult = s.object({
-  status: s.enum(["applied", "conflicted", "rejected"]),
-  changedPaths: s.array(s.safePath(), {
-    maxItems: 256,
-    uniqueItems: true,
-  }),
-  reason: s.optional(s.string({ minLength: 1, maxLength: 2_000 })),
-});
-
 const experiment = agent({
   profile: "builtin:implementer",
-  workspace: "proposal",
+  access: "write",
   network: "research",
   output: ExperimentOutcome,
 });
 
 const finalize = agent({
-  profile: "builtin:proposal-producer",
-  workspace: "proposal",
+  profile: "builtin:implementer",
+  access: "write",
   network: "research",
   output: ProducerResult,
-});
-
-const receive = agent({
-  profile: "builtin:proposal-receiver",
-  output: ReceiverResult,
 });
 
 interface ExperimentLedgerEntry {
@@ -122,10 +108,10 @@ export default workflow({
     })),
     maxIterations: s.optional(s.integer({ minimum: 1, maximum: 32 })),
   }),
-  output: ReceiverResult,
+  output: ProducerResult,
   concurrency: 1,
 
-  async run(flow, args): Promise<Infer<typeof ReceiverResult>> {
+  async run(flow, args): Promise<Infer<typeof ProducerResult>> {
     const sampling = args.sampling ?? { warmups: 0, samples: 1 };
     const baseline = await flow.measureProposal(
       args.evaluator,
@@ -163,7 +149,6 @@ export default workflow({
           "Modify only the admitted write paths.",
           "Do not retain benchmark outputs, caches, logs, or reports as source changes.",
           "Run only checks needed to make the experiment measurable.",
-          "Do not call producer_handoff; the finalizer owns the single handoff.",
         ].join("\n\n"),
       });
 
@@ -210,26 +195,10 @@ export default workflow({
         `Experiment ledger: ${JSON.stringify(ledger)}`,
         "The host has already restored W after every rejected experiment. Current W is the exact accepted best state.",
         "Run any final bounded source checks, but do not perform another optimization experiment.",
-        "Call producer_handoff exactly once with the accepted experiment, metric evidence, actual intended paths, known noise, checks, and unresolved questions.",
-        "If no experiment was accepted and W is exactly Q, make an explicit empty handoff with intendedPaths: [].",
+        "Finish with a concise downstream handoff. The runtime owns final capture and settlement.",
       ].join("\n\n"),
     });
 
-    const curated = await flow.agent(receive, {
-      prompt: [
-        `Optimization objective: ${args.objective}`,
-        `Exact admitted write paths: ${JSON.stringify(args.writePaths)}`,
-        `Baseline observations: ${JSON.stringify(baseline.observations)}`,
-        `Best observations: ${JSON.stringify(best.observations)}`,
-        `Experiment ledger: ${JSON.stringify(ledger)}`,
-        "Curate the one immutable optimization proposal through the active typed tools.",
-        "Promote only source changes from the host-accepted best state and only within admitted paths.",
-        "Exclude rejected experiments and generated measurement noise.",
-        "Finalize complete coverage, review clean verification and metric evidence, then commit exactly one disposition.",
-        "Report the durable live-application outcome returned by that disposition.",
-      ].join("\n\n"),
-      artifacts: { producer: produced },
-    });
-    return curated.output;
+    return produced.output;
   },
 });

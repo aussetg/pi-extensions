@@ -335,6 +335,77 @@ export interface WorkflowAttemptRecord {
   endedAt?: string;
 }
 
+export interface WorkflowAgentHandoffRecord {
+  operationId: string;
+  runId: string;
+  attemptId: string;
+  executionId: string;
+  toolCallId: string;
+  instructionHash: string;
+  outputSchemaHash: string;
+  finishSchemaHash: string;
+  output: JsonObject;
+  outputHash: string;
+  handoff: string;
+  handoffHash: string;
+  committedAt: string;
+  recordHash: string;
+}
+
+export interface WorkflowScopeWorkspaceRecord {
+  scopeId: string;
+  runId: string;
+  objectId: string;
+  forkCheckpointId?: string;
+  state: "mutable" | "dormant" | "retired";
+  authorityHash: string;
+  createdAt: string;
+  updatedAt: string;
+  recordHash: string;
+}
+
+export interface WorkflowPhysicalWorkspaceCheckpointRootRecord {
+  checkpointId: string;
+  ordinal: number;
+  semanticPath: string;
+  objectParent: string;
+  projectRelative: string;
+  objectPath: string;
+  inspection: JsonObject;
+  authorityHash: string;
+  receiptHash: string;
+  rootHash: string;
+}
+
+export interface WorkflowPhysicalWorkspaceCheckpointRecord {
+  checkpointId: string;
+  runId: string;
+  ownerOperationId: string;
+  operationId: string;
+  scopeId: string;
+  objectId: string;
+  transitionId: string;
+  stateHash: string;
+  inventoryHash: string;
+  changedPaths: string[];
+  createdAt: string;
+  checkpointHash: string;
+  roots: WorkflowPhysicalWorkspaceCheckpointRootRecord[];
+}
+
+export interface WorkflowWorkspaceEdgeRecord {
+  edgeId: string;
+  runId: string;
+  kind: "fork" | "derive" | "checkpoint" | "join" | "restore";
+  operationId: string;
+  parentScopeId: string;
+  childScopeId?: string;
+  sourceCheckpointId?: string;
+  targetCheckpointId?: string;
+  createdAt: string;
+  edgeHash: string;
+}
+
 export type WorkflowAgentTelemetryPhase =
   | "starting"
   | "idle"

@@ -183,7 +183,7 @@ function projectActiveState(
   } else if (!transition.objectReceipts.some(entry => entry.role === "P")) {
     state = "proposal-capture";
     title = "Capturing producer proposal";
-    summary = "The writer handoff has not yet produced immutable P.";
+    summary = "Automatic settlement has not yet captured immutable P.";
   } else if (!transition.inventory) {
     state = "unresolved-inventory";
     title = "Proposal inventory is unresolved";

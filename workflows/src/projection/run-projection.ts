@@ -280,7 +280,7 @@ export function projectWorkflowDefinitionReview(
         kind: descriptor.kind,
         profile: descriptor.profile,
         ...(descriptor.kind === "agent-task" ? {
-          workspace: descriptor.workspace,
+          access: descriptor.access,
           network: descriptor.network,
         } : { effect: descriptor.effect }),
         sourceSite: descriptor.identity.sourceSite,
@@ -341,7 +341,7 @@ function projectOperation(
       kind: descriptor.kind,
       profile: descriptor.profile,
       ...(descriptor.kind === "agent-task" ? {
-        workspace: descriptor.workspace,
+        access: descriptor.access,
         network: descriptor.network,
       } : { effect: descriptor.effect }),
     } } : {}),

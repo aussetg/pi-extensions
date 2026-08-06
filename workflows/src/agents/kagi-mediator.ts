@@ -1,5 +1,5 @@
 import type { JsonValue } from "../types.js";
-import type { AgentWebMediator } from "./host-mediator.js";
+import type { AgentWebMediator } from "./web-mediator.js";
 
 const KAGI_API_ROOT = "https://kagi.com/api/v1";
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;

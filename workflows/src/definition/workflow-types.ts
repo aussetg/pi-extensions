@@ -28,7 +28,7 @@ interface WorkflowDescriptorBase {
 export interface WorkflowAgentDescriptor extends WorkflowDescriptorBase {
   kind: "agent-task";
   output: JsonSchema;
-  workspace: "snapshot" | "proposal";
+  access: "read" | "write";
   network: "none" | "research";
   instructions?: string;
 }

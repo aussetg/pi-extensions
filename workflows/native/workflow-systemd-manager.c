@@ -60,7 +60,6 @@ static bool proposal_system_unit(const char *unit, bool coordinator)
 {
 	static const char coordinator_prefix[] =
 		"pi-workflow-proposal-coordinator-";
-	static const char writer[] = "pi-workflow-writer-";
 	static const char collector[] = "pi-workflow-collector-";
 	static const char publisher[] = "pi-workflow-publisher-";
 	static const char suffix[] = ".service";
@@ -77,9 +76,6 @@ static bool proposal_system_unit(const char *unit, bool coordinator)
 			       suffix_length &&
 		       hexadecimal(
 			       unit + sizeof(coordinator_prefix) - 1, 32);
-	if (memcmp(unit, writer, sizeof(writer) - 1) == 0)
-		return length == sizeof(writer) - 1 + 32 + suffix_length &&
-		       hexadecimal(unit + sizeof(writer) - 1, 32);
 	if (memcmp(unit, collector, sizeof(collector) - 1) == 0)
 		return length == sizeof(collector) - 1 + 32 +
 			       suffix_length &&

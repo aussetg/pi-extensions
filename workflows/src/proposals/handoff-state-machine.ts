@@ -444,12 +444,6 @@ function recordObject(
     requireStatus(state.status, ["preparing"], "writable object receipt");
   } else if (receipt.role === "P") {
     requireStatus(state.status, ["preparing"], "proposal object receipt");
-    if (!producerMessage(state)) {
-      reject(
-        "evidence-mismatch",
-        "Producer intent must commit before proposal capture",
-      );
-    }
     const updated = {
       ...state,
       objectReceipts: [...state.objectReceipts, receipt],
@@ -530,8 +524,8 @@ function recordSelection(
     ["proposal-ready", "curating", "physical-ready"],
     "receiver selection",
   );
-  if (!state.inventory || !state.protectedSet || !producerMessage(state)) {
-    reject("incomplete-inventory", "Selection requires complete O, H, and I");
+  if (!state.inventory || !state.protectedSet) {
+    reject("incomplete-inventory", "Selection requires complete O and H");
   }
   const standalone = normalizeProposalSelectionRevision(input);
   const protectedIds = new Set(
@@ -837,7 +831,6 @@ function settle(
   const verification = requiredPassingVerification(state);
   const processAbsence = requiredCompleteProcessAbsence(state);
   const acknowledgement = currentAcknowledgement(state);
-  const producer = producerMessage(state);
   if (
     !acknowledgement
     || acknowledgement.disposition !== "acknowledge"
@@ -847,7 +840,7 @@ function settle(
       "Current receiver acknowledgement is required for settlement",
     );
   }
-  if (!producer || !state.inventory || !state.protectedSet) {
+  if (!state.inventory || !state.protectedSet) {
     reject("incomplete-inventory", "Settlement lacks O, I, or H");
   }
   const settlement = createProposalSettlement({
@@ -858,7 +851,10 @@ function settle(
     acceptedObjectReceiptHash: finalReceipt.receiptHash,
     inventoryHash: state.inventory.inventoryHash,
     protectedSetHash: state.protectedSet.protectedSetHash,
-    producerMessageId: producer.messageId,
+    producerMessageId: `message_${stableHash({
+      format: "pi-workflow-host-settlement-origin",
+      transitionId: state.reservation.transitionId,
+    }).slice(7, 39)}`,
     selectionId: selection.selectionId,
     selectionRevision: selection.revision,
     artifactSelectionHashes: selection.artifactSelections

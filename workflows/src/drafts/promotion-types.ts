@@ -53,7 +53,7 @@ export interface WorkflowDraftReviewBody {
     binding: string;
     kind: "agent-task" | "command-task";
     profile: string;
-    workspace?: "snapshot" | "proposal";
+    access?: "read" | "write";
     network?: "none" | "research";
     effect?: "read-only" | "temporary";
     sourceSite: string;

@@ -1,12 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
-  ProposalSystemdSdkCycleExecutor,
   SdkAgentWorkerExecutor,
+  SystemdSdkCycleExecutor,
 } from "../agents/sdk-executor.js";
 import { WorkflowAgentTelemetrySink } from "../agents/telemetry.js";
 import { AgentProtocolServer } from "../agents/sdk-protocol-server.js";
-import { HostAgentMediatedToolExecutor } from "../agents/host-mediator.js";
+import { HostAgentWebToolExecutor } from "../agents/web-mediator.js";
 import { KagiWebMediator } from "../agents/kagi-mediator.js";
 import { WorkflowArtifactStore } from "../artifacts/store.js";
 import { WorkflowEffectProductFactory } from "../artifacts/products.js";
@@ -52,10 +52,6 @@ import {
   isProposalNativeWorkflow,
 } from "../proposals/workflow-kinds.js";
 import {
-  WORKFLOW_PROPOSAL_STORAGE_GID,
-  WORKFLOW_PROPOSAL_STORAGE_UID,
-} from "../systemd/proposal-writer.js";
-import {
   readWorkflowPrivilegedSourceSnapshot,
 } from "./privileged-physical-broker.js";
 import {
@@ -67,6 +63,8 @@ const SEALED_PROPOSAL_RUNTIME =
   (globalThis as {
     PI_WORKFLOW_SEALED_PROPOSAL_RUNTIME?: boolean;
   }).PI_WORKFLOW_SEALED_PROPOSAL_RUNTIME === true;
+const WORKFLOW_AGENT_UID = 1_000;
+const WORKFLOW_AGENT_GID = 1_000;
 
 export interface WorkflowReplayBinding {
   sourceRunId: string;
@@ -245,13 +243,9 @@ export async function executePreparedWorkflowRun(
   );
   const commandExecutor = new SandboxedCommandExecutor();
   const webKey = process.env.PI_WORKFLOW_KAGI_API_KEY ?? process.env.KAGI_API_KEY;
-  const mediated = new HostAgentMediatedToolExecutor({
-    ...(webKey ? { web: new KagiWebMediator({ apiKey: webKey }) } : {}),
-    maximumCommandOutputBytes: 8 * 1024 * 1024,
-    ...(proposalPhysical
-      ? { proposalWriter: () => proposalPhysical!.writer() }
-      : {}),
-  });
+  const mediated = new HostAgentWebToolExecutor(
+    webKey ? new KagiWebMediator({ apiKey: webKey }) : undefined,
+  );
   const telemetry = new WorkflowAgentTelemetrySink(database);
   const protocol = new AgentProtocolServer(runDir, database, artifacts, {
     mediatedTools: mediated,
@@ -264,16 +258,15 @@ export async function executePreparedWorkflowRun(
   ) {
     await fs.promises.chown(
       protocol.socketPath,
-      WORKFLOW_PROPOSAL_STORAGE_UID,
-      WORKFLOW_PROPOSAL_STORAGE_GID,
+      WORKFLOW_AGENT_UID,
+      WORKFLOW_AGENT_GID,
     );
   }
   const sdkExecutor = proposalPhysical
     ? new SdkAgentWorkerExecutor({
         agentDir: proposalProject!.agentDir,
-        cycleExecutor: new ProposalSystemdSdkCycleExecutor({
+        cycleExecutor: new SystemdSdkCycleExecutor({
           agentDir: proposalProject!.agentDir,
-          writerPlan: () => proposalPhysical!.writerPlan(),
         }),
       })
     : new SdkAgentWorkerExecutor();
@@ -292,109 +285,69 @@ export async function executePreparedWorkflowRun(
     telemetry,
     proposalLifecycle
       ? {
-          resolveWorkspace: async (request, fallback) =>
-            request.descriptor.workspace === "proposal"
-              ? (await proposalLifecycle!.prepareProducer(
-                  request.signal,
-                )).workspace
-              : fallback,
-          additionalTools: async request => {
-            if (
-              request.binding.selector
-                === "builtin:proposal-producer"
-            ) {
-              return await proposalLifecycle!.producerTools(
-                request.signal,
-              );
-            }
-            if (
-              request.binding.selector
-                === "builtin:proposal-receiver"
-            ) {
-              return await proposalLifecycle!.receiverTools(
-                request.signal,
-              );
-            }
-            return [];
-          },
-          augmentPrompt: async (request, prompt) =>
-            request.binding.selector === "builtin:proposal-receiver"
-              ? `${prompt}\n\n# Durable proposal authority\n${
-                  await proposalLifecycle!.receiverPrompt(request.signal)
-                }`
-              : prompt,
-          beforeFinish: async request => {
-            assertProposalAgentFinishReady(
-              proposalLifecycle!,
-              request.binding.selector,
+          resolveWorkspace: async (request, fallback) => {
+            if (request.descriptor.access !== "write") return fallback;
+            const state = await proposalLifecycle!.initialize(
+              request.signal,
             );
+            return (await proposalPhysical!.workspaceForScope({
+              state,
+              writable: await proposalLifecycle!.writableObject(
+                request.signal,
+              ),
+              scopeId: request.operation.scopeId,
+              signal: request.signal,
+            })).workspace;
           },
-          afterFinish: async (request, finish) => {
+          resolveEvidenceWorkspace: async (
+            request,
+            operation,
+          ) => {
+            const result = operation.result;
             if (
-              request.binding.selector
-                === "builtin:proposal-producer"
+              !result
+              || typeof result !== "object"
+              || Array.isArray(result)
+              || !("checkpoint" in result)
             ) {
-              const state = await proposalLifecycle!.completeProducer(
+              return undefined;
+            }
+            const checkpoint = (
+              result as Record<string, unknown>
+            ).checkpoint;
+            if (!checkpoint) return undefined;
+            const view = await proposalPhysical!
+              .experimentCheckpointView(
+                checkpoint as import("../proposals/coding-physical.js")
+                  .ProposalExperimentCheckpoint,
+                proposalLifecycle!.state(),
                 request.signal,
               );
-              if (!state.inventory || !state.protectedSet) {
-                throw new Error(
-                  "Proposal producer finished before durable O/H",
-                );
-              }
+            const checkpointId = (
+              checkpoint as { checkpointId?: unknown }
+            ).checkpointId;
+            if (typeof checkpointId !== "string") {
+              throw new Error(
+                "Agent evidence checkpoint lacks an identity",
+              );
             }
-            if (
-              request.binding.selector
-                === "builtin:proposal-receiver"
-            ) {
-              const state = proposalLifecycle!.state();
-              if (
-                state.status !== "accepted"
-                && state.status !== "rejected"
-              ) {
-                throw new Error(
-                  "Proposal receiver finished before disposition",
-                );
-              }
-              const value = finish.value;
-              if (
-                !value
-                || typeof value !== "object"
-                || Array.isArray(value)
-              ) {
-                throw new Error(
-                  "Proposal receiver finish result is invalid",
-                );
-              }
-              if (state.status === "rejected") {
-                if (value.status !== "rejected") {
-                  throw new Error(
-                    "Proposal receiver result differs from rejection",
-                  );
-                }
-              } else {
-                const application = proposalProject!.database
-                  .readProposalLiveApplication(
-                    state.reservation.transitionId,
-                  );
-                if (
-                  !application
-                  || (
-                    application.status !== "applied"
-                    && application.status !== "conflicted"
-                  )
-                  || value.status !== application.status
-                  || stableJson(value.changedPaths)
-                    !== stableJson(
-                      application.changedPaths.slice(0, 256),
-                    )
-                ) {
-                  throw new Error(
-                    "Proposal receiver result differs from durable live application",
-                  );
-                }
-              }
-            }
+            return {
+              checkpointId,
+              root: view.root,
+            };
+          },
+          afterFinish: async request => {
+            const checkpoint = request.descriptor.access === "write"
+              ? await proposalPhysical!.checkpointAgent({
+                  state: proposalLifecycle!.state(),
+                  operationId: request.operation.operationId,
+                  scopeId: request.operation.scopeId,
+                  signal: request.signal,
+                })
+              : undefined;
+            return checkpoint
+              ? structuredClone(checkpoint) as unknown as import("../types.js").JsonObject
+              : undefined;
           },
         }
       : {},
@@ -456,6 +409,60 @@ export async function executePreparedWorkflowRun(
       ...(workflow.operations.some(operation => operation.method === "command") ? { command } : {}),
       ...(workflow.operations.some(operation => operation.method === "ask") ? { ask } : {}),
       ...(experimentAdapters ? { experimentAdapters } : {}),
+      ...(proposalPhysical && proposalLifecycle
+        ? {
+            beforeComplete: async ({
+              signal: completionSignal,
+            }: {
+              result: import("../types.js").JsonValue;
+              terminalKey: string;
+              signal: AbortSignal;
+            }) => {
+              await proposalLifecycle.settleAutomatically(
+                completionSignal,
+              );
+            },
+            workspaceStructure: {
+              fork: async ({
+                operation,
+                parentScope,
+                childScopes,
+                signal: structureSignal,
+              }) => {
+                const state = await proposalLifecycle!.initialize(
+                  structureSignal,
+                );
+                await proposalPhysical!.forkScopes({
+                  state,
+                  writable: await proposalLifecycle!.writableObject(
+                    structureSignal,
+                  ),
+                  operationId: operation.operationId,
+                  parentScopeId: parentScope.scopeId,
+                  childScopes: childScopes.map(scope => ({
+                    scopeId: scope.scopeId,
+                    ...(scope.laneKey
+                      ? { laneKey: scope.laneKey }
+                      : {}),
+                  })),
+                  signal: structureSignal,
+                });
+              },
+              join: async ({
+                operation,
+                lanes,
+                signal: structureSignal,
+              }) => {
+                await proposalPhysical!.joinScopes({
+                  operationId: operation.operationId,
+                  childScopeIds: lanes.map(lane =>
+                    lane.scope.scopeId),
+                  signal: structureSignal,
+                });
+              },
+            },
+          }
+        : {}),
       ...(replay ? { replay } : {}),
       ...(signal ? { signal } : {}),
     }).run();
@@ -467,29 +474,6 @@ export async function executePreparedWorkflowRun(
   }
   } finally {
     await sourceView?.close();
-  }
-}
-
-export function assertProposalAgentFinishReady(
-  lifecycle: Pick<
-    WorkflowProposalCodingLifecycle,
-    "producerHandoffCommitted" | "state"
-  >,
-  selector: string,
-): void {
-  if (
-    selector === "builtin:proposal-producer"
-    && !lifecycle.producerHandoffCommitted()
-  ) {
-    throw new Error("Commit producer_handoff before finish_work");
-  }
-  if (selector === "builtin:proposal-receiver") {
-    const state = lifecycle.state();
-    if (state.status !== "accepted" && state.status !== "rejected") {
-      throw new Error(
-        "Commit one exact proposal disposition before finish_work",
-      );
-    }
   }
 }
 

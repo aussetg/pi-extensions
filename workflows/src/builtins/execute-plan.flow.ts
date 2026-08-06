@@ -52,15 +52,6 @@ const ProducerResult = s.object({
   summary: s.string({ minLength: 1, maxLength: 8_000 }),
 });
 
-const ReceiverResult = s.object({
-  status: s.enum(["applied", "conflicted", "rejected"]),
-  changedPaths: s.array(s.safePath(), {
-    maxItems: 256,
-    uniqueItems: true,
-  }),
-  reason: s.optional(s.string({ minLength: 1, maxLength: 2_000 })),
-});
-
 const createPlan = agent({
   profile: "builtin:researcher",
   network: "research",
@@ -69,28 +60,23 @@ const createPlan = agent({
 
 const executePoint = agent({
   profile: "builtin:implementer",
-  workspace: "proposal",
+  access: "write",
   network: "research",
   output: PointOutcome,
 });
 
 const revisePlan = agent({
   profile: "builtin:implementer",
-  workspace: "proposal",
+  access: "write",
   network: "research",
   output: Plan,
 });
 
 const finalize = agent({
-  profile: "builtin:proposal-producer",
-  workspace: "proposal",
+  profile: "builtin:implementer",
+  access: "write",
   network: "research",
   output: ProducerResult,
-});
-
-const receive = agent({
-  profile: "builtin:proposal-receiver",
-  output: ReceiverResult,
 });
 
 function duplicatePointId(
@@ -102,14 +88,14 @@ function duplicatePointId(
 
 export default workflow({
   description:
-    "Plan stable sequential points, execute them in one durable proposal, replan from evidence, curate once, verify clean F, settle once, and apply safely.",
+    "Plan stable sequential points, execute them in one durable proposal, replan from evidence, and submit it for automatic settlement.",
   input: s.object({
     objective: s.string({ minLength: 1, maxLength: 20_000 }),
   }),
-  output: ReceiverResult,
+  output: ProducerResult,
   concurrency: 1,
 
-  async run(flow, { objective }): Promise<Infer<typeof ReceiverResult>> {
+  async run(flow, { objective }): Promise<Infer<typeof ProducerResult>> {
     const initial = await flow.agent(createPlan, {
       prompt: [
         `Objective: ${objective}`,
@@ -121,8 +107,6 @@ export default workflow({
     });
 
     let plan: Plan = initial.output;
-    let planArtifact = initial;
-    let latestPoint: AgentResult<PointOutcome, "proposal"> | null = null;
     let planRevision = 1;
     let pointIndex = 0;
     let replans = 0;
@@ -153,7 +137,7 @@ export default workflow({
           key: point.id,
           label: point.objective,
         })),
-        async (): Promise<AgentResult<PointOutcome, "proposal"> | null> => {
+        async (): Promise<AgentResult<PointOutcome> | null> => {
           for (
             ;
             admissions < 64
@@ -183,15 +167,9 @@ export default workflow({
                   "Work only on this bounded point in the current proposal W.",
                   "Preserve completed work from earlier points and run relevant checks.",
                   "Return completed only with evidence. Otherwise return skipped, blocked, replan, or failed.",
-                  "Do not call producer_handoff; a later finalizer owns the single proposal handoff.",
                 ].join("\n\n"),
-                artifacts: {
-                  currentPlan: planArtifact,
-                  ...(latestPoint ? { priorPoint: latestPoint } : {}),
-                },
               }));
 
-            latestPoint = result;
             const matches = result.output.pointId === point.id;
             const outcome: PointOutcome["outcome"] = matches
               ? result.output.outcome
@@ -235,12 +213,7 @@ export default workflow({
           "Inspect current proposal W but do not edit it.",
           "Return a fresh plan for only the remaining work.",
           "Omit completed point IDs unless new evidence genuinely requires revisiting them.",
-          "Do not call producer_handoff.",
         ].join("\n\n"),
-        artifacts: {
-          currentPlan: planArtifact,
-          completedPoint: replanRequest,
-        },
       });
       const duplicate = duplicatePointId(replanned.output.points);
       if (duplicate !== undefined) {
@@ -249,7 +222,6 @@ export default workflow({
         continue;
       }
       plan = replanned.output;
-      planArtifact = replanned;
       planRevision++;
       replans++;
       pointIndex = 0;
@@ -275,33 +247,10 @@ export default workflow({
         `Final checks: ${JSON.stringify(plan.finalChecks)}`,
         "Inspect the accumulated proposal W and run any still-relevant bounded final checks.",
         "Do not redo completed point work.",
-        "Call producer_handoff exactly once with all actual intended paths, checks, known noise, and unresolved questions.",
-        "If the host workspace is exactly unchanged from Q, make an explicit empty handoff with intendedPaths: [].",
+        "Finish with a concise downstream handoff. The runtime owns final capture and settlement.",
       ].join("\n\n"),
-      artifacts: {
-        currentPlan: planArtifact,
-        latestEvidence: latestPoint ?? planArtifact,
-      },
     });
 
-    const curated = await flow.agent(receive, {
-      prompt: [
-        `Objective: ${objective}`,
-        `Plan revision: ${planRevision}`,
-        `Execution status: ${status}`,
-        `Ledger: ${JSON.stringify(ledger)}`,
-        "Curate the one immutable execute-plan proposal through the active typed tools.",
-        "Classify every non-protected observed change and retain useful completed point work.",
-        "Finalize complete coverage, review clean verification and execution evidence, then commit exactly one disposition.",
-        "An empty proposal is valid only when host inventory proves Q and P are identical.",
-        "Report the durable live-application outcome returned by that disposition.",
-      ].join("\n\n"),
-      artifacts: {
-        currentPlan: planArtifact,
-        producer: produced,
-        latestEvidence: latestPoint ?? planArtifact,
-      },
-    });
-    return curated.output;
+    return produced.output;
   },
 });

@@ -6,9 +6,9 @@ import {
   type HostCommandResult,
 } from "../commands/executor.js";
 import {
-  WORKFLOW_PROPOSAL_STORAGE_GID,
-  WORKFLOW_PROPOSAL_STORAGE_UID,
-} from "../systemd/proposal-writer.js";
+  WORKFLOW_STORAGE_GID,
+  WORKFLOW_STORAGE_UID,
+} from "../workspaces/btrfs-project-storage.js";
 import { DEFINITION_LIMITS } from "../definition/limits.js";
 import type { SafetyConfiguration } from "../runtime/durable-types.js";
 import { sha256, stableHash } from "../utils/hashes.js";
@@ -306,8 +306,8 @@ async function assertPrivateDirectory(
   const rootUsingStorageAuthority =
     processUid === 0
     && processGid === 0
-    && status.uid === WORKFLOW_PROPOSAL_STORAGE_UID
-    && status.gid === WORKFLOW_PROPOSAL_STORAGE_GID;
+    && status.uid === WORKFLOW_STORAGE_UID
+    && status.gid === WORKFLOW_STORAGE_GID;
   if (
     !status.isDirectory()
     || status.isSymbolicLink()

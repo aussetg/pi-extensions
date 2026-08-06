@@ -12,7 +12,6 @@ import type {
   AgentToolDescriptor,
   AgentWorkspaceHandle,
 } from "../agents/executor.js";
-import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { AgentProtocolServer } from "../agents/sdk-protocol-server.js";
 import type { HostCommandExecutor, HostCommandResult } from "../commands/executor.js";
 import type { CommandProfileSnapshot } from "../commands/profiles.js";
@@ -20,6 +19,9 @@ import { DEFINITION_LIMITS } from "../definition/limits.js";
 import type { JsonObject, JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 import type { WorkflowRunDatabase } from "../persistence/run-database.js";
+import type {
+  WorkflowOperationRecord,
+} from "../persistence/run-database-types.js";
 import {
   WorkflowAgentEffectExecutionError,
   type WorkflowAgentEffectExecutor,
@@ -30,26 +32,27 @@ import {
 } from "./effect-adapters.js";
 import { WorkflowHumanSuspension } from "./semantic-engine.js";
 import type { AgentFinishRecord } from "./durable-types.js";
+import {
+  finalizeAgentEvidence,
+  materializeAgentEvidence,
+} from "../evidence/agent-evidence.js";
 
 export interface WorkflowProductionAgentExecutorOptions {
   resolveWorkspace?: (
     request: WorkflowAgentExecutionRequest,
     fallback: AgentWorkspaceHandle,
   ) => AgentWorkspaceHandle | Promise<AgentWorkspaceHandle>;
-  additionalTools?: (
-    request: WorkflowAgentExecutionRequest,
-  ) => ToolDefinition[] | Promise<ToolDefinition[]>;
-  augmentPrompt?: (
-    request: WorkflowAgentExecutionRequest,
-    prompt: string,
-  ) => string | Promise<string>;
   afterFinish?: (
     request: WorkflowAgentExecutionRequest,
     finish: AgentFinishRecord,
-  ) => void | Promise<void>;
-  beforeFinish?: (
+  ) => JsonObject | undefined | Promise<JsonObject | undefined>;
+  resolveEvidenceWorkspace?: (
     request: WorkflowAgentExecutionRequest,
-  ) => void | Promise<void>;
+    operation: WorkflowOperationRecord,
+  ) => Promise<{
+    checkpointId: string;
+    root: string;
+  } | undefined>;
 }
 
 /** Production bridge from reviewed agent descriptors to the supervised SDK worker. */
@@ -74,11 +77,16 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
     if (!executionId) throw new Error("Workflow agent attempt lacks an execution id");
     const fallbackWorkspace: AgentWorkspaceHandle = {
       mode: "read-only",
-      root: this.launchWorkspace.root,
-      cwd: this.launchWorkspace.cwd,
+      root: "/workspace",
+      cwd: workerCwd(
+        this.launchWorkspace.root,
+        this.launchWorkspace.cwd,
+      ),
+      hostRoot: this.launchWorkspace.root,
+      hostCwd: this.launchWorkspace.cwd,
       authorityHash: this.launchWorkspace.authorityHash,
       workspace: {
-        kind: "snapshot",
+        kind: "checkpoint",
         workspaceId: `snapshot_${this.launchWorkspace.objectId.slice(4)}`,
         objectId: this.launchWorkspace.objectId,
         authorityHash: this.launchWorkspace.authorityHash,
@@ -92,12 +100,31 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
     let observed: AgentExecutionResult | undefined;
     let protocolHandle: AgentProtocolHandle | undefined;
     try {
+      let prompt = [
+        request.descriptor.instructions,
+        request.prompt,
+        "Finish by calling finish_work with the requested structured output and a concise downstream handoff.",
+      ].filter(Boolean).join("\n\n");
+      const evidence = await materializeAgentEvidence({
+        runDir: this.protocol.runDir,
+        database: this.protocol.database,
+        operation: request.operation,
+        executionId,
+        instruction: prompt,
+        profileId: authority.profile.id,
+        routeId: authority.route.id,
+        ...(this.options.resolveEvidenceWorkspace
+          ? {
+              resolveWorkspace: async operation =>
+                await this.options.resolveEvidenceWorkspace!(
+                  request,
+                  operation,
+                ),
+            }
+          : {}),
+      });
       let finish = persistedFinish;
       if (!finish) {
-        const additionalTools = this.options.additionalTools
-          ? await this.options.additionalTools(request)
-          : [];
-        assertAdditionalAgentTools(authority.tools, additionalTools);
         protocolHandle = await this.protocol.authorize({
           executionId,
           operationId: request.operation.operationId,
@@ -105,18 +132,14 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
           outputSchema: request.descriptor.output,
           workspace: {
             mode: workspace.mode,
-            root: workspace.root,
-            cwd: workspace.cwd,
+            root: workspace.hostRoot,
+            cwd: workspace.hostCwd,
             workspaceId: workspace.workspace.workspaceId,
             objectId: workspace.workspace.objectId,
             authorityHash: workspace.workspace.authorityHash,
             mutationHead: workspace.workspace.mutationHead,
           },
           network: request.descriptor.network,
-          ...(additionalTools.length ? { additionalTools } : {}),
-          ...(this.options.beforeFinish
-            ? { beforeFinish: async () => await this.options.beforeFinish!(request) }
-            : {}),
           signal: request.signal,
         });
         finish = await this.protocol.finish(executionId);
@@ -140,14 +163,6 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
             if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
             throw error;
           });
-        let prompt = [
-          request.descriptor.instructions,
-          request.prompt,
-          "Finish by calling finish_work with exactly the requested structured result.",
-        ].filter(Boolean).join("\n\n");
-        if (!resume && this.options.augmentPrompt) {
-          prompt = await this.options.augmentPrompt(request, prompt);
-        }
         const commonRequest = {
           runId: request.run.runId,
           operationId: request.operation.operationId,
@@ -160,7 +175,7 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
           network: request.descriptor.network,
           outputSchema: request.descriptor.output,
           workspace,
-          inputs: request.inputs,
+          evidence,
           context,
           protocol: protocolHandle!,
           semanticCallKey: request.binding.hash,
@@ -217,14 +232,31 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
       ) {
         throw new Error("Workflow agent completed without its finish_work receipt");
       }
-      await this.options.afterFinish?.(request, finish);
+      this.protocol.database.recordAgentHandoff({
+        operationId: request.operation.operationId,
+        attemptId: request.attempt.attemptId,
+        executionId,
+        toolCallId: finish.toolCallId,
+        instructionHash: stableHash({
+          format: "pi-workflow-agent-instruction",
+          instruction: prompt,
+        }),
+        outputSchemaHash: finish.outputSchemaHash,
+        finishSchemaHash: finish.schemaHash,
+        output: structuredClone(finish.value) as JsonObject,
+        handoff: finish.handoff,
+        committedAt: finish.committedAt,
+      });
+      await finalizeAgentEvidence(evidence, finish);
+      const checkpoint = await this.options.afterFinish?.(request, finish);
       const telemetryUsage = this.protocol.database
         .readAgentTelemetry(request.attempt.attemptId)?.progress.usage;
       return {
         finish: {
           receiptId: `${executionId}-${finish.toolCallId}`,
-          outputSchemaHash: finish.schemaHash,
+          outputSchemaHash: finish.outputSchemaHash,
           output: finish.value as JsonObject,
+          handoff: finish.handoff,
         },
         published: await this.protocol.published(executionId),
         ...((observed?.usage ?? telemetryUsage)
@@ -233,42 +265,15 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
         ...(observed?.resources
           ? { resources: structuredClone(observed.resources) as unknown as JsonObject }
           : {}),
+        ...(checkpoint ? { checkpoint } : {}),
       };
     } finally {
       if (protocolHandle) this.protocol.revoke(executionId);
       await removeWorkflowAgentTransientStaging({
         runDir: this.protocol.runDir,
         executionId,
-        inputRoot: request.inputs.root,
       }).catch(() => undefined);
     }
-  }
-}
-
-function assertAdditionalAgentTools(
-  admitted: AgentToolDescriptor[],
-  definitions: ToolDefinition[],
-): void {
-  const byName = new Map(admitted.map(tool => [tool.name, tool]));
-  const seen = new Set<string>();
-  for (const definition of definitions) {
-    const descriptor = byName.get(definition.name);
-    if (
-      seen.has(definition.name)
-      || !descriptor
-      || descriptor.schemaHash !== stableHash(definition.parameters).slice(7)
-    ) {
-      throw new Error(`Additional agent tool ${definition.name} differs from launch authority`);
-    }
-    seen.add(definition.name);
-  }
-  const required = admitted.filter(tool =>
-    tool.name.startsWith("changes_")
-      || tool.name.startsWith("clarification_")
-      || tool.name.startsWith("producer_")
-      || tool.name.startsWith("proposal_"));
-  if (required.some(tool => !seen.has(tool.name))) {
-    throw new Error("Proposal agent lacks one admitted additional tool");
   }
 }
 
@@ -438,10 +443,26 @@ function timestamp(now: () => Date): string {
   return value.toISOString();
 }
 
+function workerCwd(root: string, cwd: string): string {
+  const relative = path.relative(path.resolve(root), path.resolve(cwd));
+  if (
+    relative === ".."
+    || relative.startsWith(`..${path.sep}`)
+    || path.isAbsolute(relative)
+  ) {
+    throw new Error("Workflow workspace cwd escapes its root");
+  }
+  return relative && relative !== "."
+    ? path.posix.join(
+        "/workspace",
+        ...relative.split(path.sep),
+      )
+    : "/workspace";
+}
+
 async function removeWorkflowAgentTransientStaging(options: {
   runDir: string;
   executionId: string;
-  inputRoot: string;
 }): Promise<void> {
   const runDir = path.resolve(options.runDir);
   const sessionRoot = path.join(runDir, "sessions", options.executionId);
@@ -451,18 +472,6 @@ async function removeWorkflowAgentTransientStaging(options: {
     path.join(sessionRoot, "worker-result.json"),
     path.join(sessionRoot, "home"),
   ];
-  const inputRoot = path.resolve(options.inputRoot);
-  const sessions = path.join(runDir, "sessions");
-  const relative = path.relative(sessions, inputRoot);
-  if (
-    ["inputs", "review-inputs"].includes(path.basename(inputRoot))
-    && relative !== ""
-    && relative !== ".."
-    && !relative.startsWith(`..${path.sep}`)
-    && !path.isAbsolute(relative)
-  ) {
-    transient.push(inputRoot);
-  }
   await Promise.all(transient.map(target =>
     fs.promises.rm(target, { recursive: true, force: true })));
 }

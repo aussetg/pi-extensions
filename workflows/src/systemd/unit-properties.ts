@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { SafetyConfiguration } from "../runtime/durable-types.js";
 
 export const WORKFLOW_UNIT_KINDS = [
@@ -20,16 +21,6 @@ export interface UnitResourcePolicy {
 }
 
 const GIB = 1024 ** 3;
-
-export const PROPOSAL_WRITER_SYSTEMD_POLICY = Object.freeze({
-  user: 2_000,
-  group: 2_000,
-  memoryMaxBytes: 4 * GIB,
-  tasksMax: 512,
-  cpuQuotaPercent: 400,
-  timeoutStopMs: 2_000,
-  workspaceDestination: "/workspace",
-});
 
 export const PROPOSAL_PUBLISHER_SYSTEMD_POLICY = Object.freeze({
   user: 2_000,
@@ -91,86 +82,6 @@ readonly string[] {
 }
 
 /**
- * Closed property set submitted to the system manager by the reviewed writer
- * launcher. This is deliberately separate from user-manager workflow units:
- * a user service must never be able to impersonate the writer role.
- */
-export function proposalWriterUnitPropertyAssignments(): readonly string[] {
-  const policy = PROPOSAL_WRITER_SYSTEMD_POLICY;
-  return Object.freeze([
-    "Type=exec",
-    "ExitType=cgroup",
-    "CollectMode=inactive-or-failed",
-    `User=${policy.user}`,
-    `Group=${policy.group}`,
-    "SupplementaryGroups=",
-    "Delegate=no",
-    "KillMode=control-group",
-    `TimeoutStopSec=${policy.timeoutStopMs}ms`,
-    `MemoryMax=${policy.memoryMaxBytes}`,
-    "MemorySwapMax=0",
-    "MemoryZSwapMax=0",
-    `TasksMax=${policy.tasksMax}`,
-    `CPUQuota=${policy.cpuQuotaPercent}%`,
-    "UMask=0077",
-    "NoNewPrivileges=yes",
-    "CapabilityBoundingSet=",
-    "AmbientCapabilities=",
-    "PrivatePIDs=yes",
-    "PrivateNetwork=yes",
-    "PrivateIPC=yes",
-    "PrivateDevices=yes",
-    "PrivateTmp=yes",
-    "ProtectSystem=strict",
-    "ProtectHome=yes",
-    "ProtectControlGroups=yes",
-    "ProtectKernelTunables=yes",
-    "ProtectKernelModules=yes",
-    "ProtectKernelLogs=yes",
-    "ProtectClock=yes",
-    "ProtectHostname=yes",
-    "RestrictNamespaces=yes",
-    "RestrictSUIDSGID=yes",
-    "LockPersonality=yes",
-    "MemoryDenyWriteExecute=yes",
-    "KeyringMode=private",
-    "RemoveIPC=yes",
-  ]);
-}
-
-/** Read-only provider properties used by the mount-revalidation probe. */
-export function proposalProviderUnitPropertyAssignments(input: {
-  uid: number;
-  gid: number;
-}): readonly string[] {
-  integer(input.uid, "provider UID", 1, 0xffff_ffff);
-  integer(input.gid, "provider GID", 1, 0xffff_ffff);
-  return Object.freeze([
-    "Type=exec",
-    "CollectMode=inactive-or-failed",
-    `User=${input.uid}`,
-    `Group=${input.gid}`,
-    "SupplementaryGroups=",
-    "Delegate=no",
-    "KillMode=control-group",
-    "NoNewPrivileges=yes",
-    "CapabilityBoundingSet=",
-    "AmbientCapabilities=",
-    "PrivatePIDs=yes",
-    "PrivateIPC=yes",
-    "PrivateDevices=yes",
-    "PrivateTmp=yes",
-    "ProtectSystem=strict",
-    "ProtectHome=read-only",
-    "ProtectControlGroups=yes",
-    "RestrictNamespaces=yes",
-    "RestrictSUIDSGID=yes",
-    "LockPersonality=yes",
-    "KeyringMode=private",
-  ]);
-}
-
-/**
  * Machine policy for every transient workflow service. These are host policy,
  * not workflow semantics or replay identity.
  */
@@ -191,6 +102,14 @@ export interface UnitPropertyOptions {
     inaccessiblePaths?: readonly string[];
     readOnlyPaths?: readonly string[];
     readWritePaths?: readonly string[];
+    bindReadOnlyPaths?: readonly {
+      source: string;
+      destination: string;
+    }[];
+    bindReadWritePaths?: readonly {
+      source: string;
+      destination: string;
+    }[];
   };
 }
 
@@ -271,6 +190,14 @@ export function unitPropertyAssignments(
         "ReadWritePaths",
         options.sandbox.readWritePaths,
       ),
+      ...nativeBindPathAssignments(
+        "BindReadOnlyPaths",
+        options.sandbox.bindReadOnlyPaths,
+      ),
+      ...nativeBindPathAssignments(
+        "BindPaths",
+        options.sandbox.bindReadWritePaths,
+      ),
     );
   }
   return Object.freeze(assignments);
@@ -295,6 +222,31 @@ function normalizeCpuAffinity(value: readonly number[]): number[] {
   for (const cpu of cpus) integer(cpu, "CPU affinity", 0, 1_048_575);
   cpus.sort((left, right) => left - right);
   return cpus;
+}
+
+function nativeBindPathAssignments(
+  property: "BindReadOnlyPaths" | "BindPaths",
+  values: readonly {
+    source: string;
+    destination: string;
+  }[] | undefined,
+): string[] {
+  if (!values?.length) return [];
+  return values.map(({ source, destination }) => {
+    for (const [value, label] of [
+      [source, "source"],
+      [destination, "destination"],
+    ] as const) {
+      if (
+        !path.isAbsolute(value)
+        || path.resolve(value) !== value
+        || /[\u0000-\u001f\u007f:]/u.test(value)
+      ) {
+        throw new TypeError(`Invalid systemd bind ${label}`);
+      }
+    }
+    return `${property}=${source}:${destination}`;
+  });
 }
 
 function policy(

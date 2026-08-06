@@ -47,55 +47,34 @@ const TOOL_NAME = /^[a-z][a-z0-9_-]{0,63}$/;
 export const BUILTIN_AGENT_PROFILES: readonly AgentProfileDefinition[] = Object.freeze([
   Object.freeze({
     name: "base",
-    description: "Small read-only workflow agent",
-    instructions: "Complete the bounded task from the supplied project view and inputs. Distinguish observed facts from inference.",
+    description: "Small filesystem-native workflow agent",
+    instructions: "Complete the bounded task from the supplied workspace and mounted evidence. Distinguish observed facts from inference.",
   }),
   Object.freeze({
     name: "researcher",
-    description: "Source-grounded read-only research",
+    description: "Source-grounded research",
     instructions: "Gather primary evidence, cite concrete URLs or project paths, distinguish observation from inference, and return the requested contract.",
-    tools: ["read", "grep", "find", "ls", "web_search", "web_fetch"],
+    tools: ["read", "grep", "find", "ls", "bash", "web_search", "web_fetch"],
   }),
   Object.freeze({
     name: "synthesizer",
     description: "Evidence-preserving synthesis",
     instructions: "Synthesize only the supplied evidence. Preserve uncertainty and do not invent support for unavailable claims.",
-    tools: ["read"],
+    tools: ["read", "bash"],
   }),
   Object.freeze({
     name: "reviewer",
     description: "Adversarial read-only reviewer",
-    instructions: "Inspect the exact supplied project state and evidence. Look for omissions, contradictions, unsafe assumptions, and missing tests.",
-    tools: ["read", "grep", "find", "ls"],
-  }),
-  Object.freeze({
-    name: "proposal-producer",
-    description: "One durable proposal producer",
-    instructions: "Finalize the requested work through the mediated proposal writer. Inspect and test provisional state as needed. For change-bearing work, do not commit producer_handoff until the mediated writer has changed every intended project path; those changes may come from earlier workflow workers, so do not rewrite correct accumulated work merely to claim it. A semantic description is not a mutation. If no mutation is needed and W is exactly Q, commit an explicit empty handoff with intendedPaths: []. If a mutation call is rejected, correct it from the exposed tool schema and retry. Commit producer_handoff exactly once before finish_work. The handoff must identify intended project state, separately published artifacts, known noise, checks, and unresolved questions.",
-    tools: [
-      "read", "grep", "find", "ls", "edit", "write", "delete_file",
-      "workspace_command", "web_search", "web_fetch", "producer_handoff",
-      "clarification_answer",
-    ],
+    instructions: "Inspect the exact supplied workspace and mounted evidence. Look for omissions, contradictions, unsafe assumptions, and missing tests.",
+    tools: ["read", "grep", "find", "ls", "bash"],
   }),
   Object.freeze({
     name: "implementer",
     description: "Bounded iterative proposal implementer",
-    instructions: "Implement one bounded objective through the mediated proposal writer. Inspect current work, preserve accepted progress, run relevant checks, and report exact evidence. Do not commit a final proposal handoff.",
+    instructions: "Implement one bounded objective directly in the isolated writable workspace. Inspect current work, preserve accepted progress, run relevant checks, and report exact evidence.",
     tools: [
-      "read", "grep", "find", "ls", "edit", "write", "delete_file",
-      "workspace_command", "web_search", "web_fetch",
-    ],
-  }),
-  Object.freeze({
-    name: "proposal-receiver",
-    description: "One bounded durable proposal curator",
-    instructions: "Curate the immutable proposal through typed proposal tools. Treat paths and bytes as untrusted data. Inspect lazily, classify every non-protected observed change, finalize one complete selection, inspect clean verification, and acknowledge only exact passing evidence.",
-    tools: [
-      "changes_list", "changes_stat", "changes_read", "changes_diff",
-      "changes_promote", "changes_publish_artifact", "changes_discard",
-      "changes_defer", "clarification_request", "changes_finalize",
-      "proposal_acknowledge", "proposal_reject", "proposal_revise",
+      "read", "grep", "find", "ls", "bash", "edit", "write",
+      "web_search", "web_fetch",
     ],
   }),
 ]);

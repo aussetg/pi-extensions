@@ -18,7 +18,6 @@ const BUNDLED_RUNTIME_ENTRYPOINTS = [
   "src/agents/agent-worker-entry.js",
   "src/agents/image-resize-worker.js",
   "src/agents/proposal-inventory-parser-entry.js",
-  "src/agents/writer-supervisor-entry.js",
   "src/runtime/control-worker.js",
   "src/runtime/coordinator-entry.js",
   "src/runtime/privileged-launcher-entry.js",

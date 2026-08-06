@@ -16,6 +16,7 @@ import {
   type UsageMeasurement,
 } from "../runtime/durable-types.js";
 import type { JsonObject, JsonValue } from "../types.js";
+import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
 import type { AgentEvent, AgentEventSink } from "./executor.js";
 import { assertAgentToolCallId } from "./tool-call-id.js";
@@ -462,10 +463,13 @@ function addUsage(left: UsageMeasurement, right: UsageMeasurement): UsageMeasure
 function finishPayload(value: AgentFinishRecord): JsonObject {
   assertAgentToolCallId(value.toolCallId, "agent finish tool call id");
   hash(value.schemaHash, "agent finish schema hash");
+  hash(value.outputSchemaHash, "agent finish output schema hash");
   isoDate(value.committedAt, "agent finish commit time");
   return {
     toolCallId: value.toolCallId,
     schemaHash: value.schemaHash,
+    outputSchemaHash: value.outputSchemaHash,
+    handoffHash: stableHash(value.handoff),
     artifacts: value.artifacts.map(entry => artifact(entry)) as unknown as JsonValue,
     committedAt: value.committedAt,
   };

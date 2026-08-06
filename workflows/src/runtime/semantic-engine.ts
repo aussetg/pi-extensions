@@ -129,6 +129,31 @@ export interface WorkflowSemanticEngineOptions {
     encode(value: unknown): JsonValue;
     decode(value: JsonValue): unknown;
   };
+  workspaceStructure?: {
+    fork(input: {
+      operation: WorkflowOperationRecord;
+      parentScope: WorkflowScopeRecord;
+      childScopes: WorkflowScopeRecord[];
+      kind: "parallel" | "map";
+      signal: AbortSignal;
+    }): Promise<void>;
+    join(input: {
+      operation: WorkflowOperationRecord;
+      parentScope: WorkflowScopeRecord;
+      lanes: Array<{
+        scope: WorkflowScopeRecord;
+        outcome: "success" | "failure" | "cancelled";
+        terminalKey: string;
+      }>;
+      kind: "parallel" | "map";
+      signal: AbortSignal;
+    }): Promise<void>;
+  };
+  beforeComplete?: (input: {
+    result: JsonValue;
+    terminalKey: string;
+    signal: AbortSignal;
+  }) => Promise<void>;
   faultInjector?: (
     point: WorkflowSemanticEngineFaultPoint,
     operation?: WorkflowOperationRecord,
@@ -287,6 +312,11 @@ export class WorkflowSemanticEngine {
         if (this.controller.signal.aborted) throw this.controller.signal.reason;
         const result = canonical(raw) as T;
         const terminalKey = scope.previousCallKey;
+        await this.options.beforeComplete?.({
+          result,
+          terminalKey,
+          signal: this.controller.signal,
+        });
         await this.completeRootScope(scope, terminalKey);
         await this.transitionRun("completed", undefined, terminalKey, result);
         return { status: "completed", result: structuredClone(result), terminalKey };
@@ -557,12 +587,30 @@ export class WorkflowSemanticEngine {
       );
     }
     const scopes = await this.preclaimLanes(parent, operation, kind, outputOrder);
+    await this.options.workspaceStructure?.fork({
+      operation,
+      parentScope: parent.record,
+      childScopes: scopes,
+      kind,
+      signal: parent.signal,
+    });
     const lanes: StructuredLane[] = laneBodies.map((lane, index) => ({
       ...lane,
       scope: scopes[index]!,
       groupOperationId: operation.operationId,
     }));
     const outcomes = await this.runLanes(lanes, options);
+    await this.options.workspaceStructure?.join({
+      operation,
+      parentScope: parent.record,
+      lanes: outcomes.map(outcome => ({
+        scope: outcome.scope,
+        outcome: outcome.outcome,
+        terminalKey: outcome.terminalKey,
+      })),
+      kind,
+      signal: parent.signal,
+    });
     if (this.fatalFault !== undefined) throw this.fatalFault;
     if (parent.signal.aborted) throw parent.signal.reason;
     const firstFailure = options.errors === "fail-fast"

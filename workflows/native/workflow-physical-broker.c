@@ -19,8 +19,6 @@
 	"/usr/lib/pi-workflows/launcher/workflow-btrfs-send-broker-worker"
 #define BTRFS_WORKER_PATH \
 	"/usr/lib/pi-workflows/launcher/workflow-btrfs-helper-worker"
-#define WRITER_WORKER_PATH \
-	"/usr/lib/pi-workflows/launcher/workflow-writer-launcher-worker"
 #define INVENTORY_WORKER_PATH \
 	"/usr/lib/pi-workflows/launcher/workflow-proposal-inventory-runner-worker"
 #define PUBLISHER_WORKER_PATH \
@@ -509,7 +507,6 @@ static bool hexadecimal(const char *value, size_t length)
 
 static bool proposal_system_unit(const char *unit)
 {
-	static const char writer[] = "pi-workflow-writer-";
 	static const char collector[] = "pi-workflow-collector-";
 	static const char publisher[] = "pi-workflow-publisher-";
 	const size_t length = strlen(unit);
@@ -520,9 +517,6 @@ static bool proposal_system_unit(const char *unit)
 		    unit + length - suffix_length,
 		    suffix, suffix_length) != 0)
 		return false;
-	if (memcmp(unit, writer, sizeof(writer) - 1) == 0)
-		return length == sizeof(writer) - 1 + 32 + suffix_length &&
-		       hexadecimal(unit + sizeof(writer) - 1, 32);
 	if (memcmp(unit, collector, sizeof(collector) - 1) == 0)
 		return length == sizeof(collector) - 1 + 32 + suffix_length &&
 		       hexadecimal(unit + sizeof(collector) - 1, 32);
@@ -598,10 +592,6 @@ static int parse_exec_request(
 		request->worker = BTRFS_WORKER_PATH;
 		if (descriptor_count < 4 ||
 		    descriptor_count > MAXIMUM_DESCRIPTORS)
-			return EPROTO;
-	} else if (strcmp(role, "writer") == 0) {
-		request->worker = WRITER_WORKER_PATH;
-		if (descriptor_count < 3 || descriptor_count > 4)
 			return EPROTO;
 	} else if (strcmp(role, "inventory") == 0) {
 		request->worker = INVENTORY_WORKER_PATH;

@@ -1,35 +1,13 @@
-import fs from "node:fs";
-import path from "node:path";
-import type {
-  ToolDefinition,
-} from "@earendil-works/pi-coding-agent";
 import type {
   WorkflowProposalDatabase,
 } from "../persistence/run-database.js";
-import {
-  createProposalProducerHandoffTools,
-  createProposalReceiverCurationTools,
-} from "../agents/proposal-curation-tools.js";
-import {
-  PROPOSAL_VERIFICATION_TOOL_PARAMETERS,
-} from "../agents/proposal-verification-tools.js";
-import type {
-  JsonValue,
-} from "../types.js";
-import { sha256, stableHash } from "../utils/hashes.js";
-import {
-  stableJson,
-  toStableJsonValue,
-} from "../utils/stable-json.js";
+import { stableHash } from "../utils/hashes.js";
 import type {
   WorkflowProposalBtrfsObject,
 } from "../workspaces/btrfs-object-store.js";
 import type {
   AgentWorkspaceHandle,
 } from "../agents/executor.js";
-import type {
-  DurableWorkflowProposalWriter,
-} from "../systemd/proposal-writer.js";
 import {
   createProposalCommandAttempt,
   createProposalTransitionCommand,
@@ -49,9 +27,6 @@ import {
 import type {
   WorkflowProposalProjectContext,
 } from "./project-service.js";
-import {
-  PROPOSAL_VERIFICATION_MODEL_TOOL_BY_DISPOSITION,
-} from "./verification-policy.js";
 import type {
   ProposalReceiverVerificationReview,
 } from "./verification.js";
@@ -83,8 +58,7 @@ export interface ProposalCodingApplicationResult {
 }
 
 export interface ProposalCodingProducerRuntime {
-  workspace: Extract<AgentWorkspaceHandle, { mode: "proposal" }>;
-  writer: DurableWorkflowProposalWriter;
+  workspace: Extract<AgentWorkspaceHandle, { mode: "read-write" }>;
 }
 
 /**
@@ -116,6 +90,11 @@ export interface ProposalCodingPhysicalBoundary {
     proposal: WorkflowProposalBtrfsObject;
     signal: AbortSignal;
   }): Promise<string>;
+  recoverWorkspaceGraph?(input: {
+    state: ProposalTransitionState;
+    writable: WorkflowProposalBtrfsObject;
+    signal: AbortSignal;
+  }): Promise<void>;
   projectAndVerify(input: {
     state: ProposalTransitionState;
     signal: AbortSignal;
@@ -146,11 +125,9 @@ export interface WorkflowProposalCodingLifecycleOptions {
 /**
  * One proposal-native coding session.
  *
- * The producer_handoff tool is the commit-before-capture boundary. The
- * changes_finalize tool is the curation-before-projection boundary. Receiver
- * acknowledgement is the settlement-before-live-apply boundary. Every stage
- * first consults durable proposal state, so coordinator restart does not add
- * another logical producer or receiver.
+ * The runtime captures the final workspace, applies one fixed curation
+ * policy, verifies exact projection evidence, and settles before semantic
+ * workflow completion. Every stage first consults durable proposal state.
  */
 export class WorkflowProposalCodingLifecycle {
   readonly producerSessionId: string;
@@ -161,7 +138,6 @@ export class WorkflowProposalCodingLifecycle {
   private writable?: WorkflowProposalBtrfsObject;
   private proposal?: WorkflowProposalBtrfsObject;
   private proposalSemanticRoot?: string;
-  private review?: ProposalReceiverVerificationReview;
   private producerRuntime?: ProposalCodingProducerRuntime;
 
   constructor(readonly options: WorkflowProposalCodingLifecycleOptions) {
@@ -226,6 +202,9 @@ export class WorkflowProposalCodingLifecycle {
     }
     if (!state) throw new Error("Proposal mutation reservation failed");
     this.transitionId = state.reservation.transitionId;
+    if (state.status === "accepted" || state.status === "rejected") {
+      return state;
+    }
     await this.options.physical.prepareMutation({ state, signal });
 
     const writableObjectId = state.reservation.writableObject.objectId;
@@ -256,51 +235,6 @@ export class WorkflowProposalCodingLifecycle {
     return state;
   }
 
-  async producerTools(signal: AbortSignal): Promise<ToolDefinition[]> {
-    const state = await this.initialize(signal);
-    const curation = this.curation(state);
-    return createProposalProducerHandoffTools({
-      curation,
-      transitionId: state.reservation.transitionId,
-      producerSessionId: this.producerSessionId,
-    }).map(tool => tool.name !== "producer_handoff"
-      ? tool
-      : {
-          ...tool,
-          execute: async (...args: Parameters<typeof tool.execute>) => {
-            const params = args[1] as {
-              intendedPaths: Array<{
-                path: string;
-                scope: "exact" | "prefix";
-              }>;
-            };
-            if (
-              params.intendedPaths.length > 0
-              && !await intendedProposalChanged(
-                this.options.project.accepted.path,
-                this.producerRuntime?.workspace.root ?? this.writable!.path,
-                params.intendedPaths,
-              )
-            ) {
-              throw new Error(
-                "Producer handoff requires an actual intended-path change in W",
-              );
-            }
-            return await tool.execute(...args);
-          },
-        });
-  }
-
-  producerHandoffCommitted(): boolean {
-    return Boolean(producerHandoffOptional(this.state()));
-  }
-
-  async completeProducer(
-    signal: AbortSignal,
-  ): Promise<ProposalTransitionState> {
-    return await this.captureAndInventory(signal);
-  }
-
   async prepareProducer(
     signal: AbortSignal,
   ): Promise<ProposalCodingProducerRuntime> {
@@ -314,8 +248,6 @@ export class WorkflowProposalCodingLifecycle {
       if (
         this.producerRuntime.workspace.workspace.objectId
           !== state.reservation.writableObject.objectId
-        || this.producerRuntime.workspace.workspace.workspaceId
-          !== this.producerRuntime.writer.authority.workspaceId
       ) {
         throw new Error("Prepared producer changed writable authority");
       }
@@ -323,63 +255,91 @@ export class WorkflowProposalCodingLifecycle {
     return this.producerRuntime;
   }
 
-  async receiverPrompt(signal: AbortSignal): Promise<string> {
-    const state = await this.ensureInventory(signal);
-    const curation = this.curation(state);
-    const handoff = producerHandoff(state);
-    await curation.deliverMessage({
-      transitionId: state.reservation.transitionId,
-      messageId: handoff.messageId,
-      recipientRole: "receiver",
-      recipientSessionId: this.receiverSessionId,
-      deliveryKey: `coding:${this.options.runId}:receiver`,
-      deliver: async () => undefined,
+  async writableObject(
+    signal: AbortSignal,
+  ): Promise<WorkflowProposalBtrfsObject> {
+    await this.initialize(signal);
+    if (!this.writable) {
+      throw new Error("Proposal lifecycle lacks writable W");
+    }
+    return this.writable;
+  }
+
+  /**
+   * Fixed host-owned settlement policy. Filesystem evidence has already
+   * crossed the agent boundary, so workflow source does not author a
+   * receiver merely to transport it.
+   */
+  async settleAutomatically(
+    signal: AbortSignal,
+  ): Promise<ProposalCodingApplicationResult> {
+    let state = await this.ensureInventory(signal);
+    if (state.status === "accepted") {
+      return await this.options.physical.settleAndApply({
+        state,
+        signal,
+      });
+    }
+    if (state.status === "rejected") {
+      throw new Error("Automatic settlement found a rejected proposal");
+    }
+    await this.options.physical.recoverWorkspaceGraph?.({
+      state,
+      writable: this.writable!,
+      signal,
     });
+    const curation = this.curation(state);
     const binding = curation.createReceiverBinding(
       state.reservation.transitionId,
       this.receiverSessionId,
     );
-    return stableJson(curation.receiverPrompt(binding));
-  }
-
-  async receiverTools(signal: AbortSignal): Promise<ToolDefinition[]> {
-    const promptState = await this.ensureInventory(signal);
-    const curation = this.curation(promptState);
-    const handoff = producerHandoff(promptState);
-    await curation.deliverMessage({
-      transitionId: promptState.reservation.transitionId,
-      messageId: handoff.messageId,
-      recipientRole: "receiver",
-      recipientSessionId: this.receiverSessionId,
-      deliveryKey: `coding:${this.options.runId}:receiver`,
-      deliver: async () => undefined,
-    });
-    const binding = curation.createReceiverBinding(
-      promptState.reservation.transitionId,
-      this.receiverSessionId,
+    const protectedIds = new Set(
+      state.protectedSet!.entries.map(entry => entry.changeId),
     );
-    const curationTools = createProposalReceiverCurationTools({
-      curation,
+    const actorTurnId = `turn:${this.options.runId}:automatic-settlement`;
+    for (const entry of state.inventory!.entries) {
+      if (protectedIds.has(entry.changeId)) continue;
+      await curation.executeTool({
+        binding,
+        actorTurnId,
+        toolCallId: `automatic-promote:${entry.changeId}`,
+        toolName: "changes.promote",
+        params: {
+          path: entry.path,
+          scope: "exact",
+          reason:
+            "Selected by the fixed automatic filesystem settlement policy.",
+        },
+        signal,
+      });
+    }
+    curation.finalizeSelection({
       binding,
-      actorTurnId: `turn:${this.options.runId}:receiver`,
-    }).map(tool => tool.name !== "changes_finalize"
-      ? tool
-      : {
-          ...tool,
-          execute: async (...args: Parameters<typeof tool.execute>) => {
-            const finalized = await tool.execute(...args);
-            const reviewed = await this.ensureReviewed(args[2] ?? signal);
-            return toolResult({
-              finalized: toStableJsonValue(finalized),
-              review: reviewed,
-            });
-          },
-        });
-    return [
-      ...curationTools,
-      ...(["acknowledge", "reject", "revise"] as const).map(disposition =>
-        this.dispositionTool(disposition, signal)),
-    ];
+      actorTurnId,
+      toolCallId: `automatic-finalize:${this.options.runId}`,
+    });
+    const reviewed = await this.options.physical.projectAndVerify({
+      state: this.state(),
+      signal,
+    });
+    if (!reviewed.review.allowedDispositions.includes("acknowledge")) {
+      throw new Error(
+        "Automatic settlement verification did not permit acknowledgement",
+      );
+    }
+    state = await this.options.physical.recordDisposition({
+      state: this.state(),
+      review: reviewed.review,
+      toolCallId: `automatic-acknowledge:${this.options.runId}`,
+      disposition: "acknowledge",
+      summary:
+        "Automatically acknowledged exact clean verification evidence.",
+      signal,
+    });
+    return await this.options.physical.settleAndApply({
+      state,
+      signal,
+    });
   }
 
   state(): ProposalTransitionState {
@@ -397,9 +357,11 @@ export class WorkflowProposalCodingLifecycle {
     signal: AbortSignal,
   ): Promise<ProposalTransitionState> {
     let state = this.state();
-    if (!producerHandoffOptional(state)) {
-      throw new Error("Producer capture requires durable handoff intent");
-    }
+    await this.options.physical.recoverWorkspaceGraph?.({
+      state,
+      writable: this.writable!,
+      signal,
+    });
     const proposalReceipt = state.objectReceipts.find(entry =>
       entry.objectId === state.reservation.proposalObject.objectId);
     if (!proposalReceipt) {
@@ -462,18 +424,9 @@ export class WorkflowProposalCodingLifecycle {
         artifacts,
       );
     }
-    const handoff = producerHandoff(state);
     const inventory = state.inventory;
     if (!inventory) {
       throw new Error("Producer capture lost host inventory");
-    }
-    if (
-      handoff.body.intendedPaths.length === 0
-      && inventory.entries.length !== 0
-    ) {
-      throw new Error(
-        "Host rejected an empty proposal claim because immutable Q and P differ",
-      );
     }
     return state;
   }
@@ -486,135 +439,18 @@ export class WorkflowProposalCodingLifecycle {
     return await this.captureAndInventory(signal);
   }
 
-  private async ensureReviewed(
-    signal: AbortSignal,
-  ): Promise<ProposalReceiverVerificationReview> {
-    const state = this.state();
-    if (!state.selections.length) {
-      throw new Error("Clean verification requires finalized selection");
-    }
-    if (
-      this.review
-      && this.review.selectionId === state.selections.at(-1)!.selectionId
-    ) {
-      return this.review;
-    }
-    const reviewed = await this.options.physical.projectAndVerify({
-      state,
-      signal,
-    });
-    if (
-      reviewed.review.transitionId !== state.reservation.transitionId
-      || reviewed.review.selectionId
-        !== state.selections.at(-1)!.selectionId
-      || reviewed.review.receiverSessionId !== this.receiverSessionId
-    ) {
-      throw new Error("Proposal review changed receiver authority");
-    }
-    this.review = reviewed.review;
-    return reviewed.review;
-  }
-
-  private dispositionTool(
-    disposition: "acknowledge" | "reject" | "revise",
-    fallbackSignal: AbortSignal,
-  ): ToolDefinition {
-    const name =
-      PROPOSAL_VERIFICATION_MODEL_TOOL_BY_DISPOSITION[disposition];
-    return {
-      name,
-      label: `Proposal ${disposition}`,
-      description:
-        "Commit one disposition against exact clean proposal evidence.",
-      parameters: PROPOSAL_VERIFICATION_TOOL_PARAMETERS,
-      executionMode: "sequential",
-      execute: async (toolCallId, params, signal) => {
-        const activeSignal = signal ?? fallbackSignal;
-        const current = this.state();
-        if (current.status === "accepted") {
-          if (disposition !== "acknowledge") {
-            throw new Error(
-              "Accepted proposal can replay only acknowledgement",
-            );
-          }
-          const acknowledgement = current.acknowledgements.at(-1);
-          const commandId = receiverDispositionCommandId({
-            transitionId: current.reservation.transitionId,
-            receiverSessionId: this.receiverSessionId,
-            toolCallId,
-          });
-          const committed = this.options.project.database
-            .listProposalCommandAttempts(
-              current.reservation.transitionId,
-              { kind: "record-acknowledgement", limit: 1_024 },
-            ).find(entry =>
-              entry.attempt.command.commandId === commandId);
-          if (
-            !acknowledgement
-            || !committed
-            || acknowledgement.disposition !== "acknowledge"
-            || acknowledgement.receiverSessionId
-              !== this.receiverSessionId
-            || acknowledgement.summary
-              !== (params as { summary: string }).summary
-          ) {
-            throw new Error(
-              "Accepted acknowledgement replay changed tool identity",
-            );
-          }
-          const application = await this.options.physical.settleAndApply({
-            state: current,
-            signal: activeSignal,
-          });
-          return toolResult({
-            disposition,
-            ...applicationResponse(application),
-            selectionId: acknowledgement.selectionId,
-          });
-        }
-        const review = await this.ensureReviewed(activeSignal);
-        if (!review.allowedDispositions.includes(disposition)) {
-          throw new Error(
-            `Proposal review does not allow ${disposition}`,
-          );
-        }
-        let state = await this.options.physical.recordDisposition({
-          state: this.state(),
-          review,
-          toolCallId,
-          disposition,
-          summary: (params as { summary: string }).summary,
-          signal: activeSignal,
-        });
-        if (disposition !== "acknowledge") {
-          return toolResult({
-            disposition,
-            status: state.status,
-            selectionId: review.selectionId,
-          });
-        }
-        const application = await this.options.physical.settleAndApply({
-          state,
-          signal: activeSignal,
-        });
-        state = this.state();
-        if (state.status !== "accepted") {
-          throw new Error("Acknowledged proposal did not settle accepted");
-        }
-        return toolResult({
-          disposition,
-          ...applicationResponse(application),
-          selectionId: review.selectionId,
-        });
-      },
-    } as ToolDefinition;
-  }
-
   private currentOpenTransition(): ProposalTransitionState | undefined {
-    const open = this.options.project.database.listProposalTransitions({
+    const transitions = this.options.project.database.listProposalTransitions({
       projectId: this.options.project.projectId,
       limit: 1_024,
-    }).filter(state => [
+    });
+    const matching = transitions.filter(state =>
+      state.reservation.producerTaskId === this.producerTaskId);
+    if (matching.length > 1) {
+      throw new Error("Workflow run has multiple proposal transitions");
+    }
+    if (matching[0]) return matching[0];
+    const open = transitions.filter(state => [
       "preparing",
       "proposal-ready",
       "curating",
@@ -710,95 +546,6 @@ export class WorkflowProposalCodingLifecycle {
   }
 }
 
-async function intendedProposalChanged(
-  sourceRoot: string,
-  writableRoot: string,
-  intended: Array<{ path: string; scope: "exact" | "prefix" }>,
-): Promise<boolean> {
-  for (const entry of intended) {
-    const relative = path.posix.normalize(entry.path);
-    if (
-      !relative
-      || relative === "."
-      || path.posix.isAbsolute(relative)
-      || relative !== entry.path
-      || relative === ".."
-      || relative.startsWith("../")
-      || relative.split("/").includes(".git")
-    ) {
-      throw new Error("Producer intended path is unsafe");
-    }
-    const [source, writable] = await Promise.all([
-      proposalPathDigest(sourceRoot, relative),
-      proposalPathDigest(writableRoot, relative),
-    ]);
-    if (source !== writable) return true;
-  }
-  return false;
-}
-
-async function proposalPathDigest(
-  root: string,
-  relative: string,
-): Promise<string> {
-  const records: Array<Record<string, unknown>> = [];
-  let entries = 0;
-  let bytes = 0;
-  const visit = async (semantic: string): Promise<void> => {
-    if (++entries > 10_000) {
-      throw new Error("Producer intended-path validation is too large");
-    }
-    const target = path.join(root, ...semantic.split("/"));
-    let status: fs.Stats;
-    try {
-      status = await fs.promises.lstat(target);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        records.push({ path: semantic, kind: "missing" });
-        return;
-      }
-      throw error;
-    }
-    const mode = status.mode & 0o7777;
-    if (status.isSymbolicLink()) {
-      records.push({
-        path: semantic,
-        kind: "symlink",
-        mode,
-        target: await fs.promises.readlink(target),
-      });
-      return;
-    }
-    if (status.isFile()) {
-      bytes += status.size;
-      if (bytes > 64 * 1024 * 1024) {
-        throw new Error("Producer intended-path validation has too many bytes");
-      }
-      records.push({
-        path: semantic,
-        kind: "file",
-        mode,
-        bytes: status.size,
-        contentHash: sha256(await fs.promises.readFile(target)),
-      });
-      return;
-    }
-    if (!status.isDirectory()) {
-      throw new Error("Producer intended path has an unsupported file type");
-    }
-    records.push({ path: semantic, kind: "directory", mode });
-    for (const name of (await fs.promises.readdir(target)).sort()) {
-      if (name === ".git") continue;
-      await visit(`${semantic}/${name}`);
-    }
-  };
-  await visit(relative);
-  return stableHash({
-    format: "pi-workflow-producer-intended-path-digest",
-    records,
-  });
-}
-
 async function objectFromReceipt(
   project: WorkflowProposalProjectContext,
   binding: ProposalTransitionState["reservation"]["writableObject"],
@@ -821,58 +568,5 @@ async function objectFromReceipt(
     inspection,
     snapshotIoctlErrno: 17,
     path: project.storage.objects.objectPath(binding.objectId),
-  };
-}
-
-function producerHandoffOptional(state: ProposalTransitionState) {
-  return state.messages.find(message => message.kind === "producer-handoff");
-}
-
-function producerHandoff(state: ProposalTransitionState) {
-  const handoff = producerHandoffOptional(state);
-  if (!handoff) throw new Error("Proposal has no producer handoff");
-  return handoff;
-}
-
-function toolResult(
-  value: unknown,
-  terminate = false,
-): {
-  content: Array<{ type: "text"; text: string }>;
-  details: { response: JsonValue };
-  terminate?: true;
-} {
-  const response = toStableJsonValue(value);
-  return {
-    content: [{ type: "text", text: stableJson(response) }],
-    details: { response },
-    ...(terminate ? { terminate: true as const } : {}),
-  };
-}
-
-function receiverDispositionCommandId(input: {
-  transitionId: string;
-  receiverSessionId: string;
-  toolCallId: string;
-}): string {
-  const hash = stableHash({
-    format: "pi-workflow-proposal-receiver-disposition-command",
-    transitionId: input.transitionId,
-    receiverSessionId: input.receiverSessionId,
-    toolCallId: input.toolCallId,
-  });
-  return `command_${hash.slice(7, 39)}`;
-}
-
-function applicationResponse(
-  application: ProposalCodingApplicationResult,
-) {
-  return {
-    status: application.status,
-    changedPaths: application.changedPaths.slice(0, 256),
-    changedPathCount: application.changedPaths.length,
-    conflicts: application.conflicts.slice(0, 64),
-    conflictCount: application.conflicts.length,
-    receiptHash: application.receiptHash,
   };
 }

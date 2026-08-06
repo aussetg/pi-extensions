@@ -41,15 +41,6 @@ const ProducerResult = s.object({
   summary: s.string({ minLength: 1, maxLength: 8_000 }),
 });
 
-const ReceiverResult = s.object({
-  status: s.enum(["applied", "conflicted", "rejected"]),
-  changedPaths: s.array(s.safePath(), {
-    maxItems: 256,
-    uniqueItems: true,
-  }),
-  reason: s.optional(s.string({ minLength: 1, maxLength: 2_000 })),
-});
-
 const inspectGoal = agent({
   profile: "builtin:researcher",
   network: "research",
@@ -58,46 +49,37 @@ const inspectGoal = agent({
 
 const implementGoal = agent({
   profile: "builtin:implementer",
-  workspace: "proposal",
+  access: "write",
   network: "research",
   output: WorkerOutcome,
 });
 
 const reviewGoal = agent({
   profile: "builtin:reviewer",
-  workspace: "proposal",
+  access: "write",
   output: ReviewOutcome,
 });
 
 const finalize = agent({
-  profile: "builtin:proposal-producer",
-  workspace: "proposal",
+  profile: "builtin:implementer",
+  access: "write",
   network: "research",
   output: ProducerResult,
 });
 
-const receive = agent({
-  profile: "builtin:proposal-receiver",
-  output: ReceiverResult,
-});
-
 export default workflow({
   description:
-    "Pursue an open-ended objective through bounded handoffs and corrections in one durable proposal, then curate, verify, settle, and apply once.",
+    "Pursue an open-ended objective through bounded handoffs and corrections in one durable proposal, then submit it for automatic settlement.",
   input: s.object({
     objective: s.string({ minLength: 1, maxLength: 20_000 }),
   }),
-  output: ReceiverResult,
+  output: ProducerResult,
   concurrency: 1,
 
-  async run(flow, { objective }): Promise<Infer<typeof ReceiverResult>> {
+  async run(flow, { objective }): Promise<Infer<typeof ProducerResult>> {
     let summary = "Goal work has not started.";
     let nextWork: readonly string[] = [objective];
     let outputs: OutputDescriptor[] = [];
-    let latestReadWorker: AgentResult<
-      WorkerOutcome,
-      "snapshot"
-    > | null = null;
     let readCompleted = false;
     let mutationRequired = false;
     let readLimitReached = false;
@@ -107,7 +89,7 @@ export default workflow({
       iteration < 8 && !readCompleted && !mutationRequired;
       iteration++
     ) {
-      const worker: AgentResult<WorkerOutcome, "snapshot"> =
+      const worker: AgentResult<WorkerOutcome> =
         await flow.agent(inspectGoal, {
         prompt: [
           `Objective: ${objective}`,
@@ -120,11 +102,7 @@ export default workflow({
           "Return handoff with nextWorkspace=read-only only for a genuinely fresh read-only task.",
           "Return blocked only for a concrete unresolved blocker.",
         ].join("\n\n"),
-        ...(latestReadWorker
-          ? { artifacts: { priorWorker: latestReadWorker } }
-          : {}),
       });
-      latestReadWorker = worker;
       summary = worker.output.summary;
       nextWork = worker.output.nextWork;
       outputs = [...outputs, ...worker.output.outputs].slice(-64);
@@ -149,11 +127,8 @@ export default workflow({
 
     let correctionCount = 0;
     let proposalCompleted = false;
-    let latestProposalWorker: AgentResult<
-      WorkerOutcome,
-      "proposal"
-    > | null = null;
-    let latestReview: AgentResult<ReviewOutcome, "proposal"> | null = null;
+    let latestProposalWorker: AgentResult<WorkerOutcome> | null = null;
+    let latestReview: AgentResult<ReviewOutcome> | null = null;
 
     if (mutationRequired) {
       for (
@@ -169,7 +144,7 @@ export default workflow({
           workerIndex < 3 && !attemptCompleted;
           workerIndex++
         ) {
-          const worker: AgentResult<WorkerOutcome, "proposal"> =
+          const worker: AgentResult<WorkerOutcome> =
             await flow.agent(implementGoal, {
             title: `Goal attempt ${attempt + 1}.${workerIndex + 1}`,
             prompt: [
@@ -186,12 +161,7 @@ export default workflow({
               "Run relevant bounded checks.",
               "Return completed only when this attempt is ready for independent review.",
               "Return handoff for one fresh worker or blocked with an exact reason.",
-              "Do not call producer_handoff; the finalizer owns the single handoff.",
             ].join("\n\n"),
-            artifacts: {
-              priorEvidence:
-                latestProposalWorker ?? latestReadWorker!,
-            },
           });
           latestProposalWorker = worker;
           summary = worker.output.summary;
@@ -212,7 +182,7 @@ export default workflow({
           ];
         }
 
-        const review: AgentResult<ReviewOutcome, "proposal"> =
+        const review: AgentResult<ReviewOutcome> =
           await flow.agent(reviewGoal, {
           title: `Goal review ${attempt + 1}`,
           prompt: [
@@ -226,7 +196,6 @@ export default workflow({
             "Return passed only when the accumulated work is ready for final host curation and clean verification.",
             "Otherwise return a concrete bounded correction plan.",
           ].join("\n\n"),
-          artifacts: { proposalWorker: latestProposalWorker },
         });
         latestReview = review;
         summary = review.output.summary;
@@ -254,32 +223,10 @@ export default workflow({
         `Remaining work: ${JSON.stringify(nextWork)}`,
         "Inspect accumulated W and run any still-relevant bounded final checks.",
         "Do not redo completed work.",
-        "Call producer_handoff exactly once with actual intended paths, checks, known noise, and unresolved questions.",
-        "If the objective required no mutation and W is exactly Q, make an explicit empty handoff with intendedPaths: [].",
+        "Finish with a concise downstream handoff. The runtime owns final capture and settlement.",
       ].join("\n\n"),
-      artifacts: {
-        evidence:
-          latestReview ?? latestProposalWorker ?? latestReadWorker!,
-      },
     });
 
-    const curated = await flow.agent(receive, {
-      prompt: [
-        `Objective: ${objective}`,
-        `Final summary: ${summary}`,
-        `Remaining work: ${JSON.stringify(nextWork)}`,
-        "Curate the one immutable goal proposal through the active typed tools.",
-        "Retain useful completed work, classify every non-protected observed change, and exclude generated noise.",
-        "Finalize complete coverage, review clean verification, and commit exactly one disposition.",
-        "An empty proposal is valid only when host inventory proves Q and P are identical.",
-        "Report the durable live-application outcome returned by that disposition.",
-      ].join("\n\n"),
-      artifacts: {
-        producer: produced,
-        evidence:
-          latestReview ?? latestProposalWorker ?? latestReadWorker!,
-      },
-    });
-    return curated.output;
+    return produced.output;
   },
 });

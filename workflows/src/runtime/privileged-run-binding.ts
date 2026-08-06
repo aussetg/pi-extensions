@@ -30,8 +30,6 @@ const HASH = /^sha256:[a-f0-9]{64}$/u;
 const ADMISSIONS = new Set(["guest", "disposable-host"]);
 const STORAGE_UID = 1_000;
 const STORAGE_GID = 1_000;
-const WRITER_UID = 2_000;
-const WRITER_GID = 2_000;
 
 export type WorkflowPrivilegedTestAdmission = "guest" | "disposable-host";
 
@@ -46,8 +44,6 @@ export interface WorkflowPrivilegedLaunchPolicy {
   admission: WorkflowPrivilegedTestAdmission;
   storageUid: 1000;
   storageGid: 1000;
-  writerUid: 2000;
-  writerGid: 2000;
 }
 
 export interface WorkflowPrivilegedRunBinding {
@@ -140,8 +136,6 @@ export function workflowPrivilegedLaunchPolicyFromEnvironment(
     admission: admission as WorkflowPrivilegedTestAdmission,
     storageUid: STORAGE_UID,
     storageGid: STORAGE_GID,
-    writerUid: WRITER_UID,
-    writerGid: WRITER_GID,
   });
 }
 
@@ -687,8 +681,6 @@ function normalizePolicy(
   if (
     input.storageUid !== STORAGE_UID
     || input.storageGid !== STORAGE_GID
-    || input.writerUid !== WRITER_UID
-    || input.writerGid !== WRITER_GID
     || !ADMISSIONS.has(input.admission)
     || !HASH.test(input.releaseHash)
   ) {

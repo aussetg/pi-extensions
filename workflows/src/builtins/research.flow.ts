@@ -93,31 +93,22 @@ export default workflow({
           summary: finding.output.summary,
         })))}`,
         `Unavailable angles: ${JSON.stringify(unavailable)}`,
+        "Read complete branch evidence from the incoming evidence filesystems.",
       ].join("\n\n"),
-      artifacts: { findings: findings.map(result => result.finding) },
     });
 
     const review = await flow.agent(critiqueReport, {
       prompt: [
-        "Adversarially check the draft against the supplied findings.",
+        "Adversarially check the draft against the mounted incoming findings.",
         `Unavailable angles: ${JSON.stringify(unavailable)}`,
       ].join("\n\n"),
-      artifacts: {
-        findings: findings.map(result => result.finding),
-        draft,
-      },
     });
 
     if (review.output.passed) return draft.output;
 
     return (await flow.agent(writeReport, {
       title: "Revise report",
-      prompt: "Revise the draft. Fix every supported critique without inventing evidence.",
-      artifacts: {
-        findings: findings.map(result => result.finding),
-        draft,
-        critique: review,
-      },
+      prompt: "Revise the draft from mounted incoming evidence. Fix every supported critique without inventing evidence.",
     })).output;
   },
 });

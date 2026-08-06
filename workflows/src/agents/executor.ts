@@ -9,6 +9,7 @@ import type {
   UsageMeasurement,
   WorkspaceRef,
 } from "../runtime/durable-types.js";
+import type { AgentEvidenceHandle } from "../evidence/agent-evidence.js";
 
 export type AgentThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
@@ -57,30 +58,20 @@ export interface AgentRouteSnapshot {
 interface AgentWorkspaceHandleBase {
   readonly root: string;
   readonly cwd: string;
+  readonly hostRoot: string;
+  readonly hostCwd: string;
   readonly authorityHash: string;
 }
 
 export type AgentWorkspaceHandle =
   | (AgentWorkspaceHandleBase & {
       readonly mode: "read-only";
-      readonly workspace: WorkspaceRef & { kind: "snapshot" };
+      readonly workspace: WorkspaceRef & { kind: "checkpoint" };
     })
   | (AgentWorkspaceHandleBase & {
-      readonly mode: "proposal";
-      readonly workspace: WorkspaceRef & { kind: "proposal" };
+      readonly mode: "read-write";
+      readonly workspace: WorkspaceRef & { kind: "workspace" };
     });
-
-export interface AgentInputBundleEntry {
-  id: string;
-  artifact: ArtifactRef;
-  path: string;
-}
-
-export interface AgentInputBundleHandle {
-  readonly root: string;
-  readonly entries: readonly AgentInputBundleEntry[];
-  readonly hash: string;
-}
 
 export interface AgentContextEntry {
   id: string;
@@ -128,7 +119,7 @@ interface AgentExecutionRequestBase {
   network: "none" | "research";
   outputSchema?: JsonSchema;
   workspace: AgentWorkspaceHandle;
-  inputs: AgentInputBundleHandle;
+  evidence: AgentEvidenceHandle;
   context: AgentContextBundle;
   protocol: AgentProtocolHandle;
   semanticCallKey: string;

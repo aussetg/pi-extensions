@@ -9,6 +9,7 @@ import { AGENT_PROGRESS_LIMITS } from "../runtime/agent-progress-limits.js";
 import { isAgentToolCallId } from "./tool-call-id.js";
 
 export const SCHEMALESS_FINISH_RESULT_SCALARS = 32_000;
+export const AGENT_HANDOFF_SCALARS = 16_000;
 
 const SCHEMALESS_FINISH_SCHEMA = Type.Object({
   result: Type.String({
@@ -21,6 +22,7 @@ const SCHEMALESS_FINISH_SCHEMA = Type.Object({
 export interface FinishWorkContract {
   parameters: JsonSchema;
   schemaHash: string;
+  outputSchemaHash: string;
   schemaLess: boolean;
 }
 
@@ -30,17 +32,33 @@ export interface AgentTerminalToolSet {
   committedFinish(): AgentFinishRecord | undefined;
 }
 
-/** The model sees the operation schema itself, not a permissive wrapper around it. */
+/** Every agent commits a typed result and one bounded universal handoff. */
 export function buildFinishWorkContract(outputSchema?: JsonSchema): FinishWorkContract {
-  const schema = outputSchema === undefined
+  const output = outputSchema === undefined
     ? cloneJson(SCHEMALESS_FINISH_SCHEMA as unknown as JsonSchema)
     : cloneJson(outputSchema);
-  if ((schema as Record<string, unknown>).type !== "object") {
+  if ((output as Record<string, unknown>).type !== "object") {
     throw new TypeError("finish_work output schema must have object as its root type");
   }
+  const schema = {
+    type: "object",
+    additionalProperties: false,
+    required: ["output", "handoff"],
+    properties: {
+      output,
+      handoff: {
+        type: "string",
+        minLength: 1,
+        maxLength: AGENT_HANDOFF_SCALARS,
+        description:
+          "Concise orientation for downstream agents. Reference filesystem evidence instead of duplicating it.",
+      },
+    },
+  } as JsonSchema;
   return Object.freeze({
     parameters: deepFreeze(schema),
     schemaHash: stableHash(schema),
+    outputSchemaHash: stableHash(output),
     schemaLess: outputSchema === undefined,
   });
 }
@@ -59,6 +77,7 @@ export function createAgentTerminalTools(
     promptSnippet: "Commit the final task result and terminate the agent operation",
     promptGuidelines: [
       "Call finish_work exactly once as the final action when the task result is ready.",
+      "Include a concise handoff for downstream agents. Point to filesystem evidence instead of copying large content.",
       "Assistant prose does not complete the task; only an acknowledged finish_work call does.",
       "Call finish_work alone, without sibling tool calls in the same response.",
     ],
@@ -67,7 +86,11 @@ export function createAgentTerminalTools(
     async execute(toolCallId, params) {
       const response = await protocol.request("finish_work", toolCallId, json(params));
       const record = finishFromResponse(response);
-      if (record.toolCallId !== toolCallId || record.schemaHash !== finish.schemaHash) {
+      if (
+        record.toolCallId !== toolCallId
+        || record.schemaHash !== finish.schemaHash
+        || record.outputSchemaHash !== finish.outputSchemaHash
+      ) {
         throw new Error("Coordinator acknowledged a different finish_work receipt");
       }
       committed = record;
@@ -152,6 +175,11 @@ function finishFromResponse(value: JsonValue): AgentFinishRecord {
     !isAgentToolCallId(finish.toolCallId)
     || typeof finish.schemaHash !== "string"
     || !/^sha256:[a-f0-9]{64}$/.test(finish.schemaHash)
+    || typeof finish.outputSchemaHash !== "string"
+    || !/^sha256:[a-f0-9]{64}$/.test(finish.outputSchemaHash)
+    || typeof finish.handoff !== "string"
+    || finish.handoff.length < 1
+    || Array.from(finish.handoff).length > AGENT_HANDOFF_SCALARS
     || typeof finish.committedAt !== "string"
     || !Number.isFinite(Date.parse(finish.committedAt))
   ) {
@@ -161,7 +189,9 @@ function finishFromResponse(value: JsonValue): AgentFinishRecord {
   return {
     toolCallId: finish.toolCallId,
     schemaHash: finish.schemaHash,
+    outputSchemaHash: finish.outputSchemaHash,
     ...(Object.hasOwn(finish, "value") ? { value: finish.value as JsonValue } : {}),
+    handoff: finish.handoff,
     artifacts: finish.artifacts.map((artifact) => artifactRef(artifact)),
     committedAt: finish.committedAt,
   };

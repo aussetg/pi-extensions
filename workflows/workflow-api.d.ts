@@ -76,34 +76,28 @@ declare module "pi/workflows" {
   };
 
   export type ProfileSelector = `${"builtin" | "user" | "project"}:${string}`;
-  export type WorkspaceClass = "snapshot" | "proposal";
+  export type WorkspaceAccess = "read" | "write";
 
   interface TaskDescriptor {
     readonly [taskValue]: unknown;
   }
 
-  export interface AgentTask<
-    Output extends JsonObject,
-    Workspace extends WorkspaceClass,
-  > extends TaskDescriptor {
+  export interface AgentTask<Output extends JsonObject> extends TaskDescriptor {
     readonly [taskValue]: {
       readonly kind: "agent";
       readonly output: Output;
-      readonly workspace: Workspace;
+      readonly access: WorkspaceAccess;
     };
   }
 
-  export function agent<
-    S extends Schema<JsonObject>,
-    W extends WorkspaceClass = "snapshot",
-  >(definition: {
+  export function agent<S extends Schema<JsonObject>>(definition: {
     profile: ProfileSelector;
     output: S;
-    workspace?: W;
+    access?: WorkspaceAccess;
     network?: "none" | "research";
     instructions?: string;
     title?: string;
-  }): AgentTask<Infer<S>, W>;
+  }): AgentTask<Infer<S>>;
 
   export type CommandMode = "summary" | "text" | "json";
   export type CommandEffect = "read-only" | "temporary";
@@ -139,10 +133,7 @@ declare module "pi/workflows" {
     readonly [attachableValue]: true;
   }
 
-  export type AgentResult<
-    Output extends JsonObject,
-    Workspace extends WorkspaceClass,
-  > = Readonly<{
+  export type AgentResult<Output extends JsonObject> = Readonly<{
     output: Output;
     artifact: Artifact<Output>;
     published: readonly Artifact[];
@@ -167,12 +158,6 @@ declare module "pi/workflows" {
     readonly artifact: Artifact;
     readonly stderrPreview?: string;
   }
-
-  export type ArtifactInput =
-    | Artifact
-    | AttachableProduct
-    | readonly ArtifactInput[]
-    | { readonly [name: string]: ArtifactInput };
 
   export interface LaunchSnapshot {
     readonly [opaqueValue]: "launch-snapshot";
@@ -221,22 +206,12 @@ declare module "pi/workflows" {
     readonly snapshot: LaunchSnapshot;
 
     agent<T extends JsonObject>(
-      task: AgentTask<T, "snapshot">,
+      task: AgentTask<T>,
       invocation: {
         prompt: string;
-        artifacts?: Readonly<Record<string, ArtifactInput>>;
         title?: string;
       },
-    ): Promise<AgentResult<T, "snapshot">>;
-
-    agent<T extends JsonObject>(
-      task: AgentTask<T, "proposal">,
-      invocation: {
-        prompt: string;
-        artifacts?: Readonly<Record<string, ArtifactInput>>;
-        title?: string;
-      },
-    ): Promise<AgentResult<T, "proposal">>;
+    ): Promise<AgentResult<T>>;
 
     command<M extends CommandMode>(
       task: CommandTask<M, "read-only" | "temporary">,

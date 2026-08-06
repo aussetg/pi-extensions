@@ -38,6 +38,15 @@ import { createSdkSemanticTools } from "./sdk-semantic-tools.js";
 import { createAgentTerminalTools } from "./sdk-tools.js";
 
 const TERMINAL_TOOL_NAMES = ["finish_work", "report_progress", "log_result", "publish_artifact"] as const;
+const BUILTIN_TOOL_NAMES = new Set([
+  "read",
+  "bash",
+  "edit",
+  "write",
+  "grep",
+  "find",
+  "ls",
+]);
 const SESSION_HEADER_BYTES = 16 * 1024;
 const transcriptFailures = new WeakMap<SessionManager, AgentTranscriptStorageLimitError>();
 
@@ -204,7 +213,6 @@ export async function runSdkAgentWorker(
       resourceLoader,
       settingsManager,
       sessionManager,
-      noTools: "all",
       tools: activeToolNames,
       customTools: [...semanticTools, ...terminal.tools],
     });
@@ -848,6 +856,7 @@ function exactSemanticTools(request: AgentExecutionRequest, supplied: ToolDefini
     if (TERMINAL_TOOL_NAMES.includes(descriptor.name as typeof TERMINAL_TOOL_NAMES[number]) || descriptor.name === "workflow") {
       throw new Error(`Semantic authority may not override reserved tool ${descriptor.name}`);
     }
+    if (BUILTIN_TOOL_NAMES.has(descriptor.name)) continue;
     const custom = suppliedByName.get(descriptor.name);
     if (!custom) throw new Error(`SDK worker has no exact implementation for semantic tool ${descriptor.name}`);
     selected.push(custom);
@@ -946,10 +955,12 @@ function buildSystemPrompt(request: AgentExecutionRequest): string {
   const context = request.context.entries.map((entry) => `## ${entry.id} (${entry.path})\n${entry.text}`).join("\n\n");
   return [
     request.profile.instructions,
-    request.workspace.mode === "proposal"
-        ? "You are working in a provisional proposal workspace. Never claim to have edited the live project."
-        : "You are inspecting an immutable project snapshot. Do not attempt to modify it.",
+    request.workspace.mode === "read-write"
+        ? "You are working directly in an isolated writable workspace. Never claim to have edited the live project."
+        : "You are inspecting an immutable workspace checkpoint. Project writes will fail.",
     "Use only the active tools, enabled worker extensions, and pinned artifact inputs. No ambient skills, prompts, themes, or context exist.",
+    `Your exact instruction remains at ${request.evidence.currentInstruction}. The causal evidence index is ${request.evidence.indexPath}. Save durable notes below ${request.evidence.currentNotes}.`,
+    "Incoming handoffs are concise indexes. Inspect incoming filesystems and files lazily instead of asking prompts to repeat them.",
     "When an immutable artifact is required, write it below /outputs and call publish_artifact with its relative path.",
     "Assistant final text is evidence only and never completes this task. Call finish_work with the exact requested schema to complete successfully.",
     context ? `# Pinned project guidance\n${context}` : "",
@@ -978,11 +989,17 @@ async function dispatchInstruction(session: WorkerSession, request: AgentExecuti
     }
     return;
   }
-  const inputs = request.inputs.entries.length
-    ? request.inputs.entries.map((entry) => `- ${entry.id}: ${entry.path} (${entry.artifact.digest})`).join("\n")
+  const inputs = request.evidence.inputs.length
+    ? request.evidence.inputs.map((entry) =>
+        `- ${entry.id}: ${entry.root} (handoff ${entry.handoffPath}${
+          entry.workspacePath
+            ? `; immutable workspace ${entry.workspacePath}`
+            : ""
+        })`
+      ).join("\n")
     : "- none";
   const prompt = request.instruction.kind === "initial-task"
-    ? `${request.instruction.task}\n\nPinned artifact inputs:\n${inputs}`
+    ? `${request.instruction.task}\n\nMounted incoming evidence:\n${inputs}`
     : request.instruction.text;
   await session.prompt(prompt, { expandPromptTemplates: false });
 }
@@ -997,6 +1014,14 @@ async function validateWorkerRequest(config: SdkAgentWorkerConfig): Promise<stri
   if (config.request.workspace.authorityHash
     !== config.request.workspace.workspace.authorityHash) {
     throw new Error("SDK worker workspace authority is inconsistent");
+  }
+  if (
+    config.request.evidence.root !== "/evidence"
+    || config.request.evidence.currentInstruction
+      !== "/evidence/current/instruction.md"
+    || config.request.evidence.indexPath !== "/evidence/index.json"
+  ) {
+    throw new Error("SDK worker evidence mount contract changed");
   }
   return runDir;
 }

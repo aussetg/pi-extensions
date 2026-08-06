@@ -78,7 +78,7 @@ interface SourceEdit {
 
 const DEFINITION_FIELDS = new Set(["title", "description", "input", "output", "concurrency", "run"]);
 const REQUIRED_DEFINITION_FIELDS = ["description", "input", "output", "run"] as const;
-const AGENT_FIELDS = new Set(["profile", "output", "workspace", "network", "instructions", "title"]);
+const AGENT_FIELDS = new Set(["profile", "output", "access", "network", "instructions", "title"]);
 const COMMAND_FIELDS = new Set(["profile", "output", "effect", "allowFailure", "title"]);
 const VALUE_IMPORTS = new Set(["agent", "command", "schema", "workflow"]);
 const PROFILE_SELECTOR = /^(?:builtin|user|project):[a-z][a-z0-9_-]{0,63}$/;
@@ -518,19 +518,19 @@ function parseAgentDescriptor(
   const output = evaluator.schema(definition.get("output")!.value, "agent output");
   if (output.type !== "object") throw new WorkflowScriptError("Agent output schema must have object root type", location(definition.get("output")!.value));
   rejectExecutableResources(output, definition.get("output")!.value, "Agent output");
-  const workspace = optionalEnumField(
+  const access = optionalEnumField(
     evaluator,
     definition,
-    "workspace",
-    ["snapshot", "proposal"] as const,
-  ) ?? "snapshot";
+    "access",
+    ["read", "write"] as const,
+  ) ?? "read";
   const network = optionalEnumField(evaluator, definition, "network", ["none", "research"] as const) ?? "none";
   const instructions = optionalBoundedField(evaluator, definition, "instructions", DEFINITION_LIMITS.profileInstructionsScalars);
   const title = optionalBoundedField(evaluator, definition, "title", DEFINITION_LIMITS.titleScalars);
   const semantic = {
     profile,
     output,
-    workspace,
+    access,
     network,
     ...(instructions ? { instructions } : {}),
   };

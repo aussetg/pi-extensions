@@ -305,11 +305,6 @@ async function readPhysicalApi(
         workerFile: "workflow-systemd-manager-worker",
       },
       {
-        role: "writer",
-        file: "workflow-writer-launcher",
-        workerFile: "workflow-writer-launcher-worker",
-      },
-      {
         role: "inventory",
         file: "workflow-proposal-inventory-runner",
         workerFile: "workflow-proposal-inventory-runner-worker",

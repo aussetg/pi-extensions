@@ -92,7 +92,7 @@ export async function prepareWorkflowResources(
     const route = routesByProfile.get(profileId);
     if (!route) throw new Error(`No exact route for ${descriptor.profile}`);
     const tools = resolveAgentTools(profile, {
-      workspace: descriptor.workspace,
+      access: descriptor.access,
       network: descriptor.network,
     }, options.agentExecutor);
     agentBindings[descriptor.identity.sourceSite] = {
@@ -134,7 +134,7 @@ export async function prepareWorkflowResources(
       const profileId = selectorIds.get(profile.adversarialReview.profile)!;
       const agentProfile = snapshots.get(profileId)!;
       const route = routesByProfile.get(profileId)!;
-      const tools = resolveAgentTools(agentProfile, { workspace: "snapshot", network: "none" }, options.agentExecutor);
+      const tools = resolveAgentTools(agentProfile, { access: "read", network: "none" }, options.agentExecutor);
       reviewer = jsonObject({
         profile: agentProfile, route, tools, executor: options.agentExecutor,
         profileHash: agentProfile.hash, routeHash: route.hash,

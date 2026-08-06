@@ -23,7 +23,7 @@ export interface WorkflowAuxiliaryViewSource {
 }
 
 /**
- * Mounts one immutable project subtree for semantic UID-1000 services.
+ * Mounts one project subtree for semantic UID-1000 services.
  * The physical ancestor remains available only to the root coordinator.
  */
 export async function createWorkflowProjectPrefixView(input: {
@@ -37,6 +37,7 @@ export async function createWorkflowProjectPrefixView(input: {
   helperPath: string;
   viewSuffix?: string;
   parentPath?: string;
+  access?: "read-only" | "read-write";
   signal?: AbortSignal;
 }): Promise<WorkflowProjectPrefixView> {
   assertExactWorkflowRunId(input.runId);
@@ -50,14 +51,15 @@ export async function createWorkflowProjectPrefixView(input: {
         "/run/user/1000",
         `pi-workflow-${suffix}-${token}`,
       );
-  const root = path.join(parent, "inventory");
+  const role = input.access === "read-write" ? "workspace" : "inventory";
+  const root = path.join(parent, role);
   await fs.promises.mkdir(parent, { mode: 0o711 });
   await fs.promises.chmod(parent, 0o711);
   await fs.promises.mkdir(root, { mode: 0o700 });
   await fs.promises.chmod(root, 0o700);
   const response = await runNative(input.helperPath, [
     "create-prefix",
-    "inventory",
+    role,
     exactAbsolute(input.objectParent, "source object parent"),
     input.objectId,
     parent,
@@ -72,8 +74,8 @@ export async function createWorkflowProjectPrefixView(input: {
   if (
     response.ok !== true
     || response.operation !== "create-prefix"
-    || response.role !== "inventory"
-    || response.readOnly !== true
+    || response.role !== role
+    || response.readOnly !== (role === "inventory")
     || response.viewUid !== "1000"
     || response.viewGid !== "1000"
     || typeof response.viewMountId !== "string"
@@ -84,7 +86,7 @@ export async function createWorkflowProjectPrefixView(input: {
     for (const auxiliary of input.auxiliaryRoots ?? []) {
       await graftWorkflowProjectView({
         helperPath: input.helperPath,
-        role: "inventory",
+        role,
         targetRoot: root,
         targetMountId: response.viewMountId,
         source: auxiliary,
@@ -94,7 +96,7 @@ export async function createWorkflowProjectPrefixView(input: {
   } catch (error) {
     await detachProjectView(
       input.helperPath,
-      "inventory",
+      role,
       parent,
       response.viewMountId as string,
     ).catch(() => undefined);
@@ -108,7 +110,7 @@ export async function createWorkflowProjectPrefixView(input: {
   const close = async () => {
     await detachProjectView(
       input.helperPath,
-      "inventory",
+      role,
       parent,
       response.viewMountId as string,
     );
@@ -124,7 +126,7 @@ export async function createWorkflowProjectPrefixView(input: {
 
 export async function graftWorkflowProjectView(input: {
   helperPath: string;
-  role: "writer" | "provider" | "inventory" | "proposal" | "candidate";
+  role: "workspace" | "inventory" | "proposal" | "candidate";
   targetRoot: string;
   targetMountId: unknown;
   source: WorkflowAuxiliaryViewSource;
@@ -166,7 +168,7 @@ export async function graftWorkflowProjectView(input: {
 
 async function detachProjectView(
   helperPath: string,
-  role: "inventory",
+  role: "inventory" | "workspace",
   parent: string,
   mountId: string,
 ): Promise<void> {

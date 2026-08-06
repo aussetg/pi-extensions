@@ -655,7 +655,7 @@ function descriptorDefinition(descriptor: WorkflowDescriptor): Record<string, un
     return {
       profile: descriptor.profile,
       output: descriptor.output,
-      workspace: descriptor.workspace,
+      access: descriptor.access,
       network: descriptor.network,
       ...(descriptor.instructions ? { instructions: descriptor.instructions } : {}),
       ...(descriptor.title ? { title: descriptor.title } : {}),

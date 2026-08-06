@@ -76,7 +76,6 @@ export type ProposalSettlementClassification =
   (typeof PROPOSAL_SETTLEMENT_CLASSIFICATIONS)[number];
 
 export const PROPOSAL_PROCESS_ROLES = Object.freeze([
-  "writer",
   "send-broker",
   "collector",
   "parser",

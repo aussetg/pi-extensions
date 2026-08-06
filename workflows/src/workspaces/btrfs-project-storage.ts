@@ -22,10 +22,6 @@ import {
   isGitAuthorityProposalPath,
   isWorkflowInternalProposalPath,
 } from "../proposals/handoff-contract.js";
-import {
-  WORKFLOW_PROPOSAL_STORAGE_GID,
-  WORKFLOW_PROPOSAL_STORAGE_UID,
-} from "../systemd/proposal-writer.js";
 import type {
   ProposalSourceCheckpointReference,
   ProposalTransitionReservation,
@@ -43,6 +39,9 @@ import {
   type BtrfsBootstrapSourceIdentity,
   type BtrfsSubvolumeInspection,
 } from "./btrfs-native.js";
+
+export const WORKFLOW_STORAGE_UID = 1_000;
+export const WORKFLOW_STORAGE_GID = 1_000;
 import {
   WorkflowBtrfsObjectAuthorityError,
   WorkflowBtrfsObjectStore,
@@ -2332,8 +2331,8 @@ async function assertControlledDirectory(
     || (status.mode & 0o7777) !== 0o700
     || !(
       (
-        status.uid === WORKFLOW_PROPOSAL_STORAGE_UID
-        && status.gid === WORKFLOW_PROPOSAL_STORAGE_GID
+        status.uid === WORKFLOW_STORAGE_UID
+        && status.gid === WORKFLOW_STORAGE_GID
       )
       || (
         allowRootCustody
@@ -2444,8 +2443,8 @@ async function readCanonicalRecord<T>(
       || before.isSymbolicLink()
       || before.nlink !== 1n
       || (before.mode & 0o7777n) !== 0o600n
-      || before.uid !== BigInt(WORKFLOW_PROPOSAL_STORAGE_UID)
-      || before.gid !== BigInt(WORKFLOW_PROPOSAL_STORAGE_GID)
+      || before.uid !== BigInt(WORKFLOW_STORAGE_UID)
+      || before.gid !== BigInt(WORKFLOW_STORAGE_GID)
       || before.size < 2n
       || before.size > BigInt(MAX_BOOTSTRAP_RECORD_BYTES)
     ) {

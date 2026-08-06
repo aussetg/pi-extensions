@@ -15,13 +15,10 @@ import {
 
 const UNIT_PREFIX = "pi-workflow";
 const UNIT_PATTERN = /^pi-workflow-(coordinator|agent|command|verification|measurement)-([a-f0-9]{32})\.service$/;
-const PROPOSAL_WRITER_UNIT_PATTERN =
-  /^pi-workflow-writer-([a-f0-9]{32})\.service$/u;
 const PROPOSAL_COLLECTOR_UNIT_PATTERN =
   /^pi-workflow-collector-([a-f0-9]{32})\.service$/u;
 const PROPOSAL_PUBLISHER_UNIT_PATTERN =
   /^pi-workflow-publisher-([a-f0-9]{32})-([a-f0-9]{8})\.service$/u;
-const PROPOSAL_TRANSITION_ID = /^transition_([a-f0-9]{32})$/u;
 const ID_PREFIX: Readonly<Record<WorkflowUnitKind, string>> = Object.freeze({
   coordinator: "flow_",
   agent: "agent_",
@@ -84,6 +81,14 @@ export interface WorkflowUnitLaunchRequest extends WorkflowUnitIdentity {
     inaccessiblePaths?: readonly string[];
     readOnlyPaths?: readonly string[];
     readWritePaths?: readonly string[];
+    bindReadOnlyPaths?: readonly {
+      source: string;
+      destination: string;
+    }[];
+    bindReadWritePaths?: readonly {
+      source: string;
+      destination: string;
+    }[];
   };
   /** Attach protocol/output readers before a short-lived service can exit. */
   onSpawn?: (handle: WorkflowUnitHandle) => void | Promise<void>;
@@ -110,7 +115,7 @@ export interface SystemdUserUnitLauncherOptions {
   systemServiceOwner?: { uid: number; gid: number };
 }
 
-export interface SystemdSystemWriterControllerOptions {
+export interface ProposalSystemServiceControllerOptions {
   managerPath?: string;
   cgroupRoot?: string;
   timeoutMs?: number;
@@ -532,12 +537,12 @@ export class SystemdUserUnitLauncher {
  * A capless semantic caller reaches the fixed root worker through the
  * descriptor-bound physical broker.
  */
-export class SystemdSystemWriterController {
+export class ProposalSystemServiceController {
   readonly managerPath: string;
   readonly cgroupRoot: string;
   private readonly timeoutMs: number;
 
-  constructor(options: SystemdSystemWriterControllerOptions = {}) {
+  constructor(options: ProposalSystemServiceControllerOptions = {}) {
     this.managerPath = path.resolve(
       options.managerPath
         ?? "/usr/lib/pi-workflows/launcher/workflow-systemd-manager-worker",
@@ -547,7 +552,7 @@ export class SystemdSystemWriterController {
     );
     this.timeoutMs = boundedInteger(
       options.timeoutMs ?? 5_000,
-      "system writer timeout",
+      "proposal system service timeout",
       100,
       30_000,
     );
@@ -583,7 +588,7 @@ export class SystemdSystemWriterController {
     );
     if (result.code !== 0) {
       throw new Error(
-        result.stderr.trim() || `Could not freeze proposal writer ${unit}`,
+        result.stderr.trim() || `Could not freeze proposal service ${unit}`,
       );
     }
     const frozen = await spawnResult(
@@ -594,7 +599,7 @@ export class SystemdSystemWriterController {
     if (frozen.code !== 0) {
       throw new Error(
         frozen.stderr.trim()
-        || `Timed out freezing proposal writer ${unit}`,
+        || `Timed out freezing proposal service ${unit}`,
       );
     }
     const state = stateFromManagerProperties(unit, frozen.stdout);
@@ -602,7 +607,7 @@ export class SystemdSystemWriterController {
       state.invocationId !== before.invocationId
       || state.controlGroup !== before.controlGroup
     ) {
-      throw new Error(`Proposal writer ${unit} changed while freezing`);
+      throw new Error(`Proposal service ${unit} changed while freezing`);
     }
     return await frozenSystemCgroupEvidence(
       state,
@@ -620,7 +625,7 @@ export class SystemdSystemWriterController {
       expectedInvocationId !== undefined
       && before.invocationId !== expectedInvocationId
     ) {
-      throw new Error(`Proposal writer ${unit} changed before thaw`);
+      throw new Error(`Proposal service ${unit} changed before thaw`);
     }
     const result = await spawnResult(
       this.managerPath,
@@ -629,7 +634,7 @@ export class SystemdSystemWriterController {
     );
     if (result.code !== 0 && before.freezerState === "frozen") {
       throw new Error(
-        result.stderr.trim() || `Could not thaw proposal writer ${unit}`,
+        result.stderr.trim() || `Could not thaw proposal service ${unit}`,
       );
     }
   }
@@ -646,7 +651,7 @@ export class SystemdSystemWriterController {
       expectedInvocationId !== undefined
       && before.invocationId !== expectedInvocationId
     ) {
-      throw new Error(`Proposal writer ${unit} changed before stop`);
+      throw new Error(`Proposal service ${unit} changed before stop`);
     }
     await spawnResult(
       this.managerPath,
@@ -679,7 +684,7 @@ export class SystemdSystemWriterController {
     if (absent.code === 0) {
       return;
     }
-    throw new Error(`Proposal writer ${unit} was not collected`);
+    throw new Error(`Proposal service ${unit} was not collected`);
   }
 
   private async waitInactive(
@@ -701,7 +706,7 @@ export class SystemdSystemWriterController {
       && state.invocationId !== undefined
       && state.invocationId !== expectedInvocationId
     ) {
-      throw new Error(`Proposal writer ${unit} changed while stopping`);
+      throw new Error(`Proposal service ${unit} changed while stopping`);
     }
     return true;
   }
@@ -890,32 +895,6 @@ export function workflowUnitName(kind: WorkflowUnitKind, id: string): string {
   return `${UNIT_PREFIX}-${kind}-${id.slice(prefix.length)}.service`;
 }
 
-export function proposalWriterUnitName(transitionId: string): string {
-  const match = PROPOSAL_TRANSITION_ID.exec(transitionId);
-  if (!match) throw new Error("Invalid proposal writer transition identity");
-  return `${UNIT_PREFIX}-writer-${match[1]}.service`;
-}
-
-export function parseProposalWriterUnitName(unit: string): {
-  kind: "writer";
-  transitionId: string;
-} {
-  const match = PROPOSAL_WRITER_UNIT_PATTERN.exec(unit);
-  if (!match) {
-    throw new Error("Unit is not a proposal writer system service");
-  }
-  return { kind: "writer", transitionId: `transition_${match[1]}` };
-}
-
-export function assertProposalWriterUnitName(unit: string): void {
-  parseProposalWriterUnitName(unit);
-}
-
-export function isProposalWriterUnitName(unit: unknown): unit is string {
-  return typeof unit === "string"
-    && PROPOSAL_WRITER_UNIT_PATTERN.test(unit);
-}
-
 export function isProposalCollectorUnitName(unit: unknown): unit is string {
   return typeof unit === "string"
     && PROPOSAL_COLLECTOR_UNIT_PATTERN.test(unit);
@@ -927,8 +906,7 @@ export function isProposalPublisherUnitName(unit: unknown): unit is string {
 }
 
 function isProposalSystemUnitName(unit: unknown): unit is string {
-  return isProposalWriterUnitName(unit)
-    || isProposalCollectorUnitName(unit)
+  return isProposalCollectorUnitName(unit)
     || isProposalPublisherUnitName(unit);
 }
 
@@ -1082,7 +1060,7 @@ async function frozenSystemCgroupEvidence(
     || !state.mainPid
     || state.freezerState !== "frozen"
   ) {
-    throw new Error(`Proposal writer ${state.unit} lacks frozen identity`);
+    throw new Error(`Proposal service ${state.unit} lacks frozen identity`);
   }
   const target = path.resolve(
     cgroupRoot,
@@ -1095,17 +1073,17 @@ async function frozenSystemCgroupEvidence(
     || relative.startsWith(`..${path.sep}`)
     || path.isAbsolute(relative)
   ) {
-    throw new Error("Proposal writer cgroup escapes cgroup v2");
+    throw new Error("Proposal service cgroup escapes cgroup v2");
   }
   const before = await fs.promises.lstat(target, { bigint: true });
   if (!before.isDirectory() || before.isSymbolicLink()) {
-    throw new Error("Proposal writer cgroup is unsafe");
+    throw new Error("Proposal service cgroup is unsafe");
   }
   const entries = await fs.promises.readdir(target, {
     withFileTypes: true,
   });
   if (entries.some(entry => entry.isDirectory())) {
-    throw new Error("Proposal writer has a delegated child cgroup");
+    throw new Error("Proposal service has a delegated child cgroup");
   }
   const [eventsText, freezeText, processText] = await Promise.all([
     fs.promises.readFile(path.join(target, "cgroup.events"), "utf8"),
@@ -1120,7 +1098,7 @@ async function frozenSystemCgroupEvidence(
     || freezeText.trim() !== "1"
     || !pids.includes(String(state.mainPid))
   ) {
-    throw new Error("Proposal writer frozen evidence is incomplete");
+    throw new Error("Proposal service frozen evidence is incomplete");
   }
   const [afterState, after] = await Promise.all([
     reinspect(),
@@ -1133,7 +1111,7 @@ async function frozenSystemCgroupEvidence(
     || after.dev !== before.dev
     || after.ino !== before.ino
   ) {
-    throw new Error("Proposal writer changed while frozen");
+    throw new Error("Proposal service changed while frozen");
   }
   const body: Omit<FrozenWorkflowCgroup, "evidenceHash"> = {
     format: "pi-workflow-frozen-cgroup",
@@ -1214,7 +1192,7 @@ function parseCgroupPids(input: string): string[] {
 
 function parseProcessStatus(input: string): Record<string, string> {
   if (Buffer.byteLength(input, "utf8") > 1024 * 1024) {
-    throw new Error("Frozen writer process status exceeds its bound");
+    throw new Error("Frozen service process status exceeds its bound");
   }
   const fields: Record<string, string> = {};
   for (const line of input.split("\n")) {
@@ -1223,7 +1201,7 @@ function parseProcessStatus(input: string): Record<string, string> {
     if (at < 1) continue;
     const name = line.slice(0, at);
     if (fields[name] !== undefined) {
-      throw new Error("Frozen writer process status is ambiguous");
+      throw new Error("Frozen service process status is ambiguous");
     }
     fields[name] = line.slice(at + 1).trim();
   }
@@ -1241,7 +1219,7 @@ function processIdentityField(
       !Number.isSafeInteger(value) || value < 0 || value > 0xffff_ffff
     )
   ) {
-    throw new Error(`Frozen writer process ${label} evidence is invalid`);
+    throw new Error(`Frozen service process ${label} evidence is invalid`);
   }
   return values;
 }
@@ -1256,7 +1234,7 @@ function processGroupsField(input: string | undefined): number[] {
       !Number.isSafeInteger(value) || value < 0 || value > 0xffff_ffff)
     || new Set(values).size !== values.length
   ) {
-    throw new Error("Frozen writer process group evidence is invalid");
+    throw new Error("Frozen service process group evidence is invalid");
   }
   return values.sort((left, right) => left - right);
 }
@@ -1313,7 +1291,7 @@ function unifiedCgroup(input: string): string {
     /^0::(\/[^\u0000\r\n]*)$/u.exec(line)
   ).filter((match): match is RegExpExecArray => match !== null);
   if (matches.length !== 1) {
-    throw new Error("Frozen writer process has no unified cgroup");
+    throw new Error("Frozen service process has no unified cgroup");
   }
   return matches[0]![1]!;
 }
@@ -1469,7 +1447,7 @@ export interface FrozenWorkflowCgroup {
   evidenceHash: string;
 }
 
-export interface FrozenWriterProcess {
+export interface FrozenServiceProcess {
   pid: string;
   uid: string;
   gid: string;
@@ -1478,12 +1456,12 @@ export interface FrozenWriterProcess {
   capabilities: "all-five-empty";
 }
 
-export interface FrozenWriterCgroupCredentials {
-  format: "pi-workflow-frozen-writer-credentials";
+export interface FrozenServiceCgroupCredentials {
+  format: "pi-workflow-frozen-service-credentials";
   frozenCgroupEvidenceHash: string;
   uid: string;
   gid: string;
-  processes: FrozenWriterProcess[];
+  processes: FrozenServiceProcess[];
   evidenceHash: string;
 }
 
@@ -1558,17 +1536,17 @@ export function validateFrozenWorkflowCgroup(
   return structuredClone(value) as unknown as FrozenWorkflowCgroup;
 }
 
-export function validateFrozenWriterCgroupCredentials(
+export function validateFrozenServiceCgroupCredentials(
   input: unknown,
-): FrozenWriterCgroupCredentials {
+): FrozenServiceCgroupCredentials {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
-    throw new TypeError("Frozen writer credential evidence is invalid");
+    throw new TypeError("Frozen service credential evidence is invalid");
   }
-  const value = input as FrozenWriterCgroupCredentials;
+  const value = input as FrozenServiceCgroupCredentials;
   if (
     Object.keys(value).sort().join(",")
       !== "evidenceHash,format,frozenCgroupEvidenceHash,gid,processes,uid"
-    || value.format !== "pi-workflow-frozen-writer-credentials"
+    || value.format !== "pi-workflow-frozen-service-credentials"
     || !/^sha256:[a-f0-9]{64}$/u.test(value.frozenCgroupEvidenceHash)
     || !/^[1-9][0-9]*$/u.test(value.uid)
     || !/^[1-9][0-9]*$/u.test(value.gid)
@@ -1577,7 +1555,7 @@ export function validateFrozenWriterCgroupCredentials(
     || value.processes.length > 65_536
     || !/^sha256:[a-f0-9]{64}$/u.test(value.evidenceHash)
   ) {
-    throw new TypeError("Frozen writer credential evidence is invalid");
+    throw new TypeError("Frozen service credential evidence is invalid");
   }
   let previous = 0n;
   for (const process of value.processes) {
@@ -1594,13 +1572,13 @@ export function validateFrozenWriterCgroupCredentials(
       || process.noNewPrivileges !== true
       || process.capabilities !== "all-five-empty"
     ) {
-      throw new TypeError("Frozen writer process evidence is invalid");
+      throw new TypeError("Frozen service process evidence is invalid");
     }
     previous = BigInt(process.pid);
   }
   const { evidenceHash, ...body } = value;
   if (evidenceHash !== stableHash(body)) {
-    throw new TypeError("Frozen writer credential evidence hash changed");
+    throw new TypeError("Frozen service credential evidence hash changed");
   }
   return structuredClone(value);
 }
@@ -1678,12 +1656,12 @@ export async function inspectUidProcessPopulation(input: {
   throw new Error("Target UID process population changed during inspection");
 }
 
-export async function inspectFrozenWriterCgroupCredentials(
+export async function inspectFrozenServiceCgroupCredentials(
   frozenInput: FrozenWorkflowCgroup,
   expected: { uid: number; gid: number },
   procRoot = "/proc",
   cgroupRoot = "/sys/fs/cgroup",
-): Promise<FrozenWriterCgroupCredentials> {
+): Promise<FrozenServiceCgroupCredentials> {
   const frozen = validateFrozenWorkflowCgroup(frozenInput);
   if (
     !Number.isSafeInteger(expected.uid)
@@ -1693,9 +1671,9 @@ export async function inspectFrozenWriterCgroupCredentials(
     || expected.gid < 1
     || expected.gid > 0xffff_ffff
   ) {
-    throw new TypeError("Frozen writer credentials are invalid");
+    throw new TypeError("Frozen service credentials are invalid");
   }
-  const processes: FrozenWriterProcess[] = [];
+  const processes: FrozenServiceProcess[] = [];
   for (const pid of frozen.pids) {
     const [status, cgroup] = await Promise.all([
       fs.promises.readFile(path.join(procRoot, pid, "status"), "utf8"),
@@ -1725,7 +1703,7 @@ export async function inspectFrozenWriterCgroupCredentials(
       )
       || capabilityFields.some(value => value !== zero)
     ) {
-      throw new Error(`Frozen writer process ${pid} has unsafe credentials`);
+      throw new Error(`Frozen service process ${pid} has unsafe credentials`);
     }
     processes.push({
       pid,
@@ -1752,16 +1730,16 @@ export async function inspectFrozenWriterCgroupCredentials(
     || events.populated !== "1"
     || events.frozen !== "1"
   ) {
-    throw new Error("Frozen writer cgroup changed during credential inspection");
+    throw new Error("Frozen service cgroup changed during credential inspection");
   }
-  const body: Omit<FrozenWriterCgroupCredentials, "evidenceHash"> = {
-    format: "pi-workflow-frozen-writer-credentials",
+  const body: Omit<FrozenServiceCgroupCredentials, "evidenceHash"> = {
+    format: "pi-workflow-frozen-service-credentials",
     frozenCgroupEvidenceHash: frozen.evidenceHash,
     uid: String(expected.uid),
     gid: String(expected.gid),
     processes,
   };
-  return validateFrozenWriterCgroupCredentials({
+  return validateFrozenServiceCgroupCredentials({
     ...body,
     evidenceHash: stableHash(body),
   });

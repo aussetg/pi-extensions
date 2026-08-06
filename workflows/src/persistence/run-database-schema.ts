@@ -744,6 +744,92 @@ CREATE INDEX operations_scope_cursor ON operations(scope_id, cursor);
 CREATE INDEX operations_run_ordinal ON operations(run_id, ordinal);
 CREATE INDEX operations_run_status ON operations(run_id, status, ordinal);
 
+CREATE TABLE agent_handoffs (
+  operation_id TEXT PRIMARY KEY REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  attempt_id TEXT NOT NULL UNIQUE REFERENCES attempts(attempt_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  execution_id TEXT NOT NULL,
+  tool_call_id TEXT NOT NULL,
+  instruction_hash TEXT NOT NULL,
+  output_schema_hash TEXT NOT NULL,
+  finish_schema_hash TEXT NOT NULL,
+  output_json TEXT NOT NULL CHECK (json_valid(output_json)),
+  output_hash TEXT NOT NULL,
+  handoff TEXT NOT NULL,
+  handoff_hash TEXT NOT NULL,
+  committed_at TEXT NOT NULL,
+  record_hash TEXT NOT NULL,
+  UNIQUE (run_id, operation_id)
+) STRICT;
+CREATE INDEX agent_handoffs_run_time
+  ON agent_handoffs(run_id, committed_at, operation_id);
+
+CREATE TABLE scope_workspaces (
+  scope_id TEXT PRIMARY KEY REFERENCES scopes(scope_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  object_id TEXT NOT NULL,
+  fork_checkpoint_id TEXT REFERENCES physical_workspace_checkpoints(checkpoint_id) DEFERRABLE INITIALLY DEFERRED,
+  state TEXT NOT NULL CHECK (state IN ('mutable', 'dormant', 'retired')),
+  authority_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  record_hash TEXT NOT NULL,
+  UNIQUE (run_id, scope_id)
+) STRICT;
+
+CREATE TABLE physical_workspace_checkpoints (
+  checkpoint_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  owner_operation_id TEXT NOT NULL REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  checkpoint_operation_id TEXT NOT NULL,
+  scope_id TEXT NOT NULL REFERENCES scopes(scope_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  object_id TEXT NOT NULL,
+  transition_id TEXT NOT NULL,
+  state_hash TEXT NOT NULL,
+  inventory_hash TEXT NOT NULL,
+  changed_paths_json TEXT NOT NULL CHECK (json_valid(changed_paths_json)),
+  created_at TEXT NOT NULL,
+  checkpoint_hash TEXT NOT NULL,
+  UNIQUE (run_id, checkpoint_operation_id),
+  UNIQUE (run_id, checkpoint_id)
+) STRICT;
+CREATE INDEX physical_workspace_checkpoints_scope_time
+  ON physical_workspace_checkpoints(scope_id, created_at, checkpoint_id);
+
+CREATE TABLE workspace_checkpoint_roots (
+  checkpoint_id TEXT NOT NULL REFERENCES physical_workspace_checkpoints(checkpoint_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+  semantic_path TEXT NOT NULL,
+  object_parent TEXT NOT NULL,
+  project_relative TEXT NOT NULL,
+  object_path TEXT NOT NULL,
+  inspection_json TEXT NOT NULL CHECK (json_valid(inspection_json)),
+  authority_hash TEXT NOT NULL,
+  receipt_hash TEXT NOT NULL,
+  root_hash TEXT NOT NULL,
+  PRIMARY KEY (checkpoint_id, ordinal),
+  UNIQUE (checkpoint_id, semantic_path)
+) STRICT;
+
+CREATE TABLE workspace_edges (
+  edge_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  kind TEXT NOT NULL CHECK (kind IN ('fork', 'derive', 'checkpoint', 'join', 'restore')),
+  operation_id TEXT NOT NULL REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  parent_scope_id TEXT NOT NULL REFERENCES scopes(scope_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  child_scope_id TEXT REFERENCES scopes(scope_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  source_checkpoint_id TEXT REFERENCES physical_workspace_checkpoints(checkpoint_id) DEFERRABLE INITIALLY DEFERRED,
+  target_checkpoint_id TEXT REFERENCES physical_workspace_checkpoints(checkpoint_id) DEFERRABLE INITIALLY DEFERRED,
+  created_at TEXT NOT NULL,
+  edge_hash TEXT NOT NULL,
+  UNIQUE (
+    run_id, kind, operation_id, parent_scope_id, child_scope_id,
+    source_checkpoint_id, target_checkpoint_id
+  )
+) STRICT;
+CREATE INDEX workspace_edges_operation_kind
+  ON workspace_edges(operation_id, kind, edge_id);
+
 CREATE TABLE effect_settlements (
   operation_id TEXT PRIMARY KEY REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,

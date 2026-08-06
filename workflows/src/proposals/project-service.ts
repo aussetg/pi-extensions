@@ -11,6 +11,8 @@ import {
 } from "../persistence/paths.js";
 import {
   WorkflowManagedBtrfsProjectStorage,
+  WORKFLOW_STORAGE_GID,
+  WORKFLOW_STORAGE_UID,
   workflowManagedHostProjectId,
   type WorkflowManagedBtrfsProject,
 } from "../workspaces/btrfs-project-storage.js";
@@ -30,10 +32,6 @@ import {
 import {
   ProposalLiveApplyService,
 } from "./live-apply-service.js";
-import {
-  WORKFLOW_PROPOSAL_STORAGE_GID,
-  WORKFLOW_PROPOSAL_STORAGE_UID,
-} from "../systemd/proposal-writer.js";
 import type {
   WorkflowProposalRunContext,
 } from "./run-context.js";
@@ -384,8 +382,8 @@ export async function openWorkflowAncestorProposalProject(input: {
     ),
     exactControlledDirectory(
       context.evidenceRoot,
-      WORKFLOW_PROPOSAL_STORAGE_UID,
-      WORKFLOW_PROPOSAL_STORAGE_GID,
+      WORKFLOW_STORAGE_UID,
+      WORKFLOW_STORAGE_GID,
       0o700,
       "proposal evidence root",
     ),
@@ -547,8 +545,8 @@ async function controlledDirectory(directory: string): Promise<void> {
     !stat.isDirectory()
     || stat.isSymbolicLink()
     || path.resolve(real) !== path.resolve(directory)
-    || stat.uid !== WORKFLOW_PROPOSAL_STORAGE_UID
-    || stat.gid !== WORKFLOW_PROPOSAL_STORAGE_GID
+    || stat.uid !== WORKFLOW_STORAGE_UID
+    || stat.gid !== WORKFLOW_STORAGE_GID
   ) {
     throw new Error(`Unsafe proposal storage directory ${directory}`);
   }
