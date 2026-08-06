@@ -138,10 +138,27 @@ Producer handoff closes mutation admission, freezes the writer cgroup,
 revalidates credentials and mounts, and captures P. The writer is then stopped
 and its process and mount absence are proved.
 
+Before that single handoff, proposal-native workflows may take internal
+read-only experiment checkpoints of W. Each checkpoint snapshots the primary
+root and every declared auxiliary root under one derived object ID, then
+records the exact Q-relative inventory. Evaluators receive only a confined
+read-only checkpoint view.
+
+An accepted experiment leaves its measured state in W and becomes the next
+best-state authority. Rejecting an experiment restores only the caller-admitted
+write prefixes through the mediated writer, captures a fresh verification
+checkpoint, and requires its complete Q-relative inventory hash to match the
+prior accepted checkpoint. A mismatch fails closed. Experiment checkpoints
+are not P, C, F, or accepted source; terminal cleanup retires them.
+
 ### P — immutable proposal
 
 P is the read-only proposal snapshot captured from W. A no-file-data Btrfs
 send stream between Q and P supplies physical changed-state input.
+
+An empty producer claim is explicit: `intendedPaths` must be empty. The host
+still captures P and computes the complete primary-plus-auxiliary inventory.
+The claim proceeds only when that inventory contains no Q→P change.
 
 The inventory parser:
 

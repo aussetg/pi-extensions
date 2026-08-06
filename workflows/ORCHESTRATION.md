@@ -203,6 +203,35 @@ The coordinator owns all effects. It validates capabilities and arguments,
 records intent, executes or reopens the physical operation, records the
 receipt, and returns a branded semantic result.
 
+### Proposal-native iteration
+
+One Q→W→P→C→F lifecycle may contain multiple semantic worker turns before
+P is captured. `execute-plan` keeps a bounded plan ledger, presents each
+revision through `flow.unroll` and `flow.item`, and permits bounded replanning
+against the same W. `goal` keeps bounded read-only handoffs, proposal-worker
+handoffs, reviews, and correction attempts. Only the final proposal producer
+commits `producer_handoff`; intermediate workers cannot settle or capture P.
+
+`optimize` uses two proposal-specific host effects:
+
+- `measureProposal` freezes W, snapshots the primary and independently
+  snapshotted auxiliary roots, inventories the immutable checkpoint, and runs
+  the pinned evaluator against a disposable read-only view; and
+- `settleExperiment` either records the policy-eligible checkpoint as the new
+  best authority or restores the prior accepted checkpoint through the
+  mediated writer and verifies the restored Q-relative inventory exactly.
+
+Metric policy, sampling, evaluator, environment, admitted write paths,
+observations, checkpoint authority, disposition, and rollback receipt are
+durable operation evidence. Experiment checkpoints are internal siblings of
+W, never alternate proposal lifecycles. They are retired during physical
+cleanup. The accepted best remains in W for the one final P capture.
+
+An explicit empty producer handoff is allowed only with
+`intendedPaths: []`. The host then captures and inventories P. Completion
+fails closed unless the immutable inventory proves Q and P have no semantic
+differences. Change-bearing handoffs retain the intended-path precheck.
+
 ### Structured concurrency
 
 Every sequential scope has an encounter cursor and causal chain. Keyed

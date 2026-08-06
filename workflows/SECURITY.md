@@ -252,13 +252,23 @@ Proposal mutation follows one host-owned transition:
 1. root captures fresh read-only Q objects;
 2. UID 2000 receives W through an idmapped read-write project view;
 3. UID 1000 provider code sees only read-only semantic views;
-4. producer handoff freezes and validates the writer before capturing P;
-5. descriptor-bound Btrfs send collection and capless parsing produce the
+4. bounded optimization effects may freeze W into host-derived read-only
+   experiment checkpoints, run only the pinned evaluator, and either retain
+   the measured state or restore admitted paths through the same writer;
+5. every restore is followed by a fresh checkpoint whose complete Q-relative
+   inventory must equal the prior accepted best authority;
+6. producer handoff freezes and validates the writer before capturing P;
+7. descriptor-bound Btrfs send collection and capless parsing produce the
    complete bounded Q→P changed-state inventory;
-6. receiver selection publishes C and immutable F;
-7. clean verification runs from a disposable derivative of F;
-8. the receiver commits one current disposition; and
-9. live apply changes only selected paths whose live state is Q or already F.
+8. receiver selection publishes C and immutable F;
+9. clean verification runs from a disposable derivative of F;
+10. the receiver commits one current disposition; and
+11. live apply changes only selected paths whose live state is Q or already F.
+
+Experiment object IDs and storage roots are host-derived. Workflow input can
+select only statically reviewed safe write prefixes and a pinned measurement
+profile. It cannot select snapshot paths, restore sources, executables,
+environment, identities, or systemd properties.
 
 Any third live state remains untouched and becomes a durable conflict. Live
 apply is serialized, descriptor-confined, and uses no-replace or exchange
@@ -289,6 +299,10 @@ Producer handoff is intent evidence, not selection authority. The receiver
 must classify every non-protected observed change. Protected, unsupported,
 absent, stale, or unaccounted state cannot be selected.
 
+An empty handoff is a distinct claim with no intended paths. It receives no
+special settlement authority: immutable Q→P inventory must contain zero
+changes before curation can continue.
+
 Projection binds exact Q, P, selection revision, policy, C, and F identities.
 Verification binds immutable F, selected manifest, profile/environment
 hashes, ordered gate evidence, process absence, and current receiver
@@ -298,9 +312,13 @@ Settlement commits once. A failed or stale verification cannot settle as
 accepted. Live apply preserves third states and records exact per-path
 outcomes. Scheduling does not introduce a second mutation or approval path.
 
-There is no public `flow.apply()` and no model-facing apply approval tool.
-The dedicated receiver can commit only the host-admitted disposition after
-complete curation and current clean verification.
+There is no public generic candidate lifecycle: `flow.candidate()`,
+`flow.metrics()`, `flow.measure()`, `flow.verify()`, `flow.accept()`,
+`flow.reject()`, `flow.recordExperiment()`, and `flow.apply()` are absent.
+Proposal-native measurement and settlement expose only the narrower
+`measureProposal()` and `settleExperiment()` effects. There is no model-facing
+apply approval tool. The dedicated receiver can commit only the host-admitted
+disposition after complete curation and current clean verification.
 
 ## Persistence, replay, and control
 
