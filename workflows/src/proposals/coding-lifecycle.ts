@@ -274,11 +274,14 @@ export class WorkflowProposalCodingLifecycle {
                 scope: "exact" | "prefix";
               }>;
             };
-            if (!await intendedProposalChanged(
-              this.options.project.accepted.path,
-              this.producerRuntime?.workspace.root ?? this.writable!.path,
-              params.intendedPaths,
-            )) {
+            if (
+              params.intendedPaths.length > 0
+              && !await intendedProposalChanged(
+                this.options.project.accepted.path,
+                this.producerRuntime?.workspace.root ?? this.writable!.path,
+                params.intendedPaths,
+              )
+            ) {
               throw new Error(
                 "Producer handoff requires an actual intended-path change in W",
               );
@@ -457,6 +460,19 @@ export class WorkflowProposalCodingLifecycle {
           protectedSet: observed.protectedSet.protectedSetHash,
         }),
         artifacts,
+      );
+    }
+    const handoff = producerHandoff(state);
+    const inventory = state.inventory;
+    if (!inventory) {
+      throw new Error("Producer capture lost host inventory");
+    }
+    if (
+      handoff.body.intendedPaths.length === 0
+      && inventory.entries.length !== 0
+    ) {
+      throw new Error(
+        "Host rejected an empty proposal claim because immutable Q and P differ",
       );
     }
     return state;

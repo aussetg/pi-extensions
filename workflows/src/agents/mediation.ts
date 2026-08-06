@@ -4,7 +4,7 @@ import type { AgentMediatedToolName, SafetyConfiguration } from "../runtime/dura
 import type { JsonValue } from "../types.js";
 
 export interface AgentProtocolWorkspaceAuthority {
-  mode: "read-only" | "candidate" | "proposal";
+  mode: "read-only" | "proposal";
   root: string;
   cwd: string;
   workspaceId: string;
@@ -44,7 +44,6 @@ export interface AgentMediatedToolExecutor {
 
 export async function assertMediatedWorkspace(workspace: AgentProtocolWorkspaceAuthority): Promise<void> {
   if (workspace.mode !== "read-only"
-    && workspace.mode !== "candidate"
     && workspace.mode !== "proposal") {
     throw new TypeError("Invalid mediated workspace mode");
   }

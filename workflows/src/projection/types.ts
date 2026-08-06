@@ -342,9 +342,9 @@ export interface WorkflowDefinitionReviewProjection {
       binding: string;
       kind: "agent-task" | "command-task";
       profile: string;
-      workspace?: "snapshot" | "candidate" | "proposal";
+      workspace?: "snapshot" | "proposal";
       network?: "none" | "research";
-      effect?: "read-only" | "temporary" | "candidate";
+      effect?: "read-only" | "temporary";
       sourceSite: string;
     }>;
     verificationProfiles: string[];
@@ -356,14 +356,7 @@ export interface WorkflowDefinitionReviewProjection {
       metricPolicyPath?: string;
       samplingPath?: string;
     }>;
-    candidateWrites: Array<{
-      operationSite: string;
-      mode: "default" | "static" | "input";
-      paths?: string[];
-      inputPath?: string;
-    }>;
     humanInteractionSites: string[];
-    applySites: string[];
     suspiciousUnboundedLoops: Array<{ line: number; column: number }>;
   };
   launchBinding?: {

@@ -157,15 +157,16 @@ export async function prepareWorkflowResources(
     };
   }
 
+  const usesMeasurements = options.workflow.operations.some(operation =>
+    operation.method === "measureProposal");
   const measurements = new MeasurementProfileRegistry();
-  if (options.workflow.operations.some(operation => operation.method === "measure")) {
+  if (usesMeasurements) {
     await measurements.refresh(options.cwd, { includeProject: options.includeProject });
   }
   const staticMeasurements = Object.fromEntries(options.workflow.review.measurementProfiles.map(selector => {
     const profile = measurements.resolve(selector);
     return [selector, profile];
   }));
-  const usesMeasurements = options.workflow.operations.some(operation => operation.method === "measure");
   const resources = workflowStaticEffectResources({
     workflow: options.workflow,
     definitionHash: options.definitionHash,

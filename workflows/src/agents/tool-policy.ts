@@ -34,7 +34,7 @@ export type FixedAgentToolName =
   (typeof FIXED_AGENT_TOOL_SETS)[keyof typeof FIXED_AGENT_TOOL_SETS][number];
 
 export interface AgentToolAuthority {
-  workspace: "snapshot" | "candidate" | "proposal";
+  workspace: "snapshot" | "proposal";
   network: "none" | "research";
 }
 

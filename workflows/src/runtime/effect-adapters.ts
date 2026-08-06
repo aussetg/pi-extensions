@@ -141,7 +141,8 @@ export function workflowStaticEffectResources(input: {
   if (Object.keys(measurements).sort().join("\0") !== expectedMeasurements.join("\0")) {
     throw new Error("Workflow static measurement profile surface differs from review");
   }
-  const usesMeasurements = input.workflow.operations.some(site => site.method === "measure");
+  const usesMeasurements = input.workflow.operations.some(site =>
+    site.method === "measureProposal");
   if (usesMeasurements !== Boolean(measurementRuntime)) {
     throw new Error(
       usesMeasurements
@@ -243,7 +244,8 @@ export function assertWorkflowStaticEffectResources(
     }
     assertPinnedMeasurementProfile(binding.profile, selector);
   }
-  const usesMeasurements = workflow.operations.some(site => site.method === "measure");
+  const usesMeasurements = workflow.operations.some(site =>
+    site.method === "measureProposal");
   if (usesMeasurements !== Boolean(resources.measurementRuntime)) {
     throw new TypeError("Workflow measurement runtime authority differs from review");
   }

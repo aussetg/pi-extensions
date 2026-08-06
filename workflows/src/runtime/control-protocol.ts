@@ -17,6 +17,8 @@ export const WORKFLOW_ASYNC_FLOW_METHODS = Object.freeze([
   "agent",
   "command",
   "ask",
+  "measureProposal",
+  "settleExperiment",
 ] as const);
 
 export type WorkflowAsyncFlowMethod = (typeof WORKFLOW_ASYNC_FLOW_METHODS)[number];

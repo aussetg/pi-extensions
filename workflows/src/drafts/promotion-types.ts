@@ -1,5 +1,4 @@
 import type {
-  WorkflowCandidateWriteSite,
   WorkflowCapability,
   WorkflowDynamicResourceUse,
   WorkflowNativeLoop,
@@ -54,9 +53,9 @@ export interface WorkflowDraftReviewBody {
     binding: string;
     kind: "agent-task" | "command-task";
     profile: string;
-    workspace?: "snapshot" | "candidate" | "proposal";
+    workspace?: "snapshot" | "proposal";
     network?: "none" | "research";
-    effect?: "read-only" | "temporary" | "candidate";
+    effect?: "read-only" | "temporary";
     sourceSite: string;
   }>;
   profiles: WorkflowDraftResolvedProfile[];
@@ -64,14 +63,12 @@ export interface WorkflowDraftReviewBody {
   measurementProfiles: string[];
   verificationProfiles: string[];
   dynamicResources: WorkflowDynamicResourceUse[];
-  candidateWrites: WorkflowCandidateWriteSite[];
   authority: {
-    candidateWrite: boolean;
+    proposalWrite: boolean;
     mediatedNetwork: boolean;
     hostCommand: boolean;
     humanInput: boolean;
     humanInteractionSites: number;
-    applySites: number;
   };
   operations: WorkflowDraftOperationAnalysis;
   definitionControlLoad: "passed" | "failed" | "skipped";

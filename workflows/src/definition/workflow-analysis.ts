@@ -1,4 +1,4 @@
-import type { JsonSchema, JsonValue } from "../types.js";
+import type { JsonSchema } from "../types.js";
 import { WorkflowScriptError } from "../runtime/errors.js";
 import { DEFINITION_LIMITS, FLOW_NAME_PATTERN } from "./limits.js";
 import {
@@ -13,13 +13,11 @@ import {
 import {
   collectWorkflowSchemaResources,
   isWorkflowMeasurementProfileSchema,
-  isWorkflowSafePathSchema,
   workflowSchemaAtPath,
   type WorkflowSchemaEvaluator,
 } from "./workflow-schema.js";
 import type {
   WorkflowAgentDescriptor,
-  WorkflowCandidateWriteSite,
   WorkflowCapability,
   WorkflowCommandDescriptor,
   WorkflowDescriptor,
@@ -39,10 +37,12 @@ const WORKFLOW_FLOW_METHODS = Object.freeze([
   "agent",
   "command",
   "ask",
+  "measureProposal",
+  "settleExperiment",
 ] as const);
 
 type FlowMethod = WorkflowOperationSite["method"];
-type ContextBoundaryKind = "concurrent" | "candidate" | "presentation" | "key";
+type ContextBoundaryKind = "concurrent" | "presentation" | "key";
 
 interface ContextBoundary {
   kind: ContextBoundaryKind;
@@ -71,13 +71,6 @@ interface FunctionModel {
   names: Map<WorkflowAstNode, string>;
 }
 
-interface MetricBinding {
-  name: string;
-  owner: WorkflowAstNode;
-  policyPath?: string;
-  samplingPath?: string;
-}
-
 interface InternalOperationSite extends WorkflowOperationSite {
   node: WorkflowAstNode;
   owner: WorkflowAstNode;
@@ -104,9 +97,12 @@ export interface AnalyzeWorkflowSourceResult {
 
 const FLOW_METHOD_SET = new Set<string>(WORKFLOW_FLOW_METHODS);
 const PROFILE_SELECTOR = /^(?:builtin|user|project):[a-z][a-z0-9_-]{0,63}$/;
-const CONCURRENT_FORBIDDEN = new Set<FlowMethod>(["unroll", "item", "ask", "apply"]);
-const CANDIDATE_FORBIDDEN = new Set<FlowMethod>([
-  "ask", "metrics", "measure", "candidate", "verify", "accept", "reject", "recordExperiment", "apply",
+const CONCURRENT_FORBIDDEN = new Set<FlowMethod>([
+  "unroll",
+  "item",
+  "ask",
+  "measureProposal",
+  "settleExperiment",
 ]);
 const FORBIDDEN_IDENTIFIERS = new Set([
   "process", "require", "Buffer", "global", "globalThis", "fetch", "XMLHttpRequest", "WebSocket",
@@ -128,7 +124,6 @@ const FRESH_CONTAINER_METHODS = new Set(["concat", "filter", "flat", "flatMap", 
 const CONTEXT_ORDER: WorkflowExecutionContext[] = [
   "root",
   "concurrent",
-  "candidate",
   "presentation",
   "key",
 ];
@@ -186,13 +181,10 @@ export function analyzeWorkflowSource(
     };
   });
 
-  const metricBindings = collectMetricBindings(input, internalSites);
   const dynamicResources: WorkflowDynamicResourceUse[] = [];
-  const candidateWrites: WorkflowCandidateWriteSite[] = [];
   const measurementProfiles = new Set<string>();
   const verificationProfiles = new Set<string>();
   const humanInteractionSites: string[] = [];
-  const applySites: string[] = [];
 
   for (const site of internalSites) {
     validateOperationSite({
@@ -201,13 +193,10 @@ export function analyzeWorkflowSource(
       site,
       descriptors,
       signatures: signatures.get(site.owner)!,
-      metricBindings,
       dynamicResources,
-      candidateWrites,
       measurementProfiles,
       verificationProfiles,
       humanInteractionSites,
-      applySites,
     });
   }
   if (
@@ -250,11 +239,8 @@ export function analyzeWorkflowSource(
     measurementProfiles: [...measurementProfiles].sort(),
     verificationProfiles: [...verificationProfiles].sort(),
     dynamicResources: dynamicResources.sort(compareDynamicResources),
-    candidateWrites: candidateWrites.sort((left, right) => left.operationSite.localeCompare(right.operationSite)),
-    usesCandidateWrites: capabilities.has("candidate-write"),
     usesMediatedNetwork: capabilities.has("mediated-network"),
     humanInteractionSites: [...humanInteractionSites].sort(),
-    applySites: [...applySites].sort(),
     nativeLoops: loops,
     suspiciousUnboundedLoops: loops
       .filter((loop) => loop.bound === "unknown")
@@ -274,13 +260,10 @@ interface ValidateOperationInput {
   site: InternalOperationSite;
   descriptors: ReadonlyMap<string, WorkflowDescriptor>;
   signatures: readonly ContextSignature[];
-  metricBindings: readonly MetricBinding[];
   dynamicResources: WorkflowDynamicResourceUse[];
-  candidateWrites: WorkflowCandidateWriteSite[];
   measurementProfiles: Set<string>;
   verificationProfiles: Set<string>;
   humanInteractionSites: string[];
-  applySites: string[];
 }
 
 function validateOperationSite(state: ValidateOperationInput): void {
@@ -290,7 +273,7 @@ function validateOperationSite(state: ValidateOperationInput): void {
   if (call.optional || call.callee?.optional) {
     throw new WorkflowScriptError("Flow operations may not use optional chaining", location(call));
   }
-  if (site.method !== "metrics" && !isAwaitedOrReturned(input, call)) {
+  if (!isAwaitedOrReturned(input, call)) {
     throw new WorkflowScriptError(`flow.${site.method}() must be directly awaited or returned`, location(call));
   }
   for (const signature of signatures) {
@@ -299,9 +282,6 @@ function validateOperationSite(state: ValidateOperationInput): void {
     }
     if (signature.some((entry) => entry.kind === "concurrent") && CONCURRENT_FORBIDDEN.has(site.method)) {
       throw new WorkflowScriptError(`flow.${site.method} is unavailable in concurrent callbacks`, location(call));
-    }
-    if (lastBoundary(signature, "candidate") && CANDIDATE_FORBIDDEN.has(site.method)) {
-      throw new WorkflowScriptError(`flow.${site.method} is unavailable inside candidate callbacks`, location(call));
     }
   }
 
@@ -349,16 +329,6 @@ function validateOperationSite(state: ValidateOperationInput): void {
       }
       break;
     }
-    case "candidate": {
-      expectCallArguments(call, 1, 2);
-      const callback = resolveCallback(model, site.owner, args[0]);
-      if (!callback || callback.params.length !== 1 || callback.params[0]?.type !== "Identifier") {
-        throw new WorkflowScriptError("flow.candidate requires one lexically known callback with a workspace parameter", location(args[0]));
-      }
-      const write = candidateWriteSite(state, args[1]);
-      state.candidateWrites.push(write);
-      break;
-    }
     case "agent": {
       expectCallArguments(call, 2, 2);
       const descriptor = requireDescriptor(state, args[0], "agent-task");
@@ -370,7 +340,6 @@ function validateOperationSite(state: ValidateOperationInput): void {
       expectCallArguments(call, 1, 2);
       const descriptor = requireDescriptor(state, args[0], "command-task");
       site.descriptorSourceSite = descriptor.identity.sourceSite;
-      for (const signature of signatures) validateCommandContext(signature, call);
       break;
     }
     case "ask": {
@@ -389,68 +358,46 @@ function validateOperationSite(state: ValidateOperationInput): void {
       state.humanInteractionSites.push(site.sourceSite);
       break;
     }
-    case "metrics":
-      expectCallArguments(call, 1, 2);
-      if (!isConstVariableInitializer(input, call)) {
-        throw new WorkflowScriptError("flow.metrics() must initialize one const metric-set binding", location(call));
-      }
-      if (signatures.some((signature) => signature.length > 0)) {
-        throw new WorkflowScriptError("flow.metrics() is available only in the root run scope", location(call));
-      }
-      break;
-    case "measure": {
-      expectCallArguments(call, 2, 3);
-      const metric = resolveMetricBinding(model, state.metricBindings, site.owner, args[1]);
-      if (!metric) throw new WorkflowScriptError("flow.measure requires a statically known metric set", location(args[1]));
+    case "measureProposal": {
+      expectCallArguments(call, 4, 4);
       const profile = args[0];
-      if (profile?.type === "Literal" && typeof profile.value === "string") {
-        assertProfileSelector(profile.value, profile, "measurement profile");
+      if (
+        profile?.type === "Literal"
+        && typeof profile.value === "string"
+      ) {
+        assertProfileSelector(
+          profile.value,
+          profile,
+          "measurement profile",
+        );
         state.measurementProfiles.add(profile.value);
       } else {
         const inputPath = input.inputPath(profile);
-        const schema = inputPath ? workflowSchemaAtPath(input.inputSchema, inputPath) : undefined;
-        if (!inputPath || !isWorkflowMeasurementProfileSchema(schema)) {
+        const schema = inputPath
+          ? workflowSchemaAtPath(input.inputSchema, inputPath)
+          : undefined;
+        const metricPolicyPath = input.inputPath(args[1]);
+        if (
+          !inputPath
+          || !isWorkflowMeasurementProfileSchema(schema)
+          || !metricPolicyPath
+        ) {
           throw new WorkflowScriptError(
-            "flow.measure profile must be a reviewed literal or s.measurementProfile() input",
-            location(profile),
-          );
-        }
-        if (!metric.policyPath) {
-          throw new WorkflowScriptError(
-            "An invocation-selected measurement profile requires a metric policy read directly from workflow input",
-            location(args[1]),
+            "flow.measureProposal requires an admitted profile and a metric policy read directly from workflow input",
+            location(call),
           );
         }
         state.dynamicResources.push({
           kind: "measurement-profile",
           inputPath,
           operationSite: site.sourceSite,
-          metricPolicyPath: metric.policyPath,
-          ...(metric.samplingPath ? { samplingPath: metric.samplingPath } : {}),
+          metricPolicyPath,
         });
       }
       break;
     }
-    case "verify": {
-      expectCallArguments(call, 2, 2);
-      const profile = staticString(args[1], "verification profile");
-      assertProfileSelector(profile, args[1], "verification profile");
-      state.verificationProfiles.add(profile);
-      break;
-    }
-    case "accept":
-      expectCallArguments(call, 2, 2);
-      break;
-    case "reject":
-      expectCallArguments(call, 2, 2);
-      break;
-    case "recordExperiment":
+    case "settleExperiment":
       expectCallArguments(call, 1, 1);
-      break;
-    case "apply":
-      expectCallArguments(call, 1, 1);
-      state.applySites.push(site.sourceSite);
-      state.humanInteractionSites.push(site.sourceSite);
       break;
   }
 }
@@ -470,29 +417,15 @@ function validateAgentContext(
   signature: ContextSignature,
   node: WorkflowAstNode,
 ): void {
-  const candidateIndex = lastBoundaryIndex(signature, "candidate");
   if (descriptor.workspace === "proposal") {
     if (
-      candidateIndex >= 0
-      || signature.some(entry => entry.kind === "concurrent")
+      signature.some(entry => entry.kind === "concurrent")
     ) {
       throw new WorkflowScriptError(
         "Proposal workspace authority must execute once in the root serialized lane",
         location(node),
       );
     }
-  } else if (candidateIndex >= 0) {
-    throw new WorkflowScriptError("Agent calls inside candidate callbacks require a candidate descriptor", location(node));
-  }
-}
-
-function validateCommandContext(
-  signature: ContextSignature,
-  node: WorkflowAstNode,
-): void {
-  const candidateIndex = lastBoundaryIndex(signature, "candidate");
-  if (candidateIndex >= 0) {
-    throw new WorkflowScriptError("Command calls inside candidate callbacks require a candidate descriptor", location(node));
   }
 }
 
@@ -509,113 +442,6 @@ function requireDescriptor<K extends WorkflowDescriptor["kind"]>(
     throw new WorkflowScriptError(`flow.${state.site.method} requires a static ${kind} descriptor`, location(node));
   }
   return descriptor as Extract<WorkflowDescriptor, { kind: K }>;
-}
-
-function candidateWriteSite(
-  state: ValidateOperationInput,
-  optionsNode: WorkflowAstNode | undefined,
-): WorkflowCandidateWriteSite {
-  if (!optionsNode) return { operationSite: state.site.sourceSite, mode: "default" };
-  const options = requireLiteralObject(optionsNode, "flow.candidate options");
-  assertExactKeys(options, new Set(["base", "writes", "title"]), "flow.candidate options");
-  const writes = options.get("writes")?.value;
-  if (!writes) return { operationSite: state.site.sourceSite, mode: "default" };
-  const inputPath = state.input.inputPath(writes);
-  if (inputPath) {
-    const schema = workflowSchemaAtPath(state.input.inputSchema, inputPath);
-    if (!isSafeWriteSchema(schema)) {
-      throw new WorkflowScriptError("Dynamic candidate writes require s.safePath() input authority", location(writes));
-    }
-    return { operationSite: state.site.sourceSite, mode: "input", inputPath };
-  }
-  let value: JsonValue;
-  try { value = state.input.schemaEvaluator.json(writes, "flow.candidate writes"); }
-  catch {
-    throw new WorkflowScriptError(
-      "Candidate writes must be static safe paths or read directly from s.safePath() input",
-      location(writes),
-    );
-  }
-  const paths = staticWritePaths(value, writes);
-  return { operationSite: state.site.sourceSite, mode: "static", paths };
-}
-
-function staticWritePaths(value: JsonValue, node: WorkflowAstNode): string[] {
-  let paths: JsonValue[];
-  if (Array.isArray(value)) paths = value;
-  else if (value && typeof value === "object" && !Array.isArray(value)) {
-    const record = value as Record<string, JsonValue>;
-    const keys = Object.keys(record).sort();
-    if (keys.some((key) => key !== "allow" && key !== "deny") || !Array.isArray(record.allow)) {
-      throw new WorkflowScriptError("Candidate write scope requires allow and optional deny arrays", location(node));
-    }
-    paths = [...record.allow, ...(Array.isArray(record.deny) ? record.deny : [])];
-  } else throw new WorkflowScriptError("Candidate writes must be an array or write-scope object", location(node));
-  if (paths.length > DEFINITION_LIMITS.candidateScopeRules
-    || paths.some((entry) => typeof entry !== "string" || !isSafeRelativePath(entry))) {
-    throw new WorkflowScriptError("Candidate writes contain too many or unsafe project-relative paths", location(node));
-  }
-  return [...new Set(paths as string[])].sort();
-}
-
-function isSafeWriteSchema(schema: JsonSchema | undefined): boolean {
-  if (!schema) return false;
-  if (schema.type === "array") return isWorkflowSafePathSchema(schema.items as JsonSchema | undefined);
-  if (schema.type !== "object") return false;
-  const properties = schema.properties;
-  if (!properties || typeof properties !== "object" || Array.isArray(properties)) return false;
-  const allow = (properties as Record<string, JsonSchema>).allow;
-  const deny = (properties as Record<string, JsonSchema>).deny;
-  return Boolean(
-    allow?.type === "array" && isWorkflowSafePathSchema(allow.items as JsonSchema | undefined)
-    && (!deny || (deny.type === "array" && isWorkflowSafePathSchema(deny.items as JsonSchema | undefined))),
-  );
-}
-
-function collectMetricBindings(
-  input: AnalyzeWorkflowSourceInput,
-  sites: readonly InternalOperationSite[],
-): MetricBinding[] {
-  const result: MetricBinding[] = [];
-  for (const site of sites.filter((entry) => entry.method === "metrics")) {
-    const parent = input.parents.get(site.node)?.parent;
-    if (parent?.type !== "VariableDeclarator" || parent.init !== site.node || parent.id?.type !== "Identifier") continue;
-    const declaration = input.parents.get(parent)?.parent;
-    if (declaration?.type !== "VariableDeclaration" || declaration.kind !== "const") continue;
-    if (result.some((entry) => entry.owner === site.owner && entry.name === parent.id.name)) {
-      throw new WorkflowScriptError(`Duplicate metric-set binding ${parent.id.name}`, location(parent.id));
-    }
-    result.push({
-      name: parent.id.name,
-      owner: site.owner,
-      ...(input.inputPath(site.node.arguments?.[0]) ? { policyPath: input.inputPath(site.node.arguments[0]) } : {}),
-      ...(input.inputPath(site.node.arguments?.[1]) ? { samplingPath: input.inputPath(site.node.arguments[1]) } : {}),
-    });
-  }
-  return result;
-}
-
-function resolveMetricBinding(
-  model: FunctionModel,
-  bindings: readonly MetricBinding[],
-  owner: WorkflowAstNode,
-  node: WorkflowAstNode,
-): MetricBinding | undefined {
-  if (node?.type !== "Identifier") return undefined;
-  for (let current: WorkflowAstNode | undefined = owner; current; current = model.parentFunction.get(current)) {
-    const binding = bindings.find((entry) => entry.owner === current && entry.name === node.name);
-    if (binding) return binding;
-    if (model.declaredNames.get(current)?.has(node.name)) return undefined;
-  }
-  return undefined;
-}
-
-function isConstVariableInitializer(input: AnalyzeWorkflowSourceInput, node: WorkflowAstNode): boolean {
-  const declarator = input.parents.get(node)?.parent;
-  const declaration = declarator ? input.parents.get(declarator)?.parent : undefined;
-  return declarator?.type === "VariableDeclarator" && declarator.init === node
-    && declarator.id?.type === "Identifier"
-    && declaration?.type === "VariableDeclaration" && declaration.kind === "const";
 }
 
 function buildFunctionModel(input: AnalyzeWorkflowSourceInput): FunctionModel {
@@ -722,8 +548,6 @@ function markStructuredCallbacks(
     mark(call.arguments?.[2]?.type === "ObjectExpression"
       ? objectProperties(call.arguments[2], "flow.map options").get("key")?.value
       : undefined, "key");
-  } else if (method === "candidate") {
-    mark(call.arguments?.[0], "candidate");
   } else if (method === "unroll" || method === "item") {
     mark(call.arguments?.[1], "presentation");
   } else if (method === "parallel") {
@@ -881,7 +705,6 @@ function isExactStructuredCallback(
   if (parent?.type === "CallExpression") {
     const method = flowMethod(parent, input.flowName);
     if (method === "map") return parent.arguments?.[1] === node;
-    if (method === "candidate") return parent.arguments?.[0] === node;
     if (method === "unroll" || method === "item") {
       return parent.arguments?.[1] === node;
     }
@@ -1013,7 +836,7 @@ function validateBoundaryMutations(
   for (const fn of model.functions) {
     const functionSignatures = signatures.get(fn) ?? [];
     const boundarySignatures = functionSignatures.filter((signature) =>
-      signature.some((entry) => entry.kind === "candidate" || entry.kind === "concurrent"));
+      signature.some((entry) => entry.kind === "concurrent"));
     const parameterAliases = aliasesFromUnsafeSources(input, model, fn, undefined);
     walkOwn(fn.body, (node) => {
       if (!isMutationNode(node)) return;
@@ -1035,7 +858,7 @@ function validateBoundaryMutations(
       }
       for (const signature of boundarySignatures) {
         for (const boundary of signature.filter((entry) =>
-          entry.kind === "candidate" || entry.kind === "concurrent")) {
+          entry.kind === "concurrent")) {
           const aliases = aliasesFromUnsafeSources(input, model, fn, boundary.root);
           const safe = bindingSafeForBoundary(model, fn, owner, boundary.root);
           if (mutationSources(node).some((source) =>
@@ -1379,7 +1202,7 @@ function deriveCapabilities(
     if (descriptor.kind === "agent-task") {
       result.add("read-project");
       if (descriptor.workspace === "proposal") {
-        result.add("candidate-write");
+        result.add("proposal-write");
       }
       if (descriptor.network === "research") result.add("mediated-network");
     } else {
@@ -1388,11 +1211,12 @@ function deriveCapabilities(
   }
   for (const operation of operations) {
     if (operation.method === "ask") result.add("human-input");
-    if (operation.method === "measure") result.add("host-command");
-    if (["candidate", "verify", "accept", "reject", "recordExperiment", "apply"].includes(operation.method)) {
-      result.add("candidate-write");
+    if (operation.method === "measureProposal") {
+      result.add("host-command");
     }
-    if (operation.method === "apply") result.add("human-input");
+    if (operation.method === "settleExperiment") {
+      result.add("proposal-write");
+    }
   }
   if (dynamicResources.length) result.add("host-command");
   return result;
@@ -1479,13 +1303,6 @@ function expectCallArguments(call: WorkflowAstNode, minimum: number, maximum: nu
   }
 }
 
-function staticString(node: WorkflowAstNode, label: string): string {
-  if (node?.type !== "Literal" || typeof node.value !== "string") {
-    throw new WorkflowScriptError(`${label} must be a static string`, location(node));
-  }
-  return node.value;
-}
-
 function assertProfileSelector(value: string, node: WorkflowAstNode, label: string): void {
   if (!PROFILE_SELECTOR.test(value)) throw new WorkflowScriptError(`Invalid ${label} ${value}`, location(node));
 }
@@ -1508,15 +1325,6 @@ function isAwaitedOrReturned(input: AnalyzeWorkflowSourceInput, node: WorkflowAs
   if (entry.parent.type === "AwaitExpression" && entry.key === "argument") return true;
   if (entry.parent.type === "ReturnStatement" && entry.key === "argument") return true;
   return entry.parent.type === "ArrowFunctionExpression" && entry.key === "body";
-}
-
-function lastBoundary(signature: ContextSignature, kind: ContextBoundaryKind): ContextBoundary | undefined {
-  return [...signature].reverse().find((entry) => entry.kind === kind);
-}
-
-function lastBoundaryIndex(signature: ContextSignature, kind: ContextBoundaryKind): number {
-  for (let index = signature.length - 1; index >= 0; index--) if (signature[index]!.kind === kind) return index;
-  return -1;
 }
 
 function summarizeContexts(signatures: readonly ContextSignature[]): WorkflowExecutionContext[] {
@@ -1634,13 +1442,6 @@ function rootIdentifier(node: WorkflowAstNode | undefined): string | undefined {
     else return undefined;
   }
   return undefined;
-}
-
-function isSafeRelativePath(value: string): boolean {
-  return value.length > 0 && Buffer.byteLength(value) <= DEFINITION_LIMITS.projectSnapshotPathBytes
-    && !value.startsWith("/") && !value.includes("\\") && !value.includes("//")
-    && !/[\u0000-\u001f\u007f]/u.test(value)
-    && value.split("/").every((part) => part !== "" && part !== "." && part !== "..");
 }
 
 function uniqueSorted(values: readonly string[]): string[] {

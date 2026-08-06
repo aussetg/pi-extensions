@@ -288,9 +288,7 @@ export function projectWorkflowDefinitionReview(
       verificationProfiles: [...review.verificationProfiles],
       measurementProfiles: [...review.measurementProfiles],
       dynamicResources: structuredClone(review.dynamicResources),
-      candidateWrites: structuredClone(review.candidateWrites),
       humanInteractionSites: [...review.humanInteractionSites],
-      applySites: [...review.applySites],
       suspiciousUnboundedLoops: structuredClone(review.suspiciousUnboundedLoops),
     },
     ...(snapshot ? {

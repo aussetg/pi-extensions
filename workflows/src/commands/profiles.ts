@@ -11,7 +11,7 @@ import type { JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 
 export type CommandProfileNamespace = "builtin" | "user" | "project";
-export type CommandEffect = "read-only" | "temporary" | "candidate";
+export type CommandEffect = "read-only" | "temporary";
 export type CommandArgumentValue = string | number | boolean;
 export type CommandArgumentValues = Record<string, CommandArgumentValue>;
 
@@ -269,7 +269,7 @@ export function resolveCommandProfile(
 }
 
 export function assertCommandEffectAllowed(profile: CommandProfileSnapshot, effect: CommandEffect): void {
-  if (!["read-only", "temporary", "candidate"].includes(effect)) throw new Error(`Invalid command effect ${String(effect)}`);
+  if (!["read-only", "temporary"].includes(effect)) throw new Error(`Invalid command effect ${String(effect)}`);
   if (!profile.effects.includes(effect)) {
     throw new Error(`Command profile ${profile.id} does not permit the ${effect} effect`);
   }
@@ -467,12 +467,12 @@ function normalizeEnvironment(value: unknown): Record<string, string> | undefine
 }
 
 function normalizeEffects(value: unknown): CommandEffect[] {
-  if (!Array.isArray(value) || value.length < 1 || value.length > 3) {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 2) {
     throw new Error("Command profile effects must be a non-empty array");
   }
   const result = new Set<CommandEffect>();
   for (const effect of value) {
-    if (effect !== "read-only" && effect !== "temporary" && effect !== "candidate") {
+    if (effect !== "read-only" && effect !== "temporary") {
       throw new Error(`Invalid command profile effect ${String(effect)}`);
     }
     if (result.has(effect)) throw new Error(`Duplicate command profile effect ${effect}`);

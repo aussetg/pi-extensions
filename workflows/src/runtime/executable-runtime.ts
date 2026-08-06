@@ -10,6 +10,7 @@ import {
 import {
   WorkflowSemanticEngine,
   WorkflowSemanticEngineCrashError,
+  type WorkflowSemanticEffectAdapter,
   type WorkflowSemanticEngineFaultPoint,
   type WorkflowSemanticRunOutcome,
   type WorkflowSequentialFlow,
@@ -51,6 +52,7 @@ export interface WorkflowExecutableRuntimeOptions {
   agent?: WorkflowAgentEffectExecutor;
   command?: WorkflowCommandEffectExecutor;
   ask?: WorkflowAskExecutor;
+  experimentAdapters?: readonly WorkflowSemanticEffectAdapter[];
   replay?: WorkflowCausalReplay;
   signal?: AbortSignal;
   operationAdmissionLimit?: number;
@@ -203,6 +205,36 @@ export class WorkflowExecutableRuntime {
             prompt: request.prompt,
             responseSchema: canonicalJsonObject(request.response, schemaLimits()),
             ...(request.title !== undefined ? { title: request.title } : {}),
+          },
+        });
+      },
+      measureProposal: async (
+        sourceSite,
+        profile,
+        metrics,
+        sampling,
+        writePaths,
+      ) => await semantic.effect("measure", {
+        sourceSite,
+        input: {
+          operationSite: sourceSite,
+          profile,
+          metrics,
+          sampling,
+          writePaths,
+        },
+      }),
+      settleExperiment: async (sourceSite, requestValue) => {
+        const request = plainRecord(
+          requestValue,
+          "workflow experiment settlement",
+        );
+        return await semantic.effect("record-experiment", {
+          sourceSite,
+          input: {
+            measurement: request.measurement,
+            disposition: request.disposition,
+            learned: request.learned,
           },
         });
       },
@@ -397,6 +429,7 @@ export class WorkflowExecutableRuntime {
       ...(this.options.agent ? [new WorkflowAgentEffectAdapter({ ...common, executor: this.options.agent })] : []),
       ...(this.options.command ? [new WorkflowCommandEffectAdapter({ ...common, executor: this.options.command })] : []),
       ...(this.options.ask ? [new WorkflowAskEffectAdapter({ ...common, executor: this.options.ask })] : []),
+      ...(this.options.experimentAdapters ?? []),
     ];
   }
 
@@ -406,6 +439,18 @@ export class WorkflowExecutableRuntime {
       ["agent", Boolean(this.options.agent)],
       ["command", Boolean(this.options.command)],
       ["ask", Boolean(this.options.ask)],
+      [
+        "measureProposal",
+        Boolean(this.options.experimentAdapters?.some(
+          adapter => adapter.kind === "measure",
+        )),
+      ],
+      [
+        "settleExperiment",
+        Boolean(this.options.experimentAdapters?.some(
+          adapter => adapter.kind === "record-experiment",
+        )),
+      ],
     ] as const) {
       if (methods.has(method) && !available) throw new Error(`Workflow ${method} executor is unavailable`);
     }

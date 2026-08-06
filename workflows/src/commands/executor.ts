@@ -1,14 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import os from "node:os";
 import { DEFINITION_LIMITS } from "../definition/limits.js";
 import type { SafetyConfiguration } from "../runtime/durable-types.js";
 import type { CgroupMetrics } from "../systemd/cgroup-metrics.js";
 import { discoverPhysicalCoreTopology, physicalCoreAffinity } from "../systemd/cpu-topology.js";
 import {
   SystemdUserUnitLauncher,
-  proposalWriterUnitName,
   workflowUnitName,
   type WorkflowUnitHandle,
 } from "../systemd/launcher.js";
@@ -25,10 +23,6 @@ import {
   type HostCommandExecutorDescriptor,
   type SandboxedCommandExecutorOptions,
 } from "./executor-descriptor.js";
-import {
-  DurableWorkflowProposalWriter,
-  type WorkflowWriterOperation,
-} from "../systemd/proposal-writer.js";
 
 export {
   sameCommandExecutorProtocol,
@@ -49,7 +43,7 @@ export interface HostCommandRequest {
   cwd: string;
   profile: CommandProfileSnapshot;
   arguments: CommandArgumentValues;
-  effect: "read-only" | "temporary" | "candidate";
+  effect: "read-only" | "temporary";
   /** Host-owned limits persisted with the run; workflow source cannot set these. */
   safety: SafetyConfiguration;
   /** Host safety may lower the profile's reviewed output ceiling. */
@@ -406,136 +400,6 @@ export class SandboxedCommandExecutor implements HostCommandExecutor {
   }
 }
 
-/**
- * Proposal command path. The command is a child of the already-running exact writer
- * supervisor, so its provisional output persists in W and cannot escape into
- * a separate overlay or cgroup.
- */
-export class ProposalWriterCommandExecutor implements HostCommandExecutor {
-  constructor(readonly writer: DurableWorkflowProposalWriter) {}
-
-  describe(): HostCommandExecutorDescriptor {
-    return {
-      id: "proposal-writer-command",
-      sandbox: "systemd-writer-supervisor",
-    };
-  }
-
-  async execute(
-    request: HostCommandRequest,
-    signal: AbortSignal,
-    onStart?: (pid: number, unit: string) => void | Promise<void>,
-  ): Promise<HostCommandResult> {
-    validateRequest(request);
-    if (
-      request.effect !== "candidate"
-      || path.resolve(request.workspaceRoot)
-        !== this.writer.authority.providerViewRoot
-      || path.resolve(request.cwd) !== this.writer.authority.providerViewCwd
-    ) {
-      throw new Error(
-        "Proposal writer commands require the exact writable epoch authority",
-      );
-    }
-    const invocation = resolveCommandInvocation(
-      request.profile,
-      request.arguments,
-      request.effect,
-    );
-    const limits = resolveCommandExecutionLimits(
-      request.unitKind ?? "command",
-      request.safety,
-      invocation.timeoutMs,
-      Math.min(invocation.outputLimitBytes, request.maximumOutputBytes),
-    );
-    await this.writer.ready(signal);
-    const unit = proposalWriterUnitName(this.writer.authority.transitionId);
-    await onStart?.(this.writer.authority.writerMainPid, unit);
-    const relativeCwd = path.relative(
-      request.workspaceRoot,
-      request.cwd,
-    ).split(path.sep).join("/") || ".";
-    const operation: WorkflowWriterOperation = {
-      kind: "command",
-      argv: [...invocation.argv],
-      cwd: relativeCwd,
-      environment: { ...invocation.env },
-      timeoutMs: limits.timeoutMs,
-      outputLimitBytes: limits.outputBytes,
-    };
-    const startedAt = new Date().toISOString();
-    const value = await this.writer.executeOperation({
-      workspace: {
-        mode: "candidate",
-        root: this.writer.authority.providerViewRoot,
-        cwd: this.writer.authority.providerViewCwd,
-        workspaceId: this.writer.authority.workspaceId,
-        objectId: this.writer.authority.writableObjectId,
-        authorityHash: this.writer.authority.writableAuthorityHash,
-        mutationHead: this.writer.authority.writableBindingHash,
-      },
-      executionId: request.executionId,
-      attemptId: `${request.executionId}:attempt:${request.attempt}`,
-      toolCallId: `${request.executionId}:command`,
-      operation,
-      signal,
-    });
-    const response = writerCommandResponse(value);
-    const stdout = Buffer.from(response.stdout, "utf8");
-    const stderr = Buffer.from(response.stderr, "utf8");
-    const status: HostCommandStatus = response.timedOut
-      ? "timed-out"
-      : response.outputLimited
-        ? "output-limited"
-        : response.infrastructureFailure
-          ? "infrastructure-failure"
-          : "completed";
-    const exitKind: CommandExitEvidence["kind"] = response.timedOut
-      ? "timeout"
-      : response.outputLimited
-        ? "output-limit"
-        : response.signal
-          ? "signal"
-          : "exit";
-    return {
-      status,
-      exitCode: response.exitCode,
-      ...(response.signal ? { signal: response.signal } : {}),
-      timedOut: response.timedOut,
-      stdout: stdout.subarray(0, request.inlineLimitBytes),
-      stderr: stderr.subarray(0, request.inlineLimitBytes),
-      stdoutEvidence: writerStreamEvidence(
-        stdout,
-        request.inlineLimitBytes,
-        response.outputLimited,
-      ),
-      stderrEvidence: writerStreamEvidence(
-        stderr,
-        request.inlineLimitBytes,
-        response.outputLimited,
-      ),
-      exitEvidence: {
-        kind: exitKind,
-        code: response.exitCode,
-        ...(response.signal ? { signal: response.signal } : {}),
-      },
-      invocation,
-      executor: this.describe(),
-      startedAt,
-      endedAt: new Date().toISOString(),
-      pid: this.writer.authority.writerMainPid,
-      unit,
-      cgroup: this.writer.authority.writerControlGroup,
-      // The command child is gone. The intentionally persistent supervisor
-      // is collected only at proposal capture.
-      unitCleaned: true,
-      ...(!response.ok
-        ? { message: response.error ?? "Writer command failed" }
-        : {}),
-    };
-  }
-}
-
 class StreamCapture {
   private readonly descriptor: number;
   private readonly temporaryPath: string;
@@ -800,77 +664,4 @@ function commonAncestor(leftInput: string, rightInput: string): string {
     left = path.dirname(left);
   }
   throw new Error("Command run and workspace have no private common ancestor");
-}
-
-interface WriterCommandResponse {
-  ok: boolean;
-  exitCode: number | null;
-  signal?: NodeJS.Signals;
-  stdout: string;
-  stderr: string;
-  timedOut: boolean;
-  outputLimited: boolean;
-  infrastructureFailure: boolean;
-  error?: string;
-}
-
-function writerCommandResponse(value: unknown): WriterCommandResponse {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error("Writer supervisor returned an invalid command result");
-  }
-  const response = value as Record<string, unknown>;
-  if (response.ok === false && typeof response.error === "string") {
-    return {
-      ok: false,
-      exitCode: null,
-      stdout: "",
-      stderr: "",
-      timedOut: false,
-      outputLimited: false,
-      infrastructureFailure: true,
-      error: response.error,
-    };
-  }
-  if (
-    typeof response.ok !== "boolean"
-    || (response.exitCode !== null
-      && (!Number.isSafeInteger(response.exitCode)
-        || (response.exitCode as number) < 0))
-    || typeof response.stdout !== "string"
-    || typeof response.stderr !== "string"
-    || typeof response.timedOut !== "boolean"
-    || typeof response.outputLimited !== "boolean"
-    || (response.signal !== undefined
-      && (
-        typeof response.signal !== "string"
-        || !(response.signal in os.constants.signals)
-      ))
-  ) {
-    throw new Error("Writer supervisor returned malformed command evidence");
-  }
-  return {
-    ok: response.ok,
-    exitCode: response.exitCode as number | null,
-    ...(response.signal
-      ? { signal: response.signal as NodeJS.Signals }
-      : {}),
-    stdout: response.stdout,
-    stderr: response.stderr,
-    timedOut: response.timedOut,
-    outputLimited: response.outputLimited,
-    infrastructureFailure: false,
-  };
-}
-
-function writerStreamEvidence(
-  value: Buffer,
-  inlineLimitBytes: number,
-  truncated: boolean,
-): CommandStreamEvidence {
-  return {
-    bytes: value.length,
-    digest: `sha256:${crypto.createHash("sha256").update(value).digest("hex")}`,
-    inlineBytes: Math.min(value.length, inlineLimitBytes),
-    truncated,
-  };
 }

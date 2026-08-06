@@ -45,7 +45,6 @@ export type WorkflowDescriptor = WorkflowAgentDescriptor | WorkflowCommandDescri
 export type WorkflowExecutionContext =
   | "root"
   | "concurrent"
-  | "candidate"
   | "presentation"
   | "key";
 
@@ -59,14 +58,8 @@ export interface WorkflowOperationSite {
     | "agent"
     | "command"
     | "ask"
-    | "metrics"
-    | "measure"
-    | "candidate"
-    | "verify"
-    | "accept"
-    | "reject"
-    | "recordExperiment"
-    | "apply";
+    | "measureProposal"
+    | "settleExperiment";
   function: string;
   contexts: WorkflowExecutionContext[];
   descriptorSourceSite?: string;
@@ -92,13 +85,6 @@ export interface WorkflowDynamicResourceUse {
   samplingPath?: string;
 }
 
-export interface WorkflowCandidateWriteSite {
-  operationSite: string;
-  mode: "default" | "static" | "input";
-  paths?: string[];
-  inputPath?: string;
-}
-
 export interface WorkflowNativeLoop {
   kind: "for" | "for-of" | "for-in" | "while" | "do-while";
   bound: "literal" | "input-schema" | "finite-iterable" | "unknown";
@@ -108,7 +94,7 @@ export interface WorkflowNativeLoop {
 
 export type WorkflowCapability =
   | "read-project"
-  | "candidate-write"
+  | "proposal-write"
   | "host-command"
   | "mediated-network"
   | "human-input";
@@ -120,11 +106,8 @@ export interface WorkflowReview {
   measurementProfiles: string[];
   verificationProfiles: string[];
   dynamicResources: WorkflowDynamicResourceUse[];
-  candidateWrites: WorkflowCandidateWriteSite[];
-  usesCandidateWrites: boolean;
   usesMediatedNetwork: boolean;
   humanInteractionSites: string[];
-  applySites: string[];
   nativeLoops: WorkflowNativeLoop[];
   suspiciousUnboundedLoops: WorkflowSourceLocation[];
   maximumConcurrency?: number;

@@ -71,11 +71,20 @@ export const BUILTIN_AGENT_PROFILES: readonly AgentProfileDefinition[] = Object.
   Object.freeze({
     name: "proposal-producer",
     description: "One durable proposal producer",
-    instructions: "Implement the requested change through the mediated writer. Inspect and test provisional state as needed. Do not commit producer_handoff until mutation tools have successfully changed every intended project path; a semantic description is not a mutation. If a mutation call is rejected, correct it from the exposed tool schema and retry. Commit producer_handoff exactly once before finish_work. The handoff must identify intended project state, separately published artifacts, known noise, checks, and unresolved questions.",
+    instructions: "Finalize the requested work through the mediated proposal writer. Inspect and test provisional state as needed. For change-bearing work, do not commit producer_handoff until the mediated writer has changed every intended project path; those changes may come from earlier workflow workers, so do not rewrite correct accumulated work merely to claim it. A semantic description is not a mutation. If no mutation is needed and W is exactly Q, commit an explicit empty handoff with intendedPaths: []. If a mutation call is rejected, correct it from the exposed tool schema and retry. Commit producer_handoff exactly once before finish_work. The handoff must identify intended project state, separately published artifacts, known noise, checks, and unresolved questions.",
     tools: [
       "read", "grep", "find", "ls", "edit", "write", "delete_file",
       "workspace_command", "web_search", "web_fetch", "producer_handoff",
       "clarification_answer",
+    ],
+  }),
+  Object.freeze({
+    name: "implementer",
+    description: "Bounded iterative proposal implementer",
+    instructions: "Implement one bounded objective through the mediated proposal writer. Inspect current work, preserve accepted progress, run relevant checks, and report exact evidence. Do not commit a final proposal handoff.",
+    tools: [
+      "read", "grep", "find", "ls", "edit", "write", "delete_file",
+      "workspace_command", "web_search", "web_fetch",
     ],
   }),
   Object.freeze({

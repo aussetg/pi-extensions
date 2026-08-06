@@ -122,14 +122,12 @@ export async function reviewWorkflowDraft(
     measurementProfiles: parsed ? [...parsed.review.measurementProfiles] : [],
     verificationProfiles: parsed ? [...parsed.review.verificationProfiles] : [],
     dynamicResources: parsed ? structuredClone(parsed.review.dynamicResources) : [],
-    candidateWrites: parsed ? structuredClone(parsed.review.candidateWrites) : [],
     authority: {
-      candidateWrite: capabilities.includes("candidate-write"),
+      proposalWrite: capabilities.includes("proposal-write"),
       mediatedNetwork: capabilities.includes("mediated-network"),
       hostCommand: capabilities.includes("host-command"),
       humanInput: capabilities.includes("human-input"),
       humanInteractionSites: parsed?.review.humanInteractionSites.length ?? 0,
-      applySites: parsed?.review.applySites.length ?? 0,
     },
     operations,
     definitionControlLoad: controlLoad,
@@ -207,9 +205,7 @@ async function validateResources(
     const routeByProfile = new Map(routeSnapshot.routes.map(route => [route.profileId, route]));
     for (const selection of resolved) {
       resolveAgentTools(snapshotAgentProfile(selection.profile), {
-        workspace: selection.workspace === "proposal"
-          ? "candidate"
-          : selection.workspace,
+        workspace: selection.workspace,
         network: selection.network,
       }, options.executorDescriptor);
     }

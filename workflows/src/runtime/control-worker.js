@@ -2,13 +2,14 @@ import vm from "node:vm";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createWorkflowControlRealm } from "./control-realm.js";
 
-const RUNTIME_API_HASH = "sha256:1d4d5bdef7be0b4c4e8d4c3525f3b7bf0fc66a97fe9ea08b216426da7c1048b6";
+const RUNTIME_API_HASH = "sha256:4765c25a65bff187c4c8074edc7e5638940a1631036ca50e58982e70b429d6b2";
 const WIRE_BYTES = 4 * 1024 * 1024;
 const WIRE_DEPTH = 48;
 const WIRE_NODES = 50_000;
 const SOURCE_BYTES = WIRE_BYTES;
 const ASYNC_METHODS = Object.freeze([
   "parallel", "map", "unroll", "item", "agent", "command", "ask",
+  "measureProposal", "settleExperiment",
 ]);
 const DESCRIPTOR_KINDS = new Set(["agent-task", "command-task"]);
 const PRODUCT_KINDS = new Set([

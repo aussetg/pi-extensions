@@ -32,7 +32,6 @@ export function projectWorkflowDraftReview(review: WorkflowDraftReviewRecord) {
     measurementProfiles: [...review.measurementProfiles],
     verificationProfiles: [...review.verificationProfiles],
     dynamicResources: structuredClone(review.dynamicResources),
-    candidateWrites: structuredClone(review.candidateWrites),
     authority: structuredClone(review.authority),
     operations: structuredClone(review.operations),
     diagnostics: structuredClone(review.diagnostics),

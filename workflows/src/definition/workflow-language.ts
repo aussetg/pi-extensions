@@ -14,28 +14,10 @@ export const WORKFLOW_PRODUCT_KINDS = Object.freeze([
   "artifact",
   "agent-result",
   "command-result",
-] as const) as readonly WorkflowProductKind[];
+] as const);
 
 export const WORKFLOW_REFERENCE_KINDS = Object.freeze([
   "launch-snapshot",
-] as const) as readonly WorkflowReferenceKind[];
-
-/** Internal product identities accepted from durable execution records. */
-export const WORKFLOW_INTERNAL_PRODUCT_KINDS = Object.freeze([
-  "artifact",
-  "agent-result",
-  "command-result",
-  "candidate",
-  "accepted-candidate",
-  "verification",
-  "measurement",
-] as const);
-
-/** Internal references accepted from durable execution records. */
-export const WORKFLOW_INTERNAL_REFERENCE_KINDS = Object.freeze([
-  "launch-snapshot",
-  "candidate-workspace",
-  "metric-set",
 ] as const);
 
 export const WORKFLOW_RESOURCE_KINDS = Object.freeze([
@@ -44,17 +26,9 @@ export const WORKFLOW_RESOURCE_KINDS = Object.freeze([
 
 export type WorkflowDescriptorKind = (typeof WORKFLOW_DESCRIPTOR_KINDS)[number];
 export type WorkflowProductKind =
-  | "artifact"
-  | "agent-result"
-  | "command-result"
-  | "candidate"
-  | "accepted-candidate"
-  | "verification"
-  | "measurement";
+  (typeof WORKFLOW_PRODUCT_KINDS)[number];
 export type WorkflowReferenceKind =
-  | "launch-snapshot"
-  | "candidate-workspace"
-  | "metric-set";
+  (typeof WORKFLOW_REFERENCE_KINDS)[number];
 export type WorkflowResourceKind = (typeof WORKFLOW_RESOURCE_KINDS)[number];
 
 export interface WorkflowDescriptorIdentity {
@@ -178,6 +152,8 @@ export const WORKFLOW_RUNTIME_API_DESCRIPTOR = deepFreezeJson({
     "agent",
     "command",
     "ask",
+    "measureProposal",
+    "settleExperiment",
   ],
   synchronousOperations: [],
   productKinds: [...WORKFLOW_PRODUCT_KINDS],

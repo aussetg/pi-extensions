@@ -26,7 +26,6 @@ export function sdkAgentWorkerDescriptor(): AgentExecutorDescriptor {
     capabilities: {
       persistentSessions: true,
       proposalWorkspace: true,
-      candidateWorkspace: false,
       mediatedNetwork: true,
       liveProgress: true,
       artifactPublication: true,

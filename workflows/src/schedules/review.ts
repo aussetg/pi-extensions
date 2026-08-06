@@ -5,7 +5,6 @@ import {
 } from "../definition/canonical-json.js";
 import type {
   WorkflowCapability,
-  WorkflowCandidateWriteSite,
   WorkflowDescriptor,
   WorkflowDynamicResourceUse,
   WorkflowReview,
@@ -115,7 +114,6 @@ export interface WorkflowScheduleWorkflowReview {
   descriptors: readonly WorkflowDescriptor[];
   review: WorkflowReview;
   dynamicResources: readonly WorkflowDynamicResourceUse[];
-  candidateWrites: readonly WorkflowCandidateWriteSite[];
 }
 
 export interface WorkflowScheduleReviewBody {
@@ -187,7 +185,6 @@ export function createWorkflowScheduleReview(input: {
       descriptors: invocation.descriptors,
       review: invocation.review,
       dynamicResources: invocation.review.dynamicResources,
-      candidateWrites: invocation.review.candidateWrites,
     },
     project: input.definition.project,
     calendar: input.definition.calendar,

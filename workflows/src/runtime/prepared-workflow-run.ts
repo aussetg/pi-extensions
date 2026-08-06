@@ -45,6 +45,10 @@ import {
   WorkflowProposalCodingPhysicalBoundary,
 } from "../proposals/coding-physical.js";
 import {
+  WorkflowProposalExperimentEffectAdapter,
+  WorkflowProposalMeasurementEffectAdapter,
+} from "../proposals/experiment-effects.js";
+import {
   isProposalNativeWorkflow,
 } from "../proposals/workflow-kinds.js";
 import {
@@ -401,6 +405,33 @@ export async function executePreparedWorkflowRun(
     { root: projectRoot, cwd: projectCwd },
   );
   const ask = new WorkflowProductionAskExecutor(database);
+  const experimentAdapters =
+    proposalPhysical
+    && proposalLifecycle
+    && workflow.operations.some(operation =>
+      operation.method === "measureProposal"
+      || operation.method === "settleExperiment")
+      ? [
+          new WorkflowProposalMeasurementEffectAdapter({
+            database,
+            artifacts,
+            physical: proposalPhysical,
+            lifecycle: proposalLifecycle,
+            command: commandExecutor,
+            resources,
+            invocation: snapshot,
+          }),
+          new WorkflowProposalExperimentEffectAdapter({
+            database,
+            artifacts,
+            physical: proposalPhysical,
+            lifecycle: proposalLifecycle,
+            command: commandExecutor,
+            resources,
+            invocation: snapshot,
+          }),
+        ]
+      : undefined;
   let replay: WorkflowCausalReplay | undefined;
   try {
     if (replayBinding && !replayBinding.fresh) {
@@ -424,6 +455,7 @@ export async function executePreparedWorkflowRun(
       ...(workflow.operations.some(operation => operation.method === "agent") ? { agent } : {}),
       ...(workflow.operations.some(operation => operation.method === "command") ? { command } : {}),
       ...(workflow.operations.some(operation => operation.method === "ask") ? { ask } : {}),
+      ...(experimentAdapters ? { experimentAdapters } : {}),
       ...(replay ? { replay } : {}),
       ...(signal ? { signal } : {}),
     }).run();

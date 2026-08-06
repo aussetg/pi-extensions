@@ -24,7 +24,6 @@ export interface AgentExecutorDescriptor {
   capabilities: {
     persistentSessions: boolean;
     proposalWorkspace?: boolean;
-    candidateWorkspace?: boolean;
     mediatedNetwork: boolean;
     liveProgress: boolean;
     artifactPublication: boolean;
@@ -62,10 +61,6 @@ interface AgentWorkspaceHandleBase {
 }
 
 export type AgentWorkspaceHandle =
-  | (AgentWorkspaceHandleBase & {
-      readonly mode: "candidate";
-      readonly workspace: WorkspaceRef & { kind: "candidate" };
-    })
   | (AgentWorkspaceHandleBase & {
       readonly mode: "read-only";
       readonly workspace: WorkspaceRef & { kind: "snapshot" };

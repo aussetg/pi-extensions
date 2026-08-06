@@ -35,6 +35,7 @@ import {
   removeProposalWriterControlPipes,
 } from "../systemd/proposal-writer-native.js";
 import {
+  inspectFrozenWriterCgroupCredentials,
   inspectUidProcessPopulation,
   SystemdSystemWriterController,
 } from "../systemd/launcher.js";
@@ -53,6 +54,7 @@ import { stableJson } from "../utils/stable-json.js";
 import {
   btrfsPhysicalAuthority,
   BtrfsNativeHelper,
+  type BtrfsSubvolumeInspection,
 } from "../workspaces/btrfs-native.js";
 import {
   WorkflowCompositeProposalObjectStore,
@@ -135,6 +137,30 @@ interface ProjectionRuntime {
   publishedArtifacts: ProposalPublishedArtifacts;
 }
 
+export interface ProposalExperimentCheckpointRoot {
+  semanticPath: string;
+  objectParent: string;
+  projectRelative: string;
+  path: string;
+  inspection: WorkflowProposalBtrfsObject["inspection"];
+  authorityHash: string;
+  receiptHash: string;
+}
+
+export interface ProposalExperimentCheckpoint {
+  format: "pi-workflow-proposal-experiment-checkpoint";
+  checkpointId: string;
+  operationId: string;
+  objectId: string;
+  transitionId: string;
+  stateHash: string;
+  inventoryHash: string;
+  changedPaths: string[];
+  roots: ProposalExperimentCheckpointRoot[];
+  createdAt: string;
+  checkpointHash: string;
+}
+
 /**
  * Selected physical composition. All privileged classes still require the
  * reviewed root-side boundary and retain productionAdmission=false.
@@ -171,6 +197,14 @@ implements ProposalCodingPhysicalBoundary {
   private proposalView?: Awaited<
     ReturnType<typeof createWorkflowProjectPrefixView>
   >;
+  private readonly experimentCheckpoints = new Map<
+    string,
+    ProposalExperimentCheckpoint
+  >();
+  private readonly experimentViews = new Map<
+    string,
+    Awaited<ReturnType<typeof createWorkflowProjectPrefixView>>
+  >();
 
   constructor(readonly options: {
     runDir: string;
@@ -353,6 +387,499 @@ implements ProposalCodingPhysicalBoundary {
       journal,
     };
     return producerRuntime(this.writerRuntime, this.options.project);
+  }
+
+  async checkpointExperiment(input: {
+    state: ProposalTransitionState;
+    operationId: string;
+    signal: AbortSignal;
+  }): Promise<ProposalExperimentCheckpoint> {
+    const existing = [...this.experimentCheckpoints.values()].find(
+      checkpoint => checkpoint.operationId === input.operationId,
+    );
+    if (existing) return structuredClone(existing);
+    const objectId = `obj_${stableHash({
+      format: "pi-workflow-proposal-experiment-object",
+      transitionId: input.state.reservation.transitionId,
+      operationId: input.operationId,
+    }).slice(7, 39)}`;
+    const checkpoint = await this.captureExperimentCheckpoint({
+      state: input.state,
+      operationId: input.operationId,
+      objectId,
+      signal: input.signal,
+    });
+    this.experimentCheckpoints.set(
+      checkpoint.checkpointId,
+      checkpoint,
+    );
+    return structuredClone(checkpoint);
+  }
+
+  async restoreExperimentCheckpoint(
+    value: unknown,
+    signal: AbortSignal,
+  ): Promise<ProposalExperimentCheckpoint> {
+    const checkpoint = normalizeExperimentCheckpoint(value);
+    const expectedObjectId = `obj_${stableHash({
+      format: "pi-workflow-proposal-experiment-object",
+      transitionId: checkpoint.transitionId,
+      operationId: checkpoint.operationId,
+    }).slice(7, 39)}`;
+    const expectedRoots = [
+      {
+        semanticPath: ".",
+        objectParent: this.options.project.storage.treesDir,
+        projectRelative: this.options.project.projectRelative,
+      },
+      ...this.options.project.auxiliaryRoots.map(root => ({
+        semanticPath: root.semanticPath,
+        objectParent: root.objects.treesDir,
+        projectRelative: root.projectRelative,
+      })),
+    ];
+    const transition = this.options.project.database
+      .readProposalTransition(checkpoint.transitionId);
+    if (
+      !transition
+      || transition.reservation.source.objectId
+        !== this.options.project.accepted.objectId
+      || checkpoint.objectId !== expectedObjectId
+      || checkpoint.roots.length !== expectedRoots.length
+      || checkpoint.roots.some((root, index) => {
+        const expected = expectedRoots[index];
+        return !expected
+          || root.semanticPath !== expected.semanticPath
+          || root.objectParent !== expected.objectParent
+          || root.projectRelative !== expected.projectRelative;
+      })
+    ) {
+      throw new Error(
+        "Proposal experiment checkpoint names caller-controlled storage",
+      );
+    }
+    const existing = this.experimentCheckpoints.get(
+      checkpoint.checkpointId,
+    );
+    if (existing) {
+      if (stableJson(existing) !== stableJson(checkpoint)) {
+        throw new Error("Proposal experiment checkpoint changed identity");
+      }
+      return structuredClone(existing);
+    }
+    for (const root of checkpoint.roots) {
+      signal.throwIfAborted();
+      const inspected = await this.helper.inspect(root.path, signal);
+      if (
+        !inspected.readOnly
+        || stableJson(inspected) !== stableJson(root.inspection)
+        || stableHash(btrfsPhysicalAuthority(inspected))
+          !== root.authorityHash
+      ) {
+        throw new Error(
+          `Proposal experiment checkpoint ${checkpoint.checkpointId} changed physical authority`,
+        );
+      }
+    }
+    this.experimentCheckpoints.set(
+      checkpoint.checkpointId,
+      checkpoint,
+    );
+    return structuredClone(checkpoint);
+  }
+
+  async experimentCheckpointView(
+    checkpointValue: ProposalExperimentCheckpoint,
+    signal: AbortSignal,
+  ): Promise<{ root: string; cwd: string }> {
+    const checkpoint = await this.restoreExperimentCheckpoint(
+      checkpointValue,
+      signal,
+    );
+    let view = this.experimentViews.get(checkpoint.checkpointId);
+    if (!view) {
+      const [primary, ...auxiliary] = checkpoint.roots;
+      if (!primary || primary.semanticPath !== ".") {
+        throw new Error("Proposal experiment checkpoint lacks primary root");
+      }
+      view = await createWorkflowProjectPrefixView({
+        runId: this.options.runDatabase.readRun().runId,
+        viewSuffix: `experiment-${checkpoint.checkpointId.slice(-16)}`,
+        objectParent: primary.objectParent,
+        objectId: checkpoint.objectId,
+        projectRelative: primary.projectRelative,
+        cwdRelative: this.options.project.cwdRelative,
+        inspection: primary.inspection,
+        helperPath: path.join(
+          this.nativeRoot,
+          "native",
+          "workflow-idmap-mount",
+        ),
+        auxiliaryRoots: auxiliary.map(root => ({
+          semanticPath: root.semanticPath,
+          objectParent: root.objectParent,
+          objectId: checkpoint.objectId,
+          projectRelative: root.projectRelative,
+          inspection: root.inspection,
+        })),
+        signal,
+      });
+      this.experimentViews.set(checkpoint.checkpointId, view);
+    }
+    return { root: view.root, cwd: view.cwd };
+  }
+
+  async restoreExperiment(input: {
+    state: ProposalTransitionState;
+    reference: ProposalExperimentCheckpoint;
+    writePaths: readonly string[];
+    operationId: string;
+    signal: AbortSignal;
+  }): Promise<{ stateHash: string; receiptHash: string }> {
+    const runtime = this.writerRuntime;
+    if (!runtime) {
+      throw new Error("Proposal experiment restore lacks writer authority");
+    }
+    const reference = await this.restoreExperimentCheckpoint(
+      input.reference,
+      input.signal,
+    );
+    const paths = normalizeExperimentWritePaths(input.writePaths);
+    const view = await this.experimentCheckpointView(
+      reference,
+      input.signal,
+    );
+    const token = stableHash({
+      format: "pi-workflow-proposal-experiment-restore",
+      operationId: input.operationId,
+      checkpointHash: reference.checkpointHash,
+      paths,
+    }).slice(7, 39);
+    const archiveParent = path.join(
+      "/run/user/1000",
+      `pi-workflow-experiment-${
+        input.state.reservation.transitionId.slice("transition_".length)
+      }`,
+    );
+    const archive = path.join(archiveParent, `${token}.tar`);
+    await fs.promises.mkdir(archiveParent, {
+      recursive: true,
+      mode: 0o711,
+    });
+    await fs.promises.chmod(archiveParent, 0o711);
+    try {
+      await createExperimentArchive(
+        view.root,
+        archive,
+        paths,
+        input.signal,
+      );
+      const workspace = producerRuntime(
+        runtime,
+        this.options.project,
+      ).workspace;
+      const result = await runtime.writer.executeOperation({
+        workspace: {
+          mode: "proposal",
+          root: workspace.root,
+          cwd: workspace.cwd,
+          workspaceId: workspace.workspace.workspaceId,
+          objectId: workspace.workspace.objectId,
+          authorityHash: workspace.workspace.authorityHash,
+          mutationHead: workspace.workspace.mutationHead,
+        },
+        executionId: `execution_${token}`,
+        attemptId: `attempt_${token}`,
+        toolCallId: `restore_${token}`,
+        operation: {
+          kind: "command",
+          argv: [
+            "/usr/bin/bash",
+            "-ceu",
+            experimentRestoreScript(paths.length),
+            "pi-workflow-experiment-restore",
+            archive,
+            ...paths,
+          ],
+          cwd: ".",
+          environment: {},
+          timeoutMs: Math.min(
+            this.options.safety.commandTimeoutMs,
+            15 * 60_000,
+          ),
+          outputLimitBytes: 64 * 1024,
+        },
+        signal: input.signal,
+      });
+      if (
+        !result
+        || typeof result !== "object"
+        || (result as { ok?: unknown }).ok !== true
+      ) {
+        throw new Error("Proposal experiment restore command failed");
+      }
+    } finally {
+      await fs.promises.rm(archiveParent, {
+        recursive: true,
+        force: true,
+      });
+    }
+
+    const verification = await this.captureExperimentCheckpoint({
+      state: input.state,
+      operationId: `${input.operationId}:verification`,
+      objectId: `obj_${stableHash({
+        format: "pi-workflow-proposal-experiment-restore-verification",
+        operationId: input.operationId,
+      }).slice(7, 39)}`,
+      signal: input.signal,
+    });
+    try {
+      if (
+        stableJson(verification.changedPaths)
+          !== stableJson(reference.changedPaths)
+        || verification.stateHash !== reference.stateHash
+      ) {
+        throw new Error(
+          "Host restore verification differs from best experiment state",
+        );
+      }
+    } finally {
+      await this.retireExperimentCheckpoint(
+        verification,
+        input.signal,
+      );
+    }
+    return {
+      stateHash: reference.stateHash,
+      receiptHash: stableHash({
+        format: "pi-workflow-proposal-experiment-restore-receipt",
+        operationId: input.operationId,
+        referenceHash: reference.checkpointHash,
+        paths,
+      }),
+    };
+  }
+
+  private async captureExperimentCheckpoint(input: {
+    state: ProposalTransitionState;
+    operationId: string;
+    objectId: string;
+    signal: AbortSignal;
+  }): Promise<ProposalExperimentCheckpoint> {
+    assertPrivilegedProposalBoundary();
+    const runtime = this.writerRuntime;
+    if (
+      !runtime
+      || runtime.writable.objectId
+        !== input.state.reservation.writableObject.objectId
+    ) {
+      throw new Error("Proposal experiment checkpoint lacks exact W");
+    }
+    const frozen = await this.systemd.freeze(
+      runtime.plan.unit,
+      runtime.started.launchReceipt.invocationId,
+    );
+    const roots: ProposalExperimentCheckpointRoot[] = [];
+    try {
+      await inspectFrozenWriterCgroupCredentials(frozen, {
+        uid: 2_000,
+        gid: 2_000,
+      });
+      const primarySource =
+        this.options.project.storage.objects.objectPath(
+          runtime.writable.objectId,
+        );
+      const primaryInspection = await this.helper.inspect(
+        primarySource,
+        input.signal,
+      );
+      const primary = await snapshotOrRecover({
+        helper: this.helper,
+        sourcePath: primarySource,
+        parentPath: this.options.project.storage.treesDir,
+        name: input.objectId,
+        expectedSource: primaryInspection,
+        signal: input.signal,
+      });
+      roots.push(experimentRoot({
+        semanticPath: ".",
+        objectParent: this.options.project.storage.treesDir,
+        projectRelative: this.options.project.projectRelative,
+        objectId: input.objectId,
+        inspection: primary,
+        transitionId: input.state.reservation.transitionId,
+      }));
+      const objects = this.options.project.storage.objects;
+      if (objects instanceof WorkflowCompositeProposalObjectStore) {
+        for (const root of objects.auxiliaryRoots) {
+          const writable = objects.auxiliaryObject(
+            root,
+            runtime.writable.objectId,
+          );
+          if (!writable || writable.role !== "W" || writable.readOnly) {
+            throw new Error(
+              `Proposal experiment lacks auxiliary W ${root.semanticPath}`,
+            );
+          }
+          const inspection = await snapshotOrRecover({
+            helper: this.helper,
+            sourcePath: writable.path,
+            parentPath: root.objects.treesDir,
+            name: input.objectId,
+            expectedSource: writable.inspection,
+            signal: input.signal,
+          });
+          roots.push(experimentRoot({
+            semanticPath: root.semanticPath,
+            objectParent: root.objects.treesDir,
+            projectRelative: root.projectRelative,
+            objectId: input.objectId,
+            inspection,
+            transitionId: input.state.reservation.transitionId,
+          }));
+        }
+      }
+    } catch (error) {
+      if (roots.length) {
+        await this.retireExperimentRoots(
+          input.objectId,
+          roots,
+          input.signal,
+        ).catch(() => undefined);
+      }
+      throw error;
+    } finally {
+      await this.systemd.thaw(
+        runtime.plan.unit,
+        runtime.started.launchReceipt.invocationId,
+      );
+    }
+
+    const manifest = await readManifest(
+      path.join(this.nativeRoot, "native", "proposal-inventory.json"),
+    );
+    const directory = await storageDirectory(path.join(
+      this.options.project.evidenceRoot,
+      "experiment-inventory",
+      input.state.reservation.transitionId,
+      input.objectId,
+    ));
+    const collected = [];
+    for (const root of roots) {
+      const source = root.semanticPath === "."
+        ? {
+            objectId: input.state.reservation.source.objectId,
+            path: this.options.project.accepted.physicalPath,
+            authority: physicalAuthority(
+              this.options.project.accepted.authority,
+              true,
+            ),
+            receiptHash: input.state.reservation.source.receiptHash,
+          }
+        : (() => {
+            const auxiliary = this.options.project.auxiliaryRoots.find(
+              candidate =>
+                candidate.semanticPath === root.semanticPath,
+            );
+            if (!auxiliary) {
+              throw new Error(
+                `Unknown experiment auxiliary root ${root.semanticPath}`,
+              );
+            }
+            return {
+              objectId: auxiliary.source.objectId,
+              path: auxiliary.source.path,
+              authority: btrfsPhysicalAuthority(
+                auxiliary.source.inspection,
+              ),
+              receiptHash: auxiliary.source.receiptHash,
+            };
+          })();
+      collected.push(await this.collectInventoryRoot({
+        state: input.state,
+        source,
+        proposal: {
+          objectId: input.objectId,
+          path: root.path,
+          inspection: root.inspection,
+          receiptHash: root.receiptHash,
+        },
+        projectRelative: root.projectRelative,
+        semanticPrefix: root.semanticPath,
+        directory,
+        manifest,
+        signal: input.signal,
+      }));
+    }
+    const observed = mergeRootInventories(
+      input.state.reservation.transitionId,
+      input.state.reservation.source.objectId,
+      input.objectId,
+      collected,
+      input.state.reservation.reservedAt,
+    );
+    const body = {
+      format:
+        "pi-workflow-proposal-experiment-checkpoint" as const,
+      checkpointId: `checkpoint_${stableHash({
+        format: "pi-workflow-proposal-experiment-checkpoint",
+        transitionId: input.state.reservation.transitionId,
+        operationId: input.operationId,
+        objectId: input.objectId,
+      }).slice(7, 39)}`,
+      operationId: input.operationId,
+      objectId: input.objectId,
+      transitionId: input.state.reservation.transitionId,
+      stateHash: stableHash(observed.inventory.entries),
+      inventoryHash: observed.inventory.inventoryHash,
+      changedPaths: normalizeExperimentChangedPaths(
+        observed.inventory.entries.map(entry => entry.path),
+      ),
+      roots,
+      createdAt: input.state.reservation.reservedAt,
+    };
+    return normalizeExperimentCheckpoint({
+      ...body,
+      checkpointHash: stableHash(body),
+    });
+  }
+
+  private async retireExperimentCheckpoint(
+    checkpoint: ProposalExperimentCheckpoint,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const view = this.experimentViews.get(checkpoint.checkpointId);
+    if (view) {
+      await view.close();
+      this.experimentViews.delete(checkpoint.checkpointId);
+    }
+    await this.retireExperimentRoots(
+      checkpoint.objectId,
+      checkpoint.roots,
+      signal,
+    );
+    this.experimentCheckpoints.delete(checkpoint.checkpointId);
+  }
+
+  private async retireExperimentRoots(
+    objectId: string,
+    roots: readonly ProposalExperimentCheckpointRoot[],
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const physical = await (
+      this.physicalClient ??= WorkflowPrivilegedPhysicalClient.open(
+        this.nativeRoot,
+      )
+    );
+    for (const root of roots) {
+      await physical.retireSubvolume({
+        parent: root.objectParent,
+        objectId,
+        inspection: root.inspection,
+        ...(signal ? { signal } : {}),
+      });
+    }
   }
 
   async capture(input: {
@@ -595,7 +1122,12 @@ implements ProposalCodingPhysicalBoundary {
       authority: ReturnType<typeof btrfsPhysicalAuthority>;
       receiptHash: string;
     };
-    proposal: WorkflowProposalBtrfsObject;
+    proposal: {
+      objectId: string;
+      path: string;
+      inspection: WorkflowProposalBtrfsObject["inspection"];
+      receiptHash: string;
+    };
     projectRelative: string;
     semanticPrefix: string;
     directory: string;
@@ -1053,6 +1585,9 @@ implements ProposalCodingPhysicalBoundary {
     const view = this.proposalView;
     this.proposalView = undefined;
     await view?.close();
+    for (const checkpoint of [...this.experimentCheckpoints.values()]) {
+      await this.retireExperimentCheckpoint(checkpoint);
+    }
   }
 
   writer(): DurableWorkflowProposalWriter | undefined {
@@ -1464,6 +1999,327 @@ function objectFromPhysical(
     snapshotIoctlErrno,
     path: project.storage.objects.objectPath(binding.objectId),
   };
+}
+
+function experimentRoot(input: {
+  semanticPath: string;
+  objectParent: string;
+  projectRelative: string;
+  objectId: string;
+  inspection: WorkflowProposalBtrfsObject["inspection"];
+  transitionId: string;
+}): ProposalExperimentCheckpointRoot {
+  const authorityHash = stableHash(
+    btrfsPhysicalAuthority(input.inspection),
+  );
+  return {
+    semanticPath: input.semanticPath,
+    objectParent: input.objectParent,
+    projectRelative: input.projectRelative,
+    path: path.join(input.objectParent, input.objectId),
+    inspection: input.inspection,
+    authorityHash,
+    receiptHash: stableHash({
+      format: "pi-workflow-proposal-experiment-root",
+      transitionId: input.transitionId,
+      semanticPath: input.semanticPath,
+      objectId: input.objectId,
+      authorityHash,
+    }),
+  };
+}
+
+async function snapshotOrRecover(input: {
+  helper: BtrfsNativeHelper;
+  sourcePath: string;
+  parentPath: string;
+  name: string;
+  expectedSource: BtrfsSubvolumeInspection;
+  signal: AbortSignal;
+}): Promise<BtrfsSubvolumeInspection> {
+  const target = path.join(input.parentPath, input.name);
+  if (await exists(target)) {
+    const inspection = await input.helper.inspect(target, input.signal);
+    if (
+      !inspection.readOnly
+      || inspection.filesystemUuid
+        !== input.expectedSource.filesystemUuid
+      || inspection.metadataUuid
+        !== input.expectedSource.metadataUuid
+      || inspection.parentUuid
+        !== input.expectedSource.subvolumeUuid
+    ) {
+      throw new Error(
+        `Recovered experiment object ${input.name} changed lineage`,
+      );
+    }
+    return inspection;
+  }
+  return await input.helper.snapshot({
+    sourcePath: input.sourcePath,
+    parentPath: input.parentPath,
+    name: input.name,
+    readOnly: true,
+    expectedSource: input.expectedSource,
+    signal: input.signal,
+  });
+}
+
+function normalizeExperimentCheckpoint(
+  input: unknown,
+): ProposalExperimentCheckpoint {
+  const value = record(input);
+  const keys = [
+    "changedPaths",
+    "checkpointHash",
+    "checkpointId",
+    "createdAt",
+    "format",
+    "inventoryHash",
+    "objectId",
+    "operationId",
+    "roots",
+    "stateHash",
+    "transitionId",
+  ];
+  if (
+    Object.keys(value).sort().join("\0") !== keys.sort().join("\0")
+    || value.format
+      !== "pi-workflow-proposal-experiment-checkpoint"
+    || typeof value.checkpointId !== "string"
+    || !/^checkpoint_[a-f0-9]{32}$/u.test(value.checkpointId)
+    || typeof value.objectId !== "string"
+    || !/^obj_[a-f0-9]{32}$/u.test(value.objectId)
+    || typeof value.operationId !== "string"
+    || !value.operationId
+    || typeof value.transitionId !== "string"
+    || !/^transition_[a-f0-9]{32}$/u.test(value.transitionId)
+    || typeof value.stateHash !== "string"
+    || !/^sha256:[a-f0-9]{64}$/u.test(value.stateHash)
+    || typeof value.inventoryHash !== "string"
+    || !/^sha256:[a-f0-9]{64}$/u.test(value.inventoryHash)
+    || typeof value.checkpointHash !== "string"
+    || !/^sha256:[a-f0-9]{64}$/u.test(value.checkpointHash)
+    || typeof value.createdAt !== "string"
+    || !Array.isArray(value.changedPaths)
+    || !Array.isArray(value.roots)
+  ) {
+    throw new TypeError("Proposal experiment checkpoint is invalid");
+  }
+  const changedPaths = normalizeExperimentChangedPaths(
+    value.changedPaths,
+  );
+  const objectId = String(value.objectId);
+  const roots = value.roots.map((entry, index) => {
+    const root = record(entry);
+    const rootKeys = [
+      "authorityHash",
+      "inspection",
+      "objectParent",
+      "path",
+      "projectRelative",
+      "receiptHash",
+      "semanticPath",
+    ];
+    if (
+      Object.keys(root).sort().join("\0")
+        !== rootKeys.sort().join("\0")
+      || typeof root.semanticPath !== "string"
+      || typeof root.objectParent !== "string"
+      || path.resolve(root.objectParent) !== root.objectParent
+      || typeof root.path !== "string"
+      || root.path !== path.join(root.objectParent, objectId)
+      || typeof root.projectRelative !== "string"
+      || typeof root.authorityHash !== "string"
+      || !/^sha256:[a-f0-9]{64}$/u.test(root.authorityHash)
+      || typeof root.receiptHash !== "string"
+      || !/^sha256:[a-f0-9]{64}$/u.test(root.receiptHash)
+      || !root.inspection
+      || typeof root.inspection !== "object"
+      || index === 0 && root.semanticPath !== "."
+    ) {
+      throw new TypeError(
+        "Proposal experiment checkpoint root is invalid",
+      );
+    }
+    return structuredClone(root) as unknown as
+      ProposalExperimentCheckpointRoot;
+  });
+  if (
+    roots.length < 1
+    || roots.length > 33
+    || new Set(roots.map(root => root.semanticPath)).size
+      !== roots.length
+  ) {
+    throw new TypeError(
+      "Proposal experiment checkpoint roots are invalid",
+    );
+  }
+  const body = {
+    format: value.format,
+    checkpointId: value.checkpointId,
+    operationId: value.operationId,
+    objectId: value.objectId,
+    transitionId: value.transitionId,
+    stateHash: value.stateHash,
+    inventoryHash: value.inventoryHash,
+    changedPaths,
+    roots,
+    createdAt: value.createdAt,
+  };
+  if (stableHash(body) !== value.checkpointHash) {
+    throw new TypeError(
+      "Proposal experiment checkpoint hash is invalid",
+    );
+  }
+  return structuredClone({
+    ...body,
+    checkpointHash: value.checkpointHash,
+  }) as ProposalExperimentCheckpoint;
+}
+
+export function normalizeExperimentWritePaths(input: unknown): string[] {
+  if (
+    !Array.isArray(input)
+    || input.length < 1
+    || input.length > 32
+    || input.some(value => !isExperimentPath(value))
+  ) {
+    throw new TypeError(
+      "Proposal experiment write paths are invalid",
+    );
+  }
+  return collapseNestedExperimentPaths(
+    sortedExperimentPaths(input as string[]),
+  );
+}
+
+function normalizeExperimentChangedPaths(input: unknown): string[] {
+  if (
+    !Array.isArray(input)
+    || input.length > 100_000
+    || input.some(value => !isExperimentPath(value))
+  ) {
+    throw new TypeError(
+      "Proposal experiment changed paths are invalid",
+    );
+  }
+  return collapseNestedExperimentPaths(
+    sortedExperimentPaths(input as string[]),
+  );
+}
+
+function isExperimentPath(value: unknown): value is string {
+  return typeof value === "string"
+    && value.length > 0
+    && !value.startsWith("/")
+    && !value.includes("\\")
+    && !value.includes("//")
+    && !value.split("/").some(component =>
+      component === "." || component === ".." || component === ".git")
+    && Buffer.byteLength(value) <= 4_096;
+}
+
+function sortedExperimentPaths(input: readonly string[]): string[] {
+  return [...new Set(input)].sort((left, right) =>
+    left.split("/").length - right.split("/").length
+    || left.localeCompare(right));
+}
+
+function collapseNestedExperimentPaths(paths: readonly string[]): string[] {
+  return paths.filter((value, index) =>
+    !paths.slice(0, index).some(parent =>
+      value.startsWith(`${parent}/`)));
+}
+
+async function createExperimentArchive(
+  root: string,
+  target: string,
+  paths: readonly string[],
+  signal: AbortSignal,
+): Promise<void> {
+  const present: string[] = [];
+  for (const entry of paths) {
+    if (await exists(path.join(root, ...entry.split("/")))) {
+      present.push(entry);
+    }
+  }
+  await runCheckedProcess(
+    "/usr/bin/tar",
+    present.length
+      ? [
+          "--create",
+          "--file",
+          target,
+          "--format=posix",
+          "--xattrs",
+          "--acls",
+          "--directory",
+          root,
+          "--",
+          ...present,
+        ]
+      : [
+          "--create",
+          "--file",
+          target,
+          "--files-from=/dev/null",
+        ],
+    signal,
+  );
+  await fs.promises.chmod(target, 0o644);
+}
+
+function experimentRestoreScript(pathCount: number): string {
+  return [
+    'archive="$1"',
+    "shift",
+    `test "$#" -eq ${pathCount}`,
+    'for target in "$@"; do',
+    '  case "$target" in ""|/*|..|../*|*/../*|*/..) exit 64;; esac',
+    '  rm -rf -- "$target"',
+    "done",
+    "tar --extract --file \"$archive\" --directory /workspace"
+      + " --no-same-owner --xattrs --acls",
+  ].join("\n");
+}
+
+async function runCheckedProcess(
+  executable: string,
+  argv: readonly string[],
+  signal?: AbortSignal,
+): Promise<void> {
+  const child = spawn(executable, [...argv], {
+    cwd: "/",
+    stdio: ["ignore", "ignore", "pipe"],
+    env: {
+      PATH: "/usr/bin",
+      LANG: "C.UTF-8",
+      LC_ALL: "C.UTF-8",
+    },
+    ...(signal ? { signal } : {}),
+  });
+  let stderr = Buffer.alloc(0);
+  child.stderr.on("data", chunk => {
+    const remaining = Math.max(0, 64 * 1024 - stderr.length);
+    stderr = Buffer.concat([
+      stderr,
+      Buffer.from(chunk).subarray(0, remaining),
+    ]);
+  });
+  await new Promise<void>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", code => {
+      if (code === 0) resolve();
+      else {
+        reject(new Error(
+          `${path.basename(executable)} failed: ${
+            stderr.toString("utf8").trim()
+          }`,
+        ));
+      }
+    });
+  });
 }
 
 function physicalAuthority(

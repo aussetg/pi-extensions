@@ -16,7 +16,7 @@ import { WorkflowArtifactStore } from "./store.js";
 
 const AUTHORITY_ID = /^[a-z][a-z0-9-]{0,127}$/u;
 const ATTACHABLE_PRODUCTS = new Set<WorkflowProductKind>([
-  "agent-result", "command-result", "verification", "measurement",
+  "agent-result", "command-result",
 ]);
 
 const JSON_LIMITS = {
@@ -54,20 +54,6 @@ export interface CreateWorkflowCommandResult {
   durationMs: number;
   output: JsonValue;
   stderrPreview?: string;
-}
-
-export interface CreateWorkflowVerification {
-  authorityId: string;
-  receiptId: string;
-  status: "passed" | "failed" | "blocked";
-  evidence?: JsonObject;
-}
-
-export interface CreateWorkflowMeasurement {
-  authorityId: string;
-  measurementId: string;
-  observations: JsonObject;
-  diagnostics?: object;
 }
 
 /** Mints the exact public products from canonical artifact evidence. */
@@ -143,53 +129,7 @@ export class WorkflowEffectProductFactory {
     return this.product("command-result", input.authorityId, { ...body, artifact }, artifact);
   }
 
-  async verification(input: CreateWorkflowVerification): Promise<object> {
-    assertDomainIdentifier(input.receiptId, "verification receipt id");
-    if (!new Set(["passed", "failed", "blocked"]).has(input.status)) {
-      throw new TypeError("Workflow verification status is invalid");
-    }
-    const evidence = input.evidence === undefined
-      ? undefined
-      : canonicalJsonObject(input.evidence, JSON_LIMITS);
-    const body = canonicalJsonObject({
-      receiptId: input.receiptId,
-      status: input.status,
-      passed: input.status === "passed",
-      ...(evidence ? { evidence } : {}),
-    }, JSON_LIMITS);
-    const stored = await this.store.putJson({ kind: "verification", value: body });
-    const artifact = this.artifact(stored.record);
-    return this.product("verification", input.authorityId, {
-      receiptId: input.receiptId,
-      status: input.status,
-      passed: input.status === "passed",
-      artifact,
-    }, artifact);
-  }
-
-  async measurement(input: CreateWorkflowMeasurement): Promise<object> {
-    assertDomainIdentifier(input.measurementId, "measurement id");
-    const observations = canonicalJsonObject(input.observations, JSON_LIMITS);
-    const diagnostics = input.diagnostics === undefined
-      ? undefined
-      : this.requireArtifactValue(input.diagnostics, "measurement diagnostics");
-    const diagnosticsRecord = diagnostics ? this.artifactRecord(diagnostics) : undefined;
-    const body = canonicalJsonObject({
-      measurementId: input.measurementId,
-      observations,
-      ...(diagnosticsRecord ? { diagnosticsDigest: diagnosticsRecord.digest } : {}),
-    }, JSON_LIMITS);
-    const stored = await this.store.putJson({ kind: "measurement", value: body });
-    const artifact = this.artifact(stored.record);
-    return this.product("measurement", input.authorityId, {
-      measurementId: input.measurementId,
-      observations,
-      ...(diagnostics ? { diagnostics } : {}),
-      artifact,
-    }, artifact);
-  }
-
-  /** Record-experiment stays ordinary JSON in the frozen API; its operation still gets evidence. */
+  /** Proposal experiment settlement stays ordinary JSON; its operation still gets evidence. */
   async experimentArtifact(value: JsonObject): Promise<object> {
     const body = canonicalJsonObject(value, JSON_LIMITS);
     return this.artifact((await this.store.putJson({ kind: "experiment", value: body })).record);
@@ -394,12 +334,6 @@ function authoritySemantics(
 
 function assertSafeIdentifier(value: string, label: string): void {
   if (typeof value !== "string" || !AUTHORITY_ID.test(value)) {
-    throw new TypeError(`Workflow ${label} is invalid`);
-  }
-}
-
-function assertDomainIdentifier(value: string, label: string): void {
-  if (typeof value !== "string" || !/^[a-z][a-z0-9_-]{0,127}$/u.test(value)) {
     throw new TypeError(`Workflow ${label} is invalid`);
   }
 }

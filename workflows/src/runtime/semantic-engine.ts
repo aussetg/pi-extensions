@@ -31,7 +31,7 @@ import { SemanticConcurrencyLimiter } from "./semantic-engine-concurrency.js";
 const MAX_REVISION_RETRIES = 16;
 const HASH = /^sha256:[a-f0-9]{64}$/u;
 const EFFECT_KINDS = new Set<WorkflowOperationKind>([
-  "agent", "command", "ask",
+  "agent", "command", "ask", "measure", "record-experiment",
 ]);
 
 export type WorkflowSemanticEngineFaultPoint =

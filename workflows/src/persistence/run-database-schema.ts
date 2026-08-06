@@ -566,7 +566,7 @@ CREATE TABLE runs (
 CREATE TABLE run_capabilities (
   run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
-  capability TEXT NOT NULL CHECK (capability IN ('read-project', 'candidate-write', 'host-command', 'mediated-network', 'human-input')),
+  capability TEXT NOT NULL CHECK (capability IN ('read-project', 'proposal-write', 'host-command', 'mediated-network', 'human-input')),
   PRIMARY KEY (run_id, ordinal),
   UNIQUE (run_id, capability)
 ) STRICT;

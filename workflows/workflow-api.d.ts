@@ -178,6 +178,30 @@ declare module "pi/workflows" {
     readonly [opaqueValue]: "launch-snapshot";
   }
 
+  export interface ProposalMeasurement extends JsonObject {
+    format: "pi-workflow-proposal-measurement";
+    measurementId: string;
+    observations: JsonObject;
+    evaluation: {
+      baseline: boolean;
+      acceptable: boolean;
+      targetReached: boolean;
+      scopeValid: boolean;
+      summary: string;
+      violations: string[];
+    };
+  }
+
+  export interface ProposalExperiment extends JsonObject {
+    format: "pi-workflow-proposal-experiment";
+    experimentId: string;
+    measurementId: string;
+    disposition: "accepted" | "rejected";
+    learned: string;
+    stateHash: string;
+    receiptHash: string;
+  }
+
   export interface BranchError {
     kind: "agent" | "command" | "output" | "control" | "infrastructure";
     summary: string;
@@ -265,6 +289,19 @@ declare module "pi/workflows" {
       response: S;
       title?: string;
     }): Promise<Infer<S>>;
+
+    measureProposal(
+      profile: ProfileSelector | MeasurementProfileSelector,
+      metrics: JsonObject,
+      sampling: JsonObject,
+      writePaths: readonly string[],
+    ): Promise<ProposalMeasurement>;
+
+    settleExperiment(request: {
+      measurement: ProposalMeasurement;
+      disposition: "accepted" | "rejected";
+      learned: string;
+    }): Promise<ProposalExperiment>;
 
   }
 

@@ -1209,7 +1209,7 @@ function authoritySummary(definition: WorkflowDefinitionReviewProjection): strin
 
 function capabilityLabel(capability: string): string {
   if (capability === "read-project") return "read project";
-  if (capability === "candidate-write") return "candidate write";
+  if (capability === "proposal-write") return "proposal write";
   if (capability === "host-command") return "commands";
   if (capability === "mediated-network") return "research network";
   if (capability === "human-input") return "human input";
