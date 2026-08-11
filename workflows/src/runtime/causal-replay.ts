@@ -4,7 +4,7 @@ import { WorkflowReplayArtifactImporter } from "../artifacts/replay.js";
 import type {
   CompleteWorkflowStructuralJoinInput,
   WorkflowOperationRecord,
-  WorkflowScopeCallRecord,
+  WorkflowOperationBoundaryRecord,
   WorkflowScopeRecord,
 } from "../persistence/run-database-types.js";
 import {
@@ -49,7 +49,7 @@ export interface WorkflowReplayMiss {
 export interface WorkflowReplayHit {
   kind: "hit";
   operation: WorkflowOperationRecord;
-  call: WorkflowScopeCallRecord;
+  call: WorkflowOperationBoundaryRecord;
   result: JsonValue;
   source: {
     runId: string;
@@ -66,8 +66,8 @@ export type WorkflowReplayDecision = WorkflowReplayMiss | WorkflowReplayHit;
 export interface WorkflowReplayCallRequest {
   operationId: string;
   semanticKey: string;
-  completionAuthority: Exclude<WorkflowScopeCallRecord["completionAuthority"], "structural-join">;
-  replayPolicy: WorkflowScopeCallRecord["replayPolicy"];
+  completionAuthority: Exclude<WorkflowOperationBoundaryRecord["completionAuthority"], "structural-join">;
+  replayPolicy: WorkflowOperationBoundaryRecord["replayPolicy"];
   at: string;
   signal?: AbortSignal;
 }
@@ -176,10 +176,6 @@ export class WorkflowCausalReplay implements Disposable {
     }
     const match = this.matchSourceCall(operation, request);
     if (match.kind === "miss") return match;
-    if (request.replayPolicy === "workspace") {
-      return miss("non-replayable", operation.path, "workspace replay is retired");
-    }
-
     const artifacts = await this.artifacts.importOperation(
       match.sourceOperation.operationId,
       request.at,
@@ -221,7 +217,7 @@ export class WorkflowCausalReplay implements Disposable {
     }
     if (!completed) throw new WorkflowCausalReplayError("Could not commit replay after repeated revision races");
     this.fault("after-call-commit");
-    const call = this.target.readScopeCall(completed.operationId)!;
+    const call = this.target.readOperationBoundary(completed.operationId)!;
     return {
       kind: "hit",
       operation: completed,
@@ -253,7 +249,7 @@ export class WorkflowCausalReplay implements Disposable {
       result: input.result!,
     });
     if (operation.status === "completed") {
-      const call = this.target.readScopeCall(operation.operationId);
+      const call = this.target.readOperationBoundary(operation.operationId);
       const join = this.target.readStructuralJoin(operation.operationId);
       if (!call || !join || call.callKey !== joinKey || join.joinKey !== joinKey
         || stableHash(operation.result) !== stableHash(input.result)) {
@@ -293,7 +289,7 @@ export class WorkflowCausalReplay implements Disposable {
     kind: "match";
     sourceScope: WorkflowScopeRecord;
     sourceOperation: WorkflowOperationRecord;
-    sourceCall: WorkflowScopeCallRecord;
+    sourceCall: WorkflowOperationBoundaryRecord;
   } {
     const scopeMatch = this.matchScopePrefix(targetOperation);
     if (scopeMatch.kind === "miss") return scopeMatch;
@@ -303,7 +299,7 @@ export class WorkflowCausalReplay implements Disposable {
       || sourceOperation.semanticInputHash !== targetOperation.semanticInputHash) {
       return miss("operation-changed", targetOperation.path, "operation kind or semantic input changed");
     }
-    const sourceCall = this.source.readScopeCall(sourceOperation.operationId);
+    const sourceCall = this.source.readOperationBoundary(sourceOperation.operationId);
     if (!sourceCall) return miss("source-prefix-ended", targetOperation.path, "source operation has no committed call");
     if (sourceCall.outcome !== "success" || sourceOperation.status !== "completed") {
       return miss("source-failed", targetOperation.path, "source operation did not complete successfully");
@@ -349,8 +345,8 @@ export class WorkflowCausalReplay implements Disposable {
       if (!targetPrior || !sourcePrior) {
         return miss("scope-prefix-changed", targetOperation.path, "causal scope prefix is incomplete");
       }
-      const targetCall = this.target.readScopeCall(targetPrior.operationId);
-      const sourceCall = this.source.readScopeCall(sourcePrior.operationId);
+      const targetCall = this.target.readOperationBoundary(targetPrior.operationId);
+      const sourceCall = this.source.readOperationBoundary(sourcePrior.operationId);
       if (!targetCall || !sourceCall || !targetCall.replay
         || targetCall.replay.sourceRunId !== sourceRunId
         || targetCall.replay.sourceOperationId !== sourcePrior.operationId
@@ -368,13 +364,13 @@ export class WorkflowCausalReplay implements Disposable {
   private matchSourceJoin(
     operation: WorkflowOperationRecord,
     target: WorkflowStructuralJoinCompletion & { joinKey: string },
-  ): NonNullable<WorkflowScopeCallRecord["replay"]> | undefined {
+  ): NonNullable<WorkflowOperationBoundaryRecord["replay"]> | undefined {
     const scopeMatch = this.matchScopePrefix(operation);
     if (scopeMatch.kind === "miss") return undefined;
     const sourceOperation = this.source.readOperationAt(scopeMatch.sourceScope.scopeId, operation.cursor);
     if (!sourceOperation || sourceOperation.path !== operation.path || sourceOperation.kind !== operation.kind
       || sourceOperation.semanticInputHash !== operation.semanticInputHash) return undefined;
-    const sourceCall = this.source.readScopeCall(sourceOperation.operationId);
+    const sourceCall = this.source.readOperationBoundary(sourceOperation.operationId);
     const sourceJoin = this.source.readStructuralJoin(sourceOperation.operationId);
     if (!sourceCall || !sourceJoin || sourceCall.outcome !== "success"
       || sourceCall.completionAuthority !== "structural-join"
@@ -396,7 +392,7 @@ export class WorkflowCausalReplay implements Disposable {
     operation: WorkflowOperationRecord,
     request: WorkflowReplayCallRequest,
   ): WorkflowReplayHit {
-    const call = this.target.readScopeCall(operation.operationId);
+    const call = this.target.readOperationBoundary(operation.operationId);
     if (!call?.replay || call.replay.sourceRunId !== this.source.readRun().runId
       || call.semanticKey !== request.semanticKey || call.replayPolicy !== request.replayPolicy
       || call.completionAuthority !== request.completionAuthority || operation.result === undefined) {

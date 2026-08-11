@@ -243,6 +243,7 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
         }),
         outputSchemaHash: finish.outputSchemaHash,
         finishSchemaHash: finish.schemaHash,
+        evidenceIndexHash: evidence.hash,
         output: structuredClone(finish.value) as JsonObject,
         handoff: finish.handoff,
         committedAt: finish.committedAt,
@@ -364,7 +365,7 @@ export class WorkflowProductionAskExecutor implements WorkflowAskExecutor {
     if (interaction.status === "answered" && interaction.response !== undefined) {
       return {
         response: structuredClone(interaction.response),
-        approvalId: interaction.interactionId,
+        responseId: interaction.interactionId,
       };
     }
     if (interaction.status !== "waiting") {

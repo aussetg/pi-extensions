@@ -55,8 +55,7 @@ export function workflowRunSignal(
     || run.attention.length > 0;
 
   let headline: string;
-  if (interaction?.kind === "apply") headline = "approval needed";
-  else if (interaction?.kind === "ask") headline = interaction.title
+  if (interaction?.kind === "ask") headline = interaction.title
     ? `${clean(interaction.title, 192)} · response needed`
     : "response needed";
   else if (run.status === "paused") headline = current
@@ -81,13 +80,8 @@ export function workflowRunSignal(
   } else headline = run.status;
 
   let detail: string | undefined;
-  if (interaction?.kind === "apply") {
-    detail = [candidateAttentionDetail(run), "/flow to review"]
-      .filter((value): value is string => Boolean(value))
-      .join(" · ");
-  } else if (requiresAttention) {
-    detail = candidateAttentionDetail(run)
-      ?? distinct(run.attention[0]?.summary, headline);
+  if (requiresAttention) {
+    detail = distinct(run.attention[0]?.summary, headline);
   } else if (run.status === "running") {
     const parts: string[] = [];
     const item = presentation?.items.find(value => value.status === "active");
@@ -329,27 +323,6 @@ function agentProgress(
   if (progress.currentTool) return `using ${clean(progress.currentTool, 128)}`;
   const activity = agent.recentActivity.at(-1)?.summary;
   return activity ? clean(activity, 512) : clean(agent.lastEventType.replaceAll("-", " "), 256);
-}
-
-function candidateAttentionDetail(
-  run: WorkflowRunProjection,
-): string | undefined {
-  const candidate = run.candidates.find(value => value.state === "pending")
-    ?? run.candidates.at(-1);
-  if (!candidate) return undefined;
-  const parts = [
-    `${candidate.changedPathCount} changed path${candidate.changedPathCount === 1 ? "" : "s"}`,
-  ];
-  if (candidate.verification.length) {
-    let passed = 0;
-    for (const verification of candidate.verification) {
-      if (verification.status === "passed") passed++;
-    }
-    parts.push(passed === candidate.verification.length
-      ? "checks passed"
-      : `${passed}/${candidate.verification.length} checks passed`);
-  }
-  return parts.join(" · ");
 }
 
 function operationCount(run: WorkflowRunProjection): number {

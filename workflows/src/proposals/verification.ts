@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import type { HostCommandExecutorDescriptor } from "../commands/executor.js";
-import { deepFreezeJson, scalarLength } from "../definition/canonical-json.js";
+import { deepFreezeJson } from "../definition/canonical-json.js";
 import type { JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
@@ -12,13 +12,13 @@ import {
   normalizeProposalProcessAbsenceEvidence,
   normalizeProposalPublicationManifest,
   normalizeProposalPublicationReceipt,
-  normalizeProposalSelectionRevision,
+  normalizeProposalSelection,
   normalizeProposalVerificationResult,
   type ProposalProcessAbsenceEvidence,
   type ProposalTransitionState,
   type ProposalVerificationResult,
 } from "./handoff-contract.js";
-import { PROPOSAL_CURATION_POLICY_HASH } from "./curation-contract.js";
+import { PROPOSAL_SELECTION_POLICY_HASH } from "./selection-policy.js";
 import { PROPOSAL_PROJECTION_POLICY_HASH } from "./projection-policy.js";
 import {
   PROPOSAL_VERIFICATION_FORMAT_VERSION,
@@ -33,9 +33,6 @@ import {
 
 const HASH = /^sha256:[a-f0-9]{64}$/u;
 const ATTEMPT_ID = /^verification_attempt_[a-f0-9]{32}$/u;
-const OBJECT_ID = /^obj_[a-f0-9]{32}$/u;
-const SELECTION_ID = /^selection_[a-f0-9]{32}$/u;
-const TRANSITION_ID = /^transition_[a-f0-9]{32}$/u;
 const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._:@/+~-]{0,255}$/u;
 
 export interface ProposalVerificationPlannedCheck {
@@ -52,7 +49,6 @@ export interface ProposalVerificationPlan {
   verificationAttemptId: string;
   transitionId: string;
   selectionId: string;
-  selectionRevision: number;
   finalObjectId: string;
   finalObjectReceiptHash: string;
   handoffPolicyHash: string;
@@ -149,14 +145,11 @@ export interface ProposalProcessAbsenceProbeResult {
   checkedAt: string;
 }
 
-export interface ProposalReceiverVerificationReview {
-  format: "pi-workflow-proposal-receiver-verification-review";
+export interface ProposalSettlementReview {
+  format: "pi-workflow-proposal-settlement-review";
   formatVersion: typeof PROPOSAL_VERIFICATION_FORMAT_VERSION;
   transitionId: string;
   selectionId: string;
-  selectionRevision: number;
-  parentSelectionId: string | null;
-  receiverSessionId: string;
   proposalObjectId: string;
   finalObject: {
     objectId: string;
@@ -166,7 +159,7 @@ export interface ProposalReceiverVerificationReview {
   };
   policies: {
     handoffPolicyHash: string;
-    curationPolicyHash: string;
+    selectionPolicyHash: string;
     projectionPolicyHash: string;
     verificationPolicyHash: string;
     verificationProfileHash: string;
@@ -182,7 +175,6 @@ export interface ProposalReceiverVerificationReview {
     mode: number | null;
     entryReceiptHash: string;
   }>;
-  artifactSelectionHashes: string[];
   publisherEvidence: {
     manifestHash: string;
     publicationAttemptId: string;
@@ -203,8 +195,7 @@ export interface ProposalReceiverVerificationReview {
   };
   verification: ProposalVerificationResult;
   processAbsence: ProposalProcessAbsenceEvidence | null;
-  readyForAcknowledgement: boolean;
-  allowedDispositions: Array<"acknowledge" | "reject" | "revise">;
+  readyForSettlement: boolean;
   proposalPathExposed: false;
   fileContentsIncluded: false;
   reviewHash: string;
@@ -300,11 +291,8 @@ export function createProposalVerificationPlan(input: {
 }): ProposalVerificationPlan {
   const profile = normalizeProposalVerificationProfile(input.profile);
   const state = input.state;
-  const selection = state.selections.at(-1);
-  const objects = selection
-    ? state.selectionObjects.find(entry =>
-        entry.selectionId === selection.selectionId)
-    : undefined;
+  const selection = state.selection;
+  const objects = state.selectionObjects ?? undefined;
   const finalReceipt = objects
     ? state.objectReceipts.find(entry =>
         entry.objectId === objects.finalObject.objectId)
@@ -314,7 +302,7 @@ export function createProposalVerificationPlan(input: {
         entry.selectionId === selection.selectionId)
     : undefined;
   if (
-    state.status !== "curating"
+    state.status !== "projecting"
     || !selection
     || !objects
     || !finalReceipt
@@ -348,7 +336,6 @@ export function createProposalVerificationPlan(input: {
     verificationAttemptId,
     transitionId: state.reservation.transitionId,
     selectionId: selection.selectionId,
-    selectionRevision: selection.revision,
     finalObjectId: objects.finalObject.objectId,
     finalObjectReceiptHash: finalReceipt.receiptHash,
     handoffPolicyHash: state.reservation.policyHash,
@@ -543,19 +530,18 @@ export function createProposalVerificationBoundary(input: {
   }, input.plan);
 }
 
-export function createProposalReceiverVerificationReview(
+export function createProposalSettlementReview(
   state: ProposalTransitionState,
-  selectionIdInput?: string,
-): ProposalReceiverVerificationReview {
-  const selection = selectionIdInput
-    ? state.selections.find(entry => entry.selectionId === selectionIdInput)
-    : state.selections.at(-1);
+): ProposalSettlementReview {
+  const selection = state.selection;
   if (!selection) {
     throw new TypeError("Proposal verification review has no selection");
   }
-  const normalizedSelection = normalizeProposalSelectionRevision(selection);
-  const objects = state.selectionObjects.find(entry =>
-    entry.selectionId === normalizedSelection.selectionId);
+  const normalizedSelection = normalizeProposalSelection(selection);
+  const objects = state.selectionObjects?.selectionId
+      === normalizedSelection.selectionId
+    ? state.selectionObjects
+    : undefined;
   const manifestInput = state.publicationManifests.find(entry =>
     entry.selectionId === normalizedSelection.selectionId);
   const receiptInput = manifestInput
@@ -599,8 +585,7 @@ export function createProposalReceiverVerificationReview(
     ? normalizeProposalProcessAbsenceEvidence(processInput)
     : null;
   if (
-    manifest.selectionRevision !== normalizedSelection.revision
-    || manifest.finalBindingHash !== objects.finalObject.bindingHash
+    manifest.finalBindingHash !== objects.finalObject.bindingHash
     || finalReceipt.objectId !== objects.finalObject.objectId
     || !finalReceipt.readOnly
     || inspection.finalObjectReceiptHash !== finalReceipt.receiptHash
@@ -642,7 +627,7 @@ export function createProposalReceiverVerificationReview(
       entryReceiptHash: receipt.entryReceiptHash,
     };
   });
-  const readyForAcknowledgement = verification.outcome === "passed"
+  const readyForSettlement = verification.outcome === "passed"
     && inspection.outcome === "passed"
     && inspection.selectedStatesMatch
     && inspection.unselectedProposalStateAbsent
@@ -650,19 +635,11 @@ export function createProposalReceiverVerificationReview(
     && processAbsence?.complete === true
     && processAbsence.entries.every(entry =>
       entry.absent && entry.residentPids.length === 0);
-  const allowedDispositions:
-  Array<"acknowledge" | "reject" | "revise"> =
-    readyForAcknowledgement
-      ? ["acknowledge", "reject", "revise"]
-      : ["reject", "revise"];
   const body = {
-    format: "pi-workflow-proposal-receiver-verification-review" as const,
+    format: "pi-workflow-proposal-settlement-review" as const,
     formatVersion: PROPOSAL_VERIFICATION_FORMAT_VERSION,
     transitionId: state.reservation.transitionId,
     selectionId: normalizedSelection.selectionId,
-    selectionRevision: normalizedSelection.revision,
-    parentSelectionId: normalizedSelection.parentSelectionId,
-    receiverSessionId: normalizedSelection.receiverSessionId,
     proposalObjectId: normalizedSelection.proposalObjectId,
     finalObject: {
       objectId: finalReceipt.objectId,
@@ -672,15 +649,12 @@ export function createProposalReceiverVerificationReview(
     },
     policies: {
       handoffPolicyHash: state.reservation.policyHash,
-      curationPolicyHash: PROPOSAL_CURATION_POLICY_HASH,
+      selectionPolicyHash: PROPOSAL_SELECTION_POLICY_HASH,
       projectionPolicyHash: PROPOSAL_PROJECTION_POLICY_HASH,
       verificationPolicyHash: PROPOSAL_VERIFICATION_POLICY_HASH,
       verificationProfileHash: verification.profileHash,
     },
     projectedDelta,
-    artifactSelectionHashes: normalizedSelection.artifactSelections
-      .map(entry => entry.selectionHash)
-      .sort(),
     publisherEvidence: {
       manifestHash: manifest.manifestHash,
       publicationAttemptId: publication.publicationAttemptId,
@@ -702,15 +676,14 @@ export function createProposalReceiverVerificationReview(
     },
     verification,
     processAbsence,
-    readyForAcknowledgement,
-    allowedDispositions,
+    readyForSettlement,
     proposalPathExposed: false as const,
     fileContentsIncluded: false as const,
   };
   const review = {
     ...body,
     reviewHash: stableHash({
-      format: "pi-workflow-proposal-receiver-verification-review-hash",
+      format: "pi-workflow-proposal-settlement-review-hash",
       value: body,
     }),
   };
@@ -718,11 +691,11 @@ export function createProposalReceiverVerificationReview(
     Buffer.byteLength(stableJson(review), "utf8")
       > PROPOSAL_VERIFICATION_LIMITS.maximumReviewBytes
   ) {
-    throw new TypeError("Proposal receiver verification review is too large");
+    throw new TypeError("Proposal settlement review is too large");
   }
   return deepFreezeJson(
     review as unknown as JsonValue,
-  ) as unknown as ProposalReceiverVerificationReview;
+  ) as unknown as ProposalSettlementReview;
 }
 
 export function proposalVerificationResultFromBoundary(input: {
@@ -916,35 +889,6 @@ function isoTime(value: unknown, label: string): void {
     || new Date(value).toISOString() !== value
   ) {
     throw new TypeError(`${label} is invalid`);
-  }
-}
-
-export function assertProposalVerificationSummary(
-  value: string,
-): string {
-  if (
-    typeof value !== "string"
-    || value.length === 0
-    || value.includes("\0")
-    || scalarLength(value)
-      > PROPOSAL_VERIFICATION_LIMITS.maximumSummaryScalars
-  ) {
-    throw new TypeError("Proposal verification disposition summary is invalid");
-  }
-  return value;
-}
-
-export function assertProposalVerificationIdentity(input: {
-  transitionId: string;
-  selectionId: string;
-  finalObjectId: string;
-}): void {
-  if (
-    !TRANSITION_ID.test(input.transitionId)
-    || !SELECTION_ID.test(input.selectionId)
-    || !OBJECT_ID.test(input.finalObjectId)
-  ) {
-    throw new TypeError("Proposal verification identity is invalid");
   }
 }
 

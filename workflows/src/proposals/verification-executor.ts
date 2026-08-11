@@ -105,7 +105,7 @@ implements ProposalCleanVerificationExecutor {
             `flow_${input.plan.transitionId.slice("transition_".length)}`,
           operationPath:
             `proposal/${input.plan.selectionId}/verify:${planned.name}`,
-          attempt: input.plan.selectionRevision,
+          attempt: 1,
           executionId: verificationExecutionId(
             input.plan,
             planned.name,

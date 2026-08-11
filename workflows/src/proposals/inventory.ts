@@ -38,8 +38,6 @@ import {
 } from "../workspaces/btrfs-native.js";
 import { sha256, stableHash } from "../utils/hashes.js";
 
-const HASH = /^sha256:[a-f0-9]{64}$/u;
-
 export interface ProposalComparisonReceipt {
   format: "pi-workflow-proposal-comparison-receipt";
   formatVersion: 1;
@@ -182,80 +180,6 @@ export function createProposalInventoryEvidence(input: {
     }),
     comparisonReceipt,
   };
-}
-
-export function validateProposalComparisonReceipt(
-  input: unknown,
-  binding: {
-    request: BtrfsNoDataSendRequest;
-    collectorReceipt: ProposalCollectorReceipt;
-    parserReceipt: BtrfsNoDataSendParserReceipt;
-    delta: BtrfsNormalizedDelta;
-  },
-): ProposalComparisonReceipt {
-  if (!input || typeof input !== "object" || Array.isArray(input)) {
-    throw new TypeError("Proposal comparison receipt is invalid");
-  }
-  const value = input as ProposalComparisonReceipt;
-  const request = validateBtrfsNoDataSendRequest(binding.request);
-  const collector = normalizeProposalCollectorReceipt(
-    binding.collectorReceipt,
-    request,
-  );
-  const keys = [
-    "candidatePathCount",
-    "collectorReceiptHash",
-    "comparedAt",
-    "comparisonHash",
-    "complete",
-    "deltaHash",
-    "dependencyGraphHash",
-    "format",
-    "formatVersion",
-    "inventoryEntryCount",
-    "parserReceiptHash",
-    "policyHash",
-    "productionAdmission",
-    "proposalObjectId",
-    "receiptHash",
-    "rootProposalHash",
-    "rootSemanticsEqual",
-    "rootSourceHash",
-    "sourceObjectId",
-    "stateReaderSha256",
-    "transitionId",
-  ];
-  if (
-    Object.keys(value).sort().join(",") !== keys.sort().join(",")
-    || value.format !== "pi-workflow-proposal-comparison-receipt"
-    || value.formatVersion !== 1
-    || value.transitionId !== request.transitionId
-    || value.sourceObjectId !== request.sourceObjectName
-    || value.proposalObjectId !== request.targetObjectName
-    || value.policyHash !== PROPOSAL_INVENTORY_POLICY_HASH
-    || value.collectorReceiptHash !== collector.receiptHash
-    || value.parserReceiptHash !== binding.parserReceipt.receiptHash
-    || value.stateReaderSha256 !== binding.delta.stateReader.helperSha256
-    || value.deltaHash !== binding.delta.deltaHash
-    || value.comparisonHash !== binding.delta.comparisonHash
-    || !HASH.test(value.rootSourceHash)
-    || value.rootSourceHash !== value.rootProposalHash
-    || value.rootSemanticsEqual !== true
-    || value.candidatePathCount !== binding.delta.candidatePathCount
-    || value.inventoryEntryCount !== binding.delta.entries.length
-    || !HASH.test(value.dependencyGraphHash)
-    || value.complete !== true
-    || value.productionAdmission !== false
-    || !HASH.test(value.receiptHash)
-  ) {
-    throw new TypeError("Proposal comparison receipt changed");
-  }
-  exactTime(value.comparedAt);
-  const { receiptHash, ...body } = value;
-  if (receiptHash !== stableHash(body)) {
-    throw new TypeError("Proposal comparison receipt hash changed");
-  }
-  return structuredClone(value);
 }
 
 export function proposalPathStateFromBtrfs(

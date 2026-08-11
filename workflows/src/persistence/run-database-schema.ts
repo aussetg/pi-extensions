@@ -1,7 +1,8 @@
 export const WORKFLOW_RUN_DATABASE_BUSY_TIMEOUT_MS = 5_000;
+export const WORKFLOW_RUN_DATABASE_FORMAT_VERSION = 1 as const;
 
 /**
- * Semantic store for receiver-acknowledged proposal handoff.
+ * Semantic store for host-settled proposal state.
  *
  * This is deliberately a separate SQLite format from the per-run execution
  * database below. It has no candidate, workspace-mutation, or migration
@@ -10,15 +11,15 @@ export const WORKFLOW_RUN_DATABASE_BUSY_TIMEOUT_MS = 5_000;
  */
 export const WORKFLOW_PROPOSAL_DATABASE_FORMAT =
   "pi-workflow-proposal-database" as const;
-export const WORKFLOW_PROPOSAL_DATABASE_FORMAT_VERSION = 4 as const;
+export const WORKFLOW_PROPOSAL_DATABASE_FORMAT_VERSION = 6 as const;
 
 export const WORKFLOW_PROPOSAL_DATABASE_SQL = String.raw`
 CREATE TABLE proposal_database_metadata (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   format TEXT NOT NULL CHECK (format = 'pi-workflow-proposal-database'),
-    format_version INTEGER NOT NULL CHECK (format_version = 4),
+    format_version INTEGER NOT NULL CHECK (format_version = 6),
   policy_hash TEXT NOT NULL,
-  curation_policy_hash TEXT NOT NULL,
+  selection_policy_hash TEXT NOT NULL,
   settlement_policy_hash TEXT NOT NULL,
     live_apply_policy_hash TEXT NOT NULL,
   created_at TEXT NOT NULL
@@ -69,7 +70,7 @@ CREATE TABLE proposal_transitions (
   project_id TEXT NOT NULL
     REFERENCES managed_projects(project_id) ON DELETE RESTRICT,
   status TEXT NOT NULL CHECK (status IN (
-    'preparing', 'proposal-ready', 'curating',
+    'preparing', 'proposal-ready', 'projecting',
     'physical-ready', 'accepted', 'rejected'
   )),
   semantic_revision INTEGER NOT NULL CHECK (semantic_revision >= 0),
@@ -99,8 +100,6 @@ CREATE TABLE proposal_object_bindings (
   transition_id TEXT NOT NULL
     REFERENCES proposal_transitions(transition_id) ON DELETE RESTRICT,
   role TEXT NOT NULL CHECK (role IN ('W', 'P', 'C', 'F')),
-  selection_revision INTEGER
-    CHECK (selection_revision IS NULL OR selection_revision >= 1),
   selection_id TEXT,
   source_object_id TEXT NOT NULL,
   expected_read_only INTEGER NOT NULL CHECK (expected_read_only IN (0, 1)),
@@ -113,17 +112,17 @@ CREATE TABLE proposal_object_bindings (
   receipted_at TEXT,
   CHECK (
     (role IN ('W', 'P')
-      AND selection_revision IS NULL AND selection_id IS NULL)
+      AND selection_id IS NULL)
     OR
     (role IN ('C', 'F')
-      AND selection_revision IS NOT NULL AND selection_id IS NOT NULL)
+      AND selection_id IS NOT NULL)
   ),
   CHECK ((receipt_hash IS NULL) = (receipt_json IS NULL)),
   CHECK ((receipt_hash IS NULL) = (receipted_at IS NULL)),
-  UNIQUE (transition_id, role, selection_revision)
+  UNIQUE (transition_id, role)
 ) STRICT;
 CREATE INDEX proposal_object_bindings_transition
-  ON proposal_object_bindings(transition_id, role, selection_revision);
+  ON proposal_object_bindings(transition_id, role);
 
 CREATE TABLE proposal_artifacts (
   digest TEXT PRIMARY KEY,
@@ -183,83 +182,14 @@ CREATE INDEX proposal_inventory_index_operation
 CREATE INDEX proposal_inventory_index_protected
   ON proposal_inventory_index(transition_id, protected, ordinal);
 
-CREATE TABLE proposal_curation_tool_receipts (
-  transition_id TEXT NOT NULL
-    REFERENCES proposal_inventories(transition_id) ON DELETE RESTRICT,
-  target_selection_revision INTEGER NOT NULL
-    CHECK (target_selection_revision >= 1),
-  sequence INTEGER NOT NULL CHECK (sequence >= 0),
-  tool_call_id TEXT NOT NULL UNIQUE,
-  actor_session_id TEXT NOT NULL,
-  actor_turn_id TEXT NOT NULL,
-  tool_name TEXT NOT NULL CHECK (tool_name IN (
-    'changes.list', 'changes.stat', 'changes.read', 'changes.diff',
-    'changes.promote', 'changes.publish_artifact',
-    'changes.discard', 'changes.defer'
-  )),
-  binding_hash TEXT NOT NULL,
-  request_hash TEXT NOT NULL,
-  response_hash TEXT NOT NULL,
-  receipt_hash TEXT NOT NULL UNIQUE,
-  receipt_json TEXT NOT NULL CHECK (json_valid(receipt_json)),
-  recorded_at TEXT NOT NULL,
-  PRIMARY KEY (transition_id, target_selection_revision, sequence)
-) STRICT;
-CREATE INDEX proposal_curation_tool_receipts_actor_turn
-  ON proposal_curation_tool_receipts(
-    transition_id, target_selection_revision,
-    actor_session_id, actor_turn_id, sequence
-  );
-CREATE INDEX proposal_curation_tool_receipts_tool
-  ON proposal_curation_tool_receipts(
-    transition_id, target_selection_revision, tool_name, sequence
-  );
-
-CREATE TABLE proposal_curation_decisions (
-  decision_id TEXT PRIMARY KEY,
-  transition_id TEXT NOT NULL,
-  target_selection_revision INTEGER NOT NULL CHECK (
-    target_selection_revision >= 1
-  ),
-  receipt_sequence INTEGER NOT NULL CHECK (receipt_sequence >= 0),
-  tool_call_id TEXT NOT NULL UNIQUE
-    REFERENCES proposal_curation_tool_receipts(tool_call_id)
-      ON DELETE RESTRICT,
-  decision_kind TEXT NOT NULL CHECK (
-    decision_kind IN ('project', 'artifact')
-  ),
-  action TEXT NOT NULL CHECK (action IN (
-    'promote', 'publish-artifact', 'discard', 'defer'
-  )),
-  scope TEXT NOT NULL CHECK (scope IN ('exact', 'prefix')),
-  path TEXT NOT NULL,
-  change_ids_json TEXT NOT NULL CHECK (json_valid(change_ids_json)),
-  decision_hash TEXT NOT NULL UNIQUE,
-  decision_json TEXT NOT NULL CHECK (json_valid(decision_json)),
-  recorded_at TEXT NOT NULL,
-  FOREIGN KEY (
-    transition_id, target_selection_revision, receipt_sequence
-  ) REFERENCES proposal_curation_tool_receipts(
-    transition_id, target_selection_revision, sequence
-  ) ON DELETE RESTRICT
-) STRICT;
-CREATE INDEX proposal_curation_decisions_revision
-  ON proposal_curation_decisions(
-    transition_id, target_selection_revision, receipt_sequence
-  );
-CREATE INDEX proposal_curation_decisions_path
-  ON proposal_curation_decisions(
-    transition_id, target_selection_revision, path, receipt_sequence
-  );
-
 CREATE TABLE proposal_state_records (
   transition_id TEXT NOT NULL
     REFERENCES proposal_transitions(transition_id) ON DELETE RESTRICT,
   family TEXT NOT NULL CHECK (family IN (
-    'status-transition', 'object-receipt', 'message', 'selection',
+    'status-transition', 'object-receipt', 'selection',
     'selection-objects', 'publication-manifest', 'publication-receipt',
     'final-inspection', 'verification', 'process-absence',
-    'acknowledgement', 'failure', 'committed-command'
+    'failure', 'committed-command'
   )),
   ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
   record_id TEXT NOT NULL,
@@ -280,10 +210,9 @@ CREATE TABLE proposal_command_attempts (
   command_id TEXT NOT NULL,
   command_hash TEXT NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN (
-    'record-message', 'record-object', 'record-inventory',
-    'record-selection', 'record-publication', 'record-final-inspection',
-    'record-verification', 'record-process-absence',
-    'mark-physical-ready', 'record-acknowledgement', 'settle', 'reject'
+    'record-object', 'record-inventory', 'record-publication',
+    'record-final-inspection', 'record-verification',
+    'record-process-absence', 'mark-physical-ready', 'settle', 'reject'
   )),
   attempt_json TEXT NOT NULL CHECK (json_valid(attempt_json)),
   result_json TEXT NOT NULL CHECK (json_valid(result_json)),
@@ -300,46 +229,6 @@ CREATE INDEX proposal_command_attempts_command
 CREATE INDEX proposal_command_attempts_kind
   ON proposal_command_attempts(transition_id, kind, ordinal);
 
-CREATE TABLE proposal_selection_decisions (
-  transition_id TEXT NOT NULL
-    REFERENCES proposal_transitions(transition_id) ON DELETE RESTRICT,
-  selection_revision INTEGER NOT NULL CHECK (selection_revision >= 1),
-  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
-  decision_kind TEXT NOT NULL CHECK (decision_kind IN ('project', 'artifact')),
-  decision_id TEXT NOT NULL,
-  action TEXT NOT NULL CHECK (action IN (
-    'promote', 'discard', 'defer', 'protected', 'publish-artifact'
-  )),
-  scope TEXT NOT NULL CHECK (scope IN ('exact', 'prefix')),
-  path TEXT NOT NULL,
-  change_count INTEGER NOT NULL CHECK (change_count >= 1),
-  decision_hash TEXT NOT NULL,
-  PRIMARY KEY (transition_id, selection_revision, ordinal),
-  UNIQUE (transition_id, selection_revision, decision_id)
-) STRICT;
-CREATE INDEX proposal_selection_decisions_path
-  ON proposal_selection_decisions(
-    transition_id, selection_revision, path, ordinal
-  );
-
-CREATE TABLE proposal_message_deliveries (
-  delivery_id TEXT PRIMARY KEY,
-  transition_id TEXT NOT NULL
-    REFERENCES proposal_transitions(transition_id) ON DELETE RESTRICT,
-  message_id TEXT NOT NULL,
-  recipient_role TEXT NOT NULL CHECK (recipient_role IN ('producer', 'receiver')),
-  recipient_session_id TEXT NOT NULL,
-  attempt_id TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('pending', 'delivered', 'failed')),
-  delivery_hash TEXT NOT NULL,
-  delivery_json TEXT NOT NULL CHECK (json_valid(delivery_json)),
-  recorded_at TEXT NOT NULL
-) STRICT;
-CREATE INDEX proposal_message_deliveries_message
-  ON proposal_message_deliveries(transition_id, message_id, recorded_at);
-CREATE INDEX proposal_message_deliveries_attempt
-  ON proposal_message_deliveries(transition_id, attempt_id, recorded_at);
-
 CREATE TABLE proposal_settlements (
   settlement_id TEXT PRIMARY KEY,
   transition_id TEXT NOT NULL UNIQUE
@@ -348,15 +237,6 @@ CREATE TABLE proposal_settlements (
     REFERENCES managed_projects(project_id) ON DELETE RESTRICT,
   settlement_hash TEXT NOT NULL UNIQUE,
   settlement_json TEXT NOT NULL CHECK (json_valid(settlement_json)),
-  settled_at TEXT NOT NULL
-) STRICT;
-
-CREATE TABLE proposal_published_artifacts (
-  transition_id TEXT PRIMARY KEY
-    REFERENCES proposal_settlements(transition_id) ON DELETE RESTRICT,
-  selection_id TEXT NOT NULL,
-  publication_hash TEXT NOT NULL UNIQUE,
-  record_json TEXT NOT NULL CHECK (json_valid(record_json)),
   settled_at TEXT NOT NULL
 ) STRICT;
 
@@ -378,7 +258,7 @@ CREATE TABLE proposal_recoveries (
     REFERENCES proposal_transitions(transition_id) ON DELETE RESTRICT,
   classification TEXT NOT NULL CHECK (classification IN (
     'absent', 'resume-preparing', 'proposal-unresolved',
-    'resume-curating', 'resume-settlement', 'accepted',
+    'resume-projecting', 'resume-settlement', 'accepted',
     'retained-rejected', 'unresolved-physical-work',
     'orphaned-physical-object'
   )),
@@ -481,6 +361,13 @@ CREATE TABLE proposal_live_application_history (
 `;
 
 export const WORKFLOW_RUN_DATABASE_SQL = String.raw`
+CREATE TABLE run_database_metadata (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  format TEXT NOT NULL CHECK (format = 'pi-workflow-run-database'),
+  format_version INTEGER NOT NULL CHECK (format_version = 1),
+  created_at TEXT NOT NULL
+) STRICT;
+
 CREATE TABLE runs (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   run_id TEXT NOT NULL UNIQUE,
@@ -633,7 +520,6 @@ CREATE TABLE events (
   type TEXT NOT NULL,
   operation_id TEXT REFERENCES operations(operation_id) DEFERRABLE INITIALLY DEFERRED,
   scope_id TEXT REFERENCES scopes(scope_id) DEFERRABLE INITIALLY DEFERRED,
-  candidate_id TEXT REFERENCES candidates(candidate_id) DEFERRABLE INITIALLY DEFERRED,
   payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
   at TEXT NOT NULL,
   PRIMARY KEY (run_id, sequence),
@@ -641,23 +527,20 @@ CREATE TABLE events (
 ) STRICT;
 CREATE INDEX events_operation_sequence ON events(operation_id, sequence);
 CREATE INDEX events_scope_sequence ON events(scope_id, sequence);
-CREATE INDEX events_candidate_sequence ON events(candidate_id, sequence);
 
 CREATE TABLE human_interactions (
   interaction_id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   operation_id TEXT NOT NULL UNIQUE REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  kind TEXT NOT NULL CHECK (kind IN ('ask', 'apply')),
-  status TEXT NOT NULL CHECK (status IN ('waiting', 'answered', 'approved', 'rejected')),
+  kind TEXT NOT NULL CHECK (kind = 'ask'),
+  status TEXT NOT NULL CHECK (status IN ('waiting', 'answered')),
   challenge_hash TEXT NOT NULL,
   request_json TEXT NOT NULL CHECK (json_valid(request_json)),
   response_json TEXT CHECK (response_json IS NULL OR json_valid(response_json)),
   requested_at TEXT NOT NULL,
   resolved_at TEXT,
   CHECK ((status = 'waiting') = (resolved_at IS NULL)),
-  CHECK ((status = 'answered') = (response_json IS NOT NULL)),
-  CHECK (kind = 'ask' OR status <> 'answered'),
-  CHECK (kind = 'apply' OR status NOT IN ('approved', 'rejected'))
+  CHECK ((status = 'answered') = (response_json IS NOT NULL))
 ) STRICT;
 CREATE INDEX human_interactions_run_status ON human_interactions(run_id, status, requested_at);
 
@@ -665,7 +548,7 @@ CREATE TABLE control_requests (
   request_id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   kind TEXT NOT NULL CHECK (kind IN (
-    'pause', 'resume', 'stop', 'stop-effect', 'ask-response', 'apply-approve', 'apply-reject'
+    'pause', 'resume', 'stop', 'stop-effect', 'ask-response'
   )),
   target_id TEXT,
   challenge_hash TEXT,
@@ -685,7 +568,7 @@ CREATE TABLE scopes (
   parent_scope_id TEXT REFERENCES scopes(scope_id) DEFERRABLE INITIALLY DEFERRED,
   owner_operation_id TEXT REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   path TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('root', 'parallel-branch', 'map-item', 'candidate-body')),
+  kind TEXT NOT NULL CHECK (kind IN ('root', 'parallel-branch', 'map-item')),
   sibling_ordinal INTEGER NOT NULL CHECK (sibling_ordinal >= 0),
   lane_key TEXT,
   seed_key TEXT NOT NULL,
@@ -714,8 +597,8 @@ CREATE TABLE operations (
   cursor INTEGER NOT NULL CHECK (cursor >= 0),
   path TEXT NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN (
-    'parallel', 'map', 'agent', 'command', 'ask', 'measure', 'candidate',
-    'verify', 'accept', 'reject', 'record-experiment', 'apply'
+    'parallel', 'map', 'agent', 'command', 'ask', 'measure',
+    'record-experiment'
   )),
   ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
   source_site TEXT NOT NULL,
@@ -726,7 +609,41 @@ CREATE TABLE operations (
   result_present INTEGER NOT NULL CHECK (result_present IN (0, 1)),
   result_json TEXT CHECK (result_json IS NULL OR json_valid(result_json)),
   failure_json TEXT CHECK (failure_json IS NULL OR json_valid(failure_json)),
+  previous_call_key TEXT,
+  semantic_key TEXT,
   call_key TEXT,
+  completion_authority TEXT CHECK (
+    completion_authority IS NULL
+    OR completion_authority IN ('finish-work', 'host-effect', 'structural-join')
+  ),
+  replay_policy TEXT CHECK (
+    replay_policy IS NULL OR replay_policy IN ('immutable', 'never')
+  ),
+  result_hash TEXT,
+  checkpoint_id TEXT
+    REFERENCES physical_workspace_checkpoints(checkpoint_id)
+    DEFERRABLE INITIALLY DEFERRED,
+  replay_source_run_id TEXT,
+  replay_source_operation_id TEXT,
+  replay_source_scope_path TEXT,
+  replay_source_cursor INTEGER CHECK (
+    replay_source_cursor IS NULL OR replay_source_cursor >= 0
+  ),
+  replay_source_call_key TEXT,
+  settlement_outcome TEXT CHECK (
+    settlement_outcome IS NULL
+    OR settlement_outcome IN ('success', 'failure')
+  ),
+  settlement_semantic_key TEXT,
+  settlement_completion_authority TEXT CHECK (
+    settlement_completion_authority IS NULL
+    OR settlement_completion_authority IN ('finish-work', 'host-effect')
+  ),
+  settlement_replay_policy TEXT CHECK (
+    settlement_replay_policy IS NULL
+    OR settlement_replay_policy IN ('immutable', 'never')
+  ),
+  settled_at TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   ended_at TEXT,
@@ -734,15 +651,62 @@ CREATE TABLE operations (
   UNIQUE (run_id, path),
   UNIQUE (run_id, ordinal),
   UNIQUE (run_id, operation_id),
-  CHECK (result_present = 1 OR result_json IS NULL),
+  UNIQUE (run_id, call_key),
   CHECK ((status = 'completed') = (result_present = 1)),
-  CHECK ((status = 'failed') = (failure_json IS NOT NULL)),
+  CHECK (
+    (result_json IS NOT NULL) = (
+      status = 'completed'
+      OR settlement_outcome = 'success'
+    )
+  ),
+  CHECK (
+    (failure_json IS NOT NULL) = (
+      status = 'failed'
+      OR settlement_outcome = 'failure'
+    )
+  ),
   CHECK ((status IN ('completed', 'failed')) = (call_key IS NOT NULL)),
-  CHECK ((status IN ('running', 'waiting')) = (ended_at IS NULL))
+  CHECK ((status IN ('running', 'waiting')) = (ended_at IS NULL)),
+  CHECK (
+    (call_key IS NULL) = (previous_call_key IS NULL)
+    AND (call_key IS NULL) = (semantic_key IS NULL)
+    AND (call_key IS NULL) = (completion_authority IS NULL)
+    AND (call_key IS NULL) = (replay_policy IS NULL)
+    AND (call_key IS NULL) = (result_hash IS NULL)
+  ),
+  CHECK (
+    (replay_source_run_id IS NULL) = (replay_source_operation_id IS NULL)
+    AND (replay_source_run_id IS NULL) = (replay_source_scope_path IS NULL)
+    AND (replay_source_run_id IS NULL) = (replay_source_cursor IS NULL)
+    AND (replay_source_run_id IS NULL) = (replay_source_call_key IS NULL)
+  ),
+  CHECK (
+    (settlement_outcome IS NULL) = (settled_at IS NULL)
+    AND (settlement_outcome IS NULL) = (settlement_semantic_key IS NULL)
+    AND (settlement_outcome IS NULL)
+      = (settlement_completion_authority IS NULL)
+    AND (settlement_outcome IS NULL)
+      = (settlement_replay_policy IS NULL)
+    AND (
+      settlement_outcome IS NULL
+      OR settlement_outcome = 'success'
+        AND result_json IS NOT NULL
+        AND failure_json IS NULL
+      OR settlement_outcome = 'failure'
+        AND result_json IS NULL
+        AND failure_json IS NOT NULL
+    )
+  )
 ) STRICT;
 CREATE INDEX operations_scope_cursor ON operations(scope_id, cursor);
 CREATE INDEX operations_run_ordinal ON operations(run_id, ordinal);
 CREATE INDEX operations_run_status ON operations(run_id, status, ordinal);
+CREATE INDEX operations_replay_source
+  ON operations(
+    replay_source_run_id,
+    replay_source_scope_path,
+    replay_source_cursor
+  );
 
 CREATE TABLE agent_handoffs (
   operation_id TEXT PRIMARY KEY REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
@@ -753,6 +717,10 @@ CREATE TABLE agent_handoffs (
   instruction_hash TEXT NOT NULL,
   output_schema_hash TEXT NOT NULL,
   finish_schema_hash TEXT NOT NULL,
+  evidence_index_hash TEXT NOT NULL,
+  checkpoint_id TEXT
+    REFERENCES physical_workspace_checkpoints(checkpoint_id)
+    DEFERRABLE INITIALLY DEFERRED,
   output_json TEXT NOT NULL CHECK (json_valid(output_json)),
   output_hash TEXT NOT NULL,
   handoff TEXT NOT NULL,
@@ -769,6 +737,7 @@ CREATE TABLE scope_workspaces (
   run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   object_id TEXT NOT NULL,
   fork_checkpoint_id TEXT REFERENCES physical_workspace_checkpoints(checkpoint_id) DEFERRABLE INITIALLY DEFERRED,
+  current_checkpoint_id TEXT REFERENCES physical_workspace_checkpoints(checkpoint_id) DEFERRABLE INITIALLY DEFERRED,
   state TEXT NOT NULL CHECK (state IN ('mutable', 'dormant', 'retired')),
   authority_hash TEXT NOT NULL,
   created_at TEXT NOT NULL,
@@ -814,7 +783,14 @@ CREATE TABLE workspace_checkpoint_roots (
 CREATE TABLE workspace_edges (
   edge_id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  kind TEXT NOT NULL CHECK (kind IN ('fork', 'derive', 'checkpoint', 'join', 'restore')),
+  kind TEXT NOT NULL CHECK (kind IN (
+    'sequential',
+    'fork',
+    'join-evidence',
+    'join',
+    'replay',
+    'restore'
+  )),
   operation_id TEXT NOT NULL REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   parent_scope_id TEXT NOT NULL REFERENCES scopes(scope_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   child_scope_id TEXT REFERENCES scopes(scope_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
@@ -829,24 +805,6 @@ CREATE TABLE workspace_edges (
 ) STRICT;
 CREATE INDEX workspace_edges_operation_kind
   ON workspace_edges(operation_id, kind, edge_id);
-
-CREATE TABLE effect_settlements (
-  operation_id TEXT PRIMARY KEY REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  semantic_key TEXT NOT NULL,
-  outcome TEXT NOT NULL CHECK (outcome IN ('success', 'failure')),
-  completion_authority TEXT NOT NULL CHECK (completion_authority IN ('finish-work', 'host-effect')),
-  replay_policy TEXT NOT NULL CHECK (replay_policy IN ('immutable', 'workspace', 'never')),
-  result_json TEXT CHECK (result_json IS NULL OR json_valid(result_json)),
-  failure_json TEXT CHECK (failure_json IS NULL OR json_valid(failure_json)),
-  post_workspace_checkpoint_id TEXT REFERENCES workspace_checkpoints(checkpoint_id) DEFERRABLE INITIALLY DEFERRED,
-  settled_at TEXT NOT NULL,
-  CHECK ((outcome = 'success') = (result_json IS NOT NULL)),
-  CHECK ((outcome = 'failure') = (failure_json IS NOT NULL)),
-  CHECK (outcome = 'success' OR replay_policy = 'never'),
-  CHECK ((replay_policy = 'workspace') = (post_workspace_checkpoint_id IS NOT NULL))
-) STRICT;
-CREATE INDEX effect_settlements_run_time ON effect_settlements(run_id, settled_at, operation_id);
 
 CREATE TABLE artifacts (
   digest TEXT PRIMARY KEY,
@@ -876,7 +834,7 @@ CREATE TABLE attempts (
   run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   operation_id TEXT NOT NULL REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   number INTEGER NOT NULL CHECK (number >= 1),
-  effect TEXT NOT NULL CHECK (effect IN ('agent', 'command', 'measurement', 'verification', 'apply')),
+  effect TEXT NOT NULL CHECK (effect IN ('agent', 'command')),
   execution_id TEXT,
   status TEXT NOT NULL CHECK (status IN ('running', 'waiting', 'completed', 'failed', 'stopped', 'cancelled')),
   usage_json TEXT NOT NULL CHECK (json_valid(usage_json)),
@@ -950,13 +908,13 @@ CREATE TABLE subvolume_actions (
   source_read_only INTEGER NOT NULL CHECK (source_read_only IN (0, 1)),
   source_authority_hash TEXT NOT NULL,
   target_role TEXT NOT NULL CHECK (target_role IN (
-    'launch', 'workspace', 'checkpoint', 'candidate', 'pre-apply', 'replay'
+    'launch', 'workspace', 'checkpoint'
   )),
   target_lifecycle TEXT NOT NULL CHECK (target_lifecycle IN ('active', 'retained')),
   target_name TEXT NOT NULL,
   requested_read_only INTEGER NOT NULL CHECK (requested_read_only IN (0, 1)),
   owner_kind TEXT NOT NULL CHECK (owner_kind IN (
-    'launch', 'operation', 'workspace-epoch', 'checkpoint', 'candidate', 'apply', 'run-deletion'
+    'launch', 'operation', 'checkpoint', 'run-deletion'
   )),
   owner_id TEXT NOT NULL,
   syscall_errno INTEGER CHECK (syscall_errno IS NULL OR (syscall_errno >= 0 AND syscall_errno <= 4096)),
@@ -990,7 +948,7 @@ CREATE TABLE subvolume_objects (
   object_id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   role TEXT NOT NULL CHECK (role IN (
-    'launch', 'workspace', 'checkpoint', 'candidate', 'pre-apply', 'replay'
+    'launch', 'workspace', 'checkpoint'
   )),
   lifecycle TEXT NOT NULL CHECK (lifecycle IN (
     'active', 'retained', 'delete-pending', 'deleted', 'quarantined'
@@ -1064,69 +1022,12 @@ CREATE TABLE project_bindings (
   CHECK (storage_metadata_uuid = live_metadata_uuid)
 ) STRICT;
 
-CREATE TABLE workspace_checkpoints (
-  checkpoint_id TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  operation_id TEXT NOT NULL REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  workspace_id TEXT NOT NULL,
-  source_epoch INTEGER NOT NULL CHECK (source_epoch >= 1),
-  source_object_id TEXT NOT NULL REFERENCES subvolume_objects(object_id) DEFERRABLE INITIALLY DEFERRED,
-  mutation_head TEXT NOT NULL,
-  checkpoint_object_id TEXT NOT NULL UNIQUE REFERENCES subvolume_objects(object_id) DEFERRABLE INITIALLY DEFERRED,
-  lineage_hash TEXT,
-  write_scope_hash TEXT,
-  created_at TEXT NOT NULL
-) STRICT;
-CREATE INDEX workspace_checkpoints_operation_created ON workspace_checkpoints(operation_id, created_at);
-
-CREATE TABLE workspace_checkpoint_path_states (
-  checkpoint_id TEXT NOT NULL REFERENCES workspace_checkpoints(checkpoint_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
-  path TEXT NOT NULL,
-  launch_fingerprint_json TEXT NOT NULL CHECK (json_valid(launch_fingerprint_json)),
-  launch_fingerprint_hash TEXT NOT NULL,
-  final_fingerprint_json TEXT NOT NULL CHECK (json_valid(final_fingerprint_json)),
-  final_fingerprint_hash TEXT NOT NULL,
-  last_mutation_id TEXT NOT NULL,
-  PRIMARY KEY (checkpoint_id, ordinal),
-  UNIQUE (checkpoint_id, path)
-) STRICT;
-
-CREATE TABLE scope_calls (
-  operation_id TEXT PRIMARY KEY REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  scope_id TEXT NOT NULL REFERENCES scopes(scope_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  cursor INTEGER NOT NULL CHECK (cursor >= 0),
-  previous_call_key TEXT NOT NULL,
-  semantic_key TEXT NOT NULL,
-  call_key TEXT NOT NULL,
-  outcome TEXT NOT NULL CHECK (outcome IN ('success', 'failure')),
-  completion_authority TEXT NOT NULL CHECK (completion_authority IN ('finish-work', 'host-effect', 'structural-join')),
-  replay_policy TEXT NOT NULL CHECK (replay_policy IN ('immutable', 'workspace', 'never')),
-  result_hash TEXT NOT NULL,
-  post_workspace_checkpoint_id TEXT REFERENCES workspace_checkpoints(checkpoint_id) DEFERRABLE INITIALLY DEFERRED,
-  source_run_id TEXT,
-  source_operation_id TEXT,
-  source_scope_path TEXT,
-  source_cursor INTEGER CHECK (source_cursor IS NULL OR source_cursor >= 0),
-  source_call_key TEXT,
-  committed_at TEXT NOT NULL,
-  UNIQUE (scope_id, cursor),
-  UNIQUE (run_id, call_key),
-  CHECK ((source_run_id IS NULL) = (source_operation_id IS NULL)),
-  CHECK ((source_run_id IS NULL) = (source_scope_path IS NULL)),
-  CHECK ((source_run_id IS NULL) = (source_cursor IS NULL)),
-  CHECK ((source_run_id IS NULL) = (source_call_key IS NULL))
-) STRICT;
-CREATE INDEX scope_calls_scope_cursor ON scope_calls(scope_id, cursor);
-CREATE INDEX scope_calls_source ON scope_calls(source_run_id, source_scope_path, source_cursor);
-
 CREATE TABLE structural_joins (
   operation_id TEXT PRIMARY KEY REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   scope_id TEXT NOT NULL REFERENCES scopes(scope_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   cursor INTEGER NOT NULL CHECK (cursor >= 0),
-  kind TEXT NOT NULL CHECK (kind IN ('parallel', 'map', 'candidate')),
+  kind TEXT NOT NULL CHECK (kind IN ('parallel', 'map')),
   previous_call_key TEXT NOT NULL,
   policy_hash TEXT NOT NULL,
   output_order_json TEXT NOT NULL CHECK (json_valid(output_order_json)),
@@ -1145,249 +1046,6 @@ CREATE TABLE structural_join_lanes (
   outcome TEXT NOT NULL CHECK (outcome IN ('success', 'failure', 'cancelled')),
   PRIMARY KEY (operation_id, ordinal),
   UNIQUE (operation_id, lane_key)
-) STRICT;
-
-CREATE TABLE candidate_workspaces (
-  workspace_id TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  candidate_operation_id TEXT NOT NULL UNIQUE REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  body_scope_id TEXT NOT NULL UNIQUE REFERENCES scopes(scope_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  parent_candidate_id TEXT REFERENCES candidates(candidate_id) DEFERRABLE INITIALLY DEFERRED,
-  state TEXT NOT NULL CHECK (state IN ('planned', 'mutable', 'frozen', 'abandoned')),
-  base_object_id TEXT NOT NULL REFERENCES subvolume_objects(object_id) DEFERRABLE INITIALLY DEFERRED,
-  base_lineage_hash TEXT NOT NULL,
-  inherited_mutation_head TEXT NOT NULL,
-  write_scope_json TEXT NOT NULL CHECK (json_valid(write_scope_json)),
-  write_scope_hash TEXT NOT NULL,
-  initial_action_id TEXT NOT NULL UNIQUE,
-  initial_object_id TEXT NOT NULL UNIQUE,
-  failure_json TEXT CHECK (failure_json IS NULL OR json_valid(failure_json)),
-  created_at TEXT NOT NULL,
-  ended_at TEXT,
-  CHECK ((state IN ('planned', 'mutable')) = (ended_at IS NULL)),
-  CHECK ((state = 'abandoned') = (failure_json IS NOT NULL))
-) STRICT;
-
-CREATE TABLE workspace_epochs (
-  workspace_id TEXT NOT NULL REFERENCES candidate_workspaces(workspace_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  epoch INTEGER NOT NULL CHECK (epoch >= 1),
-  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  object_id TEXT NOT NULL UNIQUE REFERENCES subvolume_objects(object_id) DEFERRABLE INITIALLY DEFERRED,
-  base_object_id TEXT NOT NULL REFERENCES subvolume_objects(object_id) DEFERRABLE INITIALLY DEFERRED,
-  inherited_mutation_head TEXT NOT NULL,
-  current_mutation_head TEXT NOT NULL,
-  state TEXT NOT NULL CHECK (state IN ('active', 'retired', 'frozen', 'abandoned')),
-  failure_json TEXT CHECK (failure_json IS NULL OR json_valid(failure_json)),
-  created_at TEXT NOT NULL,
-  ended_at TEXT,
-  PRIMARY KEY (workspace_id, epoch),
-  UNIQUE (run_id, object_id),
-  CHECK ((state = 'active') = (ended_at IS NULL)),
-  CHECK ((state = 'abandoned') = (failure_json IS NOT NULL))
-) STRICT;
-CREATE UNIQUE INDEX workspace_epochs_one_active
-  ON workspace_epochs(workspace_id) WHERE state = 'active';
-
-CREATE TABLE workspace_mutations (
-  mutation_id TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  workspace_id TEXT NOT NULL REFERENCES candidate_workspaces(workspace_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  epoch INTEGER NOT NULL CHECK (epoch >= 1),
-  execution_id TEXT NOT NULL,
-  attempt_id TEXT NOT NULL REFERENCES attempts(attempt_id) DEFERRABLE INITIALLY DEFERRED,
-  tool_call_id TEXT NOT NULL,
-  tool_name TEXT NOT NULL CHECK (tool_name IN ('edit', 'write', 'delete_file')),
-  request_hash TEXT NOT NULL,
-  parent_head TEXT NOT NULL,
-  result_head TEXT NOT NULL,
-  path TEXT NOT NULL,
-  steps_json TEXT NOT NULL CHECK (json_valid(steps_json)),
-  before_fingerprint_json TEXT NOT NULL CHECK (json_valid(before_fingerprint_json)),
-  before_fingerprint_hash TEXT NOT NULL,
-  after_fingerprint_json TEXT NOT NULL CHECK (json_valid(after_fingerprint_json)),
-  after_fingerprint_hash TEXT NOT NULL,
-  postimage_path TEXT,
-  response_json TEXT NOT NULL CHECK (json_valid(response_json)),
-  response_hash TEXT NOT NULL,
-  state TEXT NOT NULL CHECK (state IN ('pending', 'committed', 'quarantined')),
-  failure_json TEXT CHECK (failure_json IS NULL OR json_valid(failure_json)),
-  intent_at TEXT NOT NULL,
-  committed_at TEXT,
-  quarantined_at TEXT,
-  UNIQUE (run_id, execution_id, tool_call_id),
-  UNIQUE (workspace_id, result_head),
-  FOREIGN KEY (workspace_id, epoch)
-    REFERENCES workspace_epochs(workspace_id, epoch)
-    DEFERRABLE INITIALLY DEFERRED,
-  CHECK (
-    (state = 'pending' AND failure_json IS NULL AND committed_at IS NULL AND quarantined_at IS NULL)
-    OR
-    (state = 'committed' AND failure_json IS NULL AND committed_at IS NOT NULL AND quarantined_at IS NULL)
-    OR
-    (state = 'quarantined' AND failure_json IS NOT NULL AND committed_at IS NULL AND quarantined_at IS NOT NULL)
-  )
-) STRICT;
-CREATE INDEX workspace_mutations_workspace_state
-  ON workspace_mutations(workspace_id, state, intent_at, mutation_id);
-
-CREATE TABLE workspace_path_states (
-  workspace_id TEXT NOT NULL REFERENCES candidate_workspaces(workspace_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  path TEXT NOT NULL,
-  launch_fingerprint_json TEXT NOT NULL CHECK (json_valid(launch_fingerprint_json)),
-  launch_fingerprint_hash TEXT NOT NULL,
-  final_fingerprint_json TEXT NOT NULL CHECK (json_valid(final_fingerprint_json)),
-  final_fingerprint_hash TEXT NOT NULL,
-  last_mutation_id TEXT NOT NULL,
-  PRIMARY KEY (workspace_id, path)
-) STRICT;
-
-CREATE TABLE candidate_workspace_lanes (
-  workspace_id TEXT NOT NULL REFERENCES candidate_workspaces(workspace_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  group_operation_id TEXT NOT NULL REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  lane_key TEXT NOT NULL,
-  bound_at TEXT NOT NULL,
-  PRIMARY KEY (workspace_id, group_operation_id)
-) STRICT;
-
-CREATE TABLE candidates (
-  candidate_id TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  operation_id TEXT NOT NULL UNIQUE REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  workspace_id TEXT NOT NULL UNIQUE REFERENCES candidate_workspaces(workspace_id) DEFERRABLE INITIALLY DEFERRED,
-  body_scope_id TEXT NOT NULL UNIQUE REFERENCES scopes(scope_id) DEFERRABLE INITIALLY DEFERRED,
-  parent_candidate_id TEXT REFERENCES candidates(candidate_id) DEFERRABLE INITIALLY DEFERRED,
-  final_object_id TEXT NOT NULL UNIQUE REFERENCES subvolume_objects(object_id) DEFERRABLE INITIALLY DEFERRED,
-  mutation_head TEXT NOT NULL,
-  lineage_hash TEXT NOT NULL,
-  write_scope_hash TEXT NOT NULL,
-  output_json TEXT NOT NULL CHECK (json_valid(output_json)),
-  output_hash TEXT NOT NULL,
-  authority_artifact_digest TEXT NOT NULL REFERENCES artifacts(digest) DEFERRABLE INITIALLY DEFERRED,
-  changes_artifact_digest TEXT NOT NULL REFERENCES artifacts(digest) DEFERRABLE INITIALLY DEFERRED,
-  frozen_at TEXT NOT NULL
-) STRICT;
-CREATE INDEX candidates_run_frozen ON candidates(run_id, frozen_at, candidate_id);
-
-CREATE TABLE candidate_path_states (
-  candidate_id TEXT NOT NULL REFERENCES candidates(candidate_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
-  path TEXT NOT NULL,
-  launch_fingerprint_json TEXT NOT NULL CHECK (json_valid(launch_fingerprint_json)),
-  launch_fingerprint_hash TEXT NOT NULL,
-  final_fingerprint_json TEXT NOT NULL CHECK (json_valid(final_fingerprint_json)),
-  final_fingerprint_hash TEXT NOT NULL,
-  last_mutation_id TEXT NOT NULL,
-  PRIMARY KEY (candidate_id, ordinal),
-  UNIQUE (candidate_id, path)
-) STRICT;
-
-CREATE TABLE metric_sets (
-  metric_set_id TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  authority_id TEXT NOT NULL,
-  source_site TEXT NOT NULL,
-  occurrence INTEGER NOT NULL CHECK (occurrence >= 0),
-  policy_json TEXT NOT NULL CHECK (json_valid(policy_json)),
-  policy_hash TEXT NOT NULL,
-  sampling_json TEXT NOT NULL CHECK (json_valid(sampling_json)),
-  sampling_hash TEXT NOT NULL,
-  states_json TEXT NOT NULL CHECK (json_valid(states_json)),
-  state_hash TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  UNIQUE (run_id, authority_id),
-  UNIQUE (run_id, source_site, occurrence)
-) STRICT;
-CREATE INDEX metric_sets_run_created ON metric_sets(run_id, created_at, metric_set_id);
-
-CREATE TABLE workflow_measurements (
-  measurement_id TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  operation_id TEXT NOT NULL UNIQUE REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  metric_set_id TEXT NOT NULL REFERENCES metric_sets(metric_set_id) DEFERRABLE INITIALLY DEFERRED,
-  profile_json TEXT NOT NULL CHECK (json_valid(profile_json)),
-  profile_hash TEXT NOT NULL,
-  command_hash TEXT NOT NULL,
-  environment_json TEXT NOT NULL CHECK (json_valid(environment_json)),
-  environment_hash TEXT NOT NULL,
-  workspace_object_id TEXT NOT NULL REFERENCES subvolume_objects(object_id) DEFERRABLE INITIALLY DEFERRED,
-  workspace_authority_hash TEXT NOT NULL,
-  candidate_id TEXT REFERENCES candidates(candidate_id) DEFERRABLE INITIALLY DEFERRED,
-  binding_hash TEXT NOT NULL,
-  delta_json TEXT NOT NULL CHECK (json_valid(delta_json)),
-  observations_json TEXT NOT NULL CHECK (json_valid(observations_json)),
-  artifact_digest TEXT NOT NULL REFERENCES artifacts(digest) DEFERRABLE INITIALLY DEFERRED,
-  diagnostics_artifact_digest TEXT REFERENCES artifacts(digest) DEFERRABLE INITIALLY DEFERRED,
-  samples_json TEXT NOT NULL CHECK (json_valid(samples_json)),
-  created_at TEXT NOT NULL
-) STRICT;
-CREATE INDEX workflow_measurements_metric_created
-  ON workflow_measurements(metric_set_id, created_at, measurement_id);
-CREATE INDEX workflow_measurements_candidate ON workflow_measurements(candidate_id, measurement_id);
-
-CREATE TABLE candidate_measurements (
-  measurement_id TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  candidate_id TEXT NOT NULL UNIQUE REFERENCES candidates(candidate_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  operation_id TEXT NOT NULL UNIQUE REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  binding_hash TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'rejected')),
-  created_at TEXT NOT NULL,
-  finalized_at TEXT,
-  CHECK ((status = 'pending') = (finalized_at IS NULL))
-) STRICT;
-
-CREATE TABLE workflow_experiments (
-  experiment_id TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  operation_id TEXT NOT NULL UNIQUE REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  candidate_id TEXT NOT NULL UNIQUE REFERENCES candidate_dispositions(candidate_id) DEFERRABLE INITIALLY DEFERRED,
-  measurement_id TEXT NOT NULL UNIQUE REFERENCES workflow_measurements(measurement_id) DEFERRABLE INITIALLY DEFERRED,
-  disposition TEXT NOT NULL CHECK (disposition IN ('accepted', 'rejected')),
-  learned TEXT NOT NULL,
-  binding_hash TEXT NOT NULL,
-  artifact_digest TEXT NOT NULL REFERENCES artifacts(digest) DEFERRABLE INITIALLY DEFERRED,
-  created_at TEXT NOT NULL
-) STRICT;
-CREATE INDEX workflow_experiments_run_created ON workflow_experiments(run_id, created_at, experiment_id);
-
-CREATE TABLE candidate_verifications (
-  verification_id TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  candidate_id TEXT NOT NULL REFERENCES candidates(candidate_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  operation_id TEXT NOT NULL UNIQUE REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  status TEXT NOT NULL CHECK (status IN ('passed', 'failed', 'blocked')),
-  binding_hash TEXT NOT NULL,
-  evidence_hash TEXT NOT NULL,
-  artifact_digest TEXT NOT NULL REFERENCES artifacts(digest) DEFERRABLE INITIALLY DEFERRED,
-  created_at TEXT NOT NULL
-) STRICT;
-CREATE INDEX candidate_verifications_candidate_created ON candidate_verifications(candidate_id, created_at);
-
-CREATE TABLE candidate_dispositions (
-  candidate_id TEXT PRIMARY KEY REFERENCES candidates(candidate_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  operation_id TEXT UNIQUE REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  disposition TEXT NOT NULL CHECK (disposition IN ('accepted', 'rejected', 'discarded', 'abandoned')),
-  authority_hash TEXT NOT NULL,
-  verification_id TEXT REFERENCES candidate_verifications(verification_id) DEFERRABLE INITIALLY DEFERRED,
-  measurement_id TEXT REFERENCES candidate_measurements(measurement_id) DEFERRABLE INITIALLY DEFERRED,
-  reason_json TEXT CHECK (reason_json IS NULL OR json_valid(reason_json)),
-  disposed_at TEXT NOT NULL,
-  CHECK (disposition <> 'accepted' OR verification_id IS NOT NULL),
-  CHECK (disposition = 'accepted' OR reason_json IS NOT NULL)
-) STRICT;
-
-CREATE TABLE candidate_applies (
-  receipt_id TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  candidate_id TEXT NOT NULL UNIQUE REFERENCES candidate_dispositions(candidate_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  operation_id TEXT NOT NULL UNIQUE REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  approval_id TEXT NOT NULL,
-  pre_apply_object_id TEXT NOT NULL REFERENCES subvolume_objects(object_id) DEFERRABLE INITIALLY DEFERRED,
-  verification_binding_hash TEXT NOT NULL,
-  authority_hash TEXT NOT NULL,
-  applied_at TEXT NOT NULL
 ) STRICT;
 
 `;

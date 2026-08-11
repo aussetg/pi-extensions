@@ -17,23 +17,13 @@ import {
   PROPOSAL_RECOVERY_CLASSIFICATIONS,
   PROPOSAL_SETTLEMENT_CLASSIFICATIONS,
   PROPOSAL_TRANSITION_STATUSES,
-  type AnyProposalMessageRecord,
   type AnyProposalTransitionCommand,
-  type ProposalArtifactSelection,
-  type ProposalClarificationAnswerBody,
-  type ProposalClarificationRequestBody,
-  type ProposalClaimedCheck,
   type ProposalCommandAttempt,
   type ProposalCommandKind,
   type ProposalCommandPayloads,
   type ProposalFailureClass,
   type ProposalFailureRecord,
   type ProposalFinalInspection,
-  type ProposalIntentPath,
-  type ProposalMessageBodies,
-  type ProposalMessageDelivery,
-  type ProposalMessageKind,
-  type ProposalMessageRecord,
   type ProposalObservedChange,
   type ProposalObservedInventory,
   type ProposalPathState,
@@ -42,16 +32,14 @@ import {
   type ProposalPhysicalObjectReceipt,
   type ProposalProcessAbsenceEntry,
   type ProposalProcessAbsenceEvidence,
-  type ProposalProjectDecision,
   type ProposalProtectedChange,
   type ProposalProtectedSet,
   type ProposalPublicationEntryReceipt,
   type ProposalPublicationManifest,
   type ProposalPublicationManifestEntry,
   type ProposalPublicationReceipt,
-  type ProposalReceiverAcknowledgement,
   type ProposalRecoveryRecord,
-  type ProposalSelectionRevision,
+  type ProposalSelection,
   type ProposalSettlementRecord,
   type ProposalSourceCheckpointReference,
   type ProposalStatusTransitionRecord,
@@ -71,26 +59,20 @@ export * from "./handoff-types.js";
 
 const HASH = /^sha256:[a-f0-9]{64}$/u;
 const TRANSITION_ID = /^transition_[a-f0-9]{32}$/u;
+const RUN_ID = /^flow_[a-f0-9]{32}$/u;
 const OBJECT_ID = /^obj_[a-f0-9]{32}$/u;
 const PROJECT_ID = /^project_[a-f0-9]{32}$/u;
 const SELECTION_ID = /^selection_[a-f0-9]{32}$/u;
-const MESSAGE_ID = /^message_[a-f0-9]{32}$/u;
-const CLARIFICATION_ID = /^clarification_[a-f0-9]{32}$/u;
 const COMMAND_ID = /^command_[a-f0-9]{32}$/u;
 const ATTEMPT_ID = /^attempt_[a-f0-9]{32}$/u;
 const FAILURE_ID = /^failure_[a-f0-9]{32}$/u;
-const DELIVERY_ID = /^delivery_[a-f0-9]{32}$/u;
 const INSPECTION_ID = /^inspection_[a-f0-9]{32}$/u;
 const VERIFICATION_ID = /^verification_[a-f0-9]{32}$/u;
-const ACKNOWLEDGEMENT_ID = /^acknowledgement_[a-f0-9]{32}$/u;
 const SETTLEMENT_ID = /^settlement_[a-f0-9]{32}$/u;
 const PUBLICATION_ATTEMPT_ID = /^publication_[a-f0-9]{32}$/u;
-const DECISION_ID = /^decision_[a-f0-9]{32}$/u;
-const ARTIFACT_SELECTION_ID = /^artifact_selection_[a-f0-9]{32}$/u;
 const CHANGE_ID = /^change_[a-f0-9]{32}$/u;
 const PROTECTION_ID = /^protection_[a-f0-9]{32}$/u;
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._:@/+~-]{0,255}$/u;
-const ARTIFACT_NAME = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/u;
 const UUID =
   /^(?:[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|00000000-0000-0000-0000-000000000000)$/u;
 const DECIMAL = /^(?:0|[1-9][0-9]*)$/u;
@@ -121,32 +103,9 @@ const PROPOSAL_HANDOFF_LIMIT_VALUES = {
     maximumSymlinkTargetBytes: 4_096,
     maximumPublicationEntries: 10_000,
   },
-  message: {
+  text: {
     maximumBytes: 128 * 1024,
     maximumTextScalars: 65_536,
-    maximumMessagesPerTransition: 512,
-    maximumCausalParents: 64,
-    maximumReferencedChanges: 10_000,
-    maximumPathHints: 1_024,
-    maximumChecks: 128,
-    maximumQuestions: 128,
-    maximumClarifications: 64,
-  },
-  diff: {
-    maximumBytes: 2 * 1024 * 1024,
-    maximumLines: 50_000,
-    maximumFiles: 256,
-    maximumContextLines: 200,
-  },
-  read: {
-    maximumBytesPerCall: 256 * 1024,
-    maximumRangesPerCall: 64,
-    maximumCallsPerReceiverTurn: 128,
-  },
-  prompt: {
-    maximumBytes: 256 * 1024,
-    maximumSummaryEntries: 200,
-    maximumTopPrefixes: 100,
   },
   retention: {
     automaticDeletion: true,
@@ -170,26 +129,23 @@ export const PROPOSAL_STATUS_TRANSITIONS: Readonly<
     "proposal-ready", "rejected",
   ]),
   "proposal-ready": Object.freeze<ProposalTransitionStatus[]>([
-    "curating", "rejected",
+    "projecting", "rejected",
   ]),
-  curating: Object.freeze<ProposalTransitionStatus[]>([
+  projecting: Object.freeze<ProposalTransitionStatus[]>([
     "physical-ready", "rejected",
   ]),
   "physical-ready": Object.freeze<ProposalTransitionStatus[]>([
-    "curating", "accepted", "rejected",
+    "accepted", "rejected",
   ]),
   accepted: Object.freeze<ProposalTransitionStatus[]>([]),
   rejected: Object.freeze<ProposalTransitionStatus[]>([]),
 });
 
 export const PROPOSAL_RECORD_HASH_DOMAINS = Object.freeze([
-  "artifact-selection",
   "command",
   "command-attempt",
   "failure",
   "final-inspection",
-  "message",
-  "message-delivery",
   "object-binding",
   "object-receipt",
   "observed-change",
@@ -198,14 +154,12 @@ export const PROPOSAL_RECORD_HASH_DOMAINS = Object.freeze([
   "physical-authority",
   "process-absence",
   "process-absence-entry",
-  "project-decision",
   "protected-change",
   "protected-set",
   "publication-entry-receipt",
   "publication-manifest",
   "publication-manifest-entry",
   "publication-receipt",
-  "receiver-acknowledgement",
   "recovery",
   "selection",
   "settlement",
@@ -231,21 +185,8 @@ const CANONICAL_FORMAT_FIELDS = deepFreezeJson({
       "unknown",
     ],
     observedOperations: ["create", "delete", "replace"],
-    messageKinds: [
-      "producer-handoff", "receiver-note", "clarification-request",
-      "clarification-answer",
-    ],
-    messageRoles: ["producer", "receiver"],
-    deliveryStatuses: ["pending", "delivered", "failed"],
-    selectionScopes: ["exact", "prefix"],
-    projectDecisions: ["promote", "discard", "defer", "protected"],
-    artifactMediaTypes: [
-      "text/plain; charset=utf-8", "application/json",
-      "application/octet-stream",
-    ],
     evidenceOutcomes: ["passed", "failed", "error"],
     verificationSources: ["immutable-f", "fresh-f-derivative"],
-    acknowledgementDispositions: ["acknowledge", "reject", "revise"],
     commandAttemptOutcomes: ["applied", "duplicate", "rejected"],
   },
   sourceCheckpoint: [
@@ -254,13 +195,13 @@ const CANONICAL_FORMAT_FIELDS = deepFreezeJson({
   ],
   transition: [
     "format", "formatVersion", "transitionId", "projectId", "source",
-    "producerTaskId", "producerSessionId", "policyHash", "writableObject",
-    "proposalObject", "reservedAt", "reservationHash",
+    "runId", "policyHash", "writableObject", "proposalObject", "reservedAt",
+    "reservationHash",
   ],
   objectBinding: [
     "format", "formatVersion", "transitionId", "objectId", "storageName",
-    "role", "selectionRevision", "selectionId", "sourceObjectId",
-    "expectedReadOnly", "policyHash", "bindingHash",
+    "role", "selectionId", "sourceObjectId", "expectedReadOnly",
+    "policyHash", "bindingHash",
   ],
   objectReceipt: [
     "format", "formatVersion", "transitionId", "objectId", "role",
@@ -303,52 +244,15 @@ const CANONICAL_FORMAT_FIELDS = deepFreezeJson({
   protectedChange: [
     "protectionId", "changeId", "path", "reasons", "protectionHash",
   ],
-  message: [
-    "format", "formatVersion", "messageId", "transitionId",
-    "proposalObjectId", "kind", "senderRole", "senderSessionId",
-    "causalParentIds", "body", "createdAt", "messageHash",
-  ],
-  messageBodies: {
-    producerHandoff: [
-      "summary", "details", "intendedPaths", "artifactPaths", "noisePaths",
-      "checks", "unresolvedQuestions",
-    ],
-    receiverNote: [
-      "summary", "selectionId", "changeIds", "unresolvedQuestions",
-    ],
-    clarificationRequest: [
-      "clarificationId", "question", "paths", "changeIds",
-    ],
-    clarificationAnswer: [
-      "clarificationId", "requestMessageId", "answer", "paths", "changeIds",
-    ],
-    intentPath: ["path", "scope"],
-    claimedCheck: ["label", "command", "outcome"],
-  },
-  messageDelivery: [
-    "format", "formatVersion", "deliveryId", "messageId", "recipientRole",
-    "recipientSessionId", "status", "attemptId", "failureHash", "recordedAt",
-    "deliveryHash",
-  ],
   selection: [
     "format", "formatVersion", "transitionId", "proposalObjectId",
-    "inventoryHash", "protectedSetHash", "revision", "parentSelectionId",
-    "receiverSessionId", "projectDecisions", "artifactSelections",
-    "createdAt", "selectionId", "selectionHash",
-  ],
-  projectDecision: [
-    "decisionId", "action", "scope", "path", "changeIds", "reason",
-    "decisionHash",
-  ],
-  artifactSelection: [
-    "artifactSelectionId", "scope", "path", "changeIds", "name", "mediaType",
-    "reason", "selectionHash",
+    "inventoryHash", "protectedSetHash", "createdAt", "selectionId",
+    "selectionHash",
   ],
   publicationManifest: [
     "format", "formatVersion", "transitionId", "selectionId",
-    "selectionRevision", "sourceObjectId", "proposalObjectId",
-    "candidateBindingHash", "finalBindingHash", "policyHash", "entries",
-    "createdAt", "manifestHash",
+    "sourceObjectId", "proposalObjectId", "candidateBindingHash",
+    "finalBindingHash", "policyHash", "entries", "createdAt", "manifestHash",
   ],
   publicationManifestEntry: [
     "path", "changeId", "operation", "beforeStateHash", "proposalStateHash",
@@ -390,13 +294,6 @@ const CANONICAL_FORMAT_FIELDS = deepFreezeJson({
   processAbsenceEntry: [
     "role", "units", "residentPids", "absent", "entryHash",
   ],
-  acknowledgement: [
-    "format", "formatVersion", "acknowledgementId", "transitionId",
-    "selectionId", "selectionRevision", "finalObjectId",
-    "finalObjectReceiptHash", "policyHash", "finalInspectionHash",
-    "verificationResultHash", "processAbsenceHash", "receiverSessionId",
-    "disposition", "summary", "acknowledgedAt", "acknowledgementHash",
-  ],
   failure: [
     "format", "formatVersion", "failureId", "transitionId", "attemptId",
     "failureClass", "retryable", "summary", "details", "occurredAt",
@@ -405,11 +302,10 @@ const CANONICAL_FORMAT_FIELDS = deepFreezeJson({
   settlement: [
     "format", "formatVersion", "settlementId", "transitionId", "projectId",
     "priorAcceptedObjectId", "acceptedObjectId", "acceptedObjectReceiptHash",
-    "inventoryHash", "protectedSetHash", "producerMessageId", "selectionId",
-    "selectionRevision", "artifactSelectionHashes", "manifestHash",
+    "inventoryHash", "protectedSetHash", "selectionId", "manifestHash",
     "publicationReceiptHash", "finalInspectionHash",
-    "verificationResultHash", "processAbsenceHash", "acknowledgementHash",
-    "policyHash", "classification", "settledAt", "settlementHash",
+    "verificationResultHash", "processAbsenceHash", "policyHash",
+    "classification", "settledAt", "settlementHash",
   ],
   recovery: [
     "format", "formatVersion", "transitionId", "semanticStatus",
@@ -437,11 +333,11 @@ const CANONICAL_FORMAT_FIELDS = deepFreezeJson({
   ],
   stateMachine: [
     "format", "formatVersion", "reservation", "status", "revision",
-    "transitions", "objectReceipts", "inventory", "protectedSet", "messages",
-    "selections", "selectionObjects", "publicationManifests",
+    "transitions", "objectReceipts", "inventory", "protectedSet", "selection",
+    "selectionObjects", "publicationManifests",
     "publicationReceipts", "finalInspections", "verifications",
-    "processAbsenceEvidence", "acknowledgements", "failures", "settlement",
-    "committedCommands", "attempts", "stateHash",
+    "processAbsenceEvidence", "failures", "settlement", "committedCommands",
+    "attempts", "stateHash",
   ],
 } as unknown as JsonValue);
 
@@ -482,7 +378,6 @@ export const PROPOSAL_HANDOFF_POLICY = deepFreezeJson({
       stateEnvelope: "pi-workflow-proposal-state-record-hash",
       stateRecords: [...PROPOSAL_STATE_RECORD_HASH_DOMAINS],
       objectIdentity: "pi-workflow-proposal-object-identity",
-      clarificationIdentity: "pi-workflow-proposal-clarification-identity",
     },
     policyHashFields: [...PROPOSAL_HANDOFF_POLICY_FIELDS],
   },
@@ -491,7 +386,7 @@ export const PROPOSAL_HANDOFF_POLICY = deepFreezeJson({
     writableAndProposal:
       "sha256(transition,role,policy)-derived-128-bit-object-id",
     candidateAndFinal:
-      "sha256(transition,selection-revision,selection-id,role,policy)-derived-128-bit-object-id",
+      "sha256(transition,selection-id,role,policy)-derived-128-bit-object-id",
     failedRetry: "fresh-attempt-id-required",
     duplicateDelivery: "same-command-id-and-command-hash-is-idempotent",
   },
@@ -523,10 +418,11 @@ export const PROPOSAL_HANDOFF_POLICY = deepFreezeJson({
     protectedChanges: "represented-in-O-and-H",
   },
   selectionPolicy: {
-    completeCoverageRequired: true,
-    expandedPrefixCoverageBoundToExactChangeIds: true,
-    protectedPromotionForbidden: true,
-    staleRevisionForbidden: true,
+    authority: "fixed-host-policy",
+    selected: "every-non-protected-inventory-entry",
+    protected: "retain-source",
+    authoredDecisions: false,
+    proposalArtifactPublication: false,
   },
   publicationPolicy: {
     source: "Q-plus-exact-selection-from-P",
@@ -541,7 +437,6 @@ export const PROPOSAL_HANDOFF_POLICY = deepFreezeJson({
   },
   settlementPolicy: {
     sqliteAtomic: true,
-    currentAcknowledgementRequired: true,
     finalInspectionRequired: true,
     cleanVerificationRequired: true,
     completeProcessAbsenceRequired: true,
@@ -558,14 +453,14 @@ const RECORD_LIMITS: CanonicalJsonLimits = Object.freeze({
   maxBytes: 72 * 1024 * 1024,
   maxDepth: 16,
   maxNodes: 1_000_000,
-  maxStringScalars: PROPOSAL_HANDOFF_LIMITS.message.maximumTextScalars,
+  maxStringScalars: PROPOSAL_HANDOFF_LIMITS.text.maximumTextScalars,
 });
 
-const MESSAGE_LIMITS: CanonicalJsonLimits = Object.freeze({
-  maxBytes: PROPOSAL_HANDOFF_LIMITS.message.maximumBytes,
+const TEXT_RECORD_LIMITS: CanonicalJsonLimits = Object.freeze({
+  maxBytes: PROPOSAL_HANDOFF_LIMITS.text.maximumBytes,
   maxDepth: 10,
   maxNodes: 50_000,
-  maxStringScalars: PROPOSAL_HANDOFF_LIMITS.message.maximumTextScalars,
+  maxStringScalars: PROPOSAL_HANDOFF_LIMITS.text.maximumTextScalars,
 });
 
 export function newProposalTransitionId(): string {
@@ -638,7 +533,6 @@ export function isGitAuthorityProposalPath(value: string): boolean {
 export function deriveProposalObjectBinding(input: {
   transitionId: string;
   role: Exclude<ProposalPhysicalObjectBinding["role"], "Q">;
-  selectionRevision: number | null;
   selectionId: string | null;
   sourceObjectId: string;
   policyHash?: string;
@@ -651,21 +545,16 @@ export function deriveProposalObjectBinding(input: {
   const policyHash = input.policyHash ?? PROPOSAL_HANDOFF_POLICY_HASH;
   assertHash(policyHash, "proposal policy hash");
   const executionRole = input.role === "W" || input.role === "P";
-  if (
-    executionRole !== (input.selectionRevision === null)
-    || executionRole !== (input.selectionId === null)
-  ) {
+  if (executionRole !== (input.selectionId === null)) {
     throw new TypeError("Proposal object role and selection binding differ");
   }
   if (!executionRole) {
-    assertPositiveInteger(input.selectionRevision, "proposal selection revision");
     assertPattern(input.selectionId, SELECTION_ID, "proposal selection id");
   }
   const identity = stableHash({
     format: "pi-workflow-proposal-object-identity",
     transitionId: input.transitionId,
     role: input.role,
-    selectionRevision: input.selectionRevision,
     selectionId: input.selectionId,
     policyHash,
   });
@@ -677,7 +566,6 @@ export function deriveProposalObjectBinding(input: {
     objectId,
     storageName: objectId,
     role: input.role,
-    selectionRevision: input.selectionRevision,
     selectionId: input.selectionId,
     sourceObjectId: input.sourceObjectId,
     expectedReadOnly: input.role === "P" || input.role === "F",
@@ -695,8 +583,8 @@ export function normalizeProposalPhysicalObjectBinding(
   const value = canonicalRecord(input, "proposal object binding");
   exactKeys(value, [
     "format", "formatVersion", "transitionId", "objectId", "storageName",
-    "role", "selectionRevision", "selectionId", "sourceObjectId",
-    "expectedReadOnly", "policyHash", "bindingHash",
+    "role", "selectionId", "sourceObjectId", "expectedReadOnly",
+    "policyHash", "bindingHash",
   ], "proposal object binding");
   if (
     value.format !== "pi-workflow-proposal-object-binding"
@@ -718,11 +606,10 @@ export function normalizeProposalPhysicalObjectBinding(
   assertHash(value.policyHash, "proposal policy hash");
   const executionRole = role === "W" || role === "P";
   if (executionRole) {
-    if (value.selectionRevision !== null || value.selectionId !== null) {
+    if (value.selectionId !== null) {
       throw new TypeError("Execution object cannot bind a selection");
     }
   } else {
-    assertPositiveInteger(value.selectionRevision, "proposal selection revision");
     assertPattern(value.selectionId, SELECTION_ID, "proposal selection id");
   }
   if (value.expectedReadOnly !== (role === "P" || role === "F")) {
@@ -740,8 +627,7 @@ export function createProposalTransitionReservation(input: {
   transitionId?: string;
   projectId: string;
   source: ProposalSourceCheckpointReference;
-  producerTaskId: string;
-  producerSessionId: string;
+  runId: string;
   reservedAt: string;
   policyHash?: string;
 }): ProposalTransitionReservation {
@@ -750,7 +636,6 @@ export function createProposalTransitionReservation(input: {
   const writableObject = deriveProposalObjectBinding({
     transitionId,
     role: "W",
-    selectionRevision: null,
     selectionId: null,
     sourceObjectId: input.source.objectId,
     policyHash,
@@ -758,7 +643,6 @@ export function createProposalTransitionReservation(input: {
   const proposalObject = deriveProposalObjectBinding({
     transitionId,
     role: "P",
-    selectionRevision: null,
     selectionId: null,
     sourceObjectId: writableObject.objectId,
     policyHash,
@@ -769,8 +653,7 @@ export function createProposalTransitionReservation(input: {
     transitionId,
     projectId: input.projectId,
     source: structuredClone(input.source),
-    producerTaskId: input.producerTaskId,
-    producerSessionId: input.producerSessionId,
+    runId: input.runId,
     policyHash,
     writableObject,
     proposalObject,
@@ -788,8 +671,8 @@ export function normalizeProposalTransitionReservation(
   const value = canonicalRecord(input, "proposal transition reservation");
   exactKeys(value, [
     "format", "formatVersion", "transitionId", "projectId", "source",
-    "producerTaskId", "producerSessionId", "policyHash", "writableObject",
-    "proposalObject", "reservedAt", "reservationHash",
+    "runId", "policyHash", "writableObject", "proposalObject", "reservedAt",
+    "reservationHash",
   ], "proposal transition reservation");
   if (
     value.format !== "pi-workflow-proposal-transition"
@@ -800,8 +683,7 @@ export function normalizeProposalTransitionReservation(
   assertPattern(value.transitionId, TRANSITION_ID, "proposal transition id");
   assertPattern(value.projectId, PROJECT_ID, "proposal project id");
   const source = normalizeSourceCheckpoint(value.source);
-  assertSafeId(value.producerTaskId, "producer task id");
-  assertSafeId(value.producerSessionId, "producer session id");
+  assertPattern(value.runId, RUN_ID, "workflow run id");
   assertHash(value.policyHash, "proposal policy hash");
   const writable = normalizeProposalPhysicalObjectBinding(value.writableObject);
   const proposal = normalizeProposalPhysicalObjectBinding(value.proposalObject);
@@ -1045,7 +927,7 @@ export function normalizeProposalObservedInventory(
     || value.formatVersion !== PROPOSAL_HANDOFF_FORMAT_VERSION
     || value.complete !== true
   ) {
-    throw new TypeError("Proposal observed inventory is not complete format v1");
+    throw new TypeError("Proposal observed inventory uses another format");
   }
   assertPattern(value.transitionId, TRANSITION_ID, "proposal transition id");
   assertPattern(value.sourceObjectId, OBJECT_ID, "inventory source object id");
@@ -1188,290 +1070,16 @@ export function normalizeProposalProtectedSet(
   return deepFreezeJson(value) as unknown as ProposalProtectedSet;
 }
 
-export function deriveProposalClarificationId(input: {
-  transitionId: string;
-  proposalObjectId: string;
-  receiverSessionId: string;
-  question: string;
-  paths: readonly string[];
-  changeIds: readonly string[];
-}): string {
-  assertPattern(input.transitionId, TRANSITION_ID, "proposal transition id");
-  assertPattern(input.proposalObjectId, OBJECT_ID, "proposal object id");
-  assertSafeId(input.receiverSessionId, "receiver session id");
-  assertText(input.question, "clarification question");
-  const paths = sortedProposalPaths(input.paths, "clarification paths");
-  const changeIds = sortedIds(
-    input.changeIds,
-    CHANGE_ID,
-    "clarification change ids",
-  );
-  assertMessageReferenceLimits(paths, changeIds, "clarification identity");
-  const hash = stableHash({
-    format: "pi-workflow-proposal-clarification-identity",
-    transitionId: input.transitionId,
-    proposalObjectId: input.proposalObjectId,
-    receiverSessionId: input.receiverSessionId,
-    question: input.question,
-    paths,
-    changeIds,
-  });
-  return `clarification_${hash.slice(7, 39)}`;
-}
-
-export function createProposalMessage<K extends ProposalMessageKind>(input: {
-  transitionId: string;
-  proposalObjectId: string;
-  kind: K;
-  senderRole: "producer" | "receiver";
-  senderSessionId: string;
-  causalParentIds: string[];
-  body: ProposalMessageBodies[K];
-  createdAt: string;
-}): ProposalMessageRecord<K> {
-  const body = normalizeMessageBody(input.kind, input.body);
-  const core = {
-    format: "pi-workflow-proposal-message" as const,
-    formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
-    transitionId: input.transitionId,
-    proposalObjectId: input.proposalObjectId,
-    kind: input.kind,
-    senderRole: input.senderRole,
-    senderSessionId: input.senderSessionId,
-    causalParentIds: sortedIds(
-      input.causalParentIds,
-      MESSAGE_ID,
-      "message causal parents",
-    ),
-    body,
-    createdAt: input.createdAt,
-  };
-  const messageHash = recordHash("message", core);
-  return normalizeProposalMessage({
-    ...core,
-    messageId: `message_${messageHash.slice(7, 39)}`,
-    messageHash,
-  }) as ProposalMessageRecord<K>;
-}
-
-export function normalizeProposalMessage(
-  input: unknown,
-): AnyProposalMessageRecord {
-  const value = canonicalRecord(input, "proposal message", MESSAGE_LIMITS);
-  exactKeys(value, [
-    "format", "formatVersion", "messageId", "transitionId",
-    "proposalObjectId", "kind", "senderRole", "senderSessionId",
-    "causalParentIds", "body", "createdAt", "messageHash",
-  ], "proposal message");
-  if (
-    value.format !== "pi-workflow-proposal-message"
-    || value.formatVersion !== PROPOSAL_HANDOFF_FORMAT_VERSION
-  ) {
-    throw new TypeError("Proposal message uses another format");
-  }
-  assertPattern(value.messageId, MESSAGE_ID, "proposal message id");
-  assertPattern(value.transitionId, TRANSITION_ID, "proposal transition id");
-  assertPattern(value.proposalObjectId, OBJECT_ID, "proposal object id");
-  if (![
-    "producer-handoff",
-    "receiver-note",
-    "clarification-request",
-    "clarification-answer",
-  ].includes(String(value.kind))) {
-    throw new TypeError("Invalid proposal message kind");
-  }
-  const kind = value.kind as ProposalMessageKind;
-  if (value.senderRole !== "producer" && value.senderRole !== "receiver") {
-    throw new TypeError("Invalid proposal message sender role");
-  }
-  const requiredRole = kind === "producer-handoff"
-    || kind === "clarification-answer"
-    ? "producer"
-    : "receiver";
-  if (value.senderRole !== requiredRole) {
-    throw new TypeError(`Proposal ${kind} must be sent by the ${requiredRole}`);
-  }
-  assertSafeId(value.senderSessionId, "proposal message sender session");
-  const parents = sortedIds(
-    value.causalParentIds,
-    MESSAGE_ID,
-    "message causal parents",
-  );
-  if (
-    parents.length > PROPOSAL_HANDOFF_LIMITS.message.maximumCausalParents
-    || stableJson(parents) !== stableJson(value.causalParentIds)
-  ) {
-    throw new TypeError("Proposal message causal parents are not canonical");
-  }
-  const body = normalizeMessageBody(kind, value.body);
-  if (stableJson(body) !== stableJson(value.body)) {
-    throw new TypeError("Proposal message body is not canonical");
-  }
-  if (kind === "clarification-request") {
-    const request = body as ProposalClarificationRequestBody;
-    const expectedClarificationId = deriveProposalClarificationId({
-      transitionId: value.transitionId as string,
-      proposalObjectId: value.proposalObjectId as string,
-      receiverSessionId: value.senderSessionId as string,
-      question: request.question,
-      paths: request.paths,
-      changeIds: request.changeIds,
-    });
-    if (request.clarificationId !== expectedClarificationId) {
-      throw new TypeError("Clarification request id is not deterministic");
-    }
-  }
-  if (
-    kind === "clarification-answer"
-    && !parents.includes(
-      (body as ProposalClarificationAnswerBody).requestMessageId,
-    )
-  ) {
-    throw new TypeError("Clarification answer does not causally bind its request");
-  }
-  assertIsoDate(value.createdAt, "proposal message creation time");
-  assertRecordHash(value, "messageHash", "message", ["messageId"]);
-  const expectedId = `message_${String(value.messageHash).slice(7, 39)}`;
-  if (value.messageId !== expectedId) {
-    throw new TypeError("Proposal message id is not content-addressed");
-  }
-  return deepFreezeJson(value) as unknown as AnyProposalMessageRecord;
-}
-
-export function createProposalMessageDelivery(input: {
-  messageId: string;
-  recipientRole: "producer" | "receiver";
-  recipientSessionId: string;
-  status: "pending" | "delivered" | "failed";
-  attemptId: string;
-  failureHash: string | null;
-  recordedAt: string;
-}): ProposalMessageDelivery {
-  const core = {
-    format: "pi-workflow-proposal-message-delivery" as const,
-    formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
-    messageId: input.messageId,
-    recipientRole: input.recipientRole,
-    recipientSessionId: input.recipientSessionId,
-    status: input.status,
-    attemptId: input.attemptId,
-    failureHash: input.failureHash,
-    recordedAt: input.recordedAt,
-  };
-  const deliveryHash = recordHash("message-delivery", core);
-  return normalizeProposalMessageDelivery({
-    ...core,
-    deliveryId: `delivery_${deliveryHash.slice(7, 39)}`,
-    deliveryHash,
-  });
-}
-
-export function normalizeProposalMessageDelivery(
-  input: unknown,
-): ProposalMessageDelivery {
-  const value = canonicalRecord(input, "proposal message delivery", MESSAGE_LIMITS);
-  exactKeys(value, [
-    "format", "formatVersion", "deliveryId", "messageId", "recipientRole",
-    "recipientSessionId", "status", "attemptId", "failureHash", "recordedAt",
-    "deliveryHash",
-  ], "proposal message delivery");
-  if (
-    value.format !== "pi-workflow-proposal-message-delivery"
-    || value.formatVersion !== PROPOSAL_HANDOFF_FORMAT_VERSION
-  ) {
-    throw new TypeError("Proposal message delivery uses another format");
-  }
-  assertPattern(value.deliveryId, DELIVERY_ID, "proposal delivery id");
-  assertPattern(value.messageId, MESSAGE_ID, "proposal message id");
-  if (value.recipientRole !== "producer" && value.recipientRole !== "receiver") {
-    throw new TypeError("Invalid proposal delivery recipient role");
-  }
-  assertSafeId(value.recipientSessionId, "proposal delivery recipient session");
-  if (!["pending", "delivered", "failed"].includes(String(value.status))) {
-    throw new TypeError("Invalid proposal delivery status");
-  }
-  assertPattern(value.attemptId, ATTEMPT_ID, "proposal delivery attempt id");
-  if (value.status === "failed") {
-    assertHash(value.failureHash, "proposal delivery failure hash");
-  } else if (value.failureHash !== null) {
-    throw new TypeError("Nonfailed proposal delivery cannot have a failure");
-  }
-  assertIsoDate(value.recordedAt, "proposal delivery time");
-  assertRecordHash(value, "deliveryHash", "message-delivery", ["deliveryId"]);
-  if (value.deliveryId !== `delivery_${String(value.deliveryHash).slice(7, 39)}`) {
-    throw new TypeError("Proposal delivery id is not content-addressed");
-  }
-  return deepFreezeJson(value) as unknown as ProposalMessageDelivery;
-}
-
-export function createProposalSelectionRevision(input: {
+export function createProposalSelection(input: {
   inventory: ProposalObservedInventory;
   protectedSet: ProposalProtectedSet;
-  revision: number;
-  parentSelectionId: string | null;
-  receiverSessionId: string;
-  projectDecisions: Array<{
-    action: ProposalProjectDecision["action"];
-    scope: ProposalProjectDecision["scope"];
-    path: string;
-    changeIds: string[];
-    reason: string;
-  }>;
-  artifactSelections: Array<{
-    scope: ProposalArtifactSelection["scope"];
-    path: string;
-    changeIds: string[];
-    name: string;
-    mediaType: ProposalArtifactSelection["mediaType"];
-    reason: string;
-  }>;
   createdAt: string;
-}): ProposalSelectionRevision {
+}): ProposalSelection {
   const inventory = normalizeProposalObservedInventory(input.inventory);
   const protectedSet = normalizeProposalProtectedSet(
     input.protectedSet,
     inventory,
   );
-  const projectDecisions = input.projectDecisions.map(decision => {
-    const core = {
-      action: decision.action,
-      scope: decision.scope,
-      path: decision.path,
-      changeIds: sortedIds(
-        decision.changeIds,
-        CHANGE_ID,
-        "proposal decision change ids",
-      ),
-      reason: decision.reason,
-    };
-    const decisionHash = recordHash("project-decision", core);
-    return {
-      decisionId: `decision_${decisionHash.slice(7, 39)}`,
-      ...core,
-      decisionHash,
-    };
-  }).sort(compareSelectionEntries);
-  const artifactSelections = input.artifactSelections.map(selection => {
-    const core = {
-      scope: selection.scope,
-      path: selection.path,
-      changeIds: sortedIds(
-        selection.changeIds,
-        CHANGE_ID,
-        "artifact selection change ids",
-      ),
-      name: selection.name,
-      mediaType: selection.mediaType,
-      reason: selection.reason,
-    };
-    const selectionHash = recordHash("artifact-selection", core);
-    return {
-      artifactSelectionId:
-        `artifact_selection_${selectionHash.slice(7, 39)}`,
-      ...core,
-      selectionHash,
-    };
-  }).sort(compareSelectionEntries);
   const core = {
     format: "pi-workflow-proposal-selection" as const,
     formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
@@ -1479,34 +1087,28 @@ export function createProposalSelectionRevision(input: {
     proposalObjectId: inventory.proposalObjectId,
     inventoryHash: inventory.inventoryHash,
     protectedSetHash: protectedSet.protectedSetHash,
-    revision: input.revision,
-    parentSelectionId: input.parentSelectionId,
-    receiverSessionId: input.receiverSessionId,
-    projectDecisions,
-    artifactSelections,
     createdAt: input.createdAt,
   };
   const selectionHash = recordHash("selection", core);
-  return normalizeProposalSelectionRevision({
+  return normalizeProposalSelection({
     ...core,
     selectionId: `selection_${selectionHash.slice(7, 39)}`,
     selectionHash,
   }, { inventory, protectedSet });
 }
 
-export function normalizeProposalSelectionRevision(
+export function normalizeProposalSelection(
   input: unknown,
   binding?: {
     inventory: ProposalObservedInventory;
     protectedSet: ProposalProtectedSet;
   },
-): ProposalSelectionRevision {
+): ProposalSelection {
   const value = canonicalRecord(input, "proposal selection");
   exactKeys(value, [
     "format", "formatVersion", "transitionId", "proposalObjectId",
-    "inventoryHash", "protectedSetHash", "revision", "parentSelectionId",
-    "receiverSessionId", "projectDecisions", "artifactSelections",
-    "createdAt", "selectionId", "selectionHash",
+    "inventoryHash", "protectedSetHash", "createdAt", "selectionId",
+    "selectionHash",
   ], "proposal selection");
   if (
     value.format !== "pi-workflow-proposal-selection"
@@ -1518,29 +1120,6 @@ export function normalizeProposalSelectionRevision(
   assertPattern(value.proposalObjectId, OBJECT_ID, "proposal object id");
   assertHash(value.inventoryHash, "proposal selection inventory hash");
   assertHash(value.protectedSetHash, "proposal selection protected-set hash");
-  assertPositiveInteger(value.revision, "proposal selection revision");
-  if (value.revision === 1) {
-    if (value.parentSelectionId !== null) {
-      throw new TypeError("Initial proposal selection cannot have a parent");
-    }
-  } else {
-    assertPattern(
-      value.parentSelectionId,
-      SELECTION_ID,
-      "parent proposal selection id",
-    );
-  }
-  assertSafeId(value.receiverSessionId, "proposal receiver session id");
-  if (!Array.isArray(value.projectDecisions)) {
-    throw new TypeError("Proposal project decisions must be an array");
-  }
-  if (!Array.isArray(value.artifactSelections)) {
-    throw new TypeError("Proposal artifact selections must be an array");
-  }
-  const decisions = value.projectDecisions.map(normalizeProjectDecision);
-  const artifacts = value.artifactSelections.map(normalizeArtifactSelection);
-  assertCanonicalSelectionOrder(decisions, "project decisions");
-  assertCanonicalSelectionOrder(artifacts, "artifact selections");
   assertIsoDate(value.createdAt, "proposal selection creation time");
   assertPattern(value.selectionId, SELECTION_ID, "proposal selection id");
   assertRecordHash(value, "selectionHash", "selection", ["selectionId"]);
@@ -1562,18 +1141,14 @@ export function normalizeProposalSelectionRevision(
     ) {
       throw new TypeError("Proposal selection does not bind current O and H");
     }
-    validateSelectionCoverage(
-      value as unknown as ProposalSelectionRevision,
-      inventory,
-      protectedSet,
-    );
   }
-  return deepFreezeJson(value) as unknown as ProposalSelectionRevision;
+  return deepFreezeJson(value) as unknown as ProposalSelection;
 }
 
 export function createProposalPublicationManifest(input: {
-  selection: ProposalSelectionRevision;
+  selection: ProposalSelection;
   inventory: ProposalObservedInventory;
+  protectedSet: ProposalProtectedSet;
   candidateObject: ProposalPhysicalObjectBinding;
   finalObject: ProposalPhysicalObjectBinding;
   sourceObjectId: string;
@@ -1581,18 +1156,24 @@ export function createProposalPublicationManifest(input: {
   createdAt: string;
 }): ProposalPublicationManifest {
   const inventory = normalizeProposalObservedInventory(input.inventory);
-  const selection = normalizeProposalSelectionRevision(input.selection);
+  const protectedSet = normalizeProposalProtectedSet(
+    input.protectedSet,
+    inventory,
+  );
+  const selection = normalizeProposalSelection(input.selection, {
+    inventory,
+    protectedSet,
+  });
   const candidate = normalizeProposalPhysicalObjectBinding(
     input.candidateObject,
   );
   const final = normalizeProposalPhysicalObjectBinding(input.finalObject);
-  const changes = new Map(inventory.entries.map(entry => [entry.changeId, entry]));
-  const promoted = selection.projectDecisions
-    .filter(decision => decision.action === "promote")
-    .flatMap(decision => decision.changeIds);
-  const entries = promoted.map(changeId => {
-    const change = changes.get(changeId);
-    if (!change) throw new TypeError(`Unknown promoted change ${changeId}`);
+  const protectedIds = new Set(
+    protectedSet.entries.map(entry => entry.changeId),
+  );
+  const entries = inventory.entries
+    .filter(change => !protectedIds.has(change.changeId))
+    .map(change => {
     const core = {
       path: change.path,
       changeId: change.changeId,
@@ -1610,7 +1191,6 @@ export function createProposalPublicationManifest(input: {
     formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
     transitionId: selection.transitionId,
     selectionId: selection.selectionId,
-    selectionRevision: selection.revision,
     sourceObjectId: input.sourceObjectId,
     proposalObjectId: selection.proposalObjectId,
     candidateBindingHash: candidate.bindingHash,
@@ -1622,14 +1202,21 @@ export function createProposalPublicationManifest(input: {
   return normalizeProposalPublicationManifest({
     ...body,
     manifestHash: recordHash("publication-manifest", body),
-  }, { selection, inventory, candidateObject: candidate, finalObject: final });
+  }, {
+    selection,
+    inventory,
+    protectedSet,
+    candidateObject: candidate,
+    finalObject: final,
+  });
 }
 
 export function normalizeProposalPublicationManifest(
   input: unknown,
   binding?: {
-    selection: ProposalSelectionRevision;
+    selection: ProposalSelection;
     inventory: ProposalObservedInventory;
+    protectedSet: ProposalProtectedSet;
     candidateObject: ProposalPhysicalObjectBinding;
     finalObject: ProposalPhysicalObjectBinding;
   },
@@ -1637,9 +1224,8 @@ export function normalizeProposalPublicationManifest(
   const value = canonicalRecord(input, "proposal publication manifest");
   exactKeys(value, [
     "format", "formatVersion", "transitionId", "selectionId",
-    "selectionRevision", "sourceObjectId", "proposalObjectId",
-    "candidateBindingHash", "finalBindingHash", "policyHash", "entries",
-    "createdAt", "manifestHash",
+    "sourceObjectId", "proposalObjectId", "candidateBindingHash",
+    "finalBindingHash", "policyHash", "entries", "createdAt", "manifestHash",
   ], "proposal publication manifest");
   if (
     value.format !== "pi-workflow-proposal-publication-manifest"
@@ -1649,7 +1235,6 @@ export function normalizeProposalPublicationManifest(
   }
   assertPattern(value.transitionId, TRANSITION_ID, "proposal transition id");
   assertPattern(value.selectionId, SELECTION_ID, "proposal selection id");
-  assertPositiveInteger(value.selectionRevision, "proposal selection revision");
   assertPattern(value.sourceObjectId, OBJECT_ID, "publication source object id");
   assertPattern(value.proposalObjectId, OBJECT_ID, "publication proposal object id");
   assertHash(value.candidateBindingHash, "candidate binding hash");
@@ -1668,8 +1253,15 @@ export function normalizeProposalPublicationManifest(
   assertRecordHash(value, "manifestHash", "publication-manifest");
 
   if (binding) {
-    const selection = normalizeProposalSelectionRevision(binding.selection);
     const inventory = normalizeProposalObservedInventory(binding.inventory);
+    const protectedSet = normalizeProposalProtectedSet(
+      binding.protectedSet,
+      inventory,
+    );
+    const selection = normalizeProposalSelection(binding.selection, {
+      inventory,
+      protectedSet,
+    });
     const candidate = normalizeProposalPhysicalObjectBinding(
       binding.candidateObject,
     );
@@ -1677,7 +1269,6 @@ export function normalizeProposalPublicationManifest(
     if (
       value.transitionId !== selection.transitionId
       || value.selectionId !== selection.selectionId
-      || value.selectionRevision !== selection.revision
       || value.sourceObjectId !== candidate.sourceObjectId
       || value.proposalObjectId !== selection.proposalObjectId
       || value.candidateBindingHash !== candidate.bindingHash
@@ -1690,17 +1281,12 @@ export function normalizeProposalPublicationManifest(
     ) {
       throw new TypeError("Proposal publication manifest binding changed");
     }
-    const changes = new Map(
-      inventory.entries.map(entry => [entry.changeId, entry]),
+    const protectedIds = new Set(
+      protectedSet.entries.map(entry => entry.changeId),
     );
-    const expectedEntries = selection.projectDecisions
-      .filter(decision => decision.action === "promote")
-      .flatMap(decision => decision.changeIds)
-      .map(changeId => {
-        const change = changes.get(changeId);
-        if (!change) {
-          throw new TypeError(`Unknown promoted change ${changeId}`);
-        }
+    const expectedEntries = inventory.entries
+      .filter(change => !protectedIds.has(change.changeId))
+      .map(change => {
         const core = {
           path: change.path,
           changeId: change.changeId,
@@ -2094,80 +1680,6 @@ export function normalizeProposalProcessAbsenceEvidence(
   return deepFreezeJson(value) as unknown as ProposalProcessAbsenceEvidence;
 }
 
-export function createProposalReceiverAcknowledgement(
-  input: Omit<ProposalReceiverAcknowledgement, "format" | "formatVersion" |
-    "acknowledgementId" | "acknowledgementHash">,
-): ProposalReceiverAcknowledgement {
-  const core = {
-    format: "pi-workflow-proposal-acknowledgement" as const,
-    formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
-    ...structuredClone(input),
-  };
-  const acknowledgementHash = recordHash("receiver-acknowledgement", core);
-  return normalizeProposalReceiverAcknowledgement({
-    ...core,
-    acknowledgementId:
-      `acknowledgement_${acknowledgementHash.slice(7, 39)}`,
-    acknowledgementHash,
-  });
-}
-
-export function normalizeProposalReceiverAcknowledgement(
-  input: unknown,
-): ProposalReceiverAcknowledgement {
-  const value = canonicalRecord(input, "proposal receiver acknowledgement");
-  exactKeys(value, [
-    "format", "formatVersion", "acknowledgementId", "transitionId",
-    "selectionId", "selectionRevision", "finalObjectId",
-    "finalObjectReceiptHash", "policyHash", "finalInspectionHash",
-    "verificationResultHash", "processAbsenceHash", "receiverSessionId",
-    "disposition", "summary", "acknowledgedAt", "acknowledgementHash",
-  ], "proposal receiver acknowledgement");
-  if (
-    value.format !== "pi-workflow-proposal-acknowledgement"
-    || value.formatVersion !== PROPOSAL_HANDOFF_FORMAT_VERSION
-  ) {
-    throw new TypeError("Proposal acknowledgement uses another format");
-  }
-  assertPattern(
-    value.acknowledgementId,
-    ACKNOWLEDGEMENT_ID,
-    "proposal acknowledgement id",
-  );
-  assertPattern(value.transitionId, TRANSITION_ID, "proposal transition id");
-  assertPattern(value.selectionId, SELECTION_ID, "proposal selection id");
-  assertPositiveInteger(value.selectionRevision, "acknowledged selection revision");
-  assertPattern(value.finalObjectId, OBJECT_ID, "acknowledged final object id");
-  for (const [field, label] of [
-    ["finalObjectReceiptHash", "acknowledged final receipt hash"],
-    ["policyHash", "acknowledgement policy hash"],
-    ["finalInspectionHash", "acknowledged final inspection hash"],
-    ["verificationResultHash", "acknowledged verification hash"],
-    ["processAbsenceHash", "acknowledged process-absence hash"],
-  ] as const) {
-    assertHash(value[field], label);
-  }
-  assertSafeId(value.receiverSessionId, "acknowledging receiver session");
-  if (!["acknowledge", "reject", "revise"].includes(String(value.disposition))) {
-    throw new TypeError("Invalid proposal acknowledgement disposition");
-  }
-  assertText(value.summary, "proposal acknowledgement summary");
-  assertIsoDate(value.acknowledgedAt, "proposal acknowledgement time");
-  assertRecordHash(
-    value,
-    "acknowledgementHash",
-    "receiver-acknowledgement",
-    ["acknowledgementId"],
-  );
-  if (
-    value.acknowledgementId
-      !== `acknowledgement_${String(value.acknowledgementHash).slice(7, 39)}`
-  ) {
-    throw new TypeError("Proposal acknowledgement id is not content-addressed");
-  }
-  return deepFreezeJson(value) as unknown as ProposalReceiverAcknowledgement;
-}
-
 export function createProposalFailure(input: {
   transitionId: string;
   attemptId: string;
@@ -2197,7 +1709,7 @@ export function createProposalFailure(input: {
 }
 
 export function normalizeProposalFailure(input: unknown): ProposalFailureRecord {
-  const value = canonicalRecord(input, "proposal failure", MESSAGE_LIMITS);
+  const value = canonicalRecord(input, "proposal failure", TEXT_RECORD_LIMITS);
   exactKeys(value, [
     "format", "formatVersion", "failureId", "transitionId", "attemptId",
     "failureClass", "retryable", "summary", "details", "occurredAt",
@@ -2219,7 +1731,7 @@ export function normalizeProposalFailure(input: unknown): ProposalFailureRecord 
   }
   assertBoolean(value.retryable, "proposal failure retryability");
   assertText(value.summary, "proposal failure summary");
-  canonicalRecord(value.details, "proposal failure details", MESSAGE_LIMITS);
+  canonicalRecord(value.details, "proposal failure details", TEXT_RECORD_LIMITS);
   assertIsoDate(value.occurredAt, "proposal failure time");
   assertRecordHash(value, "failureHash", "failure", ["failureId"]);
   if (value.failureId !== `failure_${String(value.failureHash).slice(7, 39)}`) {
@@ -2253,27 +1765,24 @@ export function normalizeProposalSettlement(
   exactKeys(value, [
     "format", "formatVersion", "settlementId", "transitionId", "projectId",
     "priorAcceptedObjectId", "acceptedObjectId", "acceptedObjectReceiptHash",
-    "inventoryHash", "protectedSetHash", "producerMessageId", "selectionId",
-    "selectionRevision", "artifactSelectionHashes", "manifestHash",
+    "inventoryHash", "protectedSetHash", "selectionId", "manifestHash",
     "publicationReceiptHash", "finalInspectionHash",
-    "verificationResultHash", "processAbsenceHash", "acknowledgementHash",
-    "policyHash", "classification", "settledAt", "settlementHash",
+    "verificationResultHash", "processAbsenceHash", "policyHash",
+    "classification", "settledAt", "settlementHash",
   ], "proposal settlement");
   if (
     value.format !== "pi-workflow-proposal-settlement"
     || value.formatVersion !== PROPOSAL_HANDOFF_FORMAT_VERSION
     || value.classification !== "committed"
   ) {
-    throw new TypeError("Proposal settlement is not a committed format v1 record");
+    throw new TypeError("Proposal settlement uses another committed format");
   }
   assertPattern(value.settlementId, SETTLEMENT_ID, "proposal settlement id");
   assertPattern(value.transitionId, TRANSITION_ID, "proposal transition id");
   assertPattern(value.projectId, PROJECT_ID, "proposal project id");
   assertPattern(value.priorAcceptedObjectId, OBJECT_ID, "prior accepted object id");
   assertPattern(value.acceptedObjectId, OBJECT_ID, "accepted object id");
-  assertPattern(value.producerMessageId, MESSAGE_ID, "producer message id");
   assertPattern(value.selectionId, SELECTION_ID, "settled selection id");
-  assertPositiveInteger(value.selectionRevision, "settled selection revision");
   for (const [field, label] of [
     ["acceptedObjectReceiptHash", "accepted object receipt hash"],
     ["inventoryHash", "settled inventory hash"],
@@ -2283,18 +1792,9 @@ export function normalizeProposalSettlement(
     ["finalInspectionHash", "settled final inspection hash"],
     ["verificationResultHash", "settled verification hash"],
     ["processAbsenceHash", "settled process-absence hash"],
-    ["acknowledgementHash", "settled acknowledgement hash"],
     ["policyHash", "settled policy hash"],
   ] as const) {
     assertHash(value[field], label);
-  }
-  const artifacts = sortedIds(
-    value.artifactSelectionHashes,
-    HASH,
-    "settled artifact selection hashes",
-  );
-  if (stableJson(artifacts) !== stableJson(value.artifactSelectionHashes)) {
-    throw new TypeError("Settled artifact selections are not canonical");
   }
   assertIsoDate(value.settledAt, "proposal settlement time");
   assertRecordHash(value, "settlementHash", "settlement", ["settlementId"]);
@@ -2394,9 +1894,9 @@ export function normalizeProposalRecoveryRecord(
       resumeStatus: "proposal-ready",
       failureClass: null,
     },
-    "resume-curating": {
-      semanticStatus: "curating",
-      resumeStatus: "curating",
+    "resume-projecting": {
+      semanticStatus: "projecting",
+      resumeStatus: "projecting",
       failureClass: null,
     },
     "resume-settlement": {
@@ -2419,7 +1919,7 @@ export function normalizeProposalRecoveryRecord(
     value.classification === "absent"
     || value.classification === "resume-preparing"
     || value.classification === "proposal-unresolved"
-    || value.classification === "resume-curating"
+    || value.classification === "resume-projecting"
     || value.classification === "resume-settlement"
     || value.classification === "accepted"
     || value.classification === "retained-rejected"
@@ -2644,7 +2144,6 @@ function deriveObjectIdFromBinding(
     format: "pi-workflow-proposal-object-identity",
     transitionId: value.transitionId,
     role: value.role,
-    selectionRevision: value.selectionRevision,
     selectionId: value.selectionId,
     policyHash: value.policyHash,
   });
@@ -2820,327 +2319,6 @@ function normalizeProtectedChange(input: unknown): ProposalProtectedChange {
   return deepFreezeJson(value) as unknown as ProposalProtectedChange;
 }
 
-function normalizeMessageBody<K extends ProposalMessageKind>(
-  kind: K,
-  input: unknown,
-): ProposalMessageBodies[K] {
-  const value = canonicalRecord(input, `${kind} body`, MESSAGE_LIMITS);
-  if (kind === "producer-handoff") {
-    exactKeys(value, [
-      "summary", "details", "intendedPaths", "artifactPaths", "noisePaths",
-      "checks", "unresolvedQuestions",
-    ], "producer handoff body");
-    assertText(value.summary, "producer handoff summary");
-    assertText(value.details, "producer handoff details", true);
-    const intendedPaths = normalizeIntentPaths(
-      value.intendedPaths,
-      "producer intended paths",
-    );
-    const artifactPaths = normalizeIntentPaths(
-      value.artifactPaths,
-      "producer artifact paths",
-    );
-    const noisePaths = normalizeIntentPaths(
-      value.noisePaths,
-      "producer noise paths",
-    );
-    const checks = normalizeClaimedChecks(value.checks);
-    const unresolvedQuestions = normalizeTextArray(
-      value.unresolvedQuestions,
-      "producer unresolved questions",
-      PROPOSAL_HANDOFF_LIMITS.message.maximumQuestions,
-    );
-    return deepFreezeJson({
-      summary: value.summary,
-      details: value.details,
-      intendedPaths,
-      artifactPaths,
-      noisePaths,
-      checks,
-      unresolvedQuestions,
-    } as unknown as JsonValue) as unknown as ProposalMessageBodies[K];
-  }
-  if (kind === "receiver-note") {
-    exactKeys(value, [
-      "summary", "selectionId", "changeIds", "unresolvedQuestions",
-    ], "receiver note body");
-    assertText(value.summary, "receiver note summary");
-    if (value.selectionId !== null) {
-      assertPattern(value.selectionId, SELECTION_ID, "receiver-note selection id");
-    }
-    const changeIds = sortedIds(
-      value.changeIds,
-      CHANGE_ID,
-      "receiver-note change ids",
-    );
-    if (
-      changeIds.length
-        > PROPOSAL_HANDOFF_LIMITS.message.maximumReferencedChanges
-    ) {
-      throw new TypeError("Receiver note references too many changes");
-    }
-    const unresolvedQuestions = normalizeTextArray(
-      value.unresolvedQuestions,
-      "receiver unresolved questions",
-      PROPOSAL_HANDOFF_LIMITS.message.maximumQuestions,
-    );
-    return deepFreezeJson({
-      summary: value.summary,
-      selectionId: value.selectionId,
-      changeIds,
-      unresolvedQuestions,
-    } as unknown as JsonValue) as unknown as ProposalMessageBodies[K];
-  }
-  if (kind === "clarification-request") {
-    exactKeys(value, [
-      "clarificationId", "question", "paths", "changeIds",
-    ], "clarification request body");
-    assertPattern(
-      value.clarificationId,
-      CLARIFICATION_ID,
-      "clarification id",
-    );
-    assertText(value.question, "clarification question");
-    const paths = sortedProposalPaths(
-      value.paths,
-      "clarification request paths",
-    );
-    const changeIds = sortedIds(
-      value.changeIds,
-      CHANGE_ID,
-      "clarification request change ids",
-    );
-    assertMessageReferenceLimits(paths, changeIds, "clarification request");
-    return deepFreezeJson({
-      clarificationId: value.clarificationId,
-      question: value.question,
-      paths,
-      changeIds,
-    } as unknown as JsonValue) as unknown as ProposalMessageBodies[K];
-  }
-  exactKeys(value, [
-    "clarificationId", "requestMessageId", "answer", "paths", "changeIds",
-  ], "clarification answer body");
-  assertPattern(value.clarificationId, CLARIFICATION_ID, "clarification id");
-  assertPattern(
-    value.requestMessageId,
-    MESSAGE_ID,
-    "clarification request message id",
-  );
-  assertText(value.answer, "clarification answer");
-  const paths = sortedProposalPaths(value.paths, "clarification answer paths");
-  const changeIds = sortedIds(
-    value.changeIds,
-    CHANGE_ID,
-    "clarification answer change ids",
-  );
-  assertMessageReferenceLimits(paths, changeIds, "clarification answer");
-  return deepFreezeJson({
-    clarificationId: value.clarificationId,
-    requestMessageId: value.requestMessageId,
-    answer: value.answer,
-    paths,
-    changeIds,
-  } as unknown as JsonValue) as unknown as ProposalMessageBodies[K];
-}
-
-function normalizeIntentPaths(
-  input: unknown,
-  label: string,
-): ProposalIntentPath[] {
-  if (
-    !Array.isArray(input)
-    || input.length > PROPOSAL_HANDOFF_LIMITS.message.maximumPathHints
-  ) {
-    throw new TypeError(`${label} exceed their limit`);
-  }
-  const paths = input.map(entry => {
-    const value = canonicalRecord(entry, label, MESSAGE_LIMITS);
-    exactKeys(value, ["path", "scope"], label);
-    assertProposalPath(value.path, label);
-    if (value.scope !== "exact" && value.scope !== "prefix") {
-      throw new TypeError(`Invalid ${label} scope`);
-    }
-    return {
-      path: value.path as string,
-      scope: value.scope as ProposalIntentPath["scope"],
-    };
-  }).sort(compareSelectionEntries);
-  assertNoDuplicateIdentity(paths, entry => `${entry.path}\0${entry.scope}`, label);
-  return paths;
-}
-
-function normalizeClaimedChecks(input: unknown): ProposalClaimedCheck[] {
-  if (
-    !Array.isArray(input)
-    || input.length > PROPOSAL_HANDOFF_LIMITS.message.maximumChecks
-  ) {
-    throw new TypeError("Producer checks exceed their limit");
-  }
-  const checks = input.map(entry => {
-    const value = canonicalRecord(entry, "producer claimed check", MESSAGE_LIMITS);
-    exactKeys(value, ["label", "command", "outcome"], "producer claimed check");
-    assertText(value.label, "producer check label");
-    if (value.command !== null) {
-      assertText(value.command, "producer check command");
-    }
-    if (!["passed", "failed", "not-run", "unknown"].includes(
-      String(value.outcome),
-    )) {
-      throw new TypeError("Invalid producer claimed-check outcome");
-    }
-    return {
-      label: value.label as string,
-      command: value.command as string | null,
-      outcome: value.outcome as ProposalClaimedCheck["outcome"],
-    };
-  }).sort((left, right) => compareUtf8(left.label, right.label));
-  assertNoDuplicateIdentity(checks, entry => entry.label, "producer checks");
-  return checks;
-}
-
-function normalizeProjectDecision(input: unknown): ProposalProjectDecision {
-  const value = canonicalRecord(input, "proposal project decision");
-  exactKeys(value, [
-    "decisionId", "action", "scope", "path", "changeIds", "reason",
-    "decisionHash",
-  ], "proposal project decision");
-  assertPattern(value.decisionId, DECISION_ID, "proposal decision id");
-  if (!["promote", "discard", "defer", "protected"].includes(
-    String(value.action),
-  )) {
-    throw new TypeError("Invalid proposal project decision action");
-  }
-  assertSelectionScope(value.scope, "proposal project decision");
-  assertProposalPath(value.path, "proposal project decision path");
-  const changeIds = sortedIds(
-    value.changeIds,
-    CHANGE_ID,
-    "proposal decision change ids",
-  );
-  if (changeIds.length === 0) {
-    throw new TypeError("Proposal project decision covers no change");
-  }
-  assertText(value.reason, "proposal decision reason");
-  const core = {
-    action: value.action,
-    scope: value.scope,
-    path: value.path,
-    changeIds,
-    reason: value.reason,
-  };
-  const expectedHash = recordHash("project-decision", core);
-  if (
-    value.decisionHash !== expectedHash
-    || value.decisionId !== `decision_${expectedHash.slice(7, 39)}`
-  ) {
-    throw new TypeError("Proposal project decision hash changed");
-  }
-  return deepFreezeJson(value) as unknown as ProposalProjectDecision;
-}
-
-function normalizeArtifactSelection(input: unknown): ProposalArtifactSelection {
-  const value = canonicalRecord(input, "proposal artifact selection");
-  exactKeys(value, [
-    "artifactSelectionId", "scope", "path", "changeIds", "name", "mediaType",
-    "reason", "selectionHash",
-  ], "proposal artifact selection");
-  assertPattern(
-    value.artifactSelectionId,
-    ARTIFACT_SELECTION_ID,
-    "proposal artifact selection id",
-  );
-  assertSelectionScope(value.scope, "proposal artifact selection");
-  assertProposalPath(value.path, "proposal artifact selection path");
-  const changeIds = sortedIds(
-    value.changeIds,
-    CHANGE_ID,
-    "artifact selection change ids",
-  );
-  if (changeIds.length === 0) {
-    throw new TypeError("Proposal artifact selection covers no change");
-  }
-  assertPattern(value.name, ARTIFACT_NAME, "proposal artifact name");
-  if (![
-    "text/plain; charset=utf-8",
-    "application/json",
-    "application/octet-stream",
-  ].includes(String(value.mediaType))) {
-    throw new TypeError("Invalid proposal artifact media type");
-  }
-  assertText(value.reason, "proposal artifact selection reason");
-  const core = {
-    scope: value.scope,
-    path: value.path,
-    changeIds,
-    name: value.name,
-    mediaType: value.mediaType,
-    reason: value.reason,
-  };
-  const expectedHash = recordHash("artifact-selection", core);
-  if (
-    value.selectionHash !== expectedHash
-    || value.artifactSelectionId
-      !== `artifact_selection_${expectedHash.slice(7, 39)}`
-  ) {
-    throw new TypeError("Proposal artifact selection hash changed");
-  }
-  return deepFreezeJson(value) as unknown as ProposalArtifactSelection;
-}
-
-function validateSelectionCoverage(
-  selection: ProposalSelectionRevision,
-  inventory: ProposalObservedInventory,
-  protectedSet: ProposalProtectedSet,
-): void {
-  const changes = new Map(inventory.entries.map(entry => [entry.changeId, entry]));
-  const protectedIds = new Set(
-    protectedSet.entries.map(entry => entry.changeId),
-  );
-  const covered = new Set<string>();
-  const selections: Array<
-    ProposalProjectDecision | ProposalArtifactSelection
-  > = [
-    ...selection.projectDecisions,
-    ...selection.artifactSelections,
-  ];
-  for (const decision of selections) {
-    for (const changeId of decision.changeIds) {
-      const change = changes.get(changeId);
-      if (!change) {
-        throw new TypeError(`Proposal selection names unknown change ${changeId}`);
-      }
-      if (covered.has(changeId)) {
-        throw new TypeError(`Proposal change ${changeId} is selected twice`);
-      }
-      covered.add(changeId);
-      const exact = decision.scope === "exact";
-      if (
-        exact
-          ? decision.changeIds.length !== 1 || change.path !== decision.path
-          : change.path !== decision.path
-            && !change.path.startsWith(`${decision.path}/`)
-      ) {
-        throw new TypeError("Proposal selection scope does not cover its change");
-      }
-      if ("action" in decision) {
-        if (
-          protectedIds.has(changeId)
-            ? decision.action !== "protected"
-            : decision.action === "protected"
-        ) {
-          throw new TypeError("Proposal protected selection is invalid");
-        }
-      } else if (protectedIds.has(changeId)) {
-        throw new TypeError("Protected proposal change cannot be an artifact");
-      }
-    }
-  }
-  if (covered.size !== inventory.entries.length) {
-    throw new TypeError("Proposal selection does not account for complete O");
-  }
-}
-
 function normalizePublicationManifestEntry(
   input: unknown,
 ): ProposalPublicationManifestEntry {
@@ -3257,12 +2435,6 @@ function normalizeCommandPayload<K extends ProposalCommandKind>(
   input: unknown,
 ): ProposalCommandPayloads[K] {
   const value = canonicalRecord(input, `proposal ${kind} payload`);
-  if (kind === "record-message") {
-    exactKeys(value, ["message"], "record-message payload");
-    return deepFreezeJson({
-      message: normalizeProposalMessage(value.message),
-    } as unknown as JsonValue) as unknown as ProposalCommandPayloads[K];
-  }
   if (kind === "record-object") {
     exactKeys(value, ["receipt"], "record-object payload");
     return deepFreezeJson({
@@ -3277,12 +2449,6 @@ function normalizeCommandPayload<K extends ProposalCommandKind>(
     return deepFreezeJson({
       inventory,
       protectedSet: normalizeProposalProtectedSet(value.protectedSet, inventory),
-    } as unknown as JsonValue) as unknown as ProposalCommandPayloads[K];
-  }
-  if (kind === "record-selection") {
-    exactKeys(value, ["selection"], "record-selection payload");
-    return deepFreezeJson({
-      selection: normalizeProposalSelectionRevision(value.selection),
     } as unknown as JsonValue) as unknown as ProposalCommandPayloads[K];
   }
   if (kind === "record-publication") {
@@ -3317,13 +2483,6 @@ function normalizeCommandPayload<K extends ProposalCommandKind>(
     exactKeys(value, [], "mark-physical-ready payload");
     return deepFreezeJson({}) as ProposalCommandPayloads[K];
   }
-  if (kind === "record-acknowledgement") {
-    exactKeys(value, ["acknowledgement"], "record-acknowledgement payload");
-    return deepFreezeJson({
-      acknowledgement:
-        normalizeProposalReceiverAcknowledgement(value.acknowledgement),
-    } as unknown as JsonValue) as unknown as ProposalCommandPayloads[K];
-  }
   if (kind === "settle") {
     exactKeys(value, ["settledAt"], "settle payload");
     assertIsoDate(value.settledAt, "proposal settlement time");
@@ -3339,16 +2498,13 @@ function normalizeCommandPayload<K extends ProposalCommandKind>(
 
 function isCommandKind(value: unknown): value is ProposalCommandKind {
   return typeof value === "string" && [
-    "record-message",
     "record-object",
     "record-inventory",
-    "record-selection",
     "record-publication",
     "record-final-inspection",
     "record-verification",
     "record-process-absence",
     "mark-physical-ready",
-    "record-acknowledgement",
     "settle",
     "reject",
   ].includes(value);
@@ -3463,7 +2619,7 @@ function assertText(
     typeof value !== "string"
     || (!allowEmpty && value.length === 0)
     || scalarLength(value)
-      > PROPOSAL_HANDOFF_LIMITS.message.maximumTextScalars
+      > PROPOSAL_HANDOFF_LIMITS.text.maximumTextScalars
     || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(value)
   ) {
     throw new TypeError(`Invalid ${label}`);
@@ -3553,55 +2709,8 @@ function sortedUnique<T extends string>(
   return result;
 }
 
-function normalizeTextArray(
-  input: unknown,
-  label: string,
-  maximum: number,
-): string[] {
-  if (!Array.isArray(input) || input.length > maximum) {
-    throw new TypeError(`${label} exceed their limit`);
-  }
-  return input.map(value => {
-    assertText(value, label);
-    return value;
-  });
-}
-
-function assertMessageReferenceLimits(
-  paths: readonly string[],
-  changeIds: readonly string[],
-  label: string,
-): void {
-  if (
-    paths.length > PROPOSAL_HANDOFF_LIMITS.message.maximumPathHints
-    || changeIds.length
-      > PROPOSAL_HANDOFF_LIMITS.message.maximumReferencedChanges
-  ) {
-    throw new TypeError(`${label} exceeds its reference limits`);
-  }
-}
-
 function compareUtf8(left: string, right: string): number {
   return Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8"));
-}
-
-function compareSelectionEntries(
-  left: { path: string; scope: string },
-  right: { path: string; scope: string },
-): number {
-  return compareUtf8(left.path, right.path)
-    || compareUtf8(left.scope, right.scope);
-}
-
-function assertCanonicalSelectionOrder(
-  entries: ReadonlyArray<{ path: string; scope: string }>,
-  label: string,
-): void {
-  for (let index = 1; index < entries.length; index++) {
-    if (compareSelectionEntries(entries[index - 1]!, entries[index]!) >= 0) {
-      throw new TypeError(`Proposal ${label} order is not canonical`);
-    }
-  }
 }
 
 function assertCanonicalPathOrder(
@@ -3612,23 +2721,6 @@ function assertCanonicalPathOrder(
     if (compareUtf8(entries[index - 1]!.path, entries[index]!.path) >= 0) {
       throw new TypeError(`Proposal ${label} order is not canonical`);
     }
-  }
-}
-
-function assertNoDuplicateIdentity<T>(
-  entries: readonly T[],
-  identity: (entry: T) => string,
-  label: string,
-): void {
-  const ids = entries.map(identity);
-  if (new Set(ids).size !== ids.length) {
-    throw new TypeError(`${label} contain duplicates`);
-  }
-}
-
-function assertSelectionScope(value: unknown, label: string): void {
-  if (value !== "exact" && value !== "prefix") {
-    throw new TypeError(`Invalid ${label} scope`);
   }
 }
 

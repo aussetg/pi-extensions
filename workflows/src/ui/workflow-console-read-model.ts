@@ -453,18 +453,15 @@ function interactionAttention(
     value.operationId === interaction.operationId);
   const request = interaction.request;
   const requestTitle = stringField(request, "title");
-  const title = interaction.kind === "apply"
-    ? `Review ${runLabel(run)}`
-    : requestTitle ?? operation?.title ?? `${runLabel(run)} needs input`;
-  const summary = interaction.kind === "apply"
-    ? applySummary(run)
-    : stringField(request, "prompt")
-      ?? run.attention.find(item => item.operationId === interaction.operationId)?.summary
-      ?? "Workflow is waiting for a human response";
-  const facts = interaction.kind === "apply" ? applyFacts(run) : [];
+  const title =
+    requestTitle ?? operation?.title ?? `${runLabel(run)} needs input`;
+  const summary = stringField(request, "prompt")
+    ?? run.attention.find(item =>
+      item.operationId === interaction.operationId)?.summary
+    ?? "Workflow is waiting for a human response";
   return {
     id: interaction.interactionId
-      ?? interaction.approvalId
+      ?? interaction.responseId
       ?? `interaction:${run.runId}:${interaction.operationId}`,
     kind: interaction.kind,
     title: boundedLine(title, 192),
@@ -477,56 +474,7 @@ function interactionAttention(
     runId: run.runId,
     shortRunId: run.shortRunId,
     ...(operation ? { operationTitle: operationLabel(operation) } : {}),
-    ...(facts.length ? { facts } : {}),
   };
-}
-
-function applySummary(run: WorkflowRunProjection): string {
-  const candidate = run.candidates.at(-1);
-  if (!candidate) return "Exact candidate apply approval is required";
-  const checks = candidate.verification;
-  const passed = checks.filter(check => check.status === "passed").length;
-  const changed = `${candidate.changedPathCount} changed path${
-    candidate.changedPathCount === 1 ? "" : "s"
-  }`;
-  return checks.length
-    ? `${changed} · ${passed}/${checks.length} verification checks passed`
-    : changed;
-}
-
-function applyFacts(
-  run: WorkflowRunProjection,
-): Array<{ label: string; value: string }> {
-  const candidate = run.candidates.at(-1);
-  if (!candidate) return [];
-  const facts = [{
-    label: "delta",
-    value: `${candidate.changedPathCount} changed path${
-      candidate.changedPathCount === 1 ? "" : "s"
-    }`,
-  }];
-  if (candidate.changedPathPreview.length) {
-    facts.push({
-      label: "paths",
-      value: candidate.changedPathPreview.slice(0, 3).join(" · "),
-    });
-  }
-  if (candidate.verification.length) {
-    const counts = new Map<string, number>();
-    for (const verification of candidate.verification) {
-      counts.set(
-        verification.status,
-        (counts.get(verification.status) ?? 0) + 1,
-      );
-    }
-    facts.push({
-      label: "checks",
-      value: [...counts.entries()]
-        .map(([status, count]) => `${count} ${status}`)
-        .join(" · "),
-    });
-  }
-  return facts;
 }
 
 function failureSummary(
@@ -570,7 +518,7 @@ function compareAttention(
 }
 
 function attentionRank(attention: WorkflowConsoleAttention): number {
-  if (attention.kind === "ask" || attention.kind === "apply") return 0;
+  if (attention.kind === "ask") return 0;
   if (attention.kind === "failure") return 1;
   return 2;
 }

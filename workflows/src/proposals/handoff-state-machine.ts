@@ -6,7 +6,6 @@ import type { JsonObject, JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 import {
   PROPOSAL_HANDOFF_POLICY_HASH,
-  PROPOSAL_HANDOFF_LIMITS,
   PROPOSAL_PROCESS_ROLES,
   PROPOSAL_STATE_RECORD_HASH_DOMAINS,
   assertProposalStatusTransition,
@@ -19,7 +18,6 @@ import {
   normalizeProposalCommandAttempt,
   normalizeProposalFailure,
   normalizeProposalFinalInspection,
-  normalizeProposalMessage,
   normalizeProposalObservedInventory,
   normalizeProposalPhysicalObjectBinding,
   normalizeProposalPhysicalObjectReceipt,
@@ -27,8 +25,7 @@ import {
   normalizeProposalProtectedSet,
   normalizeProposalPublicationManifest,
   normalizeProposalPublicationReceipt,
-  normalizeProposalReceiverAcknowledgement,
-  normalizeProposalSelectionRevision,
+  normalizeProposalSelection,
   normalizeProposalSettlement,
   normalizeProposalStatusTransition,
   normalizeProposalTransitionReservation,
@@ -38,7 +35,6 @@ import {
   PROPOSAL_FAILURE_CLASSES,
   PROPOSAL_HANDOFF_FORMAT_VERSION,
   PROPOSAL_TRANSITION_STATUSES,
-  type AnyProposalMessageRecord,
   type AnyProposalTransitionCommand,
   type ProposalCommandAttempt,
   type ProposalCommandAttemptResult,
@@ -54,15 +50,15 @@ import {
   type ProposalProtectedChange,
   type ProposalPublicationManifest,
   type ProposalPublicationReceipt,
-  type ProposalReceiverAcknowledgement,
   type ProposalRecoveryRecord,
   type ProposalSelectionObjectBindings,
-  type ProposalSelectionRevision,
+  type ProposalSelection,
   type ProposalTransitionReservation,
   type ProposalTransitionState,
   type ProposalTransitionStatus,
   type ProposalVerificationResult,
 } from "./handoff-types.js";
+import { createFixedProposalSelection } from "./selection-policy.js";
 
 const STATE_LIMITS = Object.freeze({
   maxBytes: 96 * 1024 * 1024,
@@ -119,15 +115,13 @@ export function createProposalTransitionState(
     objectReceipts: [],
     inventory: null,
     protectedSet: null,
-    messages: [],
-    selections: [],
-    selectionObjects: [],
+    selection: null,
+    selectionObjects: null,
     publicationManifests: [],
     publicationReceipts: [],
     finalInspections: [],
     verifications: [],
     processAbsenceEvidence: [],
-    acknowledgements: [],
     failures: [],
     settlement: null,
     committedCommands: [],
@@ -283,11 +277,6 @@ function applyCommand(
   }
   const body = stateBody(state);
   switch (command.kind) {
-    case "record-message":
-      return recordMessage(
-        body,
-        command.payload.message,
-      );
     case "record-object":
       return recordObject(
         body,
@@ -300,13 +289,6 @@ function applyCommand(
         body,
         command.payload.inventory,
         command.payload.protectedSet,
-        command,
-        nextRevision,
-      );
-    case "record-selection":
-      return recordSelection(
-        body,
-        command.payload.selection as ProposalSelectionRevision,
         command,
         nextRevision,
       );
@@ -333,13 +315,6 @@ function applyCommand(
       );
     case "mark-physical-ready":
       return markPhysicalReady(body, command, nextRevision);
-    case "record-acknowledgement":
-      return recordAcknowledgement(
-        body,
-        command.payload.acknowledgement as ProposalReceiverAcknowledgement,
-        command,
-        nextRevision,
-      );
     case "settle":
       return settle(
         body,
@@ -356,72 +331,6 @@ function applyCommand(
         nextRevision,
       );
   }
-}
-
-function recordMessage(
-  state: Omit<ProposalTransitionState, "stateHash" | "revision">,
-  input: AnyProposalMessageRecord,
-): Omit<ProposalTransitionState, "stateHash" | "revision"> {
-  const message = input;
-  if (
-    message.transitionId !== state.reservation.transitionId
-    || message.proposalObjectId !== state.reservation.proposalObject.objectId
-  ) {
-    reject("evidence-mismatch", "Proposal message binding changed");
-  }
-  if (
-    state.messages.length
-      >= PROPOSAL_HANDOFF_LIMITS.message.maximumMessagesPerTransition
-  ) {
-    reject("retention-limit", "Proposal message limit is exhausted");
-  }
-  if (
-    message.kind === "clarification-request"
-    && state.messages.filter(
-      entry => entry.kind === "clarification-request",
-    ).length >= PROPOSAL_HANDOFF_LIMITS.message.maximumClarifications
-  ) {
-    reject("retention-limit", "Proposal clarification limit is exhausted");
-  }
-  if (state.messages.some(entry => entry.messageId === message.messageId)) {
-    reject("duplicate-delivery-conflict", "Proposal message already exists");
-  }
-  for (const parent of message.causalParentIds) {
-    if (!state.messages.some(entry => entry.messageId === parent)) {
-      reject("evidence-mismatch", `Unknown causal parent ${parent}`);
-    }
-  }
-  if (message.kind === "producer-handoff") {
-    requireStatus(state.status, ["preparing"], "producer handoff");
-    if (
-      message.senderSessionId !== state.reservation.producerSessionId
-      || producerMessage(state)
-    ) {
-      reject("evidence-mismatch", "Producer handoff identity is invalid");
-    }
-  } else if (message.kind === "receiver-note") {
-    requireStatus(
-      state.status,
-      ["proposal-ready", "curating", "physical-ready"],
-      "receiver note",
-    );
-  } else if (message.kind === "clarification-request") {
-    requireStatus(state.status, ["curating"], "clarification request");
-    assertMessageChangeReferences(state, message.body.changeIds);
-  } else {
-    requireStatus(state.status, ["curating"], "clarification answer");
-    const request = state.messages.find(
-      entry => entry.messageId === message.body.requestMessageId,
-    );
-    if (
-      request?.kind !== "clarification-request"
-      || request.body.clarificationId !== message.body.clarificationId
-    ) {
-      reject("evidence-mismatch", "Clarification answer lost its request");
-    }
-    assertMessageChangeReferences(state, message.body.changeIds);
-  }
-  return { ...state, messages: [...state.messages, message] };
 }
 
 function recordObject(
@@ -455,7 +364,7 @@ function recordObject(
       nextRevision,
     );
   } else {
-    requireStatus(state.status, ["curating"], `${receipt.role} object receipt`);
+    requireStatus(state.status, ["projecting"], `${receipt.role} object receipt`);
     const current = currentSelectionObjects(state);
     if (
       !current
@@ -505,88 +414,27 @@ function recordInventory(
     reject("evidence-mismatch", "Observed inventory lineage changed");
   }
   validateMechanicalProtection(inventory.entries, protectedSet.entries);
-  return transitionStatus(
-    { ...state, inventory, protectedSet },
-    "curating",
-    command,
-    nextRevision,
-  );
-}
-
-function recordSelection(
-  state: Omit<ProposalTransitionState, "stateHash" | "revision">,
-  input: ProposalSelectionRevision,
-  command: AnyProposalTransitionCommand,
-  nextRevision: number,
-): Omit<ProposalTransitionState, "stateHash" | "revision"> {
-  requireStatus(
-    state.status,
-    ["proposal-ready", "curating", "physical-ready"],
-    "receiver selection",
-  );
-  if (!state.inventory || !state.protectedSet) {
-    reject("incomplete-inventory", "Selection requires complete O and H");
-  }
-  const standalone = normalizeProposalSelectionRevision(input);
   const protectedIds = new Set(
-    state.protectedSet.entries.map(entry => entry.changeId),
+    protectedSet.entries.map(entry => entry.changeId),
   );
-  const protectedProjectSelection = standalone.projectDecisions.some(
-    decision => decision.changeIds.some(changeId =>
-      protectedIds.has(changeId) && decision.action !== "protected"
-      || !protectedIds.has(changeId) && decision.action === "protected"),
+  const selectedUnsupported = inventory.entries.some(
+    entry => !protectedIds.has(entry.changeId)
+      && entry.after.kind === "unsupported",
   );
-  const protectedArtifactSelection = standalone.artifactSelections.some(
-    artifact => artifact.changeIds.some(changeId => protectedIds.has(changeId)),
-  );
-  if (protectedProjectSelection || protectedArtifactSelection) {
-    reject("protected-selection", "Selection attempts to promote protected H");
-  }
-  const changeById = new Map(
-    state.inventory.entries.map(entry => [entry.changeId, entry]),
-  );
-  const unsupported = standalone.projectDecisions.some(
-    decision => decision.action === "promote"
-      && decision.changeIds.some(changeId => {
-        const change = changeById.get(changeId);
-        return change?.after.kind === "unsupported";
-      }),
-  );
-  if (unsupported) {
+  if (selectedUnsupported) {
     reject(
       "unsupported-selected-state",
-      "Selection attempts to promote unsupported proposal state",
+      "Fixed selection includes unsupported proposal state",
     );
   }
-  let selection: ProposalSelectionRevision;
-  try {
-    selection = normalizeProposalSelectionRevision(standalone, {
-      inventory: state.inventory,
-      protectedSet: state.protectedSet,
-    });
-  } catch (error) {
-    reject(
-      "evidence-mismatch",
-      `Proposal selection is incomplete: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    );
-  }
-  const current = currentSelection(state);
-  const expectedRevision = (current?.revision ?? 0) + 1;
-  if (
-    selection.revision !== expectedRevision
-    || selection.parentSelectionId !== (current?.selectionId ?? null)
-  ) {
-    reject("stale-selection", "Proposal selection revision is stale");
-  }
-  if (state.selections.some(entry => entry.selectionId === selection.selectionId)) {
-    reject("duplicate-delivery-conflict", "Proposal selection already exists");
-  }
+  const selection = createFixedProposalSelection({
+    inventory,
+    protectedSet,
+    createdAt: command.issuedAt,
+  });
   const candidateObject = deriveProposalObjectBinding({
     transitionId: state.reservation.transitionId,
     role: "C",
-    selectionRevision: selection.revision,
     selectionId: selection.selectionId,
     sourceObjectId: state.reservation.source.objectId,
     policyHash: state.reservation.policyHash,
@@ -594,28 +442,21 @@ function recordSelection(
   const finalObject = deriveProposalObjectBinding({
     transitionId: state.reservation.transitionId,
     role: "F",
-    selectionRevision: selection.revision,
     selectionId: selection.selectionId,
     sourceObjectId: candidateObject.objectId,
     policyHash: state.reservation.policyHash,
   });
-  let updated = {
+  return transitionStatus({
     ...state,
-    selections: [...state.selections, selection],
-    selectionObjects: [
-      ...state.selectionObjects,
-      {
-        selectionId: selection.selectionId,
-        revision: selection.revision,
-        candidateObject,
-        finalObject,
-      },
-    ],
-  };
-  if (state.status !== "curating") {
-    updated = transitionStatus(updated, "curating", command, nextRevision);
-  }
-  return updated;
+    inventory,
+    protectedSet,
+    selection,
+    selectionObjects: {
+      selectionId: selection.selectionId,
+      candidateObject,
+      finalObject,
+    },
+  }, "projecting", command, nextRevision);
 }
 
 function recordPublication(
@@ -623,11 +464,11 @@ function recordPublication(
   manifestInput: ProposalPublicationManifest,
   receiptInput: ProposalPublicationReceipt,
 ): Omit<ProposalTransitionState, "stateHash" | "revision"> {
-  requireStatus(state.status, ["curating"], "proposal publication");
+  requireStatus(state.status, ["projecting"], "proposal publication");
   const selection = requiredCurrentSelection(state);
   const objects = requiredCurrentSelectionObjects(state);
-  if (!state.inventory) {
-    reject("incomplete-inventory", "Publication requires complete O");
+  if (!state.inventory || !state.protectedSet) {
+    reject("incomplete-inventory", "Publication requires complete O/H");
   }
   const candidateReceipt = receiptFor(state, objects.candidateObject.objectId);
   if (!candidateReceipt || candidateReceipt.role !== "C") {
@@ -639,6 +480,7 @@ function recordPublication(
   const manifest = normalizeProposalPublicationManifest(manifestInput, {
     selection,
     inventory: state.inventory,
+    protectedSet: state.protectedSet,
     candidateObject: objects.candidateObject,
     finalObject: objects.finalObject,
   });
@@ -666,7 +508,7 @@ function recordFinalInspection(
   state: Omit<ProposalTransitionState, "stateHash" | "revision">,
   input: ProposalFinalInspection,
 ): Omit<ProposalTransitionState, "stateHash" | "revision"> {
-  requireStatus(state.status, ["curating"], "final inspection");
+  requireStatus(state.status, ["projecting"], "final inspection");
   const selection = requiredCurrentSelection(state);
   const objects = requiredCurrentSelectionObjects(state);
   const publication = requiredCurrentPublication(state);
@@ -699,7 +541,7 @@ function recordVerification(
   state: Omit<ProposalTransitionState, "stateHash" | "revision">,
   input: ProposalVerificationResult,
 ): Omit<ProposalTransitionState, "stateHash" | "revision"> {
-  requireStatus(state.status, ["curating"], "clean verification");
+  requireStatus(state.status, ["projecting"], "clean verification");
   const selection = requiredCurrentSelection(state);
   const objects = requiredCurrentSelectionObjects(state);
   const finalReceipt = receiptFor(state, objects.finalObject.objectId);
@@ -729,7 +571,7 @@ function recordProcessAbsence(
   state: Omit<ProposalTransitionState, "stateHash" | "revision">,
   input: ProposalProcessAbsenceEvidence,
 ): Omit<ProposalTransitionState, "stateHash" | "revision"> {
-  requireStatus(state.status, ["curating"], "process-absence evidence");
+  requireStatus(state.status, ["projecting"], "process-absence evidence");
   const selection = requiredCurrentSelection(state);
   const objects = requiredCurrentSelectionObjects(state);
   if (currentProcessAbsence(state)) {
@@ -757,60 +599,9 @@ function markPhysicalReady(
   command: AnyProposalTransitionCommand,
   nextRevision: number,
 ): Omit<ProposalTransitionState, "stateHash" | "revision"> {
-  requireStatus(state.status, ["curating"], "physical-ready transition");
+  requireStatus(state.status, ["projecting"], "physical-ready transition");
   assertCurrentPhysicalEvidence(state);
   return transitionStatus(state, "physical-ready", command, nextRevision);
-}
-
-function recordAcknowledgement(
-  state: Omit<ProposalTransitionState, "stateHash" | "revision">,
-  input: ProposalReceiverAcknowledgement,
-  command: AnyProposalTransitionCommand,
-  nextRevision: number,
-): Omit<ProposalTransitionState, "stateHash" | "revision"> {
-  requireStatus(state.status, ["physical-ready"], "receiver acknowledgement");
-  const selection = requiredCurrentSelection(state);
-  const objects = requiredCurrentSelectionObjects(state);
-  const finalReceipt = requiredFinalReceipt(state);
-  const inspection = requiredPassingInspection(state);
-  const verification = requiredPassingVerification(state);
-  const processAbsence = requiredCompleteProcessAbsence(state);
-  if (currentAcknowledgement(state)) {
-    reject(
-      "duplicate-delivery-conflict",
-      "Selection already has a receiver acknowledgement",
-    );
-  }
-  const acknowledgement = normalizeProposalReceiverAcknowledgement(input);
-  if (
-    acknowledgement.transitionId !== state.reservation.transitionId
-    || acknowledgement.selectionId !== selection.selectionId
-    || acknowledgement.selectionRevision !== selection.revision
-    || acknowledgement.finalObjectId !== objects.finalObject.objectId
-    || acknowledgement.finalObjectReceiptHash !== finalReceipt.receiptHash
-    || acknowledgement.policyHash !== state.reservation.policyHash
-    || acknowledgement.finalInspectionHash !== inspection.inspectionHash
-    || acknowledgement.verificationResultHash !== verification.resultHash
-    || acknowledgement.processAbsenceHash
-      !== processAbsence.processAbsenceHash
-    || acknowledgement.receiverSessionId !== selection.receiverSessionId
-  ) {
-    reject(
-      "stale-acknowledgement",
-      "Receiver acknowledgement does not bind current exact evidence",
-    );
-  }
-  const updated = {
-    ...state,
-    acknowledgements: [...state.acknowledgements, acknowledgement],
-  };
-  if (acknowledgement.disposition === "revise") {
-    return transitionStatus(updated, "curating", command, nextRevision);
-  }
-  if (acknowledgement.disposition === "reject") {
-    return transitionStatus(updated, "rejected", command, nextRevision);
-  }
-  return updated;
 }
 
 function settle(
@@ -830,16 +621,6 @@ function settle(
   const inspection = requiredPassingInspection(state);
   const verification = requiredPassingVerification(state);
   const processAbsence = requiredCompleteProcessAbsence(state);
-  const acknowledgement = currentAcknowledgement(state);
-  if (
-    !acknowledgement
-    || acknowledgement.disposition !== "acknowledge"
-  ) {
-    reject(
-      "stale-acknowledgement",
-      "Current receiver acknowledgement is required for settlement",
-    );
-  }
   if (!state.inventory || !state.protectedSet) {
     reject("incomplete-inventory", "Settlement lacks O, I, or H");
   }
@@ -851,21 +632,12 @@ function settle(
     acceptedObjectReceiptHash: finalReceipt.receiptHash,
     inventoryHash: state.inventory.inventoryHash,
     protectedSetHash: state.protectedSet.protectedSetHash,
-    producerMessageId: `message_${stableHash({
-      format: "pi-workflow-host-settlement-origin",
-      transitionId: state.reservation.transitionId,
-    }).slice(7, 39)}`,
     selectionId: selection.selectionId,
-    selectionRevision: selection.revision,
-    artifactSelectionHashes: selection.artifactSelections
-      .map(entry => entry.selectionHash)
-      .sort(),
     manifestHash: publication.manifest.manifestHash,
     publicationReceiptHash: publication.receipt.receiptHash,
     finalInspectionHash: inspection.inspectionHash,
     verificationResultHash: verification.resultHash,
     processAbsenceHash: processAbsence.processAbsenceHash,
-    acknowledgementHash: acknowledgement.acknowledgementHash,
     policyHash: state.reservation.policyHash,
     settledAt,
   });
@@ -1020,18 +792,6 @@ function requiredProtectionReasons(
   return [...reasons].sort();
 }
 
-function assertMessageChangeReferences(
-  state: Omit<ProposalTransitionState, "stateHash" | "revision">,
-  changeIds: readonly string[],
-): void {
-  const known = new Set(state.inventory?.entries.map(entry => entry.changeId));
-  for (const changeId of changeIds) {
-    if (!known.has(changeId)) {
-      reject("evidence-mismatch", `Message names unknown change ${changeId}`);
-    }
-  }
-}
-
 function transitionStatus<T extends Omit<
   ProposalTransitionState,
   "stateHash" | "revision"
@@ -1078,45 +838,32 @@ function reject(
   throw new ProposalReducerRejection(failureClass, message);
 }
 
-function producerMessage(
-  state: Pick<ProposalTransitionState, "messages">,
-): Extract<AnyProposalMessageRecord, { kind: "producer-handoff" }> | undefined {
-  return state.messages.find(
-    (entry): entry is Extract<
-      AnyProposalMessageRecord,
-      { kind: "producer-handoff" }
-    > =>
-      entry.kind === "producer-handoff",
-  );
-}
-
 function currentSelection(
-  state: Pick<ProposalTransitionState, "selections">,
-): ProposalSelectionRevision | undefined {
-  return state.selections.at(-1);
+  state: Pick<ProposalTransitionState, "selection">,
+): ProposalSelection | undefined {
+  return state.selection ?? undefined;
 }
 
 function requiredCurrentSelection(
-  state: Pick<ProposalTransitionState, "selections">,
-): ProposalSelectionRevision {
+  state: Pick<ProposalTransitionState, "selection">,
+): ProposalSelection {
   const selection = currentSelection(state);
   if (!selection) reject("stale-selection", "Proposal has no current selection");
   return selection;
 }
 
 function currentSelectionObjects(
-  state: Pick<ProposalTransitionState, "selectionObjects" | "selections">,
+  state: Pick<ProposalTransitionState, "selectionObjects" | "selection">,
 ): ProposalSelectionObjectBindings | undefined {
   const selection = currentSelection(state);
-  return selection
-    ? state.selectionObjects.find(
-        entry => entry.selectionId === selection.selectionId,
-      )
+  return selection && state.selectionObjects?.selectionId
+      === selection.selectionId
+    ? state.selectionObjects
     : undefined;
 }
 
 function requiredCurrentSelectionObjects(
-  state: Pick<ProposalTransitionState, "selectionObjects" | "selections">,
+  state: Pick<ProposalTransitionState, "selectionObjects" | "selection">,
 ): ProposalSelectionObjectBindings {
   const objects = currentSelectionObjects(state);
   if (!objects) {
@@ -1128,7 +875,7 @@ function requiredCurrentSelectionObjects(
 function currentPublication(
   state: Pick<
     ProposalTransitionState,
-    "selections" | "publicationManifests" | "publicationReceipts"
+    "selection" | "publicationManifests" | "publicationReceipts"
   >,
 ): { manifest: ProposalPublicationManifest; receipt: ProposalPublicationReceipt } | undefined {
   const selection = currentSelection(state);
@@ -1146,7 +893,7 @@ function currentPublication(
 function requiredCurrentPublication(
   state: Pick<
     ProposalTransitionState,
-    "selections" | "publicationManifests" | "publicationReceipts"
+    "selection" | "publicationManifests" | "publicationReceipts"
   >,
 ): { manifest: ProposalPublicationManifest; receipt: ProposalPublicationReceipt } {
   const publication = currentPublication(state);
@@ -1157,7 +904,7 @@ function requiredCurrentPublication(
 }
 
 function currentFinalInspection(
-  state: Pick<ProposalTransitionState, "selections" | "finalInspections">,
+  state: Pick<ProposalTransitionState, "selection" | "finalInspections">,
 ): ProposalFinalInspection | undefined {
   const selection = currentSelection(state);
   return selection
@@ -1168,7 +915,7 @@ function currentFinalInspection(
 }
 
 function currentVerification(
-  state: Pick<ProposalTransitionState, "selections" | "verifications">,
+  state: Pick<ProposalTransitionState, "selection" | "verifications">,
 ): ProposalVerificationResult | undefined {
   const selection = currentSelection(state);
   return selection
@@ -1181,23 +928,12 @@ function currentVerification(
 function currentProcessAbsence(
   state: Pick<
     ProposalTransitionState,
-    "selections" | "processAbsenceEvidence"
+    "selection" | "processAbsenceEvidence"
   >,
 ): ProposalProcessAbsenceEvidence | undefined {
   const selection = currentSelection(state);
   return selection
     ? state.processAbsenceEvidence.find(
-        entry => entry.selectionId === selection.selectionId,
-      )
-    : undefined;
-}
-
-function currentAcknowledgement(
-  state: Pick<ProposalTransitionState, "selections" | "acknowledgements">,
-): ProposalReceiverAcknowledgement | undefined {
-  const selection = currentSelection(state);
-  return selection
-    ? state.acknowledgements.find(
         entry => entry.selectionId === selection.selectionId,
       )
     : undefined;
@@ -1219,10 +955,12 @@ function allBindings(
   return [
     state.reservation.writableObject,
     state.reservation.proposalObject,
-    ...state.selectionObjects.flatMap(entry => [
-      entry.candidateObject,
-      entry.finalObject,
-    ]),
+    ...(state.selectionObjects
+      ? [
+          state.selectionObjects.candidateObject,
+          state.selectionObjects.finalObject,
+        ]
+      : []),
   ];
 }
 
@@ -1271,7 +1009,6 @@ function retryableFailure(failureClass: ProposalFailureClass): boolean {
     "verification-failure",
     "stale-revision",
     "stale-selection",
-    "stale-acknowledgement",
     "unresolved-physical-work",
     "settlement-failure",
   ].includes(failureClass);
@@ -1327,11 +1064,11 @@ export function normalizeProposalTransitionState(
   const value = canonicalJsonObject(input, STATE_LIMITS);
   exactKeys(value, [
     "format", "formatVersion", "reservation", "status", "revision",
-    "transitions", "objectReceipts", "inventory", "protectedSet", "messages",
-    "selections", "selectionObjects", "publicationManifests",
+    "transitions", "objectReceipts", "inventory", "protectedSet", "selection",
+    "selectionObjects", "publicationManifests",
     "publicationReceipts", "finalInspections", "verifications",
-    "processAbsenceEvidence", "acknowledgements", "failures", "settlement",
-    "committedCommands", "attempts", "stateHash",
+    "processAbsenceEvidence", "failures", "settlement", "committedCommands",
+    "attempts", "stateHash",
   ], "proposal transition state");
   if (
     value.format !== "pi-workflow-proposal-state-machine"
@@ -1378,10 +1115,9 @@ export function normalizeProposalTransitionState(
   const bindings = [
     reservation.writableObject,
     reservation.proposalObject,
-    ...selectionObjects.flatMap(entry => [
-      entry.candidateObject,
-      entry.finalObject,
-    ]),
+    ...(selectionObjects
+      ? [selectionObjects.candidateObject, selectionObjects.finalObject]
+      : []),
   ];
   const bindingById = new Map(bindings.map(entry => [entry.objectId, entry]));
   const objectReceipts = normalizeArray(
@@ -1407,31 +1143,19 @@ export function normalizeProposalTransitionState(
   if ((inventory === null) !== (protectedSet === null)) {
     throw new TypeError("Proposal O and H must commit together");
   }
-  const messages = normalizeArray(
-    value.messages,
-    "proposal messages",
-    normalizeProposalMessage,
-  );
-  assertUnique(messages, entry => entry.messageId, "proposal messages");
-  const selections = normalizeArray(
-    value.selections,
-    "proposal selections",
-    selection => normalizeProposalSelectionRevision(
-      selection,
-      inventory && protectedSet ? { inventory, protectedSet } : undefined,
-    ),
-  );
-  assertUnique(selections, entry => entry.selectionId, "proposal selections");
-  for (let index = 0; index < selections.length; index++) {
-    const selection = selections[index]!;
-    const parent = selections[index - 1];
-    if (
-      selection.revision !== index + 1
-      || selection.parentSelectionId !== (parent?.selectionId ?? null)
-      || selectionObjects[index]?.selectionId !== selection.selectionId
-    ) {
-      throw new TypeError("Proposal selection history is not linear");
-    }
+  const selection = value.selection === null
+    ? null
+    : normalizeProposalSelection(
+        value.selection,
+        inventory && protectedSet ? { inventory, protectedSet } : undefined,
+      );
+  if (
+    Boolean(inventory) !== Boolean(selection)
+    || Boolean(selectionObjects) !== Boolean(selection)
+    || selection
+      && selectionObjects?.selectionId !== selection.selectionId
+  ) {
+    throw new TypeError("Proposal fixed selection authority is inconsistent");
   }
   const publicationManifests = normalizeArray(
     value.publicationManifests,
@@ -1457,11 +1181,6 @@ export function normalizeProposalTransitionState(
     value.processAbsenceEvidence,
     "proposal process-absence evidence",
     normalizeProposalProcessAbsenceEvidence,
-  );
-  const acknowledgements = normalizeArray(
-    value.acknowledgements,
-    "proposal acknowledgements",
-    normalizeProposalReceiverAcknowledgement,
   );
   const failures = normalizeArray(
     value.failures,
@@ -1509,15 +1228,13 @@ export function normalizeProposalTransitionState(
     objectReceipts,
     inventory,
     protectedSet,
-    messages,
-    selections,
+    selection,
     selectionObjects,
     publicationManifests,
     publicationReceipts,
     finalInspections,
     verifications,
     processAbsenceEvidence,
-    acknowledgements,
     failures,
     settlement,
     committedCommands,
@@ -1545,24 +1262,18 @@ export function assertAcceptedProposalState(
   const inspection = requiredPassingInspection(state);
   const verification = requiredPassingVerification(state);
   const processAbsence = requiredCompleteProcessAbsence(state);
-  const acknowledgement = currentAcknowledgement(state);
   if (
-    !acknowledgement
-    || acknowledgement.disposition !== "acknowledge"
-    || settlement.transitionId !== state.reservation.transitionId
+    settlement.transitionId !== state.reservation.transitionId
     || settlement.projectId !== state.reservation.projectId
     || settlement.priorAcceptedObjectId !== state.reservation.source.objectId
     || settlement.acceptedObjectId !== finalReceipt.objectId
     || settlement.acceptedObjectReceiptHash !== finalReceipt.receiptHash
     || settlement.selectionId !== selection.selectionId
-    || settlement.selectionRevision !== selection.revision
     || settlement.manifestHash !== publication.manifest.manifestHash
     || settlement.publicationReceiptHash !== publication.receipt.receiptHash
     || settlement.finalInspectionHash !== inspection.inspectionHash
     || settlement.verificationResultHash !== verification.resultHash
     || settlement.processAbsenceHash !== processAbsence.processAbsenceHash
-    || settlement.acknowledgementHash
-      !== acknowledgement.acknowledgementHash
     || settlement.policyHash !== state.reservation.policyHash
   ) {
     throw new TypeError("Accepted proposal settlement evidence is not exact");
@@ -1652,7 +1363,7 @@ export function classifyProposalRecovery(input: {
         || receipt.role === "W" && state.status === "preparing"
         || receipt.role === "C"
           && receipt.objectId === currentObjects?.candidateObject.objectId
-          && state.status === "curating"
+          && state.status === "projecting"
           && !finalExists;
       if (mustExist) unresolved = true;
     } else if (
@@ -1680,8 +1391,8 @@ export function classifyProposalRecovery(input: {
     ? "preparing"
     : classification === "proposal-unresolved"
       ? "proposal-ready"
-      : classification === "resume-curating"
-        ? "curating"
+      : classification === "resume-projecting"
+        ? "projecting"
         : classification === "resume-settlement"
           ? "physical-ready"
           : null;
@@ -1702,24 +1413,17 @@ export function classifyProposalRecovery(input: {
 function normalizeSelectionObjectBindings(
   input: unknown,
   reservation: ProposalTransitionReservation,
-): ProposalSelectionObjectBindings[] {
-  if (!Array.isArray(input)) {
-    throw new TypeError("Proposal selection object bindings must be an array");
-  }
-  return input.map((entry, index) => {
-    const value = canonicalJsonObject(entry, STATE_LIMITS);
+): ProposalSelectionObjectBindings | null {
+  if (input === null) return null;
+  const value = canonicalJsonObject(input, STATE_LIMITS);
     exactKeys(value, [
-      "selectionId", "revision", "candidateObject", "finalObject",
+      "selectionId", "candidateObject", "finalObject",
     ], "proposal selection object bindings");
     if (
       typeof value.selectionId !== "string"
       || !/^selection_[a-f0-9]{32}$/u.test(value.selectionId)
     ) {
       throw new TypeError("Invalid selection object binding id");
-    }
-    assertPositiveInteger(value.revision, "selection object revision");
-    if (value.revision !== index + 1) {
-      throw new TypeError("Selection object revisions are not contiguous");
     }
     const candidateObject = normalizeProposalPhysicalObjectBinding(
       value.candidateObject,
@@ -1730,12 +1434,10 @@ function normalizeSelectionObjectBindings(
     if (
       candidateObject.transitionId !== reservation.transitionId
       || candidateObject.role !== "C"
-      || candidateObject.selectionRevision !== value.revision
       || candidateObject.selectionId !== value.selectionId
       || candidateObject.sourceObjectId !== reservation.source.objectId
       || finalObject.transitionId !== reservation.transitionId
       || finalObject.role !== "F"
-      || finalObject.selectionRevision !== value.revision
       || finalObject.selectionId !== value.selectionId
       || finalObject.sourceObjectId !== candidateObject.objectId
       || candidateObject.policyHash !== reservation.policyHash
@@ -1743,13 +1445,11 @@ function normalizeSelectionObjectBindings(
     ) {
       throw new TypeError("Selection C/F reservation is inconsistent");
     }
-    return deepFreezeJson({
-      selectionId: value.selectionId,
-      revision: value.revision,
-      candidateObject,
-      finalObject,
-    } as unknown as JsonValue) as unknown as ProposalSelectionObjectBindings;
-  });
+  return deepFreezeJson({
+    selectionId: value.selectionId,
+    candidateObject,
+    finalObject,
+  } as unknown as JsonValue) as unknown as ProposalSelectionObjectBindings;
 }
 
 function normalizeCommittedCommands(
@@ -1876,8 +1576,8 @@ function recoveryForStatus(
       return "resume-preparing";
     case "proposal-ready":
       return "proposal-unresolved";
-    case "curating":
-      return "resume-curating";
+    case "projecting":
+      return "resume-projecting";
     case "physical-ready":
       return "resume-settlement";
     case "accepted":

@@ -210,21 +210,15 @@ export async function executePreparedWorkflowRun(
       proposalProject = undefined;
       throw new Error("Prepared proposal run source is no longer current");
     }
-    const objective = snapshot.input.objective;
-    if (typeof objective !== "string" || !objective) {
-      throw new Error("Proposal workflow objective is invalid");
-    }
     proposalPhysical = new WorkflowProposalCodingPhysicalBoundary({
       runDir,
       runDatabase: database,
-      artifacts,
       resources,
       safety: run.safety,
       project: proposalProject,
     });
     proposalLifecycle = new WorkflowProposalCodingLifecycle({
       runId: run.runId,
-      objective,
       project: proposalProject,
       physical: proposalPhysical,
     });

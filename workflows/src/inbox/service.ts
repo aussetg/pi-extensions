@@ -417,13 +417,10 @@ function recordInteraction(
   if (run.origin.kind !== "schedule") return 0;
   return Number(database.record({
     ...runBinding(projectRoot, run),
-    kind: interaction.kind === "ask"
-      ? "run-waiting-ask"
-      : "run-waiting-apply",
+    kind: "run-waiting-ask",
     interactionId: interaction.interactionId,
-    summary: interaction.kind === "ask"
-      ? `Scheduled workflow ${run.workflow.name} is waiting for an answer`
-      : `Scheduled workflow ${run.workflow.name} is waiting for apply approval`,
+    summary:
+      `Scheduled workflow ${run.workflow.name} is waiting for an answer`,
     details: {
       operationId: interaction.operationId,
       interactionKind: interaction.kind,

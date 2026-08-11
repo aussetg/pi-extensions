@@ -69,33 +69,6 @@ export function renderWorkflowRunProjection(projection: WorkflowRunProjection): 
     lines.push(`agent · ${agent.phase} · ${safe(progress)} · ${agent.progress.toolCount} tools · ${agent.progress.retries} retries`);
   }
 
-  for (const metricSet of projection.metricSets) {
-    lines.push("metrics");
-    for (const metric of metricSet.metrics) {
-      lines.push(`  ${safe(metric.title)} · ${metric.role} · baseline ${number(metric.baseline)} · current ${number(metric.current)} · best ${number(metric.best)}${metric.relativeGain === null ? "" : ` · gain ${formatGain(metric.relativeGain)}`}`);
-    }
-  }
-
-  if (projection.experiments.length) {
-    lines.push("experiments");
-    projection.experiments.forEach((experiment, index) => {
-      lines.push(`  ${index + 1} · ${experiment.disposition} · ${safe(experiment.learned)}`);
-    });
-  }
-
-  if (projection.candidates.length) {
-    lines.push("candidates");
-    projection.candidates.forEach((candidate, index) => {
-      lines.push(`  ${index + 1} · ${candidate.state} · ${candidate.changedPathCount} paths${candidate.parentCandidateId ? " · based on accepted candidate" : ""}`);
-      for (const verification of candidate.verification) {
-        lines.push(`    verification · ${verification.status}`);
-      }
-      if (candidate.measurement) lines.push(`    measurement · ${candidate.measurement.status}`);
-      if (candidate.disposition) lines.push(`    disposition · ${candidate.disposition.disposition}`);
-      if (candidate.apply) lines.push(`    apply · completed`);
-    });
-  }
-
   for (const attention of projection.attention) lines.push(`attention · ${attention.code} · ${safe(attention.summary)}`);
   return lines.map(line => safe(line, 4_096));
 }
@@ -110,6 +83,4 @@ function sumCounts(counts: WorkflowRunProjection["operationCounts"]): number {
 function humanize(value: string): string {
   return value.replace(/([a-z0-9])([A-Z])/gu, "$1 $2").replace(/[-_]+/gu, " ").replace(/(^|\s)\S/gu, part => part.toUpperCase());
 }
-function number(value: number | null): string { return value === null ? "—" : String(value); }
-function formatGain(value: number): string { return `${(value * 100).toFixed(1).replace(/\.0$/u, "")}%`; }
 function safe(value: unknown, maximum: number = 512): string { return boundedWorkflowProjectionText(value, maximum); }

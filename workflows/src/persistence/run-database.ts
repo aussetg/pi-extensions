@@ -44,13 +44,6 @@ import type {
   WorkflowScheduleOccurrenceId,
 } from "../schedules/types.js";
 import {
-  applyMetricCohortDeltaToSnapshot,
-  applyMetricDispositionToSnapshot,
-  normalizeMetricCohortDelta,
-  type PersistedMetricState,
-} from "../measurements/metrics.js";
-import { normalizeMeasurementProfile } from "../measurements/profiles.js";
-import {
   WORKFLOW_ROOT_SCOPE_SEED,
   workflowFreshCallKey,
   workflowLaneSeed,
@@ -76,35 +69,26 @@ import {
   WORKFLOW_PROPOSAL_DATABASE_FORMAT_VERSION,
   WORKFLOW_PROPOSAL_DATABASE_SQL,
   WORKFLOW_RUN_DATABASE_BUSY_TIMEOUT_MS,
+  WORKFLOW_RUN_DATABASE_FORMAT_VERSION,
   WORKFLOW_RUN_DATABASE_SQL,
 } from "./run-database-schema.js";
 import {
+  PROPOSAL_HANDOFF_FORMAT_VERSION,
   PROPOSAL_HANDOFF_LIMITS,
   PROPOSAL_HANDOFF_POLICY_HASH,
   assertProposalPath,
   normalizeProposalCommandAttempt,
-  normalizeProposalMessage,
-  normalizeProposalMessageDelivery,
   normalizeProposalObservedInventory,
   normalizeProposalProtectedSet,
   normalizeProposalRecoveryRecord,
   normalizeProposalTransitionReservation,
 } from "../proposals/handoff-contract.js";
 import {
-  PROPOSAL_CURATION_LIMITS,
-  PROPOSAL_CURATION_POLICY_HASH,
-  createProposalCurationBinding,
-  createProposalCurationToolReceipt,
-  normalizeProposalCurationDecision,
-  normalizeProposalCurationToolReceipt,
-  proposalCurationToolRequestHash,
-  type ProposalCurationToolReceipt,
-} from "../proposals/curation-contract.js";
-import type { ProposalPublishedArtifacts } from "../proposals/projection.js";
+  PROPOSAL_SELECTION_POLICY_HASH,
+} from "../proposals/selection-policy.js";
 import {
   createWorkflowProposalAcceptedObjectRecovery,
   createWorkflowProposalWorkflowSettlement,
-  normalizePublishedArtifactsForSettlement,
   normalizeWorkflowProposalAcceptedObjectObservation,
   normalizeWorkflowProposalAcceptedObjectRecovery,
   normalizeWorkflowProposalPhysicalAccounting,
@@ -134,10 +118,8 @@ import {
   reduceProposalTransition,
 } from "../proposals/handoff-state-machine.js";
 import type {
-  AnyProposalMessageRecord,
   ProposalCommandAttempt,
   ProposalCommandAttemptResult,
-  ProposalMessageDelivery,
   ProposalObservedInventory,
   ProposalPhysicalObjectBinding,
   ProposalPhysicalObservation,
@@ -158,21 +140,11 @@ import type {
   WorkflowAgentTelemetryRecord,
   WorkflowArtifactRecord,
   WorkflowAttemptRecord,
-  WorkflowCandidateApplyRecord,
-  WorkflowCandidateDispositionRecord,
-  WorkflowCandidateMeasurementRecord,
-  WorkflowCandidateRecord,
-  WorkflowCandidateVerificationRecord,
-  WorkflowCandidateWorkspaceRecord,
   WorkflowEffectSettlementRecord,
   WorkflowControlRequestRecord,
   WorkflowCoordinatorTelemetryRecord,
   WorkflowHumanInteractionRecord,
   WorkflowInvocationResourceRecord,
-  WorkflowExperimentRecord,
-  WorkflowMeasurementRecord,
-  WorkflowMeasurementSampleRecord,
-  WorkflowMetricSetRecord,
   WorkflowOperationKind,
   WorkflowOperationArtifactRecord,
   WorkflowOperationRecord,
@@ -184,7 +156,7 @@ import type {
   WorkflowRunEvent,
   WorkflowRunRecord,
   WorkflowRunStatus,
-  WorkflowScopeCallRecord,
+  WorkflowOperationBoundaryRecord,
   WorkflowScopeRecord,
   WorkflowScopeWorkspaceRecord,
   WorkflowStructuralJoinLaneRecord,
@@ -196,10 +168,6 @@ import type {
   WorkflowSubvolumeObjectLifecycle,
   WorkflowSubvolumeObjectRecord,
   WorkflowSubvolumeObjectRole,
-  WorkflowCandidatePathStateRecord,
-  WorkflowWorkspaceEpochRecord,
-  WorkflowWorkspaceMutationRecord,
-  WorkflowWorkspaceCheckpointRecord,
   WorkflowPhysicalWorkspaceCheckpointRecord,
   WorkflowPhysicalWorkspaceCheckpointRootRecord,
   WorkflowWorkspaceEdgeRecord,
@@ -211,15 +179,11 @@ import type {
   WorkflowProposalArtifactOrphanRecord,
   WorkflowProposalCommandApplication,
   WorkflowProposalCommandInput,
-  WorkflowProposalCurationToolApplication,
-  WorkflowProposalCurationToolInput,
   WorkflowProposalDatabaseSnapshot,
   WorkflowProposalInventoryArtifactInput,
   WorkflowProposalInventoryArtifacts,
   WorkflowProposalInventoryPage,
-  WorkflowProposalMessageDeliveryRecord,
   WorkflowProposalRetentionRecord,
-  WorkflowProposalSelectionDecisionIndexRecord,
   WorkflowProposalSettlementApplication,
   WorkflowProposalSettlementInput,
   WorkflowProposalStartupObservation,
@@ -240,7 +204,6 @@ const BTRFS_UNSIGNED = /^(?:0|[1-9][0-9]*)$/u;
 const BTRFS_OBJECT_ID = /^obj_[a-f0-9]{32}$/u;
 const BTRFS_ACTION_ID = /^subvol_action_[a-f0-9]{32}$/u;
 const BTRFS_PROJECT_ID = /^project_[a-f0-9]{32}$/u;
-const WORKSPACE_MUTATION_ID = /^mutation_[a-f0-9]{32}$/u;
 const ZERO_BTRFS_UUID = "00000000-0000-0000-0000-000000000000";
 const BTRFS_PROJECT_BOOTSTRAP_FORMAT = "pi-workflow-btrfs-project";
 const BTRFS_PROPOSAL_SOURCE_FORMAT = "pi-workflow-proposal-source";
@@ -252,17 +215,11 @@ const SUBVOLUME_ROLES = new Set<WorkflowSubvolumeObjectRole>([
   "launch",
   "workspace",
   "checkpoint",
-  "candidate",
-  "pre-apply",
-  "replay",
 ]);
 const SUBVOLUME_OWNER_KINDS = new Set<WorkflowSubvolumeActionOwnerKind>([
   "launch",
   "operation",
-  "workspace-epoch",
   "checkpoint",
-  "candidate",
-  "apply",
   "run-deletion",
 ]);
 const SUBVOLUME_LIFECYCLES = new Set<WorkflowSubvolumeObjectLifecycle>([
@@ -273,13 +230,13 @@ const SUBVOLUME_LIFECYCLES = new Set<WorkflowSubvolumeObjectLifecycle>([
   "quarantined",
 ]);
 const TERMINAL_RUN_STATUSES = new Set<WorkflowRunStatus>(["completed", "failed", "stopped"]);
-const STRUCTURAL_KINDS = new Set<WorkflowOperationKind>(["parallel", "map", "candidate"]);
+const STRUCTURAL_KINDS = new Set<WorkflowOperationKind>(["parallel", "map"]);
 
 interface WorkflowHumanInteractionRequest {
   expectedRevision: number;
   interactionId: string;
   operationId: string;
-  kind: "ask" | "apply";
+  kind: "ask";
   challengeHash: string;
   request: JsonObject;
   at: string;
@@ -357,22 +314,6 @@ export interface CancelWorkflowScopeTreeInput {
   at: string;
 }
 
-export interface CreateCandidateWorkspaceInput {
-  expectedRevision: number;
-  workspaceId: string;
-  candidateOperationId: string;
-  bodyScopeId: string;
-  parentCandidateId?: string;
-  baseObjectId: string;
-  baseLineageHash: string;
-  inheritedMutationHead: string;
-  writeScope: JsonValue;
-  writeScopeHash: string;
-  initialActionId: string;
-  initialObjectId: string;
-  at: string;
-}
-
 export interface BeginWorkflowSubvolumeSnapshotActionInput {
   actionId: string;
   runId: string;
@@ -412,74 +353,6 @@ export interface RegisterWorkflowProjectBindingInput {
   launchObjectId: string;
   admittedAt: string;
 }
-
-export interface FreezeCandidateInput {
-  expectedRevision: number;
-  workspaceId: string;
-  bodyTerminalKey: string;
-  finalObjectId: string;
-  mutationHead: string;
-  lineageHash: string;
-  output: JsonValue;
-  pathStates: WorkflowCandidatePathStateRecord[];
-  authorityArtifactDigest: string;
-  changesArtifactDigest: string;
-  at: string;
-}
-
-export interface ActivateWorkflowWorkspaceEpochInput {
-  workspaceId: string;
-  epoch: number;
-  objectId: string;
-  at: string;
-}
-
-export interface BeginWorkflowWorkspaceMutationInput {
-  mutationId: string;
-  workspaceId: string;
-  epoch: number;
-  executionId: string;
-  attemptId: string;
-  toolCallId: string;
-  toolName: WorkflowWorkspaceMutationRecord["toolName"];
-  requestHash: string;
-  parentHead: string;
-  resultHead: string;
-  path: string;
-  steps: JsonValue;
-  beforeFingerprint: JsonObject;
-  afterFingerprint: JsonObject;
-  postimagePath?: string;
-  response: JsonValue;
-  intentAt: string;
-}
-
-export interface AdvanceWorkflowWorkspaceEpochInput {
-  workspaceId: string;
-  expectedEpoch: number;
-  expectedObjectId: string;
-  expectedMutationHead: string;
-  epoch: number;
-  objectId: string;
-  baseObjectId: string;
-  inheritedMutationHead: string;
-  currentMutationHead: string;
-  pathStates: WorkflowCandidatePathStateRecord[];
-  at: string;
-}
-
-export type DisposeCandidateInput = {
-  expectedRevision: number;
-  candidateId: string;
-  operationId?: string;
-  measurementId?: string;
-  at: string;
-} & (
-  | { disposition: "accepted"; verificationId: string }
-  | { disposition: "rejected"; verificationId?: string; reason: JsonObject }
-  | { disposition: "discarded"; reason: JsonObject }
-  | { disposition: "abandoned"; reason: JsonObject }
-);
 
 export interface WorkflowRunDatabaseConfiguration {
   journalMode: string;
@@ -651,28 +524,6 @@ export function workflowProjectBindingHash(input: {
     bootstrapFormat: input.bootstrapFormat,
     launchActionId: input.launchActionId,
     launchObjectId: input.launchObjectId,
-  });
-}
-
-export function workflowWorkspaceMutationHead(input: {
-  mutationId: string;
-  parentHead: string;
-  requestHash: string;
-  beforeFingerprintHash: string;
-  afterFingerprintHash: string;
-}): string {
-  assertWorkspaceMutationId(input.mutationId);
-  assertHash(input.parentHead, "workflow mutation parent head");
-  assertHash(input.requestHash, "workflow mutation request hash");
-  assertHash(input.beforeFingerprintHash, "workflow mutation before fingerprint");
-  assertHash(input.afterFingerprintHash, "workflow mutation after fingerprint");
-  return stableHash({
-    format: "pi-workflow-mutation-head",
-    mutationId: input.mutationId,
-    parentHead: input.parentHead,
-    requestHash: input.requestHash,
-    beforeFingerprintHash: input.beforeFingerprintHash,
-    afterFingerprintHash: input.afterFingerprintHash,
   });
 }
 
@@ -973,6 +824,19 @@ export class WorkflowRunDatabaseReader implements Disposable {
     return row ? operationFromRow(row) : undefined;
   }
 
+  readTerminalOperation(
+    scopeId: string,
+  ): WorkflowOperationRecord | undefined {
+    this.assertOpen();
+    assertIdentifier(scopeId, "workflow terminal operation scope id");
+    const row = this.database.prepare(`
+      SELECT * FROM operations
+      WHERE scope_id = ? AND call_key IS NOT NULL
+      ORDER BY cursor DESC LIMIT 1
+    `).get(scopeId) as SqlRow | undefined;
+    return row ? operationFromRow(row) : undefined;
+  }
+
   listOperations(options: { afterOrdinal?: number; limit?: number } = {}): WorkflowOperationRecord[] {
     this.assertOpen();
     const after = options.afterOrdinal ?? -1;
@@ -999,28 +863,23 @@ export class WorkflowRunDatabaseReader implements Disposable {
     return result;
   }
 
-  readScopeCall(operationId: string): WorkflowScopeCallRecord | undefined {
+  readOperationBoundary(operationId: string): WorkflowOperationBoundaryRecord | undefined {
     this.assertOpen();
     assertIdentifier(operationId, "workflow operation id");
-    const row = this.database.prepare("SELECT * FROM scope_calls WHERE operation_id = ?").get(operationId) as SqlRow | undefined;
-    return row ? scopeCallFromRow(row) : undefined;
+    const row = this.database.prepare(
+      "SELECT * FROM operations WHERE operation_id = ? AND call_key IS NOT NULL",
+    ).get(operationId) as SqlRow | undefined;
+    return row ? operationBoundaryFromRow(row) : undefined;
   }
 
   readEffectSettlement(operationId: string): WorkflowEffectSettlementRecord | undefined {
     this.assertOpen();
     assertIdentifier(operationId, "workflow operation id");
-    const row = this.database.prepare(
-      "SELECT * FROM effect_settlements WHERE operation_id = ?",
-    ).get(operationId) as SqlRow | undefined;
-    return row ? effectSettlementFromRow(row) : undefined;
-  }
-
-  listScopeCalls(scopeId: string): WorkflowScopeCallRecord[] {
-    this.assertOpen();
-    assertIdentifier(scopeId, "workflow scope id");
-    return (this.database.prepare(
-      "SELECT * FROM scope_calls WHERE scope_id = ? ORDER BY cursor",
-    ).all(scopeId) as SqlRow[]).map(scopeCallFromRow);
+    const row = this.database.prepare(`
+      SELECT * FROM operations
+      WHERE operation_id = ? AND settlement_outcome IS NOT NULL
+    `).get(operationId) as SqlRow | undefined;
+    return row ? effectSettlementFromOperationRow(row) : undefined;
   }
 
   readStructuralJoin(operationId: string): WorkflowStructuralJoinRecord | undefined {
@@ -1146,26 +1005,6 @@ export class WorkflowRunDatabaseReader implements Disposable {
     return rows.map(subvolumeObjectFromRow);
   }
 
-  readWorkspaceCheckpoint(checkpointId: string): WorkflowWorkspaceCheckpointRecord | undefined {
-    this.assertOpen();
-    assertIdentifier(checkpointId, "workflow checkpoint id");
-    const row = this.database.prepare(
-      "SELECT * FROM workspace_checkpoints WHERE checkpoint_id = ?",
-    ).get(checkpointId) as SqlRow | undefined;
-    return row ? workspaceCheckpointFromRow(row) : undefined;
-  }
-
-  listWorkspaceCheckpointPathStates(
-    checkpointId: string,
-  ): WorkflowCandidatePathStateRecord[] {
-    this.assertOpen();
-    assertIdentifier(checkpointId, "workflow checkpoint id");
-    return (this.database.prepare(`
-      SELECT * FROM workspace_checkpoint_path_states
-      WHERE checkpoint_id = ? ORDER BY ordinal
-    `).all(checkpointId) as SqlRow[]).map(candidatePathStateFromRow);
-  }
-
   readAttempt(attemptId: string): WorkflowAttemptRecord | undefined {
     this.assertOpen();
     assertIdentifier(attemptId, "workflow attempt id");
@@ -1235,6 +1074,54 @@ export class WorkflowRunDatabaseReader implements Disposable {
     return row ? agentHandoffFromRow(row) : undefined;
   }
 
+  readScopeWorkspace(
+    scopeId: string,
+  ): WorkflowScopeWorkspaceRecord | undefined {
+    this.assertOpen();
+    assertIdentifier(scopeId, "scope workspace scope id");
+    const row = this.database.prepare(
+      "SELECT * FROM scope_workspaces WHERE scope_id = ?",
+    ).get(scopeId) as SqlRow | undefined;
+    return row ? scopeWorkspaceFromRow(row) : undefined;
+  }
+
+  listScopeWorkspaces(): WorkflowScopeWorkspaceRecord[] {
+    this.assertOpen();
+    return (this.database.prepare(
+      "SELECT * FROM scope_workspaces ORDER BY created_at, scope_id",
+    ).all() as SqlRow[]).map(scopeWorkspaceFromRow);
+  }
+
+  readPhysicalWorkspaceCheckpoint(
+    checkpointId: string,
+  ): WorkflowPhysicalWorkspaceCheckpointRecord | undefined {
+    this.assertOpen();
+    assertIdentifier(checkpointId, "physical workspace checkpoint id");
+    const row = this.database.prepare(`
+      SELECT * FROM physical_workspace_checkpoints
+      WHERE checkpoint_id = ?
+    `).get(checkpointId) as SqlRow | undefined;
+    return row
+      ? physicalWorkspaceCheckpointFromRow(this.database, row)
+      : undefined;
+  }
+
+  listPhysicalWorkspaceCheckpoints(): WorkflowPhysicalWorkspaceCheckpointRecord[] {
+    this.assertOpen();
+    return (this.database.prepare(`
+      SELECT * FROM physical_workspace_checkpoints
+      ORDER BY created_at, checkpoint_id
+    `).all() as SqlRow[]).map(row =>
+      physicalWorkspaceCheckpointFromRow(this.database, row));
+  }
+
+  listWorkspaceEdges(): WorkflowWorkspaceEdgeRecord[] {
+    this.assertOpen();
+    return (this.database.prepare(
+      "SELECT * FROM workspace_edges ORDER BY created_at, edge_id",
+    ).all() as SqlRow[]).map(workspaceEdgeFromRow);
+  }
+
   listRecentAgentActivities(
     attemptId: string,
     limit: number = AGENT_TELEMETRY_LIMITS.overviewActivities,
@@ -1263,238 +1150,9 @@ export class WorkflowRunDatabaseReader implements Disposable {
     return row ? coordinatorTelemetryFromRow(row) : undefined;
   }
 
-  listWorkspaceCheckpoints(options: {
-    after?: { createdAt: string; checkpointId: string };
-    limit?: number;
-  } = {}): WorkflowWorkspaceCheckpointRecord[] {
-    this.assertOpen();
-    const limit = pageLimit(options.limit);
-    if (!options.after) {
-      return (this.database.prepare(
-        "SELECT * FROM workspace_checkpoints ORDER BY created_at, checkpoint_id LIMIT ?",
-      ).all(limit) as SqlRow[]).map(workspaceCheckpointFromRow);
-    }
-    assertIsoDate(options.after.createdAt, "workflow checkpoint cursor time");
-    assertIdentifier(options.after.checkpointId, "workflow checkpoint cursor id");
-    return (this.database.prepare(`
-      SELECT * FROM workspace_checkpoints
-      WHERE created_at > ? OR (created_at = ? AND checkpoint_id > ?)
-      ORDER BY created_at, checkpoint_id LIMIT ?
-    `).all(options.after.createdAt, options.after.createdAt, options.after.checkpointId, limit) as SqlRow[])
-      .map(workspaceCheckpointFromRow);
-  }
-
-  readCandidateWorkspace(workspaceId: string): WorkflowCandidateWorkspaceRecord | undefined {
-    this.assertOpen();
-    assertIdentifier(workspaceId, "workflow candidate workspace id");
-    const row = this.database.prepare(
-      "SELECT * FROM candidate_workspaces WHERE workspace_id = ?",
-    ).get(workspaceId) as SqlRow | undefined;
-    return row ? candidateWorkspaceFromRow(row) : undefined;
-  }
-
-  readCandidateWorkspaceByOperation(operationId: string): WorkflowCandidateWorkspaceRecord | undefined {
-    this.assertOpen();
-    assertIdentifier(operationId, "workflow candidate operation id");
-    const row = this.database.prepare(
-      "SELECT * FROM candidate_workspaces WHERE candidate_operation_id = ?",
-    ).get(operationId) as SqlRow | undefined;
-    return row ? candidateWorkspaceFromRow(row) : undefined;
-  }
-
-  readWorkspaceEpoch(
-    workspaceId: string,
-    epoch: number,
-  ): WorkflowWorkspaceEpochRecord | undefined {
-    this.assertOpen();
-    assertIdentifier(workspaceId, "workflow candidate workspace id");
-    assertPositiveInteger(epoch, "workflow workspace epoch");
-    const row = this.database.prepare(`
-      SELECT * FROM workspace_epochs WHERE workspace_id = ? AND epoch = ?
-    `).get(workspaceId, epoch) as SqlRow | undefined;
-    return row ? workspaceEpochFromRow(row) : undefined;
-  }
-
-  readActiveWorkspaceEpoch(
-    workspaceId: string,
-  ): WorkflowWorkspaceEpochRecord | undefined {
-    this.assertOpen();
-    assertIdentifier(workspaceId, "workflow candidate workspace id");
-    const row = this.database.prepare(`
-      SELECT * FROM workspace_epochs
-      WHERE workspace_id = ? AND state = 'active'
-    `).get(workspaceId) as SqlRow | undefined;
-    return row ? workspaceEpochFromRow(row) : undefined;
-  }
-
-  readLatestWorkspaceEpoch(
-    workspaceId: string,
-  ): WorkflowWorkspaceEpochRecord | undefined {
-    this.assertOpen();
-    assertIdentifier(workspaceId, "workflow candidate workspace id");
-    const row = this.database.prepare(`
-      SELECT * FROM workspace_epochs
-      WHERE workspace_id = ? ORDER BY epoch DESC LIMIT 1
-    `).get(workspaceId) as SqlRow | undefined;
-    return row ? workspaceEpochFromRow(row) : undefined;
-  }
-
-  readWorkspaceMutation(
-    mutationId: string,
-  ): WorkflowWorkspaceMutationRecord | undefined {
-    this.assertOpen();
-    assertWorkspaceMutationId(mutationId);
-    const row = this.database.prepare(`
-      SELECT * FROM workspace_mutations WHERE mutation_id = ?
-    `).get(mutationId) as SqlRow | undefined;
-    return row ? workspaceMutationFromRow(row) : undefined;
-  }
-
-  readWorkspaceMutationByToolCall(
-    executionId: string,
-    toolCallId: string,
-  ): WorkflowWorkspaceMutationRecord | undefined {
-    this.assertOpen();
-    assertIdentifier(executionId, "workflow mutation execution id");
-    if (!isAgentToolCallId(toolCallId)) {
-      throw new TypeError("Invalid workflow mutation tool call id");
-    }
-    const row = this.database.prepare(`
-      SELECT * FROM workspace_mutations
-      WHERE run_id = ? AND execution_id = ? AND tool_call_id = ?
-    `).get(
-      this.readRun().runId,
-      executionId,
-      toolCallId,
-    ) as SqlRow | undefined;
-    return row ? workspaceMutationFromRow(row) : undefined;
-  }
-
-  listPendingWorkspaceMutations(): WorkflowWorkspaceMutationRecord[] {
-    this.assertOpen();
-    const rows = this.database.prepare(`
-      SELECT * FROM workspace_mutations
-      WHERE state = 'pending' ORDER BY intent_at, mutation_id LIMIT 4097
-    `).all() as SqlRow[];
-    if (rows.length > 4_096) {
-      throw corrupt("Workflow database has too many pending workspace mutations");
-    }
-    return rows.map(workspaceMutationFromRow);
-  }
-
-  listWorkspacePathStates(
-    workspaceId: string,
-  ): WorkflowCandidatePathStateRecord[] {
-    this.assertOpen();
-    assertIdentifier(workspaceId, "workflow candidate workspace id");
-    return (this.database.prepare(`
-      SELECT * FROM workspace_path_states
-      WHERE workspace_id = ? ORDER BY path
-    `).all(workspaceId) as SqlRow[]).map((row, ordinal) => ({
-      ordinal,
-      path: requiredString(row, "path"),
-      launchFingerprint: jsonColumnRequired<JsonObject>(
-        row,
-        "launch_fingerprint_json",
-      ),
-      launchFingerprintHash: requiredString(
-        row,
-        "launch_fingerprint_hash",
-      ),
-      finalFingerprint: jsonColumnRequired<JsonObject>(
-        row,
-        "final_fingerprint_json",
-      ),
-      finalFingerprintHash: requiredString(row, "final_fingerprint_hash"),
-      lastMutationId: requiredString(row, "last_mutation_id"),
-    }));
-  }
-
-  readCandidate(candidateId: string): WorkflowCandidateRecord | undefined {
-    this.assertOpen();
-    assertIdentifier(candidateId, "workflow candidate id");
-    const row = this.database.prepare("SELECT * FROM candidates WHERE candidate_id = ?").get(candidateId) as SqlRow | undefined;
-    return row ? this.candidateFromRow(row) : undefined;
-  }
-
-  readCandidateByOperation(operationId: string): WorkflowCandidateRecord | undefined {
-    this.assertOpen();
-    assertIdentifier(operationId, "workflow candidate operation id");
-    const row = this.database.prepare(
-      "SELECT * FROM candidates WHERE operation_id = ?",
-    ).get(operationId) as SqlRow | undefined;
-    return row ? this.candidateFromRow(row) : undefined;
-  }
-
-  readCandidateVerification(verificationId: string): WorkflowCandidateVerificationRecord | undefined {
-    this.assertOpen();
-    assertIdentifier(verificationId, "workflow verification id");
-    const row = this.database.prepare(
-      "SELECT * FROM candidate_verifications WHERE verification_id = ?",
-    ).get(verificationId) as SqlRow | undefined;
-    return row ? candidateVerificationFromRow(row) : undefined;
-  }
-
-  readCandidateVerificationByOperation(operationId: string): WorkflowCandidateVerificationRecord | undefined {
-    this.assertOpen();
-    assertIdentifier(operationId, "workflow verification operation id");
-    const row = this.database.prepare(
-      "SELECT * FROM candidate_verifications WHERE operation_id = ?",
-    ).get(operationId) as SqlRow | undefined;
-    return row ? candidateVerificationFromRow(row) : undefined;
-  }
-
-  listCandidateVerifications(candidateId?: string): WorkflowCandidateVerificationRecord[] {
-    this.assertOpen();
-    if (candidateId !== undefined) {
-      assertIdentifier(candidateId, "workflow verification candidate id");
-      return (this.database.prepare(
-        "SELECT * FROM candidate_verifications WHERE candidate_id = ? ORDER BY created_at, verification_id",
-      ).all(candidateId) as SqlRow[]).map(candidateVerificationFromRow);
-    }
-    return (this.database.prepare(
-      "SELECT * FROM candidate_verifications ORDER BY created_at, verification_id",
-    ).all() as SqlRow[]).map(candidateVerificationFromRow);
-  }
-
-  readCandidateApply(candidateId: string): WorkflowCandidateApplyRecord | undefined {
-    this.assertOpen();
-    assertIdentifier(candidateId, "workflow candidate id");
-    const row = this.database.prepare(
-      "SELECT * FROM candidate_applies WHERE candidate_id = ?",
-    ).get(candidateId) as SqlRow | undefined;
-    return row ? candidateApplyFromRow(row) : undefined;
-  }
-
-  listCandidates(): WorkflowCandidateRecord[] {
-    this.assertOpen();
-    return (this.database.prepare("SELECT * FROM candidates ORDER BY frozen_at, candidate_id").all() as SqlRow[])
-      .map((row) => this.candidateFromRow(row));
-  }
-
-  listCandidatesPage(options: {
-    after?: { frozenAt: string; candidateId: string };
-    limit?: number;
-  } = {}): WorkflowCandidateRecord[] {
-    this.assertOpen();
-    const limit = pageLimit(options.limit);
-    if (!options.after) {
-      return (this.database.prepare(
-        "SELECT * FROM candidates ORDER BY frozen_at, candidate_id LIMIT ?",
-      ).all(limit) as SqlRow[]).map(row => this.candidateFromRow(row));
-    }
-    assertIsoDate(options.after.frozenAt, "workflow candidate cursor time");
-    assertIdentifier(options.after.candidateId, "workflow candidate cursor id");
-    return (this.database.prepare(`
-      SELECT * FROM candidates
-      WHERE frozen_at > ? OR (frozen_at = ? AND candidate_id > ?)
-      ORDER BY frozen_at, candidate_id LIMIT ?
-    `).all(options.after.frozenAt, options.after.frozenAt, options.after.candidateId, limit) as SqlRow[])
-      .map(row => this.candidateFromRow(row));
-  }
-
   validateIntegrity(): void {
     this.assertOpen();
+    this.assertBasicIdentity();
     const quick = this.database.prepare("PRAGMA quick_check").get() as SqlRow | undefined;
     if (!quick || Object.values(quick)[0] !== "ok") throw corrupt("Workflow SQLite quick_check failed");
     const foreign = this.database.prepare("PRAGMA foreign_key_check").all();
@@ -1626,10 +1284,7 @@ export class WorkflowRunDatabaseReader implements Disposable {
         throw corrupt(`Btrfs launch object ${object.objectId} has invalid project evidence`);
       }
     }
-    for (const candidate of this.listCandidates()) this.assertCandidateIntegrity(candidate);
-    for (const metricSet of this.listMetricSets()) this.assertMetricSetIntegrity(metricSet, run.runId);
-    for (const measurement of this.listMeasurements()) this.assertMeasurementIntegrity(measurement, run.runId);
-    for (const experiment of this.listExperiments()) this.assertExperimentIntegrity(experiment, run.runId);
+    this.assertWorkspaceGraphIntegrity(run.runId);
     const interactions = (this.database.prepare(
       "SELECT * FROM human_interactions ORDER BY requested_at, interaction_id",
     ).all() as SqlRow[]).map(humanInteractionFromRow);
@@ -1680,8 +1335,6 @@ export class WorkflowRunDatabaseReader implements Disposable {
       if (rootScope.status !== "completed" || rootScope.terminalKey !== run.rootTerminalKey) {
         throw corrupt("Completed workflow run differs from its root scope terminal key");
       }
-      const pending = this.listCandidates().filter((candidate) => candidate.state === "pending");
-      if (pending.length > 0) throw corrupt("Completed workflow run has pending candidates");
       const interrupted = requiredNumber(this.database.prepare(`
         SELECT
           (SELECT count(*) FROM operations operation
@@ -1708,17 +1361,30 @@ export class WorkflowRunDatabaseReader implements Disposable {
 
   protected expectedPreviousCallKey(scope: WorkflowScopeRecord, cursor?: number): string {
     const target = cursor ?? requiredNumber(this.database.prepare(
-      "SELECT coalesce(max(cursor), -1) + 1 AS value FROM scope_calls WHERE scope_id = ?",
+      `SELECT coalesce(max(cursor), -1) + 1 AS value
+       FROM operations WHERE scope_id = ? AND call_key IS NOT NULL`,
     ).get(scope.scopeId) as SqlRow, "value");
     if (target === 0) return scope.seedKey;
     const row = this.database.prepare(
-      "SELECT call_key FROM scope_calls WHERE scope_id = ? AND cursor = ?",
+      "SELECT call_key FROM operations WHERE scope_id = ? AND cursor = ?",
     ).get(scope.scopeId, target - 1) as SqlRow | undefined;
     if (!row) throw state(`Scope ${scope.path} is missing call cursor ${target - 1}`);
     return requiredString(row, "call_key");
   }
 
-  private assertBasicIdentity(): void {
+  protected assertBasicIdentity(): void {
+    const metadata = this.database.prepare(
+      "SELECT * FROM run_database_metadata WHERE singleton = 1",
+    ).get() as SqlRow | undefined;
+    if (
+      !metadata
+      || requiredString(metadata, "format")
+        !== "pi-workflow-run-database"
+      || requiredNumber(metadata, "format_version")
+        !== WORKFLOW_RUN_DATABASE_FORMAT_VERSION
+    ) {
+      throw corrupt("Workflow database uses another format");
+    }
     const run = this.readRun();
     const root = this.readScope(run.rootScopeId);
     if (!root || root.kind !== "root" || root.path !== "run" || root.runId !== run.runId) {
@@ -1734,7 +1400,7 @@ export class WorkflowRunDatabaseReader implements Disposable {
       const owner = scope.ownerOperationId ? this.readOperation(scope.ownerOperationId) : undefined;
       const parent = scope.parentScopeId ? this.readScope(scope.parentScopeId) : undefined;
       if (!owner || !parent || owner.scopeId !== parent.scopeId
-        || (owner.kind !== "parallel" && owner.kind !== "map" && owner.kind !== "candidate")) {
+        || (owner.kind !== "parallel" && owner.kind !== "map")) {
         throw corrupt(`Workflow scope ${scope.path} owner identity is corrupt`);
       }
       const expectedSeed = workflowLaneSeed({
@@ -1771,15 +1437,8 @@ export class WorkflowRunDatabaseReader implements Disposable {
         if (settledTerminal === undefined || (settlement.outcome === "failure" && settlement.replayPolicy !== "never")) {
           throw corrupt(`Workflow operation ${operation.path} settlement outcome is corrupt`);
         }
-        const settlementCheckpoint = settlement.postWorkspaceCheckpointId
-          ? this.readWorkspaceCheckpoint(settlement.postWorkspaceCheckpointId)
-          : undefined;
-        if ((settlement.replayPolicy === "workspace") !== Boolean(settlementCheckpoint)
-          || (settlementCheckpoint && settlementCheckpoint.operationId !== operation.operationId)) {
-          throw corrupt(`Workflow operation ${operation.path} settlement checkpoint is corrupt`);
-        }
       }
-      const call = this.readScopeCall(operation.operationId);
+      const call = this.readOperationBoundary(operation.operationId);
       if (call) {
         if (call.scopeId !== scope.scopeId || call.cursor !== index || call.previousCallKey !== previous
           || call.callKey !== operation.callKey
@@ -1795,18 +1454,9 @@ export class WorkflowRunDatabaseReader implements Disposable {
           throw corrupt(`Workflow scope ${scope.path} call result hash is corrupt at cursor ${index}`);
         }
         if (call.replay && (call.replay.sourceRunId === runId
-          || call.replay.sourceCallKey !== call.callKey || call.replayPolicy === "never")) {
+          || call.replay.sourceCallKey !== call.callKey
+          || call.replayPolicy === "never")) {
           throw corrupt(`Workflow scope ${scope.path} has invalid replay evidence at cursor ${index}`);
-        }
-        if ((call.replayPolicy === "workspace") !== Boolean(call.postWorkspaceCheckpointId)) {
-          throw corrupt(`Workflow scope ${scope.path} has invalid workspace replay evidence at cursor ${index}`);
-        }
-        if (call.postWorkspaceCheckpointId) {
-          const checkpoint = this.readWorkspaceCheckpoint(call.postWorkspaceCheckpointId);
-          if (!checkpoint || checkpoint.operationId !== operation.operationId
-            || checkpoint.runId !== runId) {
-            throw corrupt(`Workflow scope ${scope.path} checkpoint is corrupt at cursor ${index}`);
-          }
         }
         if (!call.replay && call.completionAuthority !== "structural-join") {
           const expectedCallKey = workflowFreshCallKey({
@@ -1834,6 +1484,18 @@ export class WorkflowRunDatabaseReader implements Disposable {
         )) {
           throw corrupt(`Workflow scope ${scope.path} call differs from its effect settlement at cursor ${index}`);
         }
+        if (
+          call.completionAuthority !== "structural-join"
+          && (
+            call.replay
+              ? settlement !== undefined
+              : settlement === undefined
+          )
+        ) {
+          throw corrupt(
+            `Workflow scope ${scope.path} call lacks exact operation settlement authority at cursor ${index}`,
+          );
+        }
         for (const link of this.listOperationArtifacts(operation.operationId)) {
           if (link.operationId !== operation.operationId || link.artifact.runId !== runId) {
             throw corrupt(`Workflow operation ${operation.path} artifact evidence is corrupt`);
@@ -1855,10 +1517,12 @@ export class WorkflowRunDatabaseReader implements Disposable {
     join: WorkflowStructuralJoinRecord,
     operation: WorkflowOperationRecord,
   ): void {
-    const call = this.readScopeCall(operation.operationId);
+    const call = this.readOperationBoundary(operation.operationId);
     if (!call || call.completionAuthority !== "structural-join" || call.callKey !== join.joinKey
       || join.kind !== operation.kind || join.previousCallKey !== call.previousCallKey) {
-      throw corrupt(`Workflow structural join ${operation.path} differs from its scope call`);
+      throw corrupt(
+        `Workflow structural join ${operation.path} differs from its operation boundary`,
+      );
     }
     const expectedJoinKey = workflowStructuralJoinKey({
       previousCallKey: join.previousCallKey,
@@ -1886,335 +1550,318 @@ export class WorkflowRunDatabaseReader implements Disposable {
         throw corrupt(`Workflow structural join ${operation.path} has invalid lane ${lane.laneKey}`);
       }
     }
-    if (join.kind === "candidate" && call.outcome === "success") {
-      const row = this.database.prepare(
-        "SELECT body_scope_id FROM candidates WHERE operation_id = ?",
-      ).get(operation.operationId) as SqlRow | undefined;
-      if (!row || join.lanes.length !== 1
-        || requiredString(row, "body_scope_id") !== join.lanes[0]!.scopeId) {
-        throw corrupt(`Workflow candidate join ${operation.path} lacks exact frozen candidate authority`);
-      }
-    }
   }
 
-  private assertCandidateIntegrity(candidate: WorkflowCandidateRecord): void {
-    const workspace = this.readCandidateWorkspace(candidate.workspaceId);
-    const epochRow = this.database.prepare(`
-      SELECT * FROM workspace_epochs
-      WHERE workspace_id = ? ORDER BY epoch DESC LIMIT 1
-    `).get(candidate.workspaceId) as SqlRow | undefined;
-    const epoch = epochRow ? workspaceEpochFromRow(epochRow) : undefined;
-    const finalObject = this.readSubvolumeObject(candidate.finalObjectId);
-    if (!workspace || workspace.state !== "frozen" || workspace.bodyScopeId !== candidate.bodyScopeId
-      || workspace.candidateOperationId !== candidate.operationId
-      || workspace.writeScopeHash !== candidate.writeScopeHash
-      || stableHash(candidate.output) !== candidate.outputHash
-      || !epoch || epoch.state !== "frozen"
-      || epoch.currentMutationHead !== candidate.mutationHead
-      || !finalObject || finalObject.role !== "candidate"
-      || finalObject.lifecycle !== "retained"
-      || !finalObject.authority.readOnly
-      || finalObject.sourceObjectId !== epoch.objectId
-      || !this.readArtifact(candidate.authorityArtifactDigest)
-      || !this.readArtifact(candidate.changesArtifactDigest)) {
-      throw corrupt(`Workflow candidate ${candidate.candidateId} authority is corrupt`);
-    }
-    const sorted = [...candidate.changedPaths].sort();
-    if (sorted.some((entry, index) => entry !== candidate.changedPaths[index])
-      || candidate.pathStates.length !== candidate.changedPaths.length) {
-      throw corrupt(`Workflow candidate ${candidate.candidateId} changed paths are not canonical`);
-    }
-    for (let ordinal = 0; ordinal < candidate.pathStates.length; ordinal++) {
-      const pathState = candidate.pathStates[ordinal]!;
-      if (pathState.ordinal !== ordinal
-        || pathState.path !== candidate.changedPaths[ordinal]
-        || pathState.launchFingerprintHash
-          !== stableHash(pathState.launchFingerprint)
-        || pathState.finalFingerprintHash !== stableHash(pathState.finalFingerprint)) {
-        throw corrupt(`Workflow candidate ${candidate.candidateId} path evidence is corrupt`);
+  private assertWorkspaceGraphIntegrity(runId: string): void {
+    const checkpoints = this.listPhysicalWorkspaceCheckpoints();
+    const checkpointById = new Map(
+      checkpoints.map(checkpoint => [checkpoint.checkpointId, checkpoint]),
+    );
+    const edges = this.listWorkspaceEdges();
+    for (const checkpoint of checkpoints) {
+      const operation = this.readOperation(checkpoint.ownerOperationId);
+      const scope = this.readScope(checkpoint.scopeId);
+      if (
+        checkpoint.runId !== runId
+        || !operation
+        || operation.scopeId !== checkpoint.scopeId
+        || !scope
+        || scope.runId !== runId
+        || checkpoint.operationId.replace(
+          /:(?:fork|verification)$/u,
+          "",
+        ) !== checkpoint.ownerOperationId
+      ) {
+        throw corrupt(
+          `Physical checkpoint ${checkpoint.checkpointId} has invalid ownership`,
+        );
       }
-    }
-    const measurement = this.readCandidateMeasurement(candidate.candidateId);
-    if (candidate.state === "pending" && measurement && measurement.status !== "pending") {
-      throw corrupt(`Pending workflow candidate ${candidate.candidateId} has finalized measurement state`);
-    }
-    if (candidate.state !== "pending" && measurement?.status === "pending") {
-      throw corrupt(`Disposed workflow candidate ${candidate.candidateId} has pending measurement state`);
-    }
-    const disposition = candidate.disposition;
-    if (disposition) {
-      let verification: WorkflowCandidateVerificationRecord | undefined;
-      if (disposition.verificationId) {
-        const row = this.database.prepare(
-          "SELECT * FROM candidate_verifications WHERE verification_id = ?",
-        ).get(disposition.verificationId) as SqlRow | undefined;
-        if (!row) throw corrupt(`Workflow candidate ${candidate.candidateId} is missing disposition verification`);
-        verification = candidateVerificationFromRow(row);
-      }
-      if (verification && verification.candidateId !== candidate.candidateId) {
-        throw corrupt(`Workflow candidate ${candidate.candidateId} verification belongs elsewhere`);
-      }
-      if (disposition.disposition === "accepted" && verification?.status !== "passed") {
-        throw corrupt(`Workflow candidate ${candidate.candidateId} acceptance lacks passed verification`);
-      }
-      if (Boolean(measurement) !== Boolean(disposition.measurementId)
-        || (measurement && disposition.measurementId !== measurement.measurementId)
-        || (measurement && measurement.status !== (disposition.disposition === "accepted" ? "accepted" : "rejected"))) {
-        throw corrupt(`Workflow candidate ${candidate.candidateId} measurement disposition is inconsistent`);
-      }
-      const expectedAuthority = stableHash(candidateDispositionSemantic(
-        candidate,
-        disposition.disposition,
-        disposition.reason,
-        verification,
-        measurement,
-      ));
-      if (disposition.authorityHash !== expectedAuthority) {
-        throw corrupt(`Workflow candidate ${candidate.candidateId} disposition authority is corrupt`);
-      }
-      if (candidate.state === "applied" && disposition.disposition !== "accepted") {
-        throw corrupt(`Workflow applied candidate ${candidate.candidateId} was not accepted`);
-      }
-    }
-    const apply = this.readCandidateApply(candidate.candidateId);
-    if ((candidate.state === "applied") !== Boolean(apply)) {
-      throw corrupt(`Workflow candidate ${candidate.candidateId} apply state is inconsistent`);
-    }
-    if (apply && apply.authorityHash !== candidateApplyAuthority(candidate, apply)) {
-      throw corrupt(`Workflow candidate ${candidate.candidateId} apply authority is corrupt`);
-    }
-  }
-
-  private assertMetricSetIntegrity(metricSet: WorkflowMetricSetRecord, runId: string): void {
-    if (metricSet.runId !== runId || stableHash(metricSet.policy) !== metricSet.policyHash
-      || stableHash(metricSet.sampling) !== metricSet.samplingHash
-      || stableHash(metricSet.states) !== metricSet.stateHash) {
-      throw corrupt(`Workflow metric set ${metricSet.metricSetId} identity is corrupt`);
-    }
-    let states: PersistedMetricState[] = [];
-    const measurements = this.listMeasurements().filter(value => value.metricSetId === metricSet.metricSetId);
-    for (const measurement of measurements) {
-      states = applyMetricCohortDeltaToSnapshot(states, measurement.delta);
-      if (measurement.candidateId) {
-        const disposition = this.readCandidateMeasurement(measurement.candidateId);
-        if (!disposition || disposition.measurementId !== measurement.measurementId) {
-          throw corrupt(`Workflow candidate measurement ${measurement.measurementId} lacks disposition state`);
-        }
-        if (disposition.status !== "pending") {
-          states = applyMetricDispositionToSnapshot(states, measurement.delta, disposition.status);
+      for (let ordinal = 0; ordinal < checkpoint.roots.length; ordinal++) {
+        const root = checkpoint.roots[ordinal]!;
+        const { rootHash, ...rootBody } = root;
+        if (
+          root.ordinal !== ordinal
+          || root.checkpointId !== checkpoint.checkpointId
+          || rootHash !== stableHash({
+            format: "pi-workflow-workspace-checkpoint-root",
+            ...rootBody,
+          })
+        ) {
+          throw corrupt(
+            `Physical checkpoint ${checkpoint.checkpointId} has invalid root evidence`,
+          );
         }
       }
+      const checkpointBody = {
+        format: "pi-workflow-proposal-experiment-checkpoint",
+        checkpointId: checkpoint.checkpointId,
+        operationId: checkpoint.operationId,
+        scopeId: checkpoint.scopeId,
+        objectId: checkpoint.objectId,
+        transitionId: checkpoint.transitionId,
+        stateHash: checkpoint.stateHash,
+        inventoryHash: checkpoint.inventoryHash,
+        changedPaths: checkpoint.changedPaths,
+        roots: checkpoint.roots.map(root => ({
+          semanticPath: root.semanticPath,
+          objectParent: root.objectParent,
+          projectRelative: root.projectRelative,
+          path: root.objectPath,
+          inspection: root.inspection,
+          authorityHash: root.authorityHash,
+          receiptHash: root.receiptHash,
+        })),
+        createdAt: checkpoint.createdAt,
+      };
+      if (checkpoint.checkpointHash !== stableHash(checkpointBody)) {
+        throw corrupt(
+          `Physical checkpoint ${checkpoint.checkpointId} changed identity`,
+        );
+      }
+      const boundaryEdges = edges.filter(edge =>
+        edge.kind === "sequential"
+        && edge.targetCheckpointId === checkpoint.checkpointId);
+      if (
+        boundaryEdges.length !== 1
+        || boundaryEdges[0]!.operationId !== checkpoint.ownerOperationId
+        || boundaryEdges[0]!.parentScopeId !== checkpoint.scopeId
+      ) {
+        throw corrupt(
+          `Physical checkpoint ${checkpoint.checkpointId} lacks its boundary edge`,
+        );
+      }
     }
-    if (stableJson(states) !== stableJson(metricSet.states)) {
-      throw corrupt(`Workflow metric set ${metricSet.metricSetId} state is not reconstructable`);
+    for (const workspace of this.listScopeWorkspaces()) {
+      const scope = this.readScope(workspace.scopeId);
+      const { recordHash, ...body } = workspace;
+      if (
+        workspace.runId !== runId
+        || !scope
+        || scope.runId !== runId
+        || recordHash !== stableHash({
+          format: "pi-workflow-scope-workspace",
+          ...body,
+        })
+      ) {
+        throw corrupt(
+          `Scope workspace ${workspace.scopeId} changed identity`,
+        );
+      }
+      const fork = workspace.forkCheckpointId
+        ? checkpointById.get(workspace.forkCheckpointId)
+        : undefined;
+      const current = workspace.currentCheckpointId
+        ? checkpointById.get(workspace.currentCheckpointId)
+        : undefined;
+      if (
+        Boolean(workspace.forkCheckpointId) !== Boolean(fork)
+        || Boolean(workspace.currentCheckpointId) !== Boolean(current)
+        || fork && fork.scopeId !== scope.parentScopeId
+        || current && current.scopeId !== workspace.scopeId
+      ) {
+        throw corrupt(
+          `Scope workspace ${workspace.scopeId} has invalid checkpoint authority`,
+        );
+      }
+      if (fork) {
+        const forkEdges = edges.filter(edge =>
+          edge.kind === "fork"
+          && edge.childScopeId === workspace.scopeId
+          && edge.sourceCheckpointId === fork.checkpointId);
+        if (forkEdges.length !== 1) {
+          throw corrupt(
+            `Scope workspace ${workspace.scopeId} lacks its fork edge`,
+          );
+        }
+      }
+      if (current) {
+        const currentEdges = edges.filter(edge =>
+          edge.parentScopeId === workspace.scopeId
+          && (
+            (edge.kind === "sequential"
+              || edge.kind === "restore"
+              || edge.kind === "replay")
+              && edge.targetCheckpointId === current.checkpointId
+            || edge.kind === "join"
+              && edge.sourceCheckpointId === current.checkpointId
+          )
+          && (
+            workspace.state === "retired"
+            || edge.createdAt === workspace.updatedAt
+          ));
+        if (currentEdges.length !== 1) {
+          throw corrupt(
+            `Scope workspace ${workspace.scopeId} lacks its current-checkpoint edge`,
+          );
+        }
+      }
     }
-  }
-
-  private assertMeasurementIntegrity(measurement: WorkflowMeasurementRecord, runId: string): void {
-    if (measurement.runId !== runId) throw corrupt(`Workflow measurement ${measurement.measurementId} belongs elsewhere`);
-    try { assertWorkflowMeasurement(measurement); }
-    catch (error) { throw corrupt(`Workflow measurement ${measurement.measurementId} is corrupt: ${errorMessage(error)}`); }
-    const operation = this.readOperation(measurement.operationId);
-    const metricSet = this.readMetricSet(measurement.metricSetId);
-    if (!operation || operation.kind !== "measure" || !metricSet
-      || !this.readArtifact(measurement.artifactDigest)
-      || (measurement.diagnosticsArtifactDigest && !this.readArtifact(measurement.diagnosticsArtifactDigest))) {
-      throw corrupt(`Workflow measurement ${measurement.measurementId} evidence is incomplete`);
+    for (const edge of edges) {
+      const operation = this.readOperation(edge.operationId);
+      const parent = this.readScope(edge.parentScopeId);
+      const child = edge.childScopeId
+        ? this.readScope(edge.childScopeId)
+        : undefined;
+      const source = edge.sourceCheckpointId
+        ? checkpointById.get(edge.sourceCheckpointId)
+        : undefined;
+      const target = edge.targetCheckpointId
+        ? checkpointById.get(edge.targetCheckpointId)
+        : undefined;
+      const { edgeHash, ...body } = edge;
+      const shapeIsValid = edge.kind === "sequential"
+        ? !child && Boolean(target)
+        : edge.kind === "fork"
+          ? Boolean(child && source) && !target
+          : edge.kind === "join-evidence"
+            ? Boolean(child && source) && !target
+            : edge.kind === "join"
+              ? !child && Boolean(source) && !target
+              : edge.kind === "replay" || edge.kind === "restore"
+                ? !child && Boolean(source && target)
+                : false;
+      const sourceIsValid = !source
+        || (
+          edge.kind === "join-evidence"
+            ? source.scopeId === edge.childScopeId
+            : source.scopeId === edge.parentScopeId
+        );
+      const referencesAreValid = operation?.scopeId === edge.parentScopeId
+        && (!child
+          || child.parentScopeId === edge.parentScopeId
+            && child.ownerOperationId === edge.operationId)
+        && (!target
+          || edge.kind === "restore"
+          || edge.kind === "replay"
+          || target.scopeId === edge.parentScopeId)
+        && sourceIsValid;
+      if (
+        edge.runId !== runId
+        || !operation
+        || !parent
+        || parent.runId !== runId
+        || Boolean(edge.childScopeId) !== Boolean(child)
+        || Boolean(edge.sourceCheckpointId) !== Boolean(source)
+        || Boolean(edge.targetCheckpointId) !== Boolean(target)
+        || !shapeIsValid
+        || !referencesAreValid
+        || edgeHash !== stableHash({
+          format: "pi-workflow-workspace-edge",
+          ...body,
+        })
+      ) {
+        throw corrupt(`Workspace edge ${edge.edgeId} changed identity`);
+      }
+      if (edge.kind === "join-evidence") {
+        const childWorkspace = child
+          ? this.readScopeWorkspace(child.scopeId)
+          : undefined;
+        if (
+          !child
+          || child.status !== "completed"
+          || !childWorkspace
+          || childWorkspace.currentCheckpointId
+            !== edge.sourceCheckpointId
+        ) {
+          throw corrupt(
+            `Workspace join evidence ${edge.edgeId} is not terminal`,
+          );
+        }
+      }
+      if (edge.kind === "join") {
+        const childIds = new Set(
+          this.listChildScopes(edge.operationId)
+            .map(scope => scope.scopeId),
+        );
+        const evidenceIds = new Set(edges
+          .filter(candidate =>
+            candidate.kind === "join-evidence"
+            && candidate.operationId === edge.operationId)
+          .map(candidate => candidate.childScopeId!));
+        if (
+          childIds.size !== evidenceIds.size
+          || [...childIds].some(scopeId => !evidenceIds.has(scopeId))
+        ) {
+          throw corrupt(
+            `Workspace join ${edge.edgeId} omits lane evidence`,
+          );
+        }
+      }
     }
-    if (measurement.candidateId) {
-      const candidate = this.readCandidate(measurement.candidateId);
-      const pending = this.readCandidateMeasurement(measurement.candidateId);
-      if (!candidate || !pending || pending.measurementId !== measurement.measurementId
-        || pending.bindingHash !== measurement.bindingHash) {
-        throw corrupt(`Workflow measurement ${measurement.measurementId} candidate binding is corrupt`);
+    const operations = (this.database.prepare(
+      "SELECT * FROM operations WHERE run_id = ? ORDER BY ordinal",
+    ).all(runId) as SqlRow[]).map(operationFromRow);
+    for (const operation of operations) {
+      if (!operation.checkpointId) continue;
+      const checkpoint = checkpointById.get(operation.checkpointId);
+      if (
+        !checkpoint
+        || checkpoint.ownerOperationId !== operation.operationId
+      ) {
+        throw corrupt(
+          `Operation ${operation.path} has invalid checkpoint authority`,
+        );
+      }
+    }
+    const handoffs = (this.database.prepare(`
+      SELECT * FROM agent_handoffs
+      WHERE run_id = ? ORDER BY committed_at, operation_id
+    `).all(runId) as SqlRow[]).map(agentHandoffFromRow);
+    for (const handoff of handoffs) {
+      const operation = this.readOperation(handoff.operationId);
+      const attempt = this.readAttempt(handoff.attemptId);
+      const checkpoint = handoff.checkpointId
+        ? checkpointById.get(handoff.checkpointId)
+        : undefined;
+      const { recordHash, ...body } = handoff;
+      try {
+        for (const [value, label] of [
+          [handoff.instructionHash, "instruction"],
+          [handoff.outputSchemaHash, "output schema"],
+          [handoff.finishSchemaHash, "finish schema"],
+          [handoff.evidenceIndexHash, "evidence index"],
+          [handoff.outputHash, "output"],
+          [handoff.handoffHash, "handoff"],
+          [handoff.recordHash, "record"],
+        ] as const) {
+          assertHash(value, `agent handoff ${label} hash`);
+        }
+      } catch (error) {
+        throw corrupt(
+          `Agent handoff ${handoff.operationId} is corrupt: ${
+            errorMessage(error)
+          }`,
+        );
+      }
+      if (
+        handoff.runId !== runId
+        || !operation
+        || operation.kind !== "agent"
+        || !attempt
+        || attempt.operationId !== operation.operationId
+        || attempt.executionId !== handoff.executionId
+        || handoff.outputHash !== stableHash(handoff.output)
+        || handoff.handoffHash !== stableHash({
+          format: "pi-workflow-agent-handoff-text",
+          handoff: handoff.handoff,
+        })
+        || recordHash !== stableHash({
+          format: "pi-workflow-agent-handoff",
+          ...body,
+        })
+        || Boolean(handoff.checkpointId) !== Boolean(checkpoint)
+        || checkpoint
+          && checkpoint.ownerOperationId !== handoff.operationId
+        || operation.status === "completed"
+          && operation.checkpointId !== handoff.checkpointId
+      ) {
+        throw corrupt(
+          `Agent handoff ${handoff.operationId} changed authority`,
+        );
       }
     }
   }
 
-  private assertExperimentIntegrity(experiment: WorkflowExperimentRecord, runId: string): void {
-    if (experiment.runId !== runId) throw corrupt(`Workflow experiment ${experiment.experimentId} belongs elsewhere`);
-    try { assertWorkflowExperiment(experiment); }
-    catch (error) { throw corrupt(`Workflow experiment ${experiment.experimentId} is corrupt: ${errorMessage(error)}`); }
-    const candidate = this.readCandidate(experiment.candidateId);
-    const measurement = this.readMeasurement(experiment.measurementId);
-    const operation = this.readOperation(experiment.operationId);
-    if (!candidate?.disposition || !measurement || operation?.kind !== "record-experiment"
-      || candidate.disposition.disposition !== experiment.disposition
-      || candidate.disposition.measurementId !== measurement.measurementId
-      || !this.readArtifact(experiment.artifactDigest)) {
-      throw corrupt(`Workflow experiment ${experiment.experimentId} evidence is incomplete`);
-    }
-  }
-
-  private candidateFromRow(row: SqlRow): WorkflowCandidateRecord {
-    const candidateId = requiredString(row, "candidate_id");
-    const pathStates = (this.database.prepare(
-      "SELECT * FROM candidate_path_states WHERE candidate_id = ? ORDER BY ordinal",
-    ).all(candidateId) as SqlRow[]).map(candidatePathStateFromRow);
-    const paths = pathStates.map(state => state.path);
-    const dispositionRow = this.database.prepare(
-      "SELECT * FROM candidate_dispositions WHERE candidate_id = ?",
-    ).get(candidateId) as SqlRow | undefined;
-    const disposition = dispositionRow ? candidateDispositionFromRow(dispositionRow) : undefined;
-    const applyRow = this.database.prepare(
-      "SELECT receipt_id FROM candidate_applies WHERE candidate_id = ?",
-    ).get(candidateId) as SqlRow | undefined;
-    const state = applyRow
-      ? "applied"
-      : disposition?.disposition ?? "pending";
-    return {
-      candidateId,
-      runId: requiredString(row, "run_id"),
-      operationId: requiredString(row, "operation_id"),
-      workspaceId: requiredString(row, "workspace_id"),
-      bodyScopeId: requiredString(row, "body_scope_id"),
-      ...(optionalString(row, "parent_candidate_id") ? { parentCandidateId: optionalString(row, "parent_candidate_id")! } : {}),
-      finalObjectId: requiredString(row, "final_object_id"),
-      mutationHead: requiredString(row, "mutation_head"),
-      lineageHash: requiredString(row, "lineage_hash"),
-      writeScopeHash: requiredString(row, "write_scope_hash"),
-      output: jsonColumnRequired<JsonValue>(row, "output_json"),
-      outputHash: requiredString(row, "output_hash"),
-      changedPaths: paths,
-      pathStates,
-      authorityArtifactDigest: requiredString(row, "authority_artifact_digest"),
-      changesArtifactDigest: requiredString(row, "changes_artifact_digest"),
-      state,
-      ...(disposition ? { disposition } : {}),
-      ...(applyRow ? { appliedReceiptId: requiredString(applyRow, "receipt_id") } : {}),
-      frozenAt: requiredString(row, "frozen_at"),
-    };
-  }
-
-  readCandidateMeasurement(candidateId: string): WorkflowCandidateMeasurementRecord | undefined {
-    this.assertOpen();
-    assertIdentifier(candidateId, "workflow candidate id");
-    const row = this.database.prepare(
-      "SELECT * FROM candidate_measurements WHERE candidate_id = ?",
-    ).get(candidateId) as SqlRow | undefined;
-    return row ? candidateMeasurementFromRow(row) : undefined;
-  }
-
-  readMetricSet(metricSetId: string): WorkflowMetricSetRecord | undefined {
-    this.assertOpen();
-    assertIdentifier(metricSetId, "workflow metric-set id");
-    const row = this.database.prepare("SELECT * FROM metric_sets WHERE metric_set_id = ?")
-      .get(metricSetId) as SqlRow | undefined;
-    return row ? metricSetFromRow(row) : undefined;
-  }
-
-  readMetricSetBySite(sourceSite: string, occurrence: number): WorkflowMetricSetRecord | undefined {
-    this.assertOpen();
-    assertSourceSite(sourceSite);
-    assertNonNegativeInteger(occurrence, "workflow metric-set occurrence");
-    const row = this.database.prepare(
-      "SELECT * FROM metric_sets WHERE run_id = ? AND source_site = ? AND occurrence = ?",
-    ).get(this.readRun().runId, sourceSite, occurrence) as SqlRow | undefined;
-    return row ? metricSetFromRow(row) : undefined;
-  }
-
-  listMetricSets(): WorkflowMetricSetRecord[] {
-    this.assertOpen();
-    return (this.database.prepare(
-      "SELECT * FROM metric_sets ORDER BY source_site, occurrence",
-    ).all() as SqlRow[]).map(metricSetFromRow);
-  }
-
-  readMeasurement(measurementId: string): WorkflowMeasurementRecord | undefined {
-    this.assertOpen();
-    assertIdentifier(measurementId, "workflow measurement id");
-    const row = this.database.prepare(
-      "SELECT * FROM workflow_measurements WHERE measurement_id = ?",
-    ).get(measurementId) as SqlRow | undefined;
-    return row ? measurementFromRow(row) : undefined;
-  }
-
-  readMeasurementByOperation(operationId: string): WorkflowMeasurementRecord | undefined {
-    this.assertOpen();
-    assertIdentifier(operationId, "workflow measurement operation id");
-    const row = this.database.prepare(
-      "SELECT * FROM workflow_measurements WHERE operation_id = ?",
-    ).get(operationId) as SqlRow | undefined;
-    return row ? measurementFromRow(row) : undefined;
-  }
-
-  listMeasurements(): WorkflowMeasurementRecord[] {
-    this.assertOpen();
-    return (this.database.prepare(
-      `SELECT measurement.* FROM workflow_measurements measurement
-       JOIN operations operation ON operation.operation_id = measurement.operation_id
-       ORDER BY operation.ordinal, measurement.measurement_id`,
-    ).all() as SqlRow[]).map(measurementFromRow);
-  }
-
-  listMeasurementsPage(options: {
-    after?: { createdAt: string; measurementId: string };
-    limit?: number;
-  } = {}): WorkflowMeasurementRecord[] {
-    this.assertOpen();
-    const limit = pageLimit(options.limit);
-    if (!options.after) {
-      return (this.database.prepare(
-        "SELECT * FROM workflow_measurements ORDER BY created_at, measurement_id LIMIT ?",
-      ).all(limit) as SqlRow[]).map(measurementFromRow);
-    }
-    assertIsoDate(options.after.createdAt, "workflow measurement cursor time");
-    assertIdentifier(options.after.measurementId, "workflow measurement cursor id");
-    return (this.database.prepare(`
-      SELECT * FROM workflow_measurements
-      WHERE created_at > ? OR (created_at = ? AND measurement_id > ?)
-      ORDER BY created_at, measurement_id LIMIT ?
-    `).all(options.after.createdAt, options.after.createdAt, options.after.measurementId, limit) as SqlRow[])
-      .map(measurementFromRow);
-  }
-
-  readExperiment(experimentId: string): WorkflowExperimentRecord | undefined {
-    this.assertOpen();
-    assertIdentifier(experimentId, "workflow experiment id");
-    const row = this.database.prepare(
-      "SELECT * FROM workflow_experiments WHERE experiment_id = ?",
-    ).get(experimentId) as SqlRow | undefined;
-    return row ? experimentFromRow(row) : undefined;
-  }
-
-  readExperimentByOperation(operationId: string): WorkflowExperimentRecord | undefined {
-    this.assertOpen();
-    assertIdentifier(operationId, "workflow experiment operation id");
-    const row = this.database.prepare(
-      "SELECT * FROM workflow_experiments WHERE operation_id = ?",
-    ).get(operationId) as SqlRow | undefined;
-    return row ? experimentFromRow(row) : undefined;
-  }
-
-  listExperiments(): WorkflowExperimentRecord[] {
-    this.assertOpen();
-    return (this.database.prepare(
-      `SELECT experiment.* FROM workflow_experiments experiment
-       JOIN operations operation ON operation.operation_id = experiment.operation_id
-       ORDER BY operation.ordinal, experiment.experiment_id`,
-    ).all() as SqlRow[]).map(experimentFromRow);
-  }
-
-  listExperimentsPage(options: {
-    after?: { createdAt: string; experimentId: string };
-    limit?: number;
-  } = {}): WorkflowExperimentRecord[] {
-    this.assertOpen();
-    const limit = pageLimit(options.limit);
-    if (!options.after) {
-      return (this.database.prepare(
-        "SELECT * FROM workflow_experiments ORDER BY created_at, experiment_id LIMIT ?",
-      ).all(limit) as SqlRow[]).map(experimentFromRow);
-    }
-    assertIsoDate(options.after.createdAt, "workflow experiment cursor time");
-    assertIdentifier(options.after.experimentId, "workflow experiment cursor id");
-    return (this.database.prepare(`
-      SELECT * FROM workflow_experiments
-      WHERE created_at > ? OR (created_at = ? AND experiment_id > ?)
-      ORDER BY created_at, experiment_id LIMIT ?
-    `).all(options.after.createdAt, options.after.createdAt, options.after.experimentId, limit) as SqlRow[])
-      .map(experimentFromRow);
-  }
 }
 
 export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
@@ -2240,6 +1887,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       [input.instructionHash, "instruction hash"],
       [input.outputSchemaHash, "output schema hash"],
       [input.finishSchemaHash, "finish schema hash"],
+      [input.evidenceIndexHash, "evidence index hash"],
     ] as const) {
       assertHash(value, `agent handoff ${label}`);
     }
@@ -2261,6 +1909,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       instructionHash: input.instructionHash,
       outputSchemaHash: input.outputSchemaHash,
       finishSchemaHash: input.finishSchemaHash,
+      evidenceIndexHash: input.evidenceIndexHash,
       output: structuredClone(input.output),
       outputHash,
       handoff: input.handoff,
@@ -2293,7 +1942,18 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       ).get(input.operationId) as SqlRow | undefined;
       if (existing) {
         const current = agentHandoffFromRow(existing);
-        if (stableJson(current) !== stableJson(record)) {
+        const expected = current.checkpointId
+          ? {
+              ...body,
+              checkpointId: current.checkpointId,
+              recordHash: stableHash({
+                format: "pi-workflow-agent-handoff",
+                ...body,
+                checkpointId: current.checkpointId,
+              }),
+            }
+          : record;
+        if (stableJson(current) !== stableJson(expected)) {
           throw state("Agent handoff changed durable identity");
         }
       } else {
@@ -2301,9 +1961,10 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
           INSERT INTO agent_handoffs(
             operation_id, run_id, attempt_id, execution_id, tool_call_id,
             instruction_hash, output_schema_hash, finish_schema_hash,
+            evidence_index_hash,
             output_json, output_hash, handoff, handoff_hash, committed_at,
             record_hash
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           record.operationId,
           record.runId,
@@ -2313,6 +1974,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
           record.instructionHash,
           record.outputSchemaHash,
           record.finishSchemaHash,
+          record.evidenceIndexHash,
           json(record.output),
           record.outputHash,
           record.handoff,
@@ -2346,6 +2008,12 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         "scope workspace fork checkpoint id",
       );
     }
+    if (input.currentCheckpointId) {
+      assertIdentifier(
+        input.currentCheckpointId,
+        "scope workspace current checkpoint id",
+      );
+    }
     assertHash(input.authorityHash, "scope workspace authority hash");
     assertIsoDate(input.createdAt, "scope workspace creation time");
     assertIsoDate(input.updatedAt, "scope workspace update time");
@@ -2375,6 +2043,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         || current.runId !== record.runId
         || current.objectId !== record.objectId
         || current.forkCheckpointId !== record.forkCheckpointId
+        || current.currentCheckpointId !== record.currentCheckpointId
         || current.authorityHash !== record.authorityHash
         || current.createdAt !== record.createdAt
       ) {
@@ -2382,22 +2051,77 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       }
       return current;
     }
-    this.database.prepare(`
-      INSERT INTO scope_workspaces(
-        scope_id, run_id, object_id, fork_checkpoint_id, state,
-        authority_hash, created_at, updated_at, record_hash
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      record.scopeId,
-      record.runId,
-      record.objectId,
-      record.forkCheckpointId ?? null,
-      record.state,
-      record.authorityHash,
-      record.createdAt,
-      record.updatedAt,
-      record.recordHash,
-    );
+    this.database.exec("BEGIN IMMEDIATE");
+    try {
+      this.database.prepare(`
+        INSERT INTO scope_workspaces(
+          scope_id, run_id, object_id, fork_checkpoint_id,
+          current_checkpoint_id, state, authority_hash,
+          created_at, updated_at, record_hash
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        record.scopeId,
+        record.runId,
+        record.objectId,
+        record.forkCheckpointId ?? null,
+        record.currentCheckpointId ?? null,
+        record.state,
+        record.authorityHash,
+        record.createdAt,
+        record.updatedAt,
+        record.recordHash,
+      );
+      if (record.forkCheckpointId) {
+        if (!scope.parentScopeId || !scope.ownerOperationId) {
+          throw state("Forked scope workspace lacks structural ownership");
+        }
+        const edgeId = `edge_${stableHash({
+          format: "pi-workflow-branch-fork-edge",
+          operationId: scope.ownerOperationId,
+          parentScopeId: scope.parentScopeId,
+          childScopeId: scope.scopeId,
+          checkpointId: record.forkCheckpointId,
+        }).slice(7, 39)}`;
+        const edgeBody = {
+          edgeId,
+          runId: record.runId,
+          kind: "fork" as const,
+          operationId: scope.ownerOperationId,
+          parentScopeId: scope.parentScopeId,
+          childScopeId: scope.scopeId,
+          sourceCheckpointId: record.forkCheckpointId,
+          createdAt: record.createdAt,
+        };
+        this.database.prepare(`
+          INSERT INTO workspace_edges(
+            edge_id, run_id, kind, operation_id, parent_scope_id,
+            child_scope_id, source_checkpoint_id, target_checkpoint_id,
+            created_at, edge_hash
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+        `).run(
+          edgeBody.edgeId,
+          edgeBody.runId,
+          edgeBody.kind,
+          edgeBody.operationId,
+          edgeBody.parentScopeId,
+          edgeBody.childScopeId,
+          edgeBody.sourceCheckpointId,
+          edgeBody.createdAt,
+          stableHash({
+            format: "pi-workflow-workspace-edge",
+            ...edgeBody,
+          }),
+        );
+      }
+      this.database.exec("COMMIT");
+    } catch (error) {
+      try {
+        this.database.exec("ROLLBACK");
+      } catch {
+        // Preserve the original failure.
+      }
+      throw normalizeConstraint(error);
+    }
     return record;
   }
 
@@ -2432,6 +2156,9 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       ...(current.forkCheckpointId
         ? { forkCheckpointId: current.forkCheckpointId }
         : {}),
+      ...(current.currentCheckpointId
+        ? { currentCheckpointId: current.currentCheckpointId }
+        : {}),
       state: input.state,
       authorityHash: current.authorityHash,
       createdAt: current.createdAt,
@@ -2456,6 +2183,272 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       current.recordHash,
     ), "scope workspace state transition");
     return updated;
+  }
+
+  resumeScopeWorkspaceAtJoin(input: {
+    scopeId: string;
+    operationId: string;
+    forkCheckpointId: string;
+    at: string;
+  }): WorkflowScopeWorkspaceRecord {
+    this.assertOpen();
+    assertIdentifier(input.scopeId, "join workspace scope id");
+    assertIdentifier(input.operationId, "join workspace operation id");
+    assertIdentifier(
+      input.forkCheckpointId,
+      "join workspace fork checkpoint id",
+    );
+    assertIsoDate(input.at, "join workspace resume time");
+    const workspace = this.readScopeWorkspace(input.scopeId);
+    const operation = this.readOperation(input.operationId);
+    const checkpoint = this.readPhysicalWorkspaceCheckpoint(
+      input.forkCheckpointId,
+    );
+    if (
+      !workspace
+      || !operation
+      || operation.scopeId !== workspace.scopeId
+      || !checkpoint
+      || checkpoint.scopeId !== workspace.scopeId
+      || checkpoint.runId !== workspace.runId
+      || workspace.currentCheckpointId !== checkpoint.checkpointId
+      || (workspace.state !== "dormant" && workspace.state !== "mutable")
+    ) {
+      throw state("Join workspace resume changed authority");
+    }
+    const edgeId = `edge_${stableHash({
+      format: "pi-workflow-join-resume-edge",
+      operationId: input.operationId,
+      parentScopeId: workspace.scopeId,
+      checkpointId: checkpoint.checkpointId,
+    }).slice(7, 39)}`;
+    if (workspace.state === "mutable") {
+      const existing = this.database.prepare(
+        "SELECT * FROM workspace_edges WHERE edge_id = ?",
+      ).get(edgeId) as SqlRow | undefined;
+      if (!existing) {
+        throw state("Join workspace resume lost its durable edge");
+      }
+      const edge = workspaceEdgeFromRow(existing);
+      if (
+        edge.kind !== "join"
+        || edge.operationId !== operation.operationId
+        || edge.parentScopeId !== workspace.scopeId
+        || edge.sourceCheckpointId !== checkpoint.checkpointId
+        || edge.targetCheckpointId !== undefined
+      ) {
+        throw state("Join workspace resume edge changed identity");
+      }
+      return workspace;
+    }
+    const body = {
+      scopeId: workspace.scopeId,
+      runId: workspace.runId,
+      objectId: workspace.objectId,
+      ...(workspace.forkCheckpointId
+        ? { forkCheckpointId: workspace.forkCheckpointId }
+        : {}),
+      currentCheckpointId: checkpoint.checkpointId,
+      state: "mutable" as const,
+      authorityHash: workspace.authorityHash,
+      createdAt: workspace.createdAt,
+      updatedAt: input.at,
+    };
+    const recordHash = stableHash({
+      format: "pi-workflow-scope-workspace",
+      ...body,
+    });
+    const edgeBody = {
+      edgeId,
+      runId: workspace.runId,
+      kind: "join" as const,
+      operationId: operation.operationId,
+      parentScopeId: workspace.scopeId,
+      sourceCheckpointId: checkpoint.checkpointId,
+      createdAt: input.at,
+    };
+    this.database.exec("BEGIN IMMEDIATE");
+    try {
+      assertOneChange(this.database.prepare(`
+        UPDATE scope_workspaces
+        SET state = 'mutable', updated_at = ?, record_hash = ?
+        WHERE scope_id = ? AND state = 'dormant' AND record_hash = ?
+      `).run(
+        input.at,
+        recordHash,
+        workspace.scopeId,
+        workspace.recordHash,
+      ), "join workspace resume");
+      this.database.prepare(`
+        INSERT INTO workspace_edges(
+          edge_id, run_id, kind, operation_id, parent_scope_id,
+          child_scope_id, source_checkpoint_id, target_checkpoint_id,
+          created_at, edge_hash
+        ) VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?)
+      `).run(
+        edgeBody.edgeId,
+        edgeBody.runId,
+        edgeBody.kind,
+        edgeBody.operationId,
+        edgeBody.parentScopeId,
+        edgeBody.sourceCheckpointId,
+        edgeBody.createdAt,
+        stableHash({
+          format: "pi-workflow-workspace-edge",
+          ...edgeBody,
+        }),
+      );
+      this.database.exec("COMMIT");
+    } catch (error) {
+      try {
+        this.database.exec("ROLLBACK");
+      } catch {
+        // Preserve the original failure.
+      }
+      throw normalizeConstraint(error);
+    }
+    return { ...body, recordHash };
+  }
+
+  restoreScopeWorkspaceCheckpoint(input: {
+    scopeId: string;
+    operationId: string;
+    sourceCheckpointId: string;
+    targetCheckpointId: string;
+    at: string;
+  }): WorkflowScopeWorkspaceRecord {
+    this.assertOpen();
+    assertIdentifier(input.scopeId, "scope workspace scope id");
+    assertIdentifier(input.operationId, "workspace restore operation id");
+    assertIdentifier(
+      input.sourceCheckpointId,
+      "workspace restore source checkpoint id",
+    );
+    assertIdentifier(
+      input.targetCheckpointId,
+      "workspace restore target checkpoint id",
+    );
+    assertIsoDate(input.at, "scope workspace restore time");
+    const workspace = this.readScopeWorkspace(input.scopeId);
+    const operation = this.readOperation(input.operationId);
+    const source = this.readPhysicalWorkspaceCheckpoint(
+      input.sourceCheckpointId,
+    );
+    const target = this.readPhysicalWorkspaceCheckpoint(
+      input.targetCheckpointId,
+    );
+    if (
+      !workspace
+      || !operation
+      || operation.scopeId !== workspace.scopeId
+      || !source
+      || !target
+      || source.scopeId !== workspace.scopeId
+      || target.scopeId !== workspace.scopeId
+      || source.runId !== workspace.runId
+      || target.runId !== workspace.runId
+      || (
+        workspace.currentCheckpointId !== source.checkpointId
+        && workspace.currentCheckpointId !== target.checkpointId
+      )
+    ) {
+      throw state("Scope workspace restore changed authority");
+    }
+    const edgeId = `edge_${stableHash({
+      format: "pi-workflow-restore-edge",
+      operationId: input.operationId,
+      sourceCheckpointId: source.checkpointId,
+      targetCheckpointId: target.checkpointId,
+    }).slice(7, 39)}`;
+    if (workspace.currentCheckpointId === target.checkpointId) {
+      const existing = this.database.prepare(
+        "SELECT * FROM workspace_edges WHERE edge_id = ?",
+      ).get(edgeId) as SqlRow | undefined;
+      if (!existing) {
+        throw state("Scope workspace restore lost its durable edge");
+      }
+      const edge = workspaceEdgeFromRow(existing);
+      if (
+        edge.kind !== "restore"
+        || edge.operationId !== input.operationId
+        || edge.parentScopeId !== workspace.scopeId
+        || edge.sourceCheckpointId !== source.checkpointId
+        || edge.targetCheckpointId !== target.checkpointId
+      ) {
+        throw state("Scope workspace restore edge changed identity");
+      }
+      return workspace;
+    }
+    const body = {
+      scopeId: workspace.scopeId,
+      runId: workspace.runId,
+      objectId: workspace.objectId,
+      ...(workspace.forkCheckpointId
+        ? { forkCheckpointId: workspace.forkCheckpointId }
+        : {}),
+      currentCheckpointId: target.checkpointId,
+      state: workspace.state,
+      authorityHash: workspace.authorityHash,
+      createdAt: workspace.createdAt,
+      updatedAt: input.at,
+    };
+    const recordHash = stableHash({
+      format: "pi-workflow-scope-workspace",
+      ...body,
+    });
+    const edgeBody = {
+      edgeId,
+      runId: workspace.runId,
+      kind: "restore" as const,
+      operationId: input.operationId,
+      parentScopeId: workspace.scopeId,
+      sourceCheckpointId: source.checkpointId,
+      targetCheckpointId: target.checkpointId,
+      createdAt: input.at,
+    };
+    this.database.exec("BEGIN IMMEDIATE");
+    try {
+      assertOneChange(this.database.prepare(`
+        UPDATE scope_workspaces
+        SET current_checkpoint_id = ?, updated_at = ?, record_hash = ?
+        WHERE scope_id = ? AND record_hash = ?
+      `).run(
+        target.checkpointId,
+        input.at,
+        recordHash,
+        workspace.scopeId,
+        workspace.recordHash,
+      ), "scope workspace restore");
+      this.database.prepare(`
+        INSERT INTO workspace_edges(
+          edge_id, run_id, kind, operation_id, parent_scope_id,
+          child_scope_id, source_checkpoint_id, target_checkpoint_id,
+          created_at, edge_hash
+        ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
+      `).run(
+        edgeBody.edgeId,
+        edgeBody.runId,
+        edgeBody.kind,
+        edgeBody.operationId,
+        edgeBody.parentScopeId,
+        edgeBody.sourceCheckpointId,
+        edgeBody.targetCheckpointId,
+        edgeBody.createdAt,
+        stableHash({
+          format: "pi-workflow-workspace-edge",
+          ...edgeBody,
+        }),
+      );
+      this.database.exec("COMMIT");
+    } catch (error) {
+      try {
+        this.database.exec("ROLLBACK");
+      } catch {
+        // Preserve the original failure.
+      }
+      throw normalizeConstraint(error);
+    }
+    return { ...body, recordHash };
   }
 
   recordPhysicalWorkspaceCheckpoint(input: Omit<
@@ -2601,6 +2594,113 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
           root.rootHash,
         );
       }
+      const workspaceRow = this.database.prepare(
+        "SELECT * FROM scope_workspaces WHERE scope_id = ?",
+      ).get(record.scopeId) as SqlRow | undefined;
+      if (!workspaceRow) {
+        throw state("Physical checkpoint scope has no mutable workspace");
+      }
+      const workspace = scopeWorkspaceFromRow(workspaceRow);
+      const edgeId = `edge_${stableHash({
+        format: "pi-workflow-sequential-checkpoint-edge",
+        ownerOperationId: record.ownerOperationId,
+        checkpointId: record.checkpointId,
+        scopeId: record.scopeId,
+        previousCheckpointId: workspace.currentCheckpointId ?? null,
+      }).slice(7, 39)}`;
+      const edgeBody = {
+        edgeId,
+        runId: record.runId,
+        kind: "sequential" as const,
+        operationId: record.ownerOperationId,
+        parentScopeId: record.scopeId,
+        ...(workspace.currentCheckpointId
+          ? { sourceCheckpointId: workspace.currentCheckpointId }
+          : {}),
+        targetCheckpointId: record.checkpointId,
+        createdAt: record.createdAt,
+      };
+      this.database.prepare(`
+        INSERT INTO workspace_edges(
+          edge_id, run_id, kind, operation_id, parent_scope_id,
+          child_scope_id, source_checkpoint_id, target_checkpoint_id,
+          created_at, edge_hash
+        ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
+      `).run(
+        edgeBody.edgeId,
+        edgeBody.runId,
+        edgeBody.kind,
+        edgeBody.operationId,
+        edgeBody.parentScopeId,
+        edgeBody.sourceCheckpointId ?? null,
+        edgeBody.targetCheckpointId,
+        edgeBody.createdAt,
+        stableHash({
+          format: "pi-workflow-workspace-edge",
+          ...edgeBody,
+        }),
+      );
+      const workspaceBody = {
+        scopeId: workspace.scopeId,
+        runId: workspace.runId,
+        objectId: workspace.objectId,
+        ...(workspace.forkCheckpointId
+          ? { forkCheckpointId: workspace.forkCheckpointId }
+          : {}),
+        currentCheckpointId: record.checkpointId,
+        state: workspace.state,
+        authorityHash: workspace.authorityHash,
+        createdAt: workspace.createdAt,
+        updatedAt: record.createdAt,
+      };
+      const workspaceHash = stableHash({
+        format: "pi-workflow-scope-workspace",
+        ...workspaceBody,
+      });
+      assertOneChange(this.database.prepare(`
+        UPDATE scope_workspaces
+        SET current_checkpoint_id = ?, updated_at = ?, record_hash = ?
+        WHERE scope_id = ? AND record_hash = ?
+      `).run(
+        record.checkpointId,
+        record.createdAt,
+        workspaceHash,
+        workspace.scopeId,
+        workspace.recordHash,
+      ), "scope workspace current checkpoint");
+      const handoffRow = this.database.prepare(
+        "SELECT * FROM agent_handoffs WHERE operation_id = ?",
+      ).get(record.ownerOperationId) as SqlRow | undefined;
+      if (handoffRow) {
+        const handoff = agentHandoffFromRow(handoffRow);
+        if (
+          handoff.checkpointId
+          && handoff.checkpointId !== record.checkpointId
+        ) {
+          throw state("Agent handoff already names another checkpoint");
+        }
+        if (!handoff.checkpointId) {
+          const { recordHash: _recordHash, ...body } = handoff;
+          const nextBody = {
+            ...body,
+            checkpointId: record.checkpointId,
+          };
+          const nextHash = stableHash({
+            format: "pi-workflow-agent-handoff",
+            ...nextBody,
+          });
+          assertOneChange(this.database.prepare(`
+            UPDATE agent_handoffs
+            SET checkpoint_id = ?, record_hash = ?
+            WHERE operation_id = ? AND record_hash = ?
+          `).run(
+            record.checkpointId,
+            nextHash,
+            handoff.operationId,
+            handoff.recordHash,
+          ), "agent handoff checkpoint");
+        }
+      }
       this.database.exec("COMMIT");
     } catch (error) {
       try {
@@ -2697,6 +2797,14 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       database.exec("BEGIN IMMEDIATE");
       try {
         database.exec(WORKFLOW_RUN_DATABASE_SQL);
+        database.prepare(`
+          INSERT INTO run_database_metadata(
+            singleton, format, format_version, created_at
+          ) VALUES (1, 'pi-workflow-run-database', ?, ?)
+        `).run(
+          WORKFLOW_RUN_DATABASE_FORMAT_VERSION,
+          options.createdAt,
+        );
         insertInitialRun(database, options, origin, rootScopeId);
         insertProjectBinding(database, options.projectBinding);
         insertInitialRootScope(database, options, rootScopeId);
@@ -2738,7 +2846,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
     const database = openConnection(databasePath, false, options);
     const result = new WorkflowRunDatabase(database, databasePath);
     try {
-      result.assertBasicWritableIdentity();
+      result.assertBasicIdentity();
       return result;
     } catch (error) {
       result.close();
@@ -2806,69 +2914,13 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       `).run(json({
         category: "human",
         code: `${input.kind}-waiting`,
-        summary: input.kind === "ask" ? "Workflow is waiting for a human response" : "Workflow is waiting for apply approval",
+        summary: "Workflow is waiting for a human response",
         retryable: true,
         interactionId: input.interactionId,
       }), operation.operationId, nextRevision, input.at, run.revision), "workflow waiting run");
       return { interactionId: input.interactionId };
     });
     return this.readHumanInteraction(input.interactionId)!;
-  }
-
-  /**
-   * Records host-policy approval without putting the run through a recoverable
-   * waiting state. Interaction creation and approval are one SQLite commit, so
-   * a coordinator crash cannot strand an auto-approved apply between them.
-   */
-  autoApproveApplyInteraction(
-    input: Omit<WorkflowHumanInteractionRequest, "kind">,
-  ): WorkflowHumanInteractionRecord {
-    const request = { ...input, kind: "apply" as const };
-    assertHumanInteractionRequest(request);
-    if (request.request.approvalMode !== "auto-approve") {
-      throw new TypeError("Workflow automatic apply interaction lacks auto-approve policy");
-    }
-    const existing = this.readHumanInteraction(request.interactionId)
-      ?? this.readHumanInteractionByOperation(request.operationId);
-    if (existing) {
-      assertHumanInteractionIdentity(existing, request);
-      return existing;
-    }
-    this.mutate(request.expectedRevision, {
-      type: "apply-auto-approved",
-      operationId: request.operationId,
-      payload: {
-        interactionId: request.interactionId,
-        challengeHash: request.challengeHash,
-        approvalMode: "auto-approve",
-      },
-      at: request.at,
-    }, (run, nextRevision) => {
-      if (run.status !== "running") {
-        throw state(`Workflow apply cannot be auto-approved while run is ${run.status}`);
-      }
-      const operation = this.requireOperation(request.operationId);
-      if (operation.kind !== "apply" || operation.status !== "running") {
-        throw state("Workflow auto-approved apply operation is not running");
-      }
-      this.database.prepare(`
-        INSERT INTO human_interactions(
-          interaction_id, run_id, operation_id, kind, status, challenge_hash,
-          request_json, requested_at, resolved_at
-        ) VALUES (?, ?, ?, 'apply', 'approved', ?, ?, ?, ?)
-      `).run(
-        request.interactionId,
-        run.runId,
-        operation.operationId,
-        request.challengeHash,
-        json(request.request),
-        request.at,
-        request.at,
-      );
-      this.setRunRevisionOnly(run.revision, nextRevision, request.at);
-      return {};
-    });
-    return this.readHumanInteraction(request.interactionId)!;
   }
 
   enqueueControlRequest(request: WorkflowControlRequestRecord): WorkflowControlRequestRecord {
@@ -2953,7 +3005,6 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         if (!root || root.status !== "completed" || root.terminalKey !== input.rootTerminalKey) {
           throw state("Workflow completion requires the exact completed root-scope terminal key");
         }
-        const discarded = this.finishSuccessfulCandidates(run.runId, input.at);
         const activeScopes = requiredNumber(this.database.prepare(
           "SELECT count(*) AS value FROM scopes WHERE status = 'active'",
         ).get() as SqlRow, "value");
@@ -2977,14 +3028,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         if (activePresentations !== 0) {
           throw state("Workflow completion has active presentation groups");
         }
-        eventPayload = { ...eventPayload, discardedCandidates: discarded };
       } else if (input.status === "failed" || input.status === "stopped") {
-        const abandoned = this.terminateCandidates(run.runId, input.status, input.reason ?? {
-          category: "workflow",
-          code: input.status,
-          summary: `Workflow ${input.status}`,
-          retryable: false,
-        }, input.at);
         this.terminateActiveExecution(run.runId, input.status, input.reason, input.at);
         const settledPresentations = this.terminateActivePresentations(
           run.runId,
@@ -2992,7 +3036,6 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         );
         eventPayload = {
           ...eventPayload,
-          abandonedCandidates: abandoned,
           settledPresentations,
         };
       }
@@ -3226,7 +3269,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       }
       if (input.cursor > 0) {
         const previous = this.database.prepare(
-          "SELECT call_key FROM scope_calls WHERE scope_id = ? AND cursor = ?",
+          "SELECT call_key FROM operations WHERE scope_id = ? AND cursor = ?",
         ).get(scope.scopeId, input.cursor - 1) as SqlRow | undefined;
         if (!previous) throw state(`Scope ${scope.path} cannot advance beyond an unsettled cursor`);
       }
@@ -3317,7 +3360,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         const expectedSeed = workflowLaneSeed({
           parentPreviousCallKey,
           ownerOperationPath: owner.path,
-          ownerKind: owner.kind as "parallel" | "map" | "candidate",
+          ownerKind: owner.kind as "parallel" | "map",
           childKind: spec.kind,
           ...(spec.laneKey !== undefined ? { laneKey: spec.laneKey } : {}),
         });
@@ -3360,7 +3403,10 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         type: "child-scopes-created",
         operationId: owner.operationId,
         scopeId: owner.scopeId,
-        payload: { count: created.length, keys: created.map((scope) => scope.laneKey ?? "candidate") },
+        payload: {
+          count: created.length,
+          keys: created.map(scope => scope.laneKey!),
+        },
         at,
       });
       this.database.exec("COMMIT");
@@ -3393,32 +3439,25 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       if (operation.status !== "running" && operation.status !== "waiting") {
         throw state(`Operation ${operation.path} is ${operation.status}`);
       }
-      if (operation.kind === "apply" && input.replayPolicy !== "never") {
-        throw state("Apply settlements must never be replayable");
-      }
-      if (input.postWorkspaceCheckpointId) {
-        const checkpoint = this.readWorkspaceCheckpoint(input.postWorkspaceCheckpointId);
-        if (!checkpoint || checkpoint.operationId !== operation.operationId || checkpoint.runId !== run.runId) {
-          throw state("Effect settlement workspace checkpoint differs from its operation");
-        }
-      }
-      this.database.prepare(`
-        INSERT INTO effect_settlements(
-          operation_id, run_id, semantic_key, outcome, completion_authority,
-          replay_policy, result_json, failure_json, post_workspace_checkpoint_id, settled_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      assertOneChange(this.database.prepare(`
+        UPDATE operations
+        SET settlement_semantic_key = ?,
+            settlement_completion_authority = ?,
+            settlement_replay_policy = ?, settlement_outcome = ?,
+            result_json = ?,
+            failure_json = ?, settled_at = ?, updated_at = ?
+        WHERE operation_id = ? AND settlement_outcome IS NULL
       `).run(
-        operation.operationId,
-        run.runId,
         input.semanticKey,
-        input.outcome,
         input.completionAuthority,
         input.replayPolicy,
+        input.outcome,
         input.outcome === "success" ? json(input.result!) : null,
         input.outcome === "failure" ? json(input.failure!) : null,
-        input.postWorkspaceCheckpointId ?? null,
         input.at,
-      );
+        input.at,
+        operation.operationId,
+      ), "workflow operation effect settlement");
       const nextRevision = input.expectedRevision + 1;
       this.bumpRunRevision(input.expectedRevision, nextRevision, input.at, operation.operationId);
       insertEvent(this.database, {
@@ -4134,1144 +4173,6 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
     return this.readSubvolumeAction(input.actionId)!;
   }
 
-  insertWorkspaceCheckpoint(
-    expectedRevision: number,
-    checkpoint: WorkflowWorkspaceCheckpointRecord,
-  ): WorkflowWorkspaceCheckpointRecord {
-    assertWorkspaceCheckpoint(checkpoint);
-    this.mutate(expectedRevision, {
-      type: "workspace-checkpoint-stored",
-      operationId: checkpoint.operationId,
-      payload: {
-        checkpointId: checkpoint.checkpointId,
-        checkpointObjectId: checkpoint.checkpointObjectId,
-        mutationHead: checkpoint.mutationHead,
-      },
-      at: checkpoint.createdAt,
-    }, (run, nextRevision) => {
-      if (checkpoint.runId !== run.runId) throw new TypeError("Workflow checkpoint belongs to another run");
-      this.requireOperation(checkpoint.operationId);
-      const workspace = this.requireCandidateWorkspace(checkpoint.workspaceId);
-      const epoch = this.readWorkspaceEpoch(
-        checkpoint.workspaceId,
-        checkpoint.sourceEpoch,
-      );
-      const object = this.readSubvolumeObject(checkpoint.checkpointObjectId);
-      if (workspace.runId !== run.runId
-        || !epoch
-        || epoch.objectId !== checkpoint.sourceObjectId
-        || epoch.currentMutationHead !== checkpoint.mutationHead
-        || !object
-        || !["checkpoint", "replay"].includes(object.role)
-        || object.lifecycle !== "retained"
-        || !object.authority.readOnly
-        || object.sourceObjectId !== checkpoint.sourceObjectId) {
-        throw state("Workflow checkpoint lacks exact subvolume authority");
-      }
-      this.database.prepare(`
-        INSERT INTO workspace_checkpoints(
-          checkpoint_id, run_id, operation_id, workspace_id, source_epoch,
-          source_object_id, mutation_head, checkpoint_object_id, lineage_hash,
-          write_scope_hash, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        checkpoint.checkpointId, checkpoint.runId, checkpoint.operationId, checkpoint.workspaceId,
-        checkpoint.sourceEpoch, checkpoint.sourceObjectId, checkpoint.mutationHead,
-        checkpoint.checkpointObjectId, checkpoint.lineageHash ?? null,
-        checkpoint.writeScopeHash ?? null, checkpoint.createdAt,
-      );
-      insertCheckpointPathStates(
-        this.database,
-        checkpoint.checkpointId,
-        this.listWorkspacePathStates(checkpoint.workspaceId),
-      );
-      this.setRunRevisionOnly(run.revision, nextRevision, checkpoint.createdAt);
-      return {};
-    });
-    const row = this.database.prepare(
-      "SELECT * FROM workspace_checkpoints WHERE checkpoint_id = ?",
-    ).get(checkpoint.checkpointId) as SqlRow;
-    return workspaceCheckpointFromRow(row);
-  }
-
-  createCandidateWorkspace(input: CreateCandidateWorkspaceInput): WorkflowCandidateWorkspaceRecord {
-    assertCreateCandidateWorkspaceInput(input);
-    this.mutate(input.expectedRevision, {
-      type: "candidate-workspace-created",
-      operationId: input.candidateOperationId,
-      scopeId: input.bodyScopeId,
-      payload: { workspaceId: input.workspaceId },
-      at: input.at,
-    }, (run, nextRevision) => {
-      const operation = this.requireOperation(input.candidateOperationId);
-      const body = this.requireScope(input.bodyScopeId);
-      if (operation.kind !== "candidate" || operation.status !== "running"
-        || body.kind !== "candidate-body" || body.ownerOperationId !== operation.operationId
-        || body.status !== "active") {
-        throw state("Candidate workspace requires its active candidate body scope");
-      }
-      if (input.parentCandidateId) {
-        const parent = this.readCandidate(input.parentCandidateId);
-        if (!parent || (parent.state !== "accepted" && parent.state !== "applied")
-          || parent.finalObjectId !== input.baseObjectId
-          || parent.mutationHead !== input.inheritedMutationHead) {
-          throw state("Candidate workspace base must be an accepted candidate from this run");
-        }
-      } else {
-        const project = this.readProjectBinding();
-        if (!project || project.launchObjectId !== input.baseObjectId) {
-          throw state("Candidate workspace base must be the exact launch object");
-        }
-      }
-      const base = this.readSubvolumeObject(input.baseObjectId);
-      if (!base || base.runId !== run.runId || !base.authority.readOnly
-        || !["launch", "candidate"].includes(base.role)
-        || base.lifecycle !== "retained") {
-        throw state("Candidate workspace immutable base object is unavailable");
-      }
-      this.database.prepare(`
-        INSERT INTO candidate_workspaces(
-          workspace_id, run_id, candidate_operation_id, body_scope_id, parent_candidate_id,
-          state, base_object_id, base_lineage_hash, inherited_mutation_head,
-          write_scope_json, write_scope_hash, initial_action_id, initial_object_id,
-          created_at
-        ) VALUES (?, ?, ?, ?, ?, 'planned', ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        input.workspaceId, run.runId, operation.operationId, body.scopeId, input.parentCandidateId ?? null,
-        input.baseObjectId, input.baseLineageHash, input.inheritedMutationHead,
-        json(input.writeScope), input.writeScopeHash, input.initialActionId,
-        input.initialObjectId, input.at,
-      );
-      if (input.parentCandidateId) {
-        const parent = this.readCandidate(input.parentCandidateId)!;
-        for (const pathState of parent.pathStates) {
-          this.database.prepare(`
-            INSERT INTO workspace_path_states(
-              workspace_id, path, launch_fingerprint_json,
-              launch_fingerprint_hash, final_fingerprint_json,
-              final_fingerprint_hash, last_mutation_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-          `).run(
-            input.workspaceId,
-            pathState.path,
-            json(pathState.launchFingerprint),
-            pathState.launchFingerprintHash,
-            json(pathState.finalFingerprint),
-            pathState.finalFingerprintHash,
-            pathState.lastMutationId,
-          );
-        }
-      }
-      this.setRunRevisionOnly(run.revision, nextRevision, input.at);
-      return {};
-    });
-    return this.readCandidateWorkspace(input.workspaceId)!;
-  }
-
-  activateWorkspaceEpoch(
-    input: ActivateWorkflowWorkspaceEpochInput,
-  ): WorkflowWorkspaceEpochRecord {
-    assertIdentifier(input.workspaceId, "workflow candidate workspace id");
-    assertPositiveInteger(input.epoch, "workflow workspace epoch");
-    assertSubvolumeObjectId(input.objectId);
-    assertIsoDate(input.at, "workflow workspace epoch activation time");
-    this.database.exec("BEGIN IMMEDIATE");
-    try {
-      const workspace = this.requireCandidateWorkspace(input.workspaceId);
-      const existing = this.readWorkspaceEpoch(input.workspaceId, input.epoch);
-      if (existing) {
-        if (existing.objectId !== input.objectId
-          || existing.baseObjectId !== workspace.baseObjectId
-          || existing.inheritedMutationHead !== workspace.inheritedMutationHead) {
-          throw state("Workflow workspace epoch changed identity");
-        }
-        this.database.exec("COMMIT");
-        return existing;
-      }
-      if (input.epoch !== 1
-        || workspace.state !== "planned"
-        || workspace.initialObjectId !== input.objectId) {
-        throw state("Workflow workspace epoch activation differs from its plan");
-      }
-      const object = this.readSubvolumeObject(input.objectId);
-      if (!object || object.runId !== workspace.runId
-        || object.role !== "workspace" || object.lifecycle !== "active"
-        || object.authority.readOnly
-        || object.sourceObjectId !== workspace.baseObjectId
-        || object.creationActionId !== workspace.initialActionId) {
-        throw state("Workflow workspace epoch object is unavailable");
-      }
-      this.database.prepare(`
-        INSERT INTO workspace_epochs(
-          workspace_id, epoch, run_id, object_id, base_object_id,
-          inherited_mutation_head, current_mutation_head, state, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)
-      `).run(
-        workspace.workspaceId,
-        input.epoch,
-        workspace.runId,
-        input.objectId,
-        workspace.baseObjectId,
-        workspace.inheritedMutationHead,
-        workspace.inheritedMutationHead,
-        input.at,
-      );
-      assertOneChange(this.database.prepare(`
-        UPDATE candidate_workspaces SET state = 'mutable'
-        WHERE workspace_id = ? AND state = 'planned'
-      `).run(workspace.workspaceId), "workflow workspace activation");
-      this.database.exec("COMMIT");
-    } catch (error) {
-      try { this.database.exec("ROLLBACK"); } catch { /* preserve original error */ }
-      throw normalizeConstraint(error);
-    }
-    return this.readWorkspaceEpoch(input.workspaceId, input.epoch)!;
-  }
-
-  advanceWorkspaceEpoch(
-    input: AdvanceWorkflowWorkspaceEpochInput,
-  ): WorkflowWorkspaceEpochRecord {
-    assertIdentifier(input.workspaceId, "workflow candidate workspace id");
-    assertPositiveInteger(input.expectedEpoch, "workflow expected workspace epoch");
-    assertSubvolumeObjectId(input.expectedObjectId);
-    assertHash(input.expectedMutationHead, "workflow expected mutation head");
-    assertPositiveInteger(input.epoch, "workflow next workspace epoch");
-    assertSubvolumeObjectId(input.objectId);
-    assertSubvolumeObjectId(input.baseObjectId);
-    assertHash(input.inheritedMutationHead, "workflow inherited mutation head");
-    assertHash(input.currentMutationHead, "workflow current mutation head");
-    assertCandidatePathStates(input.pathStates);
-    assertIsoDate(input.at, "workflow workspace epoch advance time");
-    this.database.exec("BEGIN IMMEDIATE");
-    try {
-      const workspace = this.requireCandidateWorkspace(input.workspaceId);
-      const current = this.readActiveWorkspaceEpoch(input.workspaceId);
-      const existing = this.readWorkspaceEpoch(input.workspaceId, input.epoch);
-      if (existing) {
-        if (existing.objectId !== input.objectId
-          || existing.baseObjectId !== input.baseObjectId
-          || existing.inheritedMutationHead !== input.inheritedMutationHead
-          || existing.currentMutationHead !== input.currentMutationHead) {
-          throw state("Workflow restored workspace epoch changed identity");
-        }
-        this.database.exec("COMMIT");
-        return existing;
-      }
-      if (workspace.state !== "mutable" || !current
-        || current.epoch !== input.expectedEpoch
-        || current.objectId !== input.expectedObjectId
-        || current.currentMutationHead !== input.expectedMutationHead
-        || input.epoch !== current.epoch + 1) {
-        throw state("Workflow workspace epoch changed before restore");
-      }
-      const object = this.readSubvolumeObject(input.objectId);
-      if (!object || object.runId !== workspace.runId
-        || object.role !== "workspace" || object.lifecycle !== "active"
-        || object.authority.readOnly
-        || object.sourceObjectId !== input.baseObjectId) {
-        throw state("Workflow restored workspace object is unavailable");
-      }
-      assertOneChange(this.database.prepare(`
-        UPDATE workspace_epochs SET state = 'retired', ended_at = ?
-        WHERE workspace_id = ? AND epoch = ? AND state = 'active'
-      `).run(
-        input.at,
-        input.workspaceId,
-        current.epoch,
-      ), "workflow workspace epoch retirement");
-      this.database.prepare(`
-        INSERT INTO workspace_epochs(
-          workspace_id, epoch, run_id, object_id, base_object_id,
-          inherited_mutation_head, current_mutation_head, state, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)
-      `).run(
-        input.workspaceId,
-        input.epoch,
-        workspace.runId,
-        input.objectId,
-        input.baseObjectId,
-        input.inheritedMutationHead,
-        input.currentMutationHead,
-        input.at,
-      );
-      this.database.prepare(
-        "DELETE FROM workspace_path_states WHERE workspace_id = ?",
-      ).run(input.workspaceId);
-      for (const pathState of input.pathStates) {
-        this.database.prepare(`
-          INSERT INTO workspace_path_states(
-            workspace_id, path, launch_fingerprint_json,
-            launch_fingerprint_hash, final_fingerprint_json,
-            final_fingerprint_hash, last_mutation_id
-          ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          input.workspaceId,
-          pathState.path,
-          json(pathState.launchFingerprint),
-          pathState.launchFingerprintHash,
-          json(pathState.finalFingerprint),
-          pathState.finalFingerprintHash,
-          pathState.lastMutationId,
-        );
-      }
-      this.database.exec("COMMIT");
-    } catch (error) {
-      try { this.database.exec("ROLLBACK"); } catch { /* preserve original error */ }
-      throw normalizeConstraint(error);
-    }
-    return this.readWorkspaceEpoch(input.workspaceId, input.epoch)!;
-  }
-
-  beginWorkspaceMutation(
-    input: BeginWorkflowWorkspaceMutationInput,
-  ): WorkflowWorkspaceMutationRecord {
-    assertBeginWorkspaceMutation(input);
-    this.database.exec("BEGIN IMMEDIATE");
-    try {
-      const run = this.readRun();
-      const existing = this.readWorkspaceMutationByToolCall(
-        input.executionId,
-        input.toolCallId,
-      );
-      if (existing) {
-        assertWorkspaceMutationIdentity(existing, input);
-        this.database.exec("COMMIT");
-        return existing;
-      }
-      const workspace = this.requireCandidateWorkspace(input.workspaceId);
-      const epoch = this.readWorkspaceEpoch(input.workspaceId, input.epoch);
-      const attempt = this.readAttempt(input.attemptId);
-      const attemptOperation = attempt
-        ? this.readOperation(attempt.operationId)
-        : undefined;
-      let scope = attemptOperation
-        ? this.readScope(attemptOperation.scopeId)
-        : undefined;
-      let insideWorkspace = false;
-      while (scope) {
-        if (scope.scopeId === workspace.bodyScopeId) {
-          insideWorkspace = true;
-          break;
-        }
-        scope = scope.parentScopeId
-          ? this.readScope(scope.parentScopeId)
-          : undefined;
-      }
-      if (workspace.runId !== run.runId || workspace.state !== "mutable"
-        || !epoch || epoch.state !== "active"
-        || epoch.currentMutationHead !== input.parentHead
-        || !attempt || attempt.runId !== run.runId
-        || attempt.executionId !== input.executionId
-        || !["running", "waiting"].includes(attempt.status)
-        || !insideWorkspace) {
-        throw state("Workflow workspace mutation authority is stale");
-      }
-      this.database.prepare(`
-        INSERT INTO workspace_mutations(
-          mutation_id, run_id, workspace_id, epoch, execution_id, attempt_id,
-          tool_call_id, tool_name, request_hash, parent_head, result_head, path,
-          steps_json, before_fingerprint_json, before_fingerprint_hash,
-          after_fingerprint_json, after_fingerprint_hash, postimage_path,
-          response_json, response_hash, state, intent_at
-        ) VALUES (
-          ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?, ?,
-          ?, ?, 'pending', ?
-        )
-      `).run(
-        input.mutationId,
-        run.runId,
-        input.workspaceId,
-        input.epoch,
-        input.executionId,
-        input.attemptId,
-        input.toolCallId,
-        input.toolName,
-        input.requestHash,
-        input.parentHead,
-        input.resultHead,
-        input.path,
-        json(input.steps),
-        json(input.beforeFingerprint),
-        stableHash(input.beforeFingerprint),
-        json(input.afterFingerprint),
-        stableHash(input.afterFingerprint),
-        input.postimagePath ?? null,
-        json(input.response),
-        stableHash(input.response),
-        input.intentAt,
-      );
-      this.database.exec("COMMIT");
-    } catch (error) {
-      try { this.database.exec("ROLLBACK"); } catch { /* preserve original error */ }
-      throw normalizeConstraint(error);
-    }
-    return this.readWorkspaceMutation(input.mutationId)!;
-  }
-
-  commitWorkspaceMutation(
-    mutationId: string,
-    at: string,
-  ): WorkflowWorkspaceMutationRecord {
-    assertWorkspaceMutationId(mutationId);
-    assertIsoDate(at, "workflow mutation commit time");
-    this.database.exec("BEGIN IMMEDIATE");
-    try {
-      const mutation = this.readWorkspaceMutation(mutationId);
-      if (!mutation) throw state(`Missing workspace mutation ${mutationId}`);
-      if (mutation.state === "quarantined") {
-        throw state(`Workspace mutation ${mutationId} is quarantined`);
-      }
-      if (mutation.state === "committed") {
-        this.database.exec("COMMIT");
-        return mutation;
-      }
-      const epoch = this.readWorkspaceEpoch(
-        mutation.workspaceId,
-        mutation.epoch,
-      );
-      if (!epoch || epoch.state !== "active"
-        || epoch.currentMutationHead !== mutation.parentHead) {
-        throw state(`Workspace mutation ${mutationId} lost its ledger head`);
-      }
-      const existing = this.database.prepare(`
-        SELECT * FROM workspace_path_states
-        WHERE workspace_id = ? AND path = ?
-      `).get(mutation.workspaceId, mutation.path) as SqlRow | undefined;
-      const launchFingerprint = existing
-        ? jsonColumnRequired<JsonObject>(
-            existing,
-            "launch_fingerprint_json",
-          )
-        : mutation.beforeFingerprint;
-      const launchFingerprintHash = existing
-        ? requiredString(existing, "launch_fingerprint_hash")
-        : mutation.beforeFingerprintHash;
-      if (mutation.afterFingerprintHash === launchFingerprintHash
-        && stableJson(mutation.afterFingerprint)
-          === stableJson(launchFingerprint)) {
-        this.database.prepare(`
-          DELETE FROM workspace_path_states
-          WHERE workspace_id = ? AND path = ?
-        `).run(mutation.workspaceId, mutation.path);
-      } else {
-        this.database.prepare(`
-          INSERT INTO workspace_path_states(
-            workspace_id, path, launch_fingerprint_json,
-            launch_fingerprint_hash, final_fingerprint_json,
-            final_fingerprint_hash, last_mutation_id
-          ) VALUES (?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(workspace_id, path) DO UPDATE SET
-            final_fingerprint_json = excluded.final_fingerprint_json,
-            final_fingerprint_hash = excluded.final_fingerprint_hash,
-            last_mutation_id = excluded.last_mutation_id
-        `).run(
-          mutation.workspaceId,
-          mutation.path,
-          json(launchFingerprint),
-          launchFingerprintHash,
-          json(mutation.afterFingerprint),
-          mutation.afterFingerprintHash,
-          mutation.mutationId,
-        );
-      }
-      assertOneChange(this.database.prepare(`
-        UPDATE workspace_epochs SET current_mutation_head = ?
-        WHERE workspace_id = ? AND epoch = ? AND state = 'active'
-          AND current_mutation_head = ?
-      `).run(
-        mutation.resultHead,
-        mutation.workspaceId,
-        mutation.epoch,
-        mutation.parentHead,
-      ), "workflow workspace mutation head");
-      assertOneChange(this.database.prepare(`
-        UPDATE workspace_mutations
-        SET state = 'committed', committed_at = ?
-        WHERE mutation_id = ? AND state = 'pending'
-      `).run(at, mutationId), "workflow workspace mutation receipt");
-      this.database.exec("COMMIT");
-    } catch (error) {
-      try { this.database.exec("ROLLBACK"); } catch { /* preserve original error */ }
-      throw normalizeConstraint(error);
-    }
-    return this.readWorkspaceMutation(mutationId)!;
-  }
-
-  quarantineWorkspaceMutation(
-    mutationId: string,
-    failure: JsonObject,
-    at: string,
-  ): WorkflowWorkspaceMutationRecord {
-    assertWorkspaceMutationId(mutationId);
-    canonicalJsonValue(failure, jsonLimits());
-    assertIsoDate(at, "workflow mutation quarantine time");
-    this.database.exec("BEGIN IMMEDIATE");
-    try {
-      const mutation = this.readWorkspaceMutation(mutationId);
-      if (!mutation) throw state(`Missing workspace mutation ${mutationId}`);
-      if (mutation.state === "committed") {
-        throw state(`Committed workspace mutation ${mutationId} cannot be quarantined`);
-      }
-      if (mutation.state === "pending") {
-        assertOneChange(this.database.prepare(`
-          UPDATE workspace_mutations
-          SET state = 'quarantined', failure_json = ?, quarantined_at = ?
-          WHERE mutation_id = ? AND state = 'pending'
-        `).run(
-          json(failure),
-          at,
-          mutationId,
-        ), "workflow workspace mutation quarantine");
-      }
-      this.database.exec("COMMIT");
-    } catch (error) {
-      try { this.database.exec("ROLLBACK"); } catch { /* preserve original error */ }
-      throw normalizeConstraint(error);
-    }
-    return this.readWorkspaceMutation(mutationId)!;
-  }
-
-  bindCandidateWorkspaceLane(
-    expectedRevision: number,
-    input: { workspaceId: string; groupOperationId: string; laneKey: string; at: string },
-  ): WorkflowCandidateWorkspaceRecord {
-    assertPositiveRevision(expectedRevision);
-    assertIdentifier(input.workspaceId, "workflow candidate workspace id");
-    assertIdentifier(input.groupOperationId, "workflow concurrency group operation id");
-    assertLaneKey(input.laneKey);
-    assertIsoDate(input.at, "workflow workspace lane binding time");
-    this.assertOpen();
-    this.database.exec("BEGIN IMMEDIATE");
-    try {
-      const run = this.readRun();
-      assertExpectedRevision(run.revision, expectedRevision);
-      const workspace = this.requireCandidateWorkspace(input.workspaceId);
-      if (workspace.state !== "mutable") throw state(`Candidate workspace ${input.workspaceId} is ${workspace.state}`);
-      const group = this.requireOperation(input.groupOperationId);
-      if (group.kind !== "parallel" && group.kind !== "map") throw state("Workspace lane owner is not a concurrency group");
-      const existing = this.database.prepare(`
-        SELECT lane_key FROM candidate_workspace_lanes
-        WHERE workspace_id = ? AND group_operation_id = ?
-      `).get(input.workspaceId, input.groupOperationId) as SqlRow | undefined;
-      if (existing) {
-        const owner = requiredString(existing, "lane_key");
-        if (owner !== input.laneKey) {
-          throw state(`Candidate workspace ${input.workspaceId} is shared by sibling lanes ${owner} and ${input.laneKey}`);
-        }
-        this.database.exec("COMMIT");
-        return workspace;
-      }
-      this.database.prepare(`
-        INSERT INTO candidate_workspace_lanes(workspace_id, group_operation_id, lane_key, bound_at)
-        VALUES (?, ?, ?, ?)
-      `).run(input.workspaceId, input.groupOperationId, input.laneKey, input.at);
-      const nextRevision = expectedRevision + 1;
-      this.bumpRunRevision(expectedRevision, nextRevision, input.at, run.currentOperationId ?? null);
-      insertEvent(this.database, {
-        runId: run.runId,
-        sequence: nextRevision,
-        revision: nextRevision,
-        type: "candidate-workspace-lane-bound",
-        operationId: input.groupOperationId,
-        payload: { workspaceId: input.workspaceId, laneKey: input.laneKey },
-        at: input.at,
-      });
-      this.database.exec("COMMIT");
-      return this.readCandidateWorkspace(input.workspaceId)!;
-    } catch (error) {
-      try { this.database.exec("ROLLBACK"); } catch { /* preserve original error */ }
-      throw normalizeConstraint(error);
-    }
-  }
-
-  abandonCandidateWorkspace(
-    expectedRevision: number,
-    workspaceId: string,
-    reason: JsonObject,
-    at: string,
-  ): WorkflowCandidateWorkspaceRecord {
-    assertIdentifier(workspaceId, "workflow candidate workspace id");
-    assertIsoDate(at, "workflow workspace abandonment time");
-    this.mutate(expectedRevision, {
-      type: "candidate-workspace-abandoned",
-      payload: { workspaceId, reason },
-      at,
-    }, (run, nextRevision) => {
-      const workspace = this.requireCandidateWorkspace(workspaceId);
-      if (workspace.state !== "planned" && workspace.state !== "mutable") {
-        throw state(`Candidate workspace ${workspaceId} is ${workspace.state}`);
-      }
-      this.database.prepare(`
-        UPDATE candidate_workspaces SET state = 'abandoned', failure_json = ?, ended_at = ?
-        WHERE workspace_id = ? AND state IN ('planned', 'mutable')
-      `).run(json(reason), at, workspaceId);
-      this.database.prepare(`
-        UPDATE workspace_epochs
-        SET state = 'abandoned', failure_json = ?, ended_at = ?
-        WHERE workspace_id = ? AND state = 'active'
-      `).run(json(reason), at, workspaceId);
-      this.setRunRevisionOnly(run.revision, nextRevision, at);
-      return {};
-    });
-    return this.readCandidateWorkspace(workspaceId)!;
-  }
-
-  freezeCandidate(input: FreezeCandidateInput): WorkflowCandidateRecord {
-    assertFreezeCandidateInput(input);
-    let candidateId = "";
-    this.mutate(input.expectedRevision, {
-      type: "candidate-frozen",
-      payload: {
-        workspaceId: input.workspaceId,
-        finalObjectId: input.finalObjectId,
-        mutationHead: input.mutationHead,
-      },
-      at: input.at,
-    }, (run, nextRevision) => {
-      const workspace = this.requireCandidateWorkspace(input.workspaceId);
-      const operation = this.requireOperation(workspace.candidateOperationId);
-      const body = this.requireScope(workspace.bodyScopeId);
-      if (workspace.state !== "mutable" || operation.kind !== "candidate" || operation.status !== "running"
-        || (body.status !== "active" && body.status !== "completed")) {
-        throw state("Candidate freeze requires an active candidate operation and mutable workspace");
-      }
-      const live = requiredNumber(this.database.prepare(`
-        SELECT count(*) AS value FROM operations
-        WHERE scope_id = ? AND status IN ('running', 'waiting')
-      `).get(body.scopeId) as SqlRow, "value");
-      if (live !== 0) throw state(`Scope ${body.path} has unsettled operations`);
-      if (input.bodyTerminalKey !== this.expectedPreviousCallKey(body)
-        || (body.status === "completed" && body.terminalKey !== input.bodyTerminalKey)) {
-        throw state("Candidate body terminal key differs from its local call chain");
-      }
-      const epoch = this.readActiveWorkspaceEpoch(workspace.workspaceId);
-      const finalObject = this.readSubvolumeObject(input.finalObjectId);
-      if (!epoch || epoch.currentMutationHead !== input.mutationHead
-        || !finalObject || finalObject.runId !== run.runId
-        || finalObject.role !== "candidate"
-        || finalObject.lifecycle !== "retained"
-        || !finalObject.authority.readOnly
-        || finalObject.sourceObjectId !== epoch.objectId) {
-        throw state("Candidate freeze lacks exact immutable object authority");
-      }
-      this.requireArtifact(input.authorityArtifactDigest);
-      this.requireArtifact(input.changesArtifactDigest);
-      const outputHash = stableHash(input.output);
-      candidateId = `candidate_${stableHash({
-        runId: run.runId,
-        operationId: operation.operationId,
-        finalObjectId: input.finalObjectId,
-        mutationHead: input.mutationHead,
-        lineageHash: input.lineageHash,
-        outputHash,
-      }).slice(7, 39)}`;
-      this.database.prepare(`
-        INSERT INTO candidates(
-          candidate_id, run_id, operation_id, workspace_id, body_scope_id, parent_candidate_id,
-          final_object_id, mutation_head, lineage_hash, write_scope_hash,
-          output_json, output_hash, authority_artifact_digest,
-          changes_artifact_digest, frozen_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        candidateId, run.runId, operation.operationId, workspace.workspaceId, body.scopeId,
-        workspace.parentCandidateId ?? null, input.finalObjectId,
-        input.mutationHead, input.lineageHash, workspace.writeScopeHash,
-        json(input.output), outputHash, input.authorityArtifactDigest,
-        input.changesArtifactDigest, input.at,
-      );
-      for (let ordinal = 0; ordinal < input.pathStates.length; ordinal++) {
-        const pathState = input.pathStates[ordinal]!;
-        this.database.prepare(`
-          INSERT INTO candidate_path_states(
-            candidate_id, ordinal, path, launch_fingerprint_json,
-            launch_fingerprint_hash, final_fingerprint_json,
-            final_fingerprint_hash, last_mutation_id
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          candidateId,
-          ordinal,
-          pathState.path,
-          json(pathState.launchFingerprint),
-          pathState.launchFingerprintHash,
-          json(pathState.finalFingerprint),
-          pathState.finalFingerprintHash,
-          pathState.lastMutationId,
-        );
-      }
-      this.database.prepare(`
-        UPDATE candidate_workspaces SET state = 'frozen', ended_at = ? WHERE workspace_id = ? AND state = 'mutable'
-      `).run(input.at, workspace.workspaceId);
-      assertOneChange(this.database.prepare(`
-        UPDATE workspace_epochs
-        SET state = 'frozen', ended_at = ?
-        WHERE workspace_id = ? AND epoch = ? AND state = 'active'
-      `).run(
-        input.at,
-        workspace.workspaceId,
-        epoch.epoch,
-      ), "workflow workspace epoch freeze");
-      if (body.status === "active") {
-        this.database.prepare(`
-          UPDATE scopes SET status = 'completed', terminal_key = ?, failure_json = NULL, ended_at = ?
-          WHERE scope_id = ? AND status = 'active'
-        `).run(input.bodyTerminalKey, input.at, body.scopeId);
-      }
-      this.setRunRevisionOnly(run.revision, nextRevision, input.at);
-      return { candidateId };
-    });
-    return this.readCandidate(candidateId)!;
-  }
-
-  registerCandidateMeasurement(
-    expectedRevision: number,
-    measurement: Omit<WorkflowCandidateMeasurementRecord, "runId" | "status" | "finalizedAt">,
-  ): WorkflowCandidateMeasurementRecord {
-    assertIdentifier(measurement.measurementId, "workflow measurement id");
-    assertIdentifier(measurement.candidateId, "workflow candidate id");
-    assertIdentifier(measurement.operationId, "workflow measurement operation id");
-    assertHash(measurement.bindingHash, "workflow measurement binding hash");
-    assertIsoDate(measurement.createdAt, "workflow measurement time");
-    const existing = this.readCandidateMeasurement(measurement.candidateId);
-    if (existing) {
-      if (existing.measurementId !== measurement.measurementId
-        || existing.operationId !== measurement.operationId
-        || existing.bindingHash !== measurement.bindingHash) {
-        throw state(`Candidate ${measurement.candidateId} measurement changed identity`);
-      }
-      return existing;
-    }
-    this.mutate(expectedRevision, {
-      type: "candidate-measurement-pending",
-      operationId: measurement.operationId,
-      candidateId: measurement.candidateId,
-      payload: { measurementId: measurement.measurementId },
-      at: measurement.createdAt,
-    }, (run, nextRevision) => {
-      const candidate = this.requirePendingCandidate(measurement.candidateId);
-      const operation = this.requireOperation(measurement.operationId);
-      if (operation.kind !== "measure" || operation.status !== "completed") {
-        throw state("Candidate measurement evidence requires a completed measure operation");
-      }
-      if (candidate.runId !== run.runId) throw state("Candidate belongs to another workflow run");
-      const full = this.readMeasurement(measurement.measurementId);
-      if (full && (full.operationId !== operation.operationId
-        || full.candidateId !== candidate.candidateId
-        || full.bindingHash !== measurement.bindingHash)) {
-        throw state("Candidate measurement differs from its full cohort evidence");
-      }
-      this.database.prepare(`
-        INSERT INTO candidate_measurements(
-          measurement_id, run_id, candidate_id, operation_id, binding_hash, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, 'pending', ?)
-      `).run(
-        measurement.measurementId, run.runId, candidate.candidateId, operation.operationId,
-        measurement.bindingHash, measurement.createdAt,
-      );
-      this.setRunRevisionOnly(run.revision, nextRevision, measurement.createdAt);
-      return {};
-    });
-    return this.readCandidateMeasurement(measurement.candidateId)!;
-  }
-
-  registerMetricSet(
-    expectedRevision: number,
-    input: Omit<WorkflowMetricSetRecord, "runId" | "states" | "stateHash" | "updatedAt">,
-  ): WorkflowMetricSetRecord {
-    assertIdentifier(input.metricSetId, "workflow metric-set id");
-    assertIdentifier(input.authorityId, "workflow metric-set authority id");
-    assertSourceSite(input.sourceSite);
-    assertNonNegativeInteger(input.occurrence, "workflow metric-set occurrence");
-    const policy = canonicalJsonValue(input.policy, jsonLimits()) as JsonObject;
-    const sampling = canonicalJsonValue(input.sampling, jsonLimits()) as JsonObject;
-    if (stableHash(policy) !== input.policyHash || stableHash(sampling) !== input.samplingHash) {
-      throw new TypeError("Workflow metric-set policy or sampling hash is invalid");
-    }
-    assertIsoDate(input.createdAt, "workflow metric-set time");
-    const existing = this.readMetricSetBySite(input.sourceSite, input.occurrence);
-    const proposed = {
-      ...input,
-      runId: this.readRun().runId,
-      policy,
-      sampling,
-      states: [] as PersistedMetricState[],
-      stateHash: stableHash([]),
-      updatedAt: input.createdAt,
-    };
-    if (existing) {
-      if (existing.metricSetId !== proposed.metricSetId
-        || existing.runId !== proposed.runId
-        || existing.authorityId !== proposed.authorityId
-        || existing.policyHash !== proposed.policyHash
-        || existing.samplingHash !== proposed.samplingHash
-        || stableJson(existing.policy) !== stableJson(proposed.policy)
-        || stableJson(existing.sampling) !== stableJson(proposed.sampling)) {
-        throw state(`Workflow metric set ${input.sourceSite}/${input.occurrence} changed identity`);
-      }
-      return existing;
-    }
-    this.mutate(expectedRevision, {
-      type: "metric-set-registered",
-      payload: { metricSetId: input.metricSetId, sourceSite: input.sourceSite, occurrence: input.occurrence },
-      at: input.createdAt,
-    }, (run, nextRevision) => {
-      this.database.prepare(`
-        INSERT INTO metric_sets(
-          metric_set_id, run_id, authority_id, source_site, occurrence,
-          policy_json, policy_hash, sampling_json, sampling_hash,
-          states_json, state_hash, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        input.metricSetId, run.runId, input.authorityId, input.sourceSite, input.occurrence,
-        json(policy), input.policyHash, json(sampling), input.samplingHash,
-        json([]), stableHash([]), input.createdAt, input.createdAt,
-      );
-      this.setRunRevisionOnly(run.revision, nextRevision, input.createdAt);
-      return {};
-    });
-    return this.readMetricSet(input.metricSetId)!;
-  }
-
-  recordMeasurement(
-    expectedRevision: number,
-    input: Omit<WorkflowMeasurementRecord, "runId">,
-  ): WorkflowMeasurementRecord {
-    assertWorkflowMeasurement(input);
-    const existing = this.readMeasurementByOperation(input.operationId);
-    const proposed = { ...input, runId: this.readRun().runId };
-    if (existing) {
-      if (stableJson(existing) !== stableJson(proposed)) {
-        throw state(`Workflow measurement ${input.operationId} changed identity`);
-      }
-      return existing;
-    }
-    this.mutate(expectedRevision, {
-      type: "measurement-recorded",
-      operationId: input.operationId,
-      ...(input.candidateId ? { candidateId: input.candidateId } : {}),
-      payload: { measurementId: input.measurementId, metricSetId: input.metricSetId },
-      at: input.createdAt,
-    }, (run, nextRevision) => {
-      const operation = this.requireOperation(input.operationId);
-      if (operation.kind !== "measure" || !["running", "completed"].includes(operation.status)) {
-        throw state("Workflow measurement requires its measure operation");
-      }
-      const metricSet = this.readMetricSet(input.metricSetId);
-      if (!metricSet || metricSet.runId !== run.runId) throw state("Workflow measurement metric set is unavailable");
-      if (input.candidateId) {
-        const candidate = this.requirePendingCandidate(input.candidateId);
-        if (candidate.runId !== run.runId
-          || candidate.finalObjectId !== input.workspaceObjectId) {
-          throw state("Workflow measurement candidate belongs elsewhere");
-        }
-      }
-      const workspaceObject = this.readSubvolumeObject(input.workspaceObjectId);
-      if (!workspaceObject || workspaceObject.runId !== run.runId
-        || workspaceObject.bindingHash !== input.workspaceAuthorityHash
-        || !workspaceObject.authority.readOnly
-        || !["launch", "candidate"].includes(workspaceObject.role)) {
-        throw state("Workflow measurement workspace authority is unavailable");
-      }
-      this.requireArtifact(input.artifactDigest);
-      if (input.diagnosticsArtifactDigest) this.requireArtifact(input.diagnosticsArtifactDigest);
-      for (const sample of input.samples) {
-        this.requireArtifact(sample.stdoutArtifactDigest);
-        this.requireArtifact(sample.stderrArtifactDigest);
-      }
-      const states = applyMetricCohortDeltaToSnapshot(metricSet.states, input.delta);
-      const stateHash = stableHash(states);
-      this.database.prepare(`
-        INSERT INTO workflow_measurements(
-          measurement_id, run_id, operation_id, metric_set_id, profile_json, profile_hash,
-          command_hash, environment_json, environment_hash, workspace_object_id,
-          workspace_authority_hash, candidate_id,
-          binding_hash, delta_json, observations_json, artifact_digest,
-          diagnostics_artifact_digest, samples_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        input.measurementId, run.runId, operation.operationId, metricSet.metricSetId,
-        json(input.profile as unknown as JsonValue), input.profileHash, input.commandHash,
-        json(input.environment), input.environmentHash, input.workspaceObjectId,
-        input.workspaceAuthorityHash, input.candidateId ?? null, input.bindingHash,
-        json(input.delta as unknown as JsonValue),
-        json(input.observations), input.artifactDigest, input.diagnosticsArtifactDigest ?? null,
-        json(input.samples as unknown as JsonValue), input.createdAt,
-      );
-      if (input.candidateId) {
-        this.database.prepare(`
-          INSERT INTO candidate_measurements(
-            measurement_id, run_id, candidate_id, operation_id, binding_hash, status, created_at
-          ) VALUES (?, ?, ?, ?, ?, 'pending', ?)
-        `).run(
-          input.measurementId, run.runId, input.candidateId, operation.operationId,
-          input.bindingHash, input.createdAt,
-        );
-      }
-      this.database.prepare(`
-        UPDATE metric_sets SET states_json = ?, state_hash = ?, updated_at = ? WHERE metric_set_id = ?
-      `).run(json(states as unknown as JsonValue), stateHash, input.createdAt, metricSet.metricSetId);
-      this.setRunRevisionOnly(run.revision, nextRevision, input.createdAt);
-      return {};
-    });
-    return this.readMeasurement(input.measurementId)!;
-  }
-
-  registerExperiment(
-    expectedRevision: number,
-    input: Omit<WorkflowExperimentRecord, "runId">,
-  ): WorkflowExperimentRecord {
-    assertWorkflowExperiment(input);
-    const existing = this.readExperimentByOperation(input.operationId);
-    const proposed = { ...input, runId: this.readRun().runId };
-    if (existing) {
-      if (stableJson(existing) !== stableJson(proposed)) {
-        throw state(`Workflow experiment ${input.operationId} changed identity`);
-      }
-      return existing;
-    }
-    this.mutate(expectedRevision, {
-      type: "experiment-recorded",
-      operationId: input.operationId,
-      candidateId: input.candidateId,
-      payload: { experimentId: input.experimentId, disposition: input.disposition },
-      at: input.createdAt,
-    }, (run, nextRevision) => {
-      const operation = this.requireOperation(input.operationId);
-      if (operation.kind !== "record-experiment" || operation.status !== "completed") {
-        throw state("Workflow experiment requires its completed operation");
-      }
-      const candidate = this.readCandidate(input.candidateId);
-      const measurement = this.readMeasurement(input.measurementId);
-      if (!candidate?.disposition || !measurement || measurement.candidateId !== candidate.candidateId) {
-        throw state("Workflow experiment evidence is incomplete");
-      }
-      if (candidate.disposition.disposition !== input.disposition
-        || candidate.disposition.measurementId !== measurement.measurementId) {
-        throw state("Workflow experiment disposition differs from candidate evidence");
-      }
-      this.requireArtifact(input.artifactDigest);
-      this.database.prepare(`
-        INSERT INTO workflow_experiments(
-          experiment_id, run_id, operation_id, candidate_id, measurement_id,
-          disposition, learned, binding_hash, artifact_digest, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        input.experimentId, run.runId, operation.operationId, candidate.candidateId,
-        measurement.measurementId, input.disposition, input.learned, input.bindingHash,
-        input.artifactDigest, input.createdAt,
-      );
-      this.setRunRevisionOnly(run.revision, nextRevision, input.createdAt);
-      return {};
-    });
-    return this.readExperiment(input.experimentId)!;
-  }
-
-  registerCandidateVerification(
-    expectedRevision: number,
-    verification: Omit<WorkflowCandidateVerificationRecord, "runId">,
-  ): WorkflowCandidateVerificationRecord {
-    assertVerificationRecord(verification);
-    const existing = this.readCandidateVerification(verification.verificationId);
-    if (existing) {
-      const proposed = { ...verification, runId: existing.runId };
-      if (stableJson(existing) !== stableJson(proposed)) {
-        throw state(`Candidate verification ${verification.verificationId} changed identity`);
-      }
-      return existing;
-    }
-    this.mutate(expectedRevision, {
-      type: "candidate-verification-recorded",
-      operationId: verification.operationId,
-      candidateId: verification.candidateId,
-      payload: { verificationId: verification.verificationId, status: verification.status },
-      at: verification.createdAt,
-    }, (run, nextRevision) => {
-      const candidate = this.requirePendingCandidate(verification.candidateId);
-      const operation = this.requireOperation(verification.operationId);
-      if (operation.kind !== "verify" || operation.status !== "completed") {
-        throw state("Candidate verification evidence requires a completed verify operation");
-      }
-      this.requireArtifact(verification.artifactDigest);
-      this.database.prepare(`
-        INSERT INTO candidate_verifications(
-          verification_id, run_id, candidate_id, operation_id, status, binding_hash,
-          evidence_hash, artifact_digest, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        verification.verificationId, run.runId, candidate.candidateId, operation.operationId,
-        verification.status, verification.bindingHash, verification.evidenceHash,
-        verification.artifactDigest, verification.createdAt,
-      );
-      this.setRunRevisionOnly(run.revision, nextRevision, verification.createdAt);
-      return {};
-    });
-    const row = this.database.prepare(
-      "SELECT * FROM candidate_verifications WHERE verification_id = ?",
-    ).get(verification.verificationId) as SqlRow;
-    return candidateVerificationFromRow(row);
-  }
-
-  disposeCandidate(input: DisposeCandidateInput): WorkflowCandidateRecord {
-    assertDisposeCandidateInput(input);
-    const before = this.readCandidate(input.candidateId);
-    if (before?.disposition) {
-      const same = before.disposition.disposition === input.disposition
-        && before.disposition.operationId === input.operationId
-        && before.disposition.measurementId === input.measurementId
-        && before.disposition.verificationId === ("verificationId" in input ? input.verificationId : undefined)
-        && stableJson(before.disposition.reason ?? null) === stableJson("reason" in input ? input.reason : null);
-      if (same) return before;
-    }
-    this.mutate(input.expectedRevision, {
-      type: `candidate-${input.disposition}`,
-      operationId: input.operationId,
-      candidateId: input.candidateId,
-      payload: { disposition: input.disposition },
-      at: input.at,
-    }, (run, nextRevision) => {
-      const candidate = this.requirePendingCandidate(input.candidateId);
-      const measurement = this.readCandidateMeasurement(candidate.candidateId);
-      const changed = candidate.changedPaths.length > 0;
-      let verification: WorkflowCandidateVerificationRecord | undefined;
-      if ("verificationId" in input && input.verificationId) {
-        const row = this.database.prepare(
-          "SELECT * FROM candidate_verifications WHERE verification_id = ?",
-        ).get(input.verificationId) as SqlRow | undefined;
-        if (!row) throw state(`Missing candidate verification ${input.verificationId}`);
-        verification = candidateVerificationFromRow(row);
-        if (verification.candidateId !== candidate.candidateId) {
-          throw state("Candidate disposition verification belongs to another candidate");
-        }
-      }
-      if (input.disposition === "accepted") {
-        if (!changed) throw state("Unchanged candidate cannot be accepted");
-        if (!verification || verification.status !== "passed") {
-          throw state("Candidate acceptance requires exact passed verification");
-        }
-      }
-      if (input.disposition === "discarded" && changed) {
-        throw state("Only an unchanged candidate may be discarded");
-      }
-      if (measurement) {
-        if (input.measurementId !== measurement.measurementId) {
-          throw state("Pending candidate measurement requires its exact disposition evidence");
-        }
-      } else if (input.measurementId !== undefined) {
-        throw state("Candidate disposition names an unavailable measurement");
-      }
-      if (input.operationId) {
-        const operation = this.requireOperation(input.operationId);
-        const expectedKind = input.disposition === "accepted" ? "accept" : input.disposition === "rejected" ? "reject" : undefined;
-        if (!expectedKind || operation.kind !== expectedKind || operation.status !== "completed") {
-          throw state(`Candidate ${input.disposition} disposition has an invalid operation`);
-        }
-      } else if (input.disposition === "accepted" || input.disposition === "rejected") {
-        throw state(`Candidate ${input.disposition} disposition requires its durable operation`);
-      }
-      const reason = "reason" in input ? input.reason : undefined;
-      const authorityHash = stableHash(candidateDispositionSemantic(
-        candidate,
-        input.disposition,
-        reason,
-        verification,
-        measurement,
-      ));
-      this.database.prepare(`
-        INSERT INTO candidate_dispositions(
-          candidate_id, run_id, operation_id, disposition, authority_hash,
-          verification_id, measurement_id, reason_json, disposed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        candidate.candidateId, run.runId, input.operationId ?? null, input.disposition, authorityHash,
-        verification?.verificationId ?? null, measurement?.measurementId ?? null,
-        reason ? json(reason) : null, input.at,
-      );
-      if (measurement) {
-        this.database.prepare(`
-          UPDATE candidate_measurements SET status = ?, finalized_at = ?
-          WHERE measurement_id = ? AND status = 'pending'
-        `).run(input.disposition === "accepted" ? "accepted" : "rejected", input.at, measurement.measurementId);
-        this.finalizeMeasurementMetricState(
-          measurement.measurementId,
-          input.disposition === "accepted" ? "accepted" : "rejected",
-          input.at,
-        );
-      }
-      this.setRunRevisionOnly(run.revision, nextRevision, input.at);
-      return {};
-    });
-    return this.readCandidate(input.candidateId)!;
-  }
-
-  recordCandidateApply(
-    expectedRevision: number,
-    apply: Omit<WorkflowCandidateApplyRecord, "runId">,
-  ): WorkflowCandidateRecord {
-    assertCandidateApplyRecord(apply);
-    const existing = this.readCandidateApply(apply.candidateId);
-    if (existing) {
-      const proposed = { ...apply, runId: existing.runId };
-      if (stableJson(existing) !== stableJson(proposed)) {
-        throw state(`Candidate apply ${apply.candidateId} changed identity`);
-      }
-      return this.readCandidate(apply.candidateId)!;
-    }
-    this.mutate(expectedRevision, {
-      type: "candidate-applied",
-      operationId: apply.operationId,
-      candidateId: apply.candidateId,
-      payload: { receiptId: apply.receiptId, approvalId: apply.approvalId },
-      at: apply.appliedAt,
-    }, (run, nextRevision) => {
-      const candidate = this.readCandidate(apply.candidateId);
-      if (!candidate || candidate.state !== "accepted" || candidate.disposition?.disposition !== "accepted") {
-        throw state("Apply requires an accepted, unapplied candidate");
-      }
-      const operation = this.requireOperation(apply.operationId);
-      if (operation.kind !== "apply" || operation.status !== "completed") {
-        throw state("Candidate apply receipt requires a completed apply operation");
-      }
-      const verificationRow = this.database.prepare(`
-        SELECT verification.binding_hash FROM candidate_dispositions disposition
-        JOIN candidate_verifications verification ON verification.verification_id = disposition.verification_id
-        WHERE disposition.candidate_id = ?
-      `).get(candidate.candidateId) as SqlRow | undefined;
-      if (!verificationRow || requiredString(verificationRow, "binding_hash") !== apply.verificationBindingHash) {
-        throw state("Apply verification differs from accepted candidate authority");
-      }
-      const preApply = this.readSubvolumeObject(apply.preApplyObjectId);
-      const preApplyAction = preApply
-        ? this.readSubvolumeAction(preApply.creationActionId)
-        : undefined;
-      if (!preApply || preApply.role !== "pre-apply"
-        || preApply.lifecycle !== "retained"
-        || !preApply.authority.readOnly
-        || !preApplyAction
-        || preApplyAction.ownerKind !== "apply"
-        || preApplyAction.ownerId !== operation.operationId) {
-        throw state("Apply lacks its exact pre-apply rollback object");
-      }
-      if (apply.authorityHash !== candidateApplyAuthority(candidate, { ...apply, runId: run.runId })) {
-        throw state("Apply receipt authority differs from its candidate and approval binding");
-      }
-      this.database.prepare(`
-        INSERT INTO candidate_applies(
-          receipt_id, run_id, candidate_id, operation_id, approval_id,
-          pre_apply_object_id, verification_binding_hash, authority_hash,
-          applied_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        apply.receiptId, run.runId, candidate.candidateId, operation.operationId, apply.approvalId,
-        apply.preApplyObjectId, apply.verificationBindingHash,
-        apply.authorityHash, apply.appliedAt,
-      );
-      this.setRunRevisionOnly(run.revision, nextRevision, apply.appliedAt);
-      return {};
-    });
-    return this.readCandidate(apply.candidateId)!;
-  }
-
   private commitCallTransaction(
     input: CompleteWorkflowCallInput,
     join: CompleteWorkflowStructuralJoinInput | CompleteWorkflowStructuralFailureInput | undefined,
@@ -5290,9 +4191,6 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       if (input.previousCallKey !== expectedPrevious) {
         throw state(`Operation ${operation.path} previous call key differs from its scope chain`);
       }
-      if (operation.kind === "apply" && input.replayPolicy !== "never") {
-        throw state("Apply calls must never be replayable");
-      }
       if (input.outcome === "failure" && input.replayPolicy !== "never") {
         throw state("Failed calls must execute fresh during cross-run replay");
       }
@@ -5305,30 +4203,41 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         throw state("Cross-run replay evidence does not retain an eligible source call key");
       }
       const terminalValue = input.outcome === "success" ? input.result! : input.failure!;
-      if (operation.kind === "agent" && input.outcome === "success") {
+      let checkpointId: string | undefined;
+      if (
+        (operation.kind === "agent" || operation.kind === "measure")
+        && input.outcome === "success"
+      ) {
         const result = input.result;
         if (
           !result
           || typeof result !== "object"
           || Array.isArray(result)
         ) {
-          throw state("Agent completion lacks a structured result");
+          throw state("Checkpointed operation lacks a structured result");
         }
-        const handoffRow = this.database.prepare(
-          "SELECT * FROM agent_handoffs WHERE operation_id = ?",
-        ).get(operation.operationId) as SqlRow | undefined;
-        if (!handoffRow) {
-          throw state("Agent completion lacks its durable handoff");
-        }
-        const handoff = agentHandoffFromRow(handoffRow);
-        if (
-          stableHash((result as JsonObject).output)
-            !== handoff.outputHash
-          || (result as JsonObject).handoff !== handoff.handoff
-        ) {
-          throw state("Agent completion differs from its durable handoff");
+        let agentHandoff: WorkflowAgentHandoffRecord | undefined;
+        if (operation.kind === "agent") {
+          const handoffRow = this.database.prepare(
+            "SELECT * FROM agent_handoffs WHERE operation_id = ?",
+          ).get(operation.operationId) as SqlRow | undefined;
+          if (!handoffRow) {
+            throw state("Agent completion lacks its durable handoff");
+          }
+          const handoff = agentHandoffFromRow(handoffRow);
+          agentHandoff = handoff;
+          if (
+            stableHash((result as JsonObject).output)
+              !== handoff.outputHash
+            || (result as JsonObject).handoff !== handoff.handoff
+          ) {
+            throw state("Agent completion differs from its durable handoff");
+          }
         }
         const checkpoint = (result as JsonObject).checkpoint;
+        if (operation.kind === "measure" && checkpoint === undefined) {
+          throw state("Measurement completion lacks its physical checkpoint");
+        }
         if (checkpoint !== undefined) {
           if (
             !checkpoint
@@ -5336,7 +4245,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
             || Array.isArray(checkpoint)
             || typeof (checkpoint as JsonObject).checkpointId !== "string"
           ) {
-            throw state("Agent completion checkpoint is malformed");
+            throw state("Operation completion checkpoint is malformed");
           }
           const physical = this.database.prepare(`
             SELECT checkpoint_hash FROM physical_workspace_checkpoints
@@ -5351,18 +4260,31 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
               !== (checkpoint as JsonObject).checkpointHash
           ) {
             throw state(
-              "Agent completion lacks its exact physical checkpoint",
+              "Operation completion lacks its exact physical checkpoint",
             );
           }
+          checkpointId = (checkpoint as JsonObject).checkpointId as string;
+        }
+        if (
+          agentHandoff
+          && agentHandoff.checkpointId !== checkpointId
+        ) {
+          throw state(
+            "Agent completion differs from its handoff checkpoint",
+          );
         }
       }
       const settlement = this.readEffectSettlement(operation.operationId);
+      if (!join && !input.replay && !settlement) {
+        throw state(
+          `Operation ${operation.path} lacks its durable effect settlement`,
+        );
+      }
       if (settlement && (
         settlement.semanticKey !== input.semanticKey
         || settlement.outcome !== input.outcome
         || settlement.completionAuthority !== input.completionAuthority
         || settlement.replayPolicy !== input.replayPolicy
-        || settlement.postWorkspaceCheckpointId !== input.postWorkspaceCheckpointId
         || stableHash(settlement.outcome === "success" ? settlement.result! : settlement.failure!)
           !== stableHash(terminalValue)
       )) {
@@ -5407,41 +4329,38 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       if (!join && input.completionAuthority === "structural-join") {
         throw state("Non-structural call cannot use structural-join completion authority");
       }
-      if (input.postWorkspaceCheckpointId) {
-        const checkpoint = this.database.prepare(
-          "SELECT operation_id FROM workspace_checkpoints WHERE checkpoint_id = ?",
-        ).get(input.postWorkspaceCheckpointId) as SqlRow | undefined;
-        if (!checkpoint || requiredString(checkpoint, "operation_id") !== operation.operationId) {
-          throw state("Post-workspace checkpoint is not bound to this operation");
-        }
-      }
-      this.database.prepare(`
-        INSERT INTO scope_calls(
-          operation_id, run_id, scope_id, cursor, previous_call_key, semantic_key, call_key,
-          outcome, completion_authority, replay_policy, result_hash, post_workspace_checkpoint_id,
-          source_run_id, source_operation_id, source_scope_path, source_cursor, source_call_key,
-          committed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        operation.operationId, run.runId, scope.scopeId, operation.cursor, input.previousCallKey,
-        input.semanticKey, input.callKey, input.outcome, input.completionAuthority, input.replayPolicy,
-        resultHash, input.postWorkspaceCheckpointId ?? null,
-        input.replay?.sourceRunId ?? null, input.replay?.sourceOperationId ?? null,
-        input.replay?.sourceScopePath ?? null, input.replay?.sourceCursor ?? null,
-        input.replay?.sourceCallKey ?? null, input.at,
-      );
       const status = input.outcome === "success" ? "completed" : "failed";
-      this.database.prepare(`
-        UPDATE operations SET status = ?, result_present = ?, result_json = ?, failure_json = ?,
-          call_key = ?, updated_at = ?, ended_at = ?
+      assertOneChange(this.database.prepare(`
+        UPDATE operations
+        SET status = ?, result_present = ?, result_json = ?, failure_json = ?,
+          previous_call_key = ?, semantic_key = ?, call_key = ?,
+          completion_authority = ?, replay_policy = ?, result_hash = ?,
+          checkpoint_id = ?,
+          replay_source_run_id = ?, replay_source_operation_id = ?,
+          replay_source_scope_path = ?, replay_source_cursor = ?,
+          replay_source_call_key = ?, updated_at = ?, ended_at = ?
         WHERE operation_id = ? AND status IN ('running', 'waiting')
       `).run(
         status,
         input.outcome === "success" ? 1 : 0,
         input.outcome === "success" ? json(input.result!) : null,
         input.outcome === "failure" ? json(input.failure!) : null,
-        input.callKey, input.at, input.at, operation.operationId,
-      );
+        input.previousCallKey,
+        input.semanticKey,
+        input.callKey,
+        input.completionAuthority,
+        input.replayPolicy,
+        resultHash,
+        checkpointId ?? null,
+        input.replay?.sourceRunId ?? null,
+        input.replay?.sourceOperationId ?? null,
+        input.replay?.sourceScopePath ?? null,
+        input.replay?.sourceCursor ?? null,
+        input.replay?.sourceCallKey ?? null,
+        input.at,
+        input.at,
+        operation.operationId,
+      ), "workflow operation boundary");
       const nextRevision = input.expectedRevision + 1;
       this.bumpRunRevision(input.expectedRevision, nextRevision, input.at,
         run.currentOperationId === operation.operationId ? null : run.currentOperationId ?? null);
@@ -5487,20 +4406,11 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         || laneOutcome(child.status) !== lane.outcome) {
         throw state(`Structural join ${operation.path} has invalid lane ${lane.laneKey}`);
       }
-      const expectedKey = child.laneKey ?? "candidate";
+      const expectedKey = child.laneKey;
       if (lane.laneKey !== expectedKey || seenKeys.has(lane.laneKey)) {
         throw state(`Structural join ${operation.path} has duplicate or mismatched lane ${lane.laneKey}`);
       }
       seenKeys.add(lane.laneKey);
-    }
-    if (input.kind === "candidate" && !("failure" in input)) {
-      const row = this.database.prepare(
-        "SELECT body_scope_id FROM candidates WHERE operation_id = ?",
-      ).get(operation.operationId) as SqlRow | undefined;
-      if (!row || input.lanes.length !== 1
-        || requiredString(row, "body_scope_id") !== input.lanes[0]!.scopeId) {
-        throw state(`Candidate join ${operation.path} requires its exact frozen candidate authority`);
-      }
     }
     if (input.outputOrder.length !== input.lanes.length
       || input.outputOrder.some((key, ordinal) => key !== input.lanes[ordinal]!.laneKey)) {
@@ -5532,37 +4442,6 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
     operation: WorkflowOperationRecord,
     input: CompleteWorkflowCallInput,
   ): void {
-    if (input.workspaceCheckpoint) {
-      const checkpoint = input.workspaceCheckpoint;
-      if (checkpoint.runId !== runId || checkpoint.operationId !== operation.operationId
-        || checkpoint.checkpointId !== input.postWorkspaceCheckpointId) {
-        throw state("Atomic workspace checkpoint differs from its completed operation");
-      }
-      const existing = this.readWorkspaceCheckpoint(checkpoint.checkpointId);
-      if (existing) {
-        if (stableJson(existing) !== stableJson(checkpoint)) {
-          throw state(`Workspace checkpoint ${checkpoint.checkpointId} changed identity`);
-        }
-      } else {
-        this.database.prepare(`
-          INSERT INTO workspace_checkpoints(
-            checkpoint_id, run_id, operation_id, workspace_id, source_epoch,
-            source_object_id, mutation_head, checkpoint_object_id, lineage_hash,
-            write_scope_hash, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          checkpoint.checkpointId, checkpoint.runId, checkpoint.operationId, checkpoint.workspaceId,
-          checkpoint.sourceEpoch, checkpoint.sourceObjectId, checkpoint.mutationHead,
-          checkpoint.checkpointObjectId, checkpoint.lineageHash ?? null,
-          checkpoint.writeScopeHash ?? null, checkpoint.createdAt,
-        );
-        insertCheckpointPathStates(
-          this.database,
-          checkpoint.checkpointId,
-          this.listWorkspacePathStates(checkpoint.workspaceId),
-        );
-      }
-    }
     for (const link of input.artifacts ?? []) {
       const artifact = link.artifact;
       if (artifact.runId !== runId) throw state(`Artifact ${artifact.digest} belongs to another run`);
@@ -5626,7 +4505,6 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         retryable: false,
         ...(request.targetId ? { operationId: request.targetId } : {}),
       } as JsonObject;
-      this.terminateCandidates(run.runId, "stopped", reason, at);
       this.terminateActiveExecution(run.runId, "stopped", reason, at);
       this.terminateActivePresentations(run.runId, at);
       this.updateControlledRun(run, nextRevision, "stopped", reason, at, null);
@@ -5639,31 +4517,40 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
     if (!interaction || interaction.status !== "waiting" || interaction.challengeHash !== request.challengeHash) {
       throw state("Workflow human interaction challenge is stale");
     }
-    const expectedKind = request.kind === "ask-response" ? "ask" : "apply";
-    if (interaction.kind !== expectedKind) throw state("Workflow human interaction kind differs from its control request");
-    if (request.kind === "ask-response" && request.value === undefined) {
+    if (interaction.kind !== "ask") {
+      throw state("Workflow human interaction kind differs from its control request");
+    }
+    if (request.value === undefined) {
       throw state("Workflow ask response is missing its value");
     }
-    if (request.kind === "ask-response") {
-      const responseSchema = interaction.request.responseSchema;
-      if (!responseSchema || typeof responseSchema !== "object" || Array.isArray(responseSchema)) {
-        throw corrupt("Workflow ask interaction lost its response schema");
-      }
-      let validate: ReturnType<Ajv["compile"]>;
-      try { validate = new Ajv({ strict: true, allErrors: true }).compile(responseSchema as JsonSchema); }
-      catch { throw corrupt("Workflow ask interaction has an invalid response schema"); }
-      if (!validate(request.value)) {
-        throw state(`Workflow ask response does not match its reviewed schema: ${new Ajv().errorsText(validate.errors).slice(0, 1_000)}`);
-      }
+    const responseSchema = interaction.request.responseSchema;
+    if (
+      !responseSchema
+      || typeof responseSchema !== "object"
+      || Array.isArray(responseSchema)
+    ) {
+      throw corrupt("Workflow ask interaction lost its response schema");
     }
-    const status = request.kind === "ask-response"
-      ? "answered" : request.kind === "apply-approve" ? "approved" : "rejected";
+    let validate: ReturnType<Ajv["compile"]>;
+    try {
+      validate = new Ajv({ strict: true, allErrors: true })
+        .compile(responseSchema as JsonSchema);
+    } catch {
+      throw corrupt("Workflow ask interaction has an invalid response schema");
+    }
+    if (!validate(request.value)) {
+      throw state(
+        `Workflow ask response does not match its reviewed schema: ${
+          new Ajv().errorsText(validate.errors).slice(0, 1_000)
+        }`,
+      );
+    }
     assertOneChange(this.database.prepare(`
       UPDATE human_interactions SET status = ?, response_json = ?, resolved_at = ?
       WHERE interaction_id = ? AND status = 'waiting'
     `).run(
-      status,
-      request.kind === "ask-response" ? json(request.value!) : null,
+      "answered",
+      json(request.value!),
       at,
       interaction.interactionId,
     ), "workflow human interaction resolution");
@@ -5725,7 +4612,6 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         type: event.type,
         ...(event.operationId ? { operationId: event.operationId } : {}),
         ...(event.scopeId ? { scopeId: event.scopeId } : {}),
-        ...(event.candidateId ? { candidateId: event.candidateId } : {}),
         payload: { ...event.payload, ...payload },
         at: event.at,
       });
@@ -5885,108 +4771,6 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
     assertOneChange(changed, "workflow run revision");
   }
 
-  private finishSuccessfulCandidates(runId: string, at: string): number {
-    const pending = (this.database.prepare(`
-      SELECT candidate.candidate_id,
-        (SELECT count(*) FROM candidate_path_states path WHERE path.candidate_id = candidate.candidate_id) AS changed
-      FROM candidates candidate
-      LEFT JOIN candidate_dispositions disposition ON disposition.candidate_id = candidate.candidate_id
-      WHERE candidate.run_id = ? AND disposition.candidate_id IS NULL
-      ORDER BY candidate.frozen_at, candidate.candidate_id
-    `).all(runId) as SqlRow[]);
-    const changed = pending.filter((row) => requiredNumber(row, "changed") > 0);
-    if (changed.length > 0) {
-      throw state(`Successful workflow completion has ${changed.length} undisposed nonempty candidate(s)`);
-    }
-    for (const row of pending) {
-      const candidateId = requiredString(row, "candidate_id");
-      this.insertSystemDisposition(candidateId, "discarded", {
-        category: "workflow",
-        code: "unchanged-candidate",
-        summary: "Unchanged candidate discarded at successful workflow completion",
-        retryable: false,
-      }, at);
-    }
-    const mutable = requiredNumber(this.database.prepare(
-      "SELECT count(*) AS value FROM candidate_workspaces WHERE run_id = ? AND state IN ('planned', 'mutable')",
-    ).get(runId) as SqlRow, "value");
-    if (mutable > 0) throw state("Successful workflow completion has unfinished candidate workspaces");
-    return pending.length;
-  }
-
-  private terminateCandidates(runId: string, status: "failed" | "stopped", reason: JsonObject, at: string): number {
-    const mutable = this.database.prepare(`
-      SELECT workspace_id FROM candidate_workspaces
-      WHERE run_id = ? AND state IN ('planned', 'mutable') ORDER BY workspace_id
-    `).all(runId) as SqlRow[];
-    for (const row of mutable) {
-      this.database.prepare(`
-        UPDATE candidate_workspaces SET state = 'abandoned', failure_json = ?, ended_at = ?
-        WHERE workspace_id = ? AND state IN ('planned', 'mutable')
-      `).run(json(reason), at, requiredString(row, "workspace_id"));
-      this.database.prepare(`
-        UPDATE workspace_epochs
-        SET state = 'abandoned', failure_json = ?, ended_at = ?
-        WHERE workspace_id = ? AND state = 'active'
-      `).run(json(reason), at, requiredString(row, "workspace_id"));
-    }
-    const pending = this.database.prepare(`
-      SELECT candidate.candidate_id FROM candidates candidate
-      LEFT JOIN candidate_dispositions disposition ON disposition.candidate_id = candidate.candidate_id
-      WHERE candidate.run_id = ? AND disposition.candidate_id IS NULL
-      ORDER BY candidate.frozen_at, candidate.candidate_id
-    `).all(runId) as SqlRow[];
-    for (const row of pending) {
-      this.insertSystemDisposition(requiredString(row, "candidate_id"), "abandoned", {
-        ...reason,
-        termination: status,
-      }, at);
-    }
-    return mutable.length + pending.length;
-  }
-
-  private insertSystemDisposition(
-    candidateId: string,
-    disposition: "discarded" | "abandoned",
-    reason: JsonObject,
-    at: string,
-  ): void {
-    const candidate = this.readCandidate(candidateId);
-    if (!candidate || candidate.state !== "pending") throw state(`Candidate ${candidateId} is not pending`);
-    const measurement = this.readCandidateMeasurement(candidateId);
-    const semantic = candidateDispositionSemantic(candidate, disposition, reason, undefined, measurement);
-    this.database.prepare(`
-      INSERT INTO candidate_dispositions(
-        candidate_id, run_id, disposition, authority_hash, measurement_id, reason_json, disposed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      candidateId, candidate.runId, disposition, stableHash(semantic),
-      measurement?.measurementId ?? null, json(reason), at,
-    );
-    if (measurement) {
-      this.database.prepare(`
-        UPDATE candidate_measurements SET status = 'rejected', finalized_at = ?
-        WHERE measurement_id = ? AND status = 'pending'
-      `).run(at, measurement.measurementId);
-      this.finalizeMeasurementMetricState(measurement.measurementId, "rejected", at);
-    }
-  }
-
-  private finalizeMeasurementMetricState(
-    measurementId: string,
-    disposition: "accepted" | "rejected",
-    at: string,
-  ): void {
-    const measurement = this.readMeasurement(measurementId);
-    if (!measurement) return; // Pre-metric test evidence has no full measurement cohort.
-    const metricSet = this.readMetricSet(measurement.metricSetId);
-    if (!metricSet) throw state(`Workflow measurement ${measurementId} lost its metric set`);
-    const states = applyMetricDispositionToSnapshot(metricSet.states, measurement.delta, disposition);
-    this.database.prepare(`
-      UPDATE metric_sets SET states_json = ?, state_hash = ?, updated_at = ? WHERE metric_set_id = ?
-    `).run(json(states as unknown as JsonValue), stableHash(states), at, metricSet.metricSetId);
-  }
-
   private terminateActiveExecution(
     runId: string,
     status: "failed" | "stopped",
@@ -6007,7 +4791,9 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
     for (const row of scopes) {
       const scopeId = requiredString(row, "scope_id");
       const last = this.database.prepare(
-        "SELECT call_key FROM scope_calls WHERE scope_id = ? ORDER BY cursor DESC LIMIT 1",
+        `SELECT call_key FROM operations
+         WHERE scope_id = ? AND call_key IS NOT NULL
+         ORDER BY cursor DESC LIMIT 1`,
       ).get(scopeId) as SqlRow | undefined;
       const previous = last ? requiredString(last, "call_key") : requiredString(row, "seed_key");
       const failure = reason ?? {
@@ -6036,30 +4822,6 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
     return operation;
   }
 
-  private requireArtifact(digest: string): WorkflowArtifactRecord {
-    const artifact = this.readArtifact(digest);
-    if (!artifact) throw state(`Missing workflow artifact ${digest}`);
-    return artifact;
-  }
-
-  private requireCandidateWorkspace(workspaceId: string): WorkflowCandidateWorkspaceRecord {
-    const workspace = this.readCandidateWorkspace(workspaceId);
-    if (!workspace) throw state(`Missing workflow candidate workspace ${workspaceId}`);
-    return workspace;
-  }
-
-  private requirePendingCandidate(candidateId: string): WorkflowCandidateRecord {
-    const candidate = this.readCandidate(candidateId);
-    if (!candidate) throw state(`Missing workflow candidate ${candidateId}`);
-    if (candidate.state !== "pending") throw state(`Candidate ${candidateId} is ${candidate.state}`);
-    return candidate;
-  }
-
-  private assertBasicWritableIdentity(): void {
-    const run = this.readRun();
-    const root = this.readScope(run.rootScopeId);
-    if (!root || root.kind !== "root" || root.path !== "run") throw corrupt("Workflow database root is corrupt");
-  }
 }
 
 export type WorkflowProposalDatabaseFaultPoint =
@@ -6072,8 +4834,6 @@ export type WorkflowProposalDatabaseFaultPoint =
   | "after-lineage-advance"
   | "after-workflow-settlement"
   | "after-live-application"
-  | "after-message-delivery"
-  | "after-curation-tool"
   | "after-recovery"
   | "before-commit";
 
@@ -6125,7 +4885,6 @@ export class WorkflowProposalStorageExhaustedError extends Error {
 type ProposalStateRecordFamily =
   | "status-transition"
   | "object-receipt"
-  | "message"
   | "selection"
   | "selection-objects"
   | "publication-manifest"
@@ -6133,7 +4892,6 @@ type ProposalStateRecordFamily =
   | "final-inspection"
   | "verification"
   | "process-absence"
-  | "acknowledgement"
   | "failure"
   | "committed-command";
 
@@ -6216,14 +4974,14 @@ export class WorkflowProposalDatabase implements Disposable {
         opened.prepare(`
           INSERT INTO proposal_database_metadata(
             singleton, format, format_version, policy_hash,
-            curation_policy_hash, settlement_policy_hash,
+            selection_policy_hash, settlement_policy_hash,
             live_apply_policy_hash, created_at
           ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           WORKFLOW_PROPOSAL_DATABASE_FORMAT,
           WORKFLOW_PROPOSAL_DATABASE_FORMAT_VERSION,
           PROPOSAL_HANDOFF_POLICY_HASH,
-          PROPOSAL_CURATION_POLICY_HASH,
+          PROPOSAL_SELECTION_POLICY_HASH,
           PROPOSAL_SETTLEMENT_POLICY_HASH,
           PROPOSAL_LIVE_APPLY_POLICY_HASH,
           createdAt,
@@ -6418,7 +5176,7 @@ export class WorkflowProposalDatabase implements Disposable {
       const active = this.proposalDatabase.prepare(`
         SELECT transition_id, status FROM proposal_transitions
         WHERE project_id = ? AND status IN (
-          'preparing', 'proposal-ready', 'curating', 'physical-ready'
+          'preparing', 'proposal-ready', 'projecting', 'physical-ready'
         ) LIMIT 1
       `).get(reservation.projectId) as SqlRow | undefined;
       if (active) {
@@ -6518,7 +5276,7 @@ export class WorkflowProposalDatabase implements Disposable {
       stateHash: state.stateHash,
       inventoryHash: state.inventory?.inventoryHash ?? null,
       protectedSetHash: state.protectedSet?.protectedSetHash ?? null,
-      currentSelection: state.selections.at(-1) ?? null,
+      currentSelection: state.selection,
     };
   }
 
@@ -6691,10 +5449,6 @@ export class WorkflowProposalDatabase implements Disposable {
           `Atomic settlement physical precondition is ${recovery.classification}`,
         );
       }
-      const publishedArtifacts = normalizePublishedArtifactsForSettlement(
-        input.publishedArtifacts,
-        current,
-      );
       const acceptedBefore = this.readAcceptedLineage(
         current.reservation.projectId,
       );
@@ -6723,12 +5477,7 @@ export class WorkflowProposalDatabase implements Disposable {
         previous: current,
         accepted: reduced.state,
         acceptedBefore,
-        publishedArtifacts,
       });
-      this.insertProposalPublishedArtifacts(
-        publishedArtifacts,
-        workflowSettlement.settledAt,
-      );
       this.insertProposalWorkflowSettlement(workflowSettlement);
       this.insertProposalStorageObservation(storage);
       this.fault("after-workflow-settlement");
@@ -6778,52 +5527,13 @@ export class WorkflowProposalDatabase implements Disposable {
       || state.settlement?.acceptedObjectId !== record.acceptedObjectId
       || state.inventory?.inventoryHash !== record.inventoryHash
       || state.protectedSet?.protectedSetHash !== record.protectedSetHash
-      || state.selections.at(-1)?.selectionHash !== record.selectionHash
+      || state.selection?.selectionHash !== record.selectionHash
       || state.verifications.find(entry =>
         entry.selectionId === record.selectionId)?.profileHash
           !== record.verificationProfileHash
-      || state.acknowledgements.find(entry =>
-        entry.acknowledgementHash === record.acknowledgementHash)
-          ?.disposition !== "acknowledge"
     ) {
       throw proposalCorrupt(
         `Successful proposal settlement ${transitionId} lost exact evidence`,
-      );
-    }
-    return record;
-  }
-
-  readProposalPublishedArtifacts(
-    transitionId: string,
-  ): ProposalPublishedArtifacts | undefined {
-    this.assertOpen();
-    assertProposalDatabaseTransitionId(transitionId);
-    const row = this.proposalDatabase.prepare(`
-      SELECT * FROM proposal_published_artifacts WHERE transition_id = ?
-    `).get(transitionId) as SqlRow | undefined;
-    if (!row) return undefined;
-    const state = this.readProposalTransition(transitionId);
-    if (!state) {
-      throw proposalCorrupt(
-        `Published artifacts ${transitionId} lost their transition`,
-      );
-    }
-    const record = normalizePublishedArtifactsForSettlement(
-      parseProposalRowJson(
-        row,
-        "record_json",
-        "settled published artifacts",
-      ) as ProposalPublishedArtifacts,
-      state,
-    );
-    if (
-      record.selectionId !== requiredString(row, "selection_id")
-      || record.publicationHash !== requiredString(row, "publication_hash")
-      || requiredString(row, "settled_at")
-        !== state.settlement?.settledAt
-    ) {
-      throw proposalCorrupt(
-        `Published artifacts ${transitionId} differ from their index`,
       );
     }
     return record;
@@ -6846,7 +5556,7 @@ export class WorkflowProposalDatabase implements Disposable {
     const accepted = this.readAcceptedLineage(
       state.reservation.projectId,
     );
-    const selection = state.selections.at(-1);
+    const selection = state.selection;
     const manifest = selection
       ? state.publicationManifests.find(entry =>
           entry.selectionId === selection.selectionId)
@@ -7145,398 +5855,6 @@ export class WorkflowProposalDatabase implements Disposable {
         ? { nextOrdinal: entries.at(-1)!.ordinal }
         : {}),
     };
-  }
-
-  listProposalSelectionDecisions(
-    transitionId: string,
-    selectionRevision: number,
-    options: { afterOrdinal?: number; limit?: number } = {},
-  ): WorkflowProposalSelectionDecisionIndexRecord[] {
-    this.assertOpen();
-    assertProposalDatabaseTransitionId(transitionId);
-    if (!Number.isSafeInteger(selectionRevision) || selectionRevision < 1) {
-      throw new TypeError("Invalid proposal selection revision");
-    }
-    const transition = this.proposalDatabase.prepare(`
-      SELECT transition_id FROM proposal_transitions WHERE transition_id = ?
-    `).get(transitionId) as SqlRow | undefined;
-    if (!transition) {
-      throw proposalState(`Unknown proposal transition ${transitionId}`);
-    }
-    const selection = this.proposalDatabase.prepare(`
-      SELECT 1 AS value FROM proposal_state_records
-      WHERE transition_id = ? AND family = 'selection' AND ordinal = ?
-    `).get(transitionId, selectionRevision - 1) as SqlRow | undefined;
-    if (!selection) {
-      return [];
-    }
-    const after = options.afterOrdinal ?? -1;
-    if (!Number.isSafeInteger(after) || after < -1) {
-      throw new TypeError("Invalid proposal selection-decision cursor");
-    }
-    const limit = proposalPageLimit(options.limit);
-    return (this.proposalDatabase.prepare(`
-      SELECT * FROM proposal_selection_decisions
-      WHERE transition_id = ? AND selection_revision = ? AND ordinal > ?
-      ORDER BY ordinal LIMIT ?
-    `).all(transitionId, selectionRevision, after, limit) as SqlRow[])
-      .map(proposalSelectionDecisionFromRow);
-  }
-
-  appendProposalCurationToolReceipt(
-    input: WorkflowProposalCurationToolInput,
-  ): WorkflowProposalCurationToolApplication {
-    this.assertOpen();
-    const proposed = input.receipt;
-    assertProposalDatabaseTransitionId(proposed.transitionId);
-    return this.proposalTransaction(() => {
-      const existingRow = this.proposalDatabase.prepare(`
-        SELECT * FROM proposal_curation_tool_receipts
-        WHERE tool_call_id = ?
-      `).get(proposed.toolCallId) as SqlRow | undefined;
-      const expectedRequestHash = proposalCurationToolRequestHash({
-        bindingHash: proposed.bindingHash,
-        toolCallId: proposed.toolCallId,
-        toolName: proposed.toolName,
-        request: proposed.request,
-      });
-      if (existingRow) {
-        const existing = proposalCurationToolReceiptFromRow(existingRow);
-        if (
-          existing.transitionId !== proposed.transitionId
-          || existing.bindingHash !== proposed.bindingHash
-          || existing.toolName !== proposed.toolName
-          || existing.actorSessionId !== proposed.actorSessionId
-          || existing.actorTurnId !== proposed.actorTurnId
-          || existing.requestHash !== expectedRequestHash
-        ) {
-          throw proposalState(
-            `Proposal curation tool call ${proposed.toolCallId} changed identity`,
-          );
-        }
-        return { receipt: existing, replayed: true };
-      }
-
-      const state = this.readProposalTransition(proposed.transitionId);
-      if (!state?.inventory || !state.protectedSet) {
-        throw proposalState(
-          "Proposal curation requires complete durable O and H",
-        );
-      }
-      if (!["proposal-ready", "curating", "physical-ready"].includes(
-        state.status,
-      )) {
-        throw proposalState(
-          `Proposal ${proposed.transitionId} cannot be curated while ${state.status}`,
-        );
-      }
-      const current = state.selections.at(-1) ?? null;
-      const binding = createProposalCurationBinding({
-        transitionId: state.reservation.transitionId,
-        proposalObjectId: state.reservation.proposalObject.objectId,
-        inventoryHash: state.inventory.inventoryHash,
-        protectedSetHash: state.protectedSet.protectedSetHash,
-        receiverSessionId: proposed.actorSessionId,
-        targetSelectionRevision: (current?.revision ?? 0) + 1,
-        parentSelectionId: current?.selectionId ?? null,
-      });
-      if (
-        proposed.actorRole !== "receiver"
-        || proposed.transitionId !== binding.transitionId
-        || proposed.inventoryHash !== binding.inventoryHash
-        || proposed.protectedSetHash !== binding.protectedSetHash
-        || proposed.targetSelectionRevision
-          !== binding.targetSelectionRevision
-        || proposed.parentSelectionId !== binding.parentSelectionId
-        || proposed.bindingHash !== binding.bindingHash
-      ) {
-        throw proposalState(
-          "Proposal curation tool call uses stale or mismatched authority",
-        );
-      }
-      const revisionOwnerRow = this.proposalDatabase.prepare(`
-        SELECT actor_session_id, binding_hash
-        FROM proposal_curation_tool_receipts
-        WHERE transition_id = ? AND target_selection_revision = ?
-        ORDER BY sequence LIMIT 1
-      `).get(
-        binding.transitionId,
-        binding.targetSelectionRevision,
-      ) as SqlRow | undefined;
-      if (
-        revisionOwnerRow
-        && (
-          requiredString(revisionOwnerRow, "actor_session_id")
-            !== binding.receiverSessionId
-          || requiredString(revisionOwnerRow, "binding_hash")
-            !== binding.bindingHash
-        )
-      ) {
-        throw proposalState(
-          "Proposal selection revision already belongs to another receiver session",
-        );
-      }
-      const count = requiredNumber(this.proposalDatabase.prepare(`
-        SELECT COUNT(*) AS value
-        FROM proposal_curation_tool_receipts
-        WHERE transition_id = ? AND target_selection_revision = ?
-      `).get(
-        binding.transitionId,
-        binding.targetSelectionRevision,
-      ) as SqlRow, "value");
-      if (count >= PROPOSAL_CURATION_LIMITS.toolReceiptsPerRevision) {
-        throw proposalState("Proposal curation tool receipt limit is exhausted");
-      }
-      if (["changes.read", "changes.diff"].includes(proposed.toolName)) {
-        const reads = requiredNumber(this.proposalDatabase.prepare(`
-          SELECT COUNT(*) AS value
-          FROM proposal_curation_tool_receipts
-          WHERE transition_id = ? AND target_selection_revision = ?
-            AND actor_session_id = ? AND actor_turn_id = ?
-            AND tool_name IN ('changes.read', 'changes.diff')
-        `).get(
-          binding.transitionId,
-          binding.targetSelectionRevision,
-          binding.receiverSessionId,
-          proposed.actorTurnId,
-        ) as SqlRow, "value");
-        if (
-          reads
-            >= PROPOSAL_HANDOFF_LIMITS.read.maximumCallsPerReceiverTurn
-        ) {
-          throw proposalState(
-            "Proposal receiver read-call limit is exhausted for this turn",
-          );
-        }
-      }
-      const sequenceRow = this.proposalDatabase.prepare(`
-        SELECT COALESCE(MAX(sequence), -1) + 1 AS value
-        FROM proposal_curation_tool_receipts
-        WHERE transition_id = ? AND target_selection_revision = ?
-      `).get(
-        binding.transitionId,
-        binding.targetSelectionRevision,
-      ) as SqlRow;
-      const sequence = requiredNumber(sequenceRow, "value");
-      const receipt = createProposalCurationToolReceipt({
-        ...proposed,
-        sequence,
-      });
-      normalizeProposalCurationToolReceipt(receipt, binding);
-      this.assertProposalCurationDecisions(state, receipt);
-      this.proposalDatabase.prepare(`
-        INSERT INTO proposal_curation_tool_receipts(
-          transition_id, target_selection_revision, sequence,
-          tool_call_id, actor_session_id, actor_turn_id, tool_name,
-          binding_hash, request_hash, response_hash, receipt_hash,
-          receipt_json, recorded_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        receipt.transitionId,
-        receipt.targetSelectionRevision,
-        receipt.sequence,
-        receipt.toolCallId,
-        receipt.actorSessionId,
-        receipt.actorTurnId,
-        receipt.toolName,
-        receipt.bindingHash,
-        receipt.requestHash,
-        receipt.responseHash,
-        receipt.receiptHash,
-        proposalJson(receipt),
-        receipt.recordedAt,
-      );
-      for (const decision of receipt.decisions) {
-        this.proposalDatabase.prepare(`
-          INSERT INTO proposal_curation_decisions(
-            decision_id, transition_id, target_selection_revision,
-            receipt_sequence, tool_call_id, decision_kind, action,
-            scope, path, change_ids_json, decision_hash,
-            decision_json, recorded_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          decision.decisionId,
-          receipt.transitionId,
-          receipt.targetSelectionRevision,
-          receipt.sequence,
-          receipt.toolCallId,
-          decision.kind,
-          decision.action,
-          decision.scope,
-          decision.path,
-          proposalJson(decision.changeIds),
-          decision.decisionHash,
-          proposalJson(decision),
-          receipt.recordedAt,
-        );
-      }
-      this.fault("after-curation-tool");
-      return { receipt, replayed: false };
-    });
-  }
-
-  readProposalCurationToolReceipt(
-    transitionId: string,
-    toolCallId: string,
-  ): ProposalCurationToolReceipt | undefined {
-    this.assertOpen();
-    assertProposalDatabaseTransitionId(transitionId);
-    const row = this.proposalDatabase.prepare(`
-      SELECT * FROM proposal_curation_tool_receipts
-      WHERE transition_id = ? AND tool_call_id = ?
-    `).get(transitionId, toolCallId) as SqlRow | undefined;
-    return row ? proposalCurationToolReceiptFromRow(row) : undefined;
-  }
-
-  listProposalCurationToolReceipts(
-    transitionId: string,
-    options: { targetSelectionRevision?: number } = {},
-  ): ProposalCurationToolReceipt[] {
-    this.assertOpen();
-    assertProposalDatabaseTransitionId(transitionId);
-    if (
-      options.targetSelectionRevision !== undefined
-      && (
-        !Number.isSafeInteger(options.targetSelectionRevision)
-        || options.targetSelectionRevision < 1
-      )
-    ) {
-      throw new TypeError("Invalid proposal curation selection revision");
-    }
-    const rows = options.targetSelectionRevision === undefined
-      ? this.proposalDatabase.prepare(`
-          SELECT * FROM proposal_curation_tool_receipts
-          WHERE transition_id = ?
-          ORDER BY target_selection_revision, sequence
-        `).all(transitionId)
-      : this.proposalDatabase.prepare(`
-          SELECT * FROM proposal_curation_tool_receipts
-          WHERE transition_id = ? AND target_selection_revision = ?
-          ORDER BY sequence
-        `).all(transitionId, options.targetSelectionRevision);
-    if (
-      (rows as SqlRow[]).length
-        > PROPOSAL_CURATION_LIMITS.toolReceiptsPerRevision
-          * Math.max(
-            1,
-            (this.readProposalTransition(transitionId)?.selections.length ?? 0)
-              + 1,
-          )
-    ) {
-      throw proposalCorrupt(
-        `Proposal ${transitionId} has too many curation receipts`,
-      );
-    }
-    return (rows as SqlRow[]).map(proposalCurationToolReceiptFromRow);
-  }
-
-  recordProposalMessageDelivery(
-    input: WorkflowProposalMessageDeliveryRecord,
-  ): ProposalMessageDelivery {
-    this.assertOpen();
-    assertProposalDatabaseTransitionId(input.transitionId);
-    const delivery = normalizeProposalMessageDelivery(input.delivery);
-    return this.proposalTransaction(() => {
-      const message = this.readStoredProposalMessage(
-        input.transitionId,
-        delivery.messageId,
-      );
-      if (!message) {
-        throw proposalState(
-          `Proposal delivery names uncommitted message ${delivery.messageId}`,
-        );
-      }
-      const row = this.proposalDatabase.prepare(`
-        SELECT * FROM proposal_message_deliveries WHERE delivery_id = ?
-      `).get(delivery.deliveryId) as SqlRow | undefined;
-      if (row) {
-        if (requiredString(row, "transition_id") !== input.transitionId) {
-          throw proposalCorrupt(
-            `Proposal delivery ${delivery.deliveryId} changed transition`,
-          );
-        }
-        const existing = proposalMessageDeliveryFromRow(row);
-        if (existing.deliveryHash !== delivery.deliveryHash) {
-          throw proposalCorrupt(
-            `Proposal delivery ${delivery.deliveryId} changed identity`,
-          );
-        }
-        return existing;
-      } else {
-        const previousRow = this.proposalDatabase.prepare(`
-          SELECT * FROM proposal_message_deliveries
-          WHERE transition_id = ? AND attempt_id = ?
-          ORDER BY recorded_at DESC, delivery_id DESC LIMIT 1
-        `).get(
-          input.transitionId,
-          delivery.attemptId,
-        ) as SqlRow | undefined;
-        const previous = previousRow
-          ? proposalMessageDeliveryFromRow(previousRow)
-          : undefined;
-        if (!previous && delivery.status !== "pending") {
-          throw proposalState(
-            "Proposal delivery must commit pending before external delivery",
-          );
-        }
-        if (previous) {
-          assertDeliveryTransition(previous, delivery);
-          if (
-            previous.status !== "pending"
-            || delivery.status === "pending"
-            || delivery.recordedAt < previous.recordedAt
-          ) {
-            throw proposalState(
-              `Proposal delivery attempt ${delivery.attemptId} is already terminal`,
-            );
-          }
-        }
-        this.proposalDatabase.prepare(`
-          INSERT INTO proposal_message_deliveries(
-            delivery_id, transition_id, message_id, recipient_role,
-            recipient_session_id, attempt_id, status, delivery_hash,
-            delivery_json, recorded_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          delivery.deliveryId,
-          input.transitionId,
-          delivery.messageId,
-          delivery.recipientRole,
-          delivery.recipientSessionId,
-          delivery.attemptId,
-          delivery.status,
-          delivery.deliveryHash,
-          proposalJson(delivery),
-          delivery.recordedAt,
-        );
-      }
-      this.fault("after-message-delivery");
-      return delivery;
-    });
-  }
-
-  listProposalMessageDeliveries(
-    transitionId: string,
-  ): ProposalMessageDelivery[] {
-    this.assertOpen();
-    assertProposalDatabaseTransitionId(transitionId);
-    const transition = this.proposalDatabase.prepare(`
-      SELECT transition_id FROM proposal_transitions WHERE transition_id = ?
-    `).get(transitionId) as SqlRow | undefined;
-    if (!transition) {
-      throw proposalState(`Unknown proposal transition ${transitionId}`);
-    }
-    const deliveries = (this.proposalDatabase.prepare(`
-      SELECT * FROM proposal_message_deliveries
-      WHERE transition_id = ? ORDER BY recorded_at, delivery_id
-    `).all(transitionId) as SqlRow[]).map(proposalMessageDeliveryFromRow);
-    if (deliveries.some(delivery =>
-      !this.readStoredProposalMessage(transitionId, delivery.messageId))) {
-      throw proposalCorrupt(
-        `Proposal ${transitionId} has a delivery without a message`,
-      );
-    }
-    return deliveries;
   }
 
   listProposalCommandAttempts(
@@ -7996,9 +6314,6 @@ export class WorkflowProposalDatabase implements Disposable {
           || !this.readProposalWorkflowSettlement(
             state.reservation.transitionId,
           )
-          || !this.readProposalPublishedArtifacts(
-            state.reservation.transitionId,
-          )
         ) {
           throw proposalCorrupt(
             `Accepted proposal ${state.reservation.transitionId} is absent from lineage`,
@@ -8011,144 +6326,6 @@ export class WorkflowProposalDatabase implements Disposable {
     ).all() as SqlRow[]) {
       const artifact = proposalArtifactFromRow(row);
       this.readProposalArtifact(artifact);
-    }
-    const deliveryRows = this.proposalDatabase.prepare(`
-      SELECT * FROM proposal_message_deliveries
-      ORDER BY transition_id, attempt_id, recorded_at, delivery_id
-    `).all() as SqlRow[];
-    const lastDeliveryByAttempt = new Map<string, ProposalMessageDelivery>();
-    for (const row of deliveryRows) {
-      const transitionId = requiredString(row, "transition_id");
-      const delivery = proposalMessageDeliveryFromRow(row);
-      if (!this.readStoredProposalMessage(transitionId, delivery.messageId)) {
-        throw proposalCorrupt(
-          `Proposal delivery ${delivery.deliveryId} lost its message`,
-        );
-      }
-      const key = `${transitionId}:${delivery.attemptId}`;
-      const previous = lastDeliveryByAttempt.get(key);
-      if (previous) {
-        try {
-          assertDeliveryTransition(previous, delivery);
-        } catch (error) {
-          throw proposalCorrupt(
-            `Proposal delivery attempt ${delivery.attemptId} changed identity`,
-            error,
-          );
-        }
-        if (
-          previous.status !== "pending"
-          || delivery.status === "pending"
-          || delivery.recordedAt < previous.recordedAt
-        ) {
-          throw proposalCorrupt(
-            `Proposal delivery attempt ${delivery.attemptId} has an invalid history`,
-          );
-        }
-      } else if (delivery.status !== "pending") {
-        throw proposalCorrupt(
-          `Proposal delivery attempt ${delivery.attemptId} lacks pending intent`,
-        );
-      }
-      lastDeliveryByAttempt.set(key, delivery);
-    }
-    const curationDecisionRows = this.proposalDatabase.prepare(`
-      SELECT * FROM proposal_curation_decisions
-      ORDER BY transition_id, target_selection_revision, receipt_sequence
-    `).all() as SqlRow[];
-    const decisionsByToolCall = new Map(
-      curationDecisionRows.map(row => {
-        const decision = proposalCurationDecisionFromRow(row);
-        return [decision.toolCallId, decision] as const;
-      }),
-    );
-    if (decisionsByToolCall.size !== curationDecisionRows.length) {
-      throw proposalCorrupt("Proposal curation decision tool identity is not unique");
-    }
-    const curationRows = this.proposalDatabase.prepare(`
-      SELECT * FROM proposal_curation_tool_receipts
-      ORDER BY transition_id, target_selection_revision, sequence
-    `).all() as SqlRow[];
-    const nextSequence = new Map<string, number>();
-    const activeByRevision = new Map<string, Map<string, string>>();
-    let embeddedDecisionCount = 0;
-    for (const row of curationRows) {
-      const receipt = proposalCurationToolReceiptFromRow(row);
-      const state = this.readProposalTransition(receipt.transitionId);
-      if (!state?.inventory || !state.protectedSet) {
-        throw proposalCorrupt(
-          `Proposal curation receipt ${receipt.receiptHash} lost O or H`,
-        );
-      }
-      const parent = receipt.targetSelectionRevision === 1
-        ? null
-        : state.selections[receipt.targetSelectionRevision - 2];
-      if (
-        receipt.targetSelectionRevision > state.selections.length + 1
-        || receipt.parentSelectionId !== (parent?.selectionId ?? null)
-      ) {
-        throw proposalCorrupt(
-          `Proposal curation receipt ${receipt.receiptHash} has stale revision ancestry`,
-        );
-      }
-      const binding = createProposalCurationBinding({
-        transitionId: state.reservation.transitionId,
-        proposalObjectId: state.reservation.proposalObject.objectId,
-        inventoryHash: state.inventory.inventoryHash,
-        protectedSetHash: state.protectedSet.protectedSetHash,
-        receiverSessionId: receipt.actorSessionId,
-        targetSelectionRevision: receipt.targetSelectionRevision,
-        parentSelectionId: receipt.parentSelectionId,
-      });
-      try {
-        normalizeProposalCurationToolReceipt(receipt, binding);
-      } catch (error) {
-        throw proposalCorrupt(
-          `Proposal curation receipt ${receipt.receiptHash} changed binding`,
-          error,
-        );
-      }
-      const key =
-        `${receipt.transitionId}:${receipt.targetSelectionRevision}`;
-      const expectedSequence = nextSequence.get(key) ?? 0;
-      if (receipt.sequence !== expectedSequence) {
-        throw proposalCorrupt(
-          `Proposal curation receipt sequence ${key} is not contiguous`,
-        );
-      }
-      nextSequence.set(key, expectedSequence + 1);
-      const active = activeByRevision.get(key) ?? new Map<string, string>();
-      activeByRevision.set(key, active);
-      for (const decision of receipt.decisions) {
-        embeddedDecisionCount++;
-        const indexed = decisionsByToolCall.get(receipt.toolCallId);
-        if (!indexed || proposalJson(indexed) !== proposalJson(decision)) {
-          throw proposalCorrupt(
-            `Proposal curation decision ${decision.decisionId} lost its index`,
-          );
-        }
-        const expectedPrior = [...new Set(decision.changeIds.flatMap(
-          changeId => {
-            const prior = active.get(changeId);
-            return prior ? [prior] : [];
-          },
-        ))].sort((left, right) =>
-          Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8")));
-        if (
-          proposalJson(expectedPrior)
-            !== proposalJson(decision.priorDecisionIds)
-        ) {
-          throw proposalCorrupt(
-            `Proposal curation decision ${decision.decisionId} changed ancestry`,
-          );
-        }
-        for (const changeId of decision.changeIds) {
-          active.set(changeId, decision.decisionId);
-        }
-      }
-    }
-    if (embeddedDecisionCount !== curationDecisionRows.length) {
-      throw proposalCorrupt("Proposal curation decision index has extra rows");
     }
   }
 
@@ -8201,6 +6378,15 @@ export class WorkflowProposalDatabase implements Disposable {
       }
       const records = <T>(family: ProposalStateRecordFamily): T[] =>
         this.readProposalStateRecords<T>(transitionId, family);
+      const singleton = <T>(family: ProposalStateRecordFamily): T | null => {
+        const entries = records<T>(family);
+        if (entries.length > 1) {
+          throw proposalCorrupt(
+            `Proposal ${transitionId} has multiple ${family} records`,
+          );
+        }
+        return entries[0] ?? null;
+      };
       const settlementRow = this.proposalDatabase.prepare(`
         SELECT * FROM proposal_settlements WHERE transition_id = ?
       `).get(transitionId) as SqlRow | undefined;
@@ -8212,7 +6398,7 @@ export class WorkflowProposalDatabase implements Disposable {
       );
       const state = normalizeProposalTransitionState({
         format: "pi-workflow-proposal-state-machine",
-        formatVersion: 1,
+        formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
         reservation,
         status: requiredString(row, "status"),
         revision: requiredNumber(row, "semantic_revision"),
@@ -8220,15 +6406,13 @@ export class WorkflowProposalDatabase implements Disposable {
         objectReceipts: records("object-receipt"),
         inventory,
         protectedSet,
-        messages: records("message"),
-        selections: records("selection"),
-        selectionObjects: records("selection-objects"),
+        selection: singleton("selection"),
+        selectionObjects: singleton("selection-objects"),
         publicationManifests: records("publication-manifest"),
         publicationReceipts: records("publication-receipt"),
         finalInspections: records("final-inspection"),
         verifications: records("verification"),
         processAbsenceEvidence: records("process-absence"),
-        acknowledgements: records("acknowledgement"),
         failures: records("failure"),
         settlement: settlementRow
           ? parseProposalRowJson(
@@ -8256,7 +6440,6 @@ export class WorkflowProposalDatabase implements Disposable {
         );
       }
       this.assertStoredObjectBindings(state);
-      this.assertStoredProposalSelectionIndex(state);
       return state;
     } catch (error) {
       if (error instanceof WorkflowProposalDatabaseCorruptionError) throw error;
@@ -8314,28 +6497,21 @@ export class WorkflowProposalDatabase implements Disposable {
     }
     this.appendProposalStateRecords(
       transitionId,
-      "message",
-      previous.messages,
-      next.messages,
-      attempt.attemptedAt,
-    );
-    this.appendProposalStateRecords(
-      transitionId,
       "selection",
-      previous.selections,
-      next.selections,
+      previous.selection ? [previous.selection] : [],
+      next.selection ? [next.selection] : [],
       attempt.attemptedAt,
     );
     this.appendProposalStateRecords(
       transitionId,
       "selection-objects",
-      previous.selectionObjects,
-      next.selectionObjects,
+      previous.selectionObjects ? [previous.selectionObjects] : [],
+      next.selectionObjects ? [next.selectionObjects] : [],
       attempt.attemptedAt,
     );
-    for (let index = previous.selections.length; index < next.selections.length; index++) {
-      const selection = next.selections[index]!;
-      const objects = next.selectionObjects[index]!;
+    if (!previous.selection && next.selection && next.selectionObjects) {
+      const selection = next.selection;
+      const objects = next.selectionObjects;
       insertProposalObjectBinding(
         this.proposalDatabase,
         objects.candidateObject,
@@ -8345,10 +6521,6 @@ export class WorkflowProposalDatabase implements Disposable {
         this.proposalDatabase,
         objects.finalObject,
         selection.createdAt,
-      );
-      insertProposalSelectionDecisionIndex(
-        this.proposalDatabase,
-        selection,
       );
     }
     this.appendProposalStateRecords(
@@ -8384,13 +6556,6 @@ export class WorkflowProposalDatabase implements Disposable {
       "process-absence",
       previous.processAbsenceEvidence,
       next.processAbsenceEvidence,
-      attempt.attemptedAt,
-    );
-    this.appendProposalStateRecords(
-      transitionId,
-      "acknowledgement",
-      previous.acknowledgements,
-      next.acknowledgements,
       attempt.attemptedAt,
     );
     this.appendProposalStateRecords(
@@ -8625,13 +6790,12 @@ export class WorkflowProposalDatabase implements Disposable {
     previous: ProposalTransitionState;
     accepted: ProposalTransitionState;
     acceptedBefore: WorkflowAcceptedLineageRecord;
-    publishedArtifacts: ProposalPublishedArtifacts;
   }): WorkflowProposalWorkflowSettlementRecord {
     const { previous, accepted } = input;
     const settlement = accepted.settlement;
     const inventory = accepted.inventory;
     const protectedSet = accepted.protectedSet;
-    const selection = accepted.selections.at(-1);
+    const selection = accepted.selection;
     const publication = selection
       ? accepted.publicationReceipts.find(entry =>
           entry.selectionId === selection.selectionId)
@@ -8648,11 +6812,6 @@ export class WorkflowProposalDatabase implements Disposable {
       ? accepted.processAbsenceEvidence.find(entry =>
           entry.selectionId === selection.selectionId)
       : undefined;
-    const acknowledgement = selection
-      ? [...accepted.acknowledgements].reverse().find(entry =>
-          entry.selectionId === selection.selectionId
-          && entry.disposition === "acknowledge")
-      : undefined;
     const artifactRow = this.proposalDatabase.prepare(`
       SELECT inventory_artifact_digest, protected_artifact_digest
       FROM proposal_transitions WHERE transition_id = ?
@@ -8666,22 +6825,12 @@ export class WorkflowProposalDatabase implements Disposable {
       || !inspection
       || !verification
       || !processAbsence
-      || !acknowledgement
       || !artifactRow
     ) {
       throw proposalCorrupt(
         "Successful workflow settlement lacks exact current evidence",
       );
     }
-    const messageHashes = accepted.messages.map(entry => entry.messageHash)
-      .sort();
-    const messageDeliveryHashes = this.listProposalMessageDeliveries(
-      accepted.reservation.transitionId,
-    ).map(entry => entry.deliveryHash).sort();
-    const curationReceiptHashes = this.listProposalCurationToolReceipts(
-      accepted.reservation.transitionId,
-      { targetSelectionRevision: selection.revision },
-    ).map(entry => entry.receiptHash).sort();
     return createWorkflowProposalWorkflowSettlement({
       transitionId: accepted.reservation.transitionId,
       projectId: accepted.reservation.projectId,
@@ -8701,43 +6850,16 @@ export class WorkflowProposalDatabase implements Disposable {
         artifactRow,
         "protected_artifact_digest",
       ),
-      producerMessageId: settlement.producerMessageId,
-      messageHashes,
-      messageDeliveryHashes,
-      curationReceiptHashes,
       selectionId: selection.selectionId,
-      selectionRevision: selection.revision,
       selectionHash: selection.selectionHash,
-      artifactSelectionHashes: selection.artifactSelections
-        .map(entry => entry.selectionHash)
-        .sort(),
-      publishedArtifactsHash: input.publishedArtifacts.publicationHash,
       manifestHash: settlement.manifestHash,
       publicationReceiptHash: publication.receiptHash,
       finalInspectionHash: inspection.inspectionHash,
       verificationResultHash: verification.resultHash,
       verificationProfileHash: verification.profileHash,
       processAbsenceHash: processAbsence.processAbsenceHash,
-      acknowledgementHash: acknowledgement.acknowledgementHash,
       settledAt: settlement.settledAt,
     });
-  }
-
-  private insertProposalPublishedArtifacts(
-    record: ProposalPublishedArtifacts,
-    settledAt: string,
-  ): void {
-    this.proposalDatabase.prepare(`
-      INSERT INTO proposal_published_artifacts(
-        transition_id, selection_id, publication_hash, record_json, settled_at
-      ) VALUES (?, ?, ?, ?, ?)
-    `).run(
-      record.transitionId,
-      record.selectionId,
-      record.publicationHash,
-      proposalJson(record),
-      settledAt,
-    );
   }
 
   private insertProposalWorkflowSettlement(
@@ -9158,39 +7280,13 @@ export class WorkflowProposalDatabase implements Disposable {
     });
   }
 
-  private readStoredProposalMessage(
-    transitionId: string,
-    messageId: string,
-  ): AnyProposalMessageRecord | undefined {
-    const row = this.proposalDatabase.prepare(`
-      SELECT * FROM proposal_state_records
-      WHERE transition_id = ? AND family = 'message' AND record_id = ?
-    `).get(transitionId, messageId) as SqlRow | undefined;
-    if (!row) return undefined;
-    const message = normalizeProposalMessage(parseProposalRowJson(
-      row,
-      "record_json",
-      "proposal message",
-    ));
-    if (
-      message.messageId !== messageId
-      || requiredString(row, "record_hash")
-        !== proposalStateStorageHash("message", message)
-    ) {
-      throw proposalCorrupt(
-        `Proposal message ${messageId} changed stored identity`,
-      );
-    }
-    return message;
-  }
-
   private assertStoredObjectBindings(state: ProposalTransitionState): void {
     const expected = proposalStateBindings(state);
     const rows = this.proposalDatabase.prepare(`
       SELECT * FROM proposal_object_bindings
       WHERE transition_id = ?
       ORDER BY CASE role WHEN 'W' THEN 0 WHEN 'P' THEN 1
-        WHEN 'C' THEN 2 ELSE 3 END, selection_revision
+        WHEN 'C' THEN 2 ELSE 3 END
     `).all(state.reservation.transitionId) as SqlRow[];
     if (rows.length !== expected.length) {
       throw proposalCorrupt(
@@ -9206,16 +7302,12 @@ export class WorkflowProposalDatabase implements Disposable {
       );
       const objectId = requiredString(row, "object_id");
       const expectedBinding = expectedById.get(objectId);
-      const indexedSelectionRevision = row.selection_revision === null
-        ? null
-        : requiredNumber(row, "selection_revision");
       if (
         !expectedBinding
         || stableJson(binding) !== stableJson(expectedBinding)
         || requiredString(row, "transition_id")
           !== expectedBinding.transitionId
         || requiredString(row, "role") !== expectedBinding.role
-        || indexedSelectionRevision !== expectedBinding.selectionRevision
         || (optionalString(row, "selection_id") ?? null)
           !== expectedBinding.selectionId
         || requiredString(row, "source_object_id")
@@ -9289,147 +7381,6 @@ export class WorkflowProposalDatabase implements Disposable {
         throw proposalCorrupt(
           `Proposal inventory ${inventory.transitionId} index entry ${ordinal} changed`,
         );
-      }
-    }
-  }
-
-  private assertStoredProposalSelectionIndex(
-    state: ProposalTransitionState,
-  ): void {
-    const rows = this.proposalDatabase.prepare(`
-      SELECT * FROM proposal_selection_decisions
-      WHERE transition_id = ?
-      ORDER BY selection_revision, ordinal
-    `).all(state.reservation.transitionId) as SqlRow[];
-    const expected = state.selections.flatMap(selection => [
-      ...selection.projectDecisions.map(decision => ({
-        selectionRevision: selection.revision,
-        kind: "project" as const,
-        decisionId: decision.decisionId,
-        action: decision.action,
-        scope: decision.scope,
-        path: decision.path,
-        changeCount: decision.changeIds.length,
-        decisionHash: decision.decisionHash,
-      })),
-      ...selection.artifactSelections.map(artifact => ({
-        selectionRevision: selection.revision,
-        kind: "artifact" as const,
-        decisionId: artifact.artifactSelectionId,
-        action: "publish-artifact" as const,
-        scope: artifact.scope,
-        path: artifact.path,
-        changeCount: artifact.changeIds.length,
-        decisionHash: artifact.selectionHash,
-      })),
-    ]);
-    if (rows.length !== expected.length) {
-      throw proposalCorrupt(
-        `Proposal ${state.reservation.transitionId} selection index is incomplete`,
-      );
-    }
-    for (let index = 0; index < expected.length; index++) {
-      const actual = proposalSelectionDecisionFromRow(rows[index]!);
-      const expectedEntry = expected[index]!;
-      const expectedOrdinal = expected.slice(0, index).filter(
-        entry =>
-          entry.selectionRevision === expectedEntry.selectionRevision,
-      ).length;
-      const { ordinal: _ordinal, ...actualBody } = actual;
-      if (
-        actual.ordinal !== expectedOrdinal
-        || proposalJson(actualBody) !== proposalJson(expectedEntry)
-      ) {
-        throw proposalCorrupt(
-          `Proposal ${state.reservation.transitionId} selection index entry ${index} changed`,
-        );
-      }
-    }
-  }
-
-  private assertProposalCurationDecisions(
-    state: ProposalTransitionState,
-    receipt: ProposalCurationToolReceipt,
-  ): void {
-    if (!state.inventory || !state.protectedSet) {
-      throw proposalCorrupt("Proposal curation decision lost O or H");
-    }
-    const changes = new Map(
-      state.inventory.entries.map(entry => [entry.changeId, entry]),
-    );
-    const protectedIds = new Set(
-      state.protectedSet.entries.map(entry => entry.changeId),
-    );
-    const active = new Map<string, string>();
-    const priorRows = this.proposalDatabase.prepare(`
-      SELECT * FROM proposal_curation_decisions
-      WHERE transition_id = ? AND target_selection_revision = ?
-      ORDER BY receipt_sequence
-    `).all(
-      receipt.transitionId,
-      receipt.targetSelectionRevision,
-    ) as SqlRow[];
-    for (const row of priorRows) {
-      const prior = proposalCurationDecisionFromRow(row);
-      for (const changeId of prior.changeIds) {
-        active.set(changeId, prior.decisionId);
-      }
-    }
-    for (const decision of receipt.decisions) {
-      if (decision.toolCallId !== receipt.toolCallId) {
-        throw proposalState(
-          "Proposal curation decision changed tool-call identity",
-        );
-      }
-      const expectedPrior = [...new Set(decision.changeIds.flatMap(changeId => {
-        const prior = active.get(changeId);
-        return prior ? [prior] : [];
-      }))].sort((left, right) =>
-        Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8")));
-      if (proposalJson(expectedPrior) !== proposalJson(decision.priorDecisionIds)) {
-        throw proposalState(
-          "Proposal curation decision changed its append-only ancestry",
-        );
-      }
-      for (const changeId of decision.changeIds) {
-        const change = changes.get(changeId);
-        if (!change) {
-          throw proposalState(
-            `Proposal curation decision names unknown change ${changeId}`,
-          );
-        }
-        if (
-          decision.scope === "exact"
-            ? change.path !== decision.path
-            : change.path !== decision.path
-              && !change.path.startsWith(`${decision.path}/`)
-        ) {
-          throw proposalState(
-            "Proposal curation decision scope changed exact expansion",
-          );
-        }
-        if (protectedIds.has(changeId)) {
-          throw proposalState(
-            "Mechanically protected proposal state cannot receive a receiver decision",
-          );
-        }
-        if (
-          decision.action === "promote"
-          && change.after.kind === "unsupported"
-        ) {
-          throw proposalState(
-            "Unsupported proposal state cannot be promoted",
-          );
-        }
-        if (
-          decision.action === "publish-artifact"
-          && change.after.kind !== "file"
-        ) {
-          throw proposalState(
-            "Only a proposed regular-file state can become an artifact",
-          );
-        }
-        active.set(changeId, decision.decisionId);
       }
     }
   }
@@ -9560,8 +7511,8 @@ export class WorkflowProposalDatabase implements Disposable {
       || requiredNumber(row, "format_version")
         !== WORKFLOW_PROPOSAL_DATABASE_FORMAT_VERSION
       || requiredString(row, "policy_hash") !== PROPOSAL_HANDOFF_POLICY_HASH
-      || requiredString(row, "curation_policy_hash")
-        !== PROPOSAL_CURATION_POLICY_HASH
+      || requiredString(row, "selection_policy_hash")
+        !== PROPOSAL_SELECTION_POLICY_HASH
       || requiredString(row, "settlement_policy_hash")
         !== PROPOSAL_SETTLEMENT_POLICY_HASH
       || requiredString(row, "live_apply_policy_hash")
@@ -10017,15 +7968,13 @@ function insertProposalObjectBinding(
 ): void {
   database.prepare(`
     INSERT INTO proposal_object_bindings(
-      object_id, transition_id, role, selection_revision, selection_id,
-      source_object_id, expected_read_only, policy_hash, binding_hash,
-      binding_json, bound_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      object_id, transition_id, role, selection_id, source_object_id,
+      expected_read_only, policy_hash, binding_hash, binding_json, bound_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     binding.objectId,
     binding.transitionId,
     binding.role,
-    binding.selectionRevision,
     binding.selectionId,
     binding.sourceObjectId,
     binding.expectedReadOnly ? 1 : 0,
@@ -10083,7 +8032,6 @@ function proposalStateRecordIdentity(
   const field: string = {
     "status-transition": "transitionHash",
     "object-receipt": "objectId",
-    message: "messageId",
     selection: "selectionId",
     "selection-objects": "selectionId",
     "publication-manifest": "manifestHash",
@@ -10091,7 +8039,6 @@ function proposalStateRecordIdentity(
     "final-inspection": "inspectionId",
     verification: "verificationId",
     "process-absence": "processAbsenceHash",
-    acknowledgement: "acknowledgementId",
     failure: "failureId",
     "committed-command": "commandId",
   }[family]!;
@@ -10104,58 +8051,18 @@ function proposalStateRecordIdentity(
   return identity;
 }
 
-function insertProposalSelectionDecisionIndex(
-  database: DatabaseSync,
-  selection: ProposalTransitionState["selections"][number],
-): void {
-  let ordinal = 0;
-  for (const decision of selection.projectDecisions) {
-    database.prepare(`
-      INSERT INTO proposal_selection_decisions(
-        transition_id, selection_revision, ordinal, decision_kind,
-        decision_id, action, scope, path, change_count, decision_hash
-      ) VALUES (?, ?, ?, 'project', ?, ?, ?, ?, ?, ?)
-    `).run(
-      selection.transitionId,
-      selection.revision,
-      ordinal++,
-      decision.decisionId,
-      decision.action,
-      decision.scope,
-      decision.path,
-      decision.changeIds.length,
-      decision.decisionHash,
-    );
-  }
-  for (const artifact of selection.artifactSelections) {
-    database.prepare(`
-      INSERT INTO proposal_selection_decisions(
-        transition_id, selection_revision, ordinal, decision_kind,
-        decision_id, action, scope, path, change_count, decision_hash
-      ) VALUES (?, ?, ?, 'artifact', ?, 'publish-artifact', ?, ?, ?, ?)
-    `).run(
-      selection.transitionId,
-      selection.revision,
-      ordinal++,
-      artifact.artifactSelectionId,
-      artifact.scope,
-      artifact.path,
-      artifact.changeIds.length,
-      artifact.selectionHash,
-    );
-  }
-}
-
 function proposalStateBindings(
   state: ProposalTransitionState,
 ): ProposalPhysicalObjectBinding[] {
   return [
     state.reservation.writableObject,
     state.reservation.proposalObject,
-    ...state.selectionObjects.flatMap(objects => [
-      objects.candidateObject,
-      objects.finalObject,
-    ]),
+    ...(state.selectionObjects
+      ? [
+          state.selectionObjects.candidateObject,
+          state.selectionObjects.finalObject,
+        ]
+      : []),
   ];
 }
 
@@ -10172,9 +8079,6 @@ function assertProposalStateAppendOnly(
   const arrays: Array<[readonly unknown[], readonly unknown[], string]> = [
     [previous.transitions, next.transitions, "status transitions"],
     [previous.objectReceipts, next.objectReceipts, "object receipts"],
-    [previous.messages, next.messages, "messages"],
-    [previous.selections, next.selections, "selections"],
-    [previous.selectionObjects, next.selectionObjects, "selection objects"],
     [
       previous.publicationManifests,
       next.publicationManifests,
@@ -10192,7 +8096,6 @@ function assertProposalStateAppendOnly(
       next.processAbsenceEvidence,
       "process-absence evidence",
     ],
-    [previous.acknowledgements, next.acknowledgements, "acknowledgements"],
     [previous.failures, next.failures, "failures"],
     [
       previous.committedCommands,
@@ -10209,6 +8112,11 @@ function assertProposalStateAppendOnly(
     && proposalJson(previous.inventory) !== proposalJson(next.inventory)
     || previous.protectedSet
     && proposalJson(previous.protectedSet) !== proposalJson(next.protectedSet)
+    || previous.selection
+    && proposalJson(previous.selection) !== proposalJson(next.selection)
+    || previous.selectionObjects
+    && proposalJson(previous.selectionObjects)
+      !== proposalJson(next.selectionObjects)
     || previous.settlement
     && proposalJson(previous.settlement) !== proposalJson(next.settlement)
     || !previous.inventory && Boolean(next.inventory) !== Boolean(next.protectedSet)
@@ -10368,136 +8276,6 @@ function proposalInventoryIndexFromRow(
     dependencyCount: requiredNumber(row, "dependency_count"),
     changeHash: requiredString(row, "change_hash"),
   };
-}
-
-function proposalSelectionDecisionFromRow(
-  row: SqlRow,
-): WorkflowProposalSelectionDecisionIndexRecord {
-  return {
-    selectionRevision: requiredNumber(row, "selection_revision"),
-    ordinal: requiredNumber(row, "ordinal"),
-    kind: requiredString(
-      row,
-      "decision_kind",
-    ) as WorkflowProposalSelectionDecisionIndexRecord["kind"],
-    decisionId: requiredString(row, "decision_id"),
-    action: requiredString(
-      row,
-      "action",
-    ) as WorkflowProposalSelectionDecisionIndexRecord["action"],
-    scope: requiredString(
-      row,
-      "scope",
-    ) as WorkflowProposalSelectionDecisionIndexRecord["scope"],
-    path: requiredString(row, "path"),
-    changeCount: requiredNumber(row, "change_count"),
-    decisionHash: requiredString(row, "decision_hash"),
-  };
-}
-
-function proposalCurationToolReceiptFromRow(
-  row: SqlRow,
-): ProposalCurationToolReceipt {
-  const receipt = normalizeProposalCurationToolReceipt(parseProposalRowJson(
-    row,
-    "receipt_json",
-    "proposal curation tool receipt",
-  ));
-  if (
-    receipt.transitionId !== requiredString(row, "transition_id")
-    || receipt.targetSelectionRevision
-      !== requiredNumber(row, "target_selection_revision")
-    || receipt.sequence !== requiredNumber(row, "sequence")
-    || receipt.toolCallId !== requiredString(row, "tool_call_id")
-    || receipt.actorSessionId !== requiredString(row, "actor_session_id")
-    || receipt.actorTurnId !== requiredString(row, "actor_turn_id")
-    || receipt.toolName !== requiredString(row, "tool_name")
-    || receipt.bindingHash !== requiredString(row, "binding_hash")
-    || receipt.requestHash !== requiredString(row, "request_hash")
-    || receipt.responseHash !== requiredString(row, "response_hash")
-    || receipt.receiptHash !== requiredString(row, "receipt_hash")
-    || receipt.recordedAt !== requiredString(row, "recorded_at")
-  ) {
-    throw proposalCorrupt(
-      `Proposal curation receipt ${receipt.receiptHash} differs from its index`,
-    );
-  }
-  return receipt;
-}
-
-function proposalCurationDecisionFromRow(
-  row: SqlRow,
-): ReturnType<typeof normalizeProposalCurationDecision> {
-  const decision = normalizeProposalCurationDecision(parseProposalRowJson(
-    row,
-    "decision_json",
-    "proposal curation decision",
-  ));
-  const changeIds = parseProposalRowJson(
-    row,
-    "change_ids_json",
-    "proposal curation decision change ids",
-  );
-  if (
-    decision.decisionId !== requiredString(row, "decision_id")
-    || decision.transitionId !== requiredString(row, "transition_id")
-    || decision.targetSelectionRevision
-      !== requiredNumber(row, "target_selection_revision")
-    || decision.toolCallId !== requiredString(row, "tool_call_id")
-    || decision.kind !== requiredString(row, "decision_kind")
-    || decision.action !== requiredString(row, "action")
-    || decision.scope !== requiredString(row, "scope")
-    || decision.path !== requiredString(row, "path")
-    || proposalJson(decision.changeIds) !== proposalJson(changeIds)
-    || decision.decisionHash !== requiredString(row, "decision_hash")
-  ) {
-    throw proposalCorrupt(
-      `Proposal curation decision ${decision.decisionId} differs from its index`,
-    );
-  }
-  return decision;
-}
-
-function proposalMessageDeliveryFromRow(
-  row: SqlRow,
-): ProposalMessageDelivery {
-  const delivery = normalizeProposalMessageDelivery(parseProposalRowJson(
-    row,
-    "delivery_json",
-    "proposal message delivery",
-  ));
-  if (
-    delivery.deliveryId !== requiredString(row, "delivery_id")
-    || delivery.messageId !== requiredString(row, "message_id")
-    || delivery.recipientRole !== requiredString(row, "recipient_role")
-    || delivery.recipientSessionId
-      !== requiredString(row, "recipient_session_id")
-    || delivery.attemptId !== requiredString(row, "attempt_id")
-    || delivery.status !== requiredString(row, "status")
-    || delivery.deliveryHash !== requiredString(row, "delivery_hash")
-    || delivery.recordedAt !== requiredString(row, "recorded_at")
-  ) {
-    throw proposalCorrupt(
-      `Proposal delivery ${delivery.deliveryId} differs from its index`,
-    );
-  }
-  return delivery;
-}
-
-function assertDeliveryTransition(
-  previous: ProposalMessageDelivery,
-  next: ProposalMessageDelivery,
-): void {
-  if (
-    previous.messageId !== next.messageId
-    || previous.recipientRole !== next.recipientRole
-    || previous.recipientSessionId !== next.recipientSessionId
-    || previous.attemptId !== next.attemptId
-  ) {
-    throw proposalState(
-      `Proposal delivery ${previous.deliveryId} changed stable identity`,
-    );
-  }
 }
 
 function proposalCommandAttemptFromRow(row: SqlRow): {
@@ -11181,8 +8959,9 @@ function insertEvent(database: DatabaseSync, event: WorkflowRunEvent): void {
   assertEvent(event);
   database.prepare(`
     INSERT INTO events(
-      run_id, sequence, revision, type, operation_id, scope_id, candidate_id, payload_json, at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      run_id, sequence, revision, type, operation_id, scope_id,
+      payload_json, at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     event.runId,
     event.sequence,
@@ -11190,36 +8969,9 @@ function insertEvent(database: DatabaseSync, event: WorkflowRunEvent): void {
     event.type,
     event.operationId ?? null,
     event.scopeId ?? null,
-    event.candidateId ?? null,
     json(event.payload),
     event.at,
   );
-}
-
-function insertCheckpointPathStates(
-  database: DatabaseSync,
-  checkpointId: string,
-  states: readonly WorkflowCandidatePathStateRecord[],
-): void {
-  for (let ordinal = 0; ordinal < states.length; ordinal++) {
-    const state = states[ordinal]!;
-    database.prepare(`
-      INSERT INTO workspace_checkpoint_path_states(
-        checkpoint_id, ordinal, path, launch_fingerprint_json,
-        launch_fingerprint_hash, final_fingerprint_json,
-        final_fingerprint_hash, last_mutation_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      checkpointId,
-      ordinal,
-      state.path,
-      json(state.launchFingerprint),
-      state.launchFingerprintHash,
-      json(state.finalFingerprint),
-      state.finalFingerprintHash,
-      state.lastMutationId,
-    );
-  }
 }
 
 function resourceFromRow(row: SqlRow): WorkflowInvocationResourceRecord {
@@ -11244,7 +8996,6 @@ function eventFromRow(row: SqlRow): WorkflowRunEvent {
     type: requiredString(row, "type"),
     ...(optionalString(row, "operation_id") ? { operationId: optionalString(row, "operation_id")! } : {}),
     ...(optionalString(row, "scope_id") ? { scopeId: optionalString(row, "scope_id")! } : {}),
-    ...(optionalString(row, "candidate_id") ? { candidateId: optionalString(row, "candidate_id")! } : {}),
     payload: jsonColumnRequired<JsonObject>(row, "payload_json"),
     at: requiredString(row, "at"),
   };
@@ -11394,10 +9145,16 @@ function scopeFromRow(row: SqlRow): WorkflowScopeRecord {
 }
 
 function operationFromRow(row: SqlRow): WorkflowOperationRecord {
+  const status = requiredString(
+    row,
+    "status",
+  ) as WorkflowOperationRecord["status"];
   const result = requiredNumber(row, "result_present") === 1
     ? jsonColumnRequired<JsonValue>(row, "result_json")
     : undefined;
-  const failure = jsonColumn<JsonObject>(row, "failure_json");
+  const failure = status === "failed"
+    ? jsonColumnRequired<JsonObject>(row, "failure_json")
+    : undefined;
   return {
     operationId: requiredString(row, "operation_id"),
     runId: requiredString(row, "run_id"),
@@ -11412,18 +9169,71 @@ function operationFromRow(row: SqlRow): WorkflowOperationRecord {
     } : {}),
     ...(optionalString(row, "title") ? { title: optionalString(row, "title")! } : {}),
     semanticInputHash: requiredString(row, "semantic_input_hash"),
-    status: requiredString(row, "status") as WorkflowOperationRecord["status"],
+    status,
     ...(result !== undefined ? { result } : {}),
     ...(failure ? { failure } : {}),
+    ...(optionalString(row, "previous_call_key")
+      ? { previousCallKey: optionalString(row, "previous_call_key")! }
+      : {}),
+    ...(optionalString(row, "semantic_key")
+      ? { semanticKey: optionalString(row, "semantic_key")! }
+      : {}),
     ...(optionalString(row, "call_key") ? { callKey: optionalString(row, "call_key")! } : {}),
+    ...(optionalString(row, "completion_authority")
+      ? {
+          completionAuthority: optionalString(
+            row,
+            "completion_authority",
+          ) as NonNullable<WorkflowOperationRecord["completionAuthority"]>,
+        }
+      : {}),
+    ...(optionalString(row, "replay_policy")
+      ? {
+          replayPolicy: optionalString(
+            row,
+            "replay_policy",
+          ) as NonNullable<WorkflowOperationRecord["replayPolicy"]>,
+        }
+      : {}),
+    ...(optionalString(row, "result_hash")
+      ? { resultHash: optionalString(row, "result_hash")! }
+      : {}),
+    ...(optionalString(row, "checkpoint_id")
+      ? { checkpointId: optionalString(row, "checkpoint_id")! }
+      : {}),
+    ...(optionalString(row, "replay_source_run_id")
+      ? {
+          replay: {
+            sourceRunId: optionalString(row, "replay_source_run_id")!,
+            sourceOperationId: requiredString(
+              row,
+              "replay_source_operation_id",
+            ),
+            sourceScopePath: requiredString(
+              row,
+              "replay_source_scope_path",
+            ),
+            sourceCursor: requiredNumber(row, "replay_source_cursor"),
+            sourceCallKey: requiredString(
+              row,
+              "replay_source_call_key",
+            ),
+          },
+        }
+      : {}),
+    ...(optionalString(row, "settlement_outcome")
+      ? { settlement: effectSettlementFromOperationRow(row) }
+      : {}),
     createdAt: requiredString(row, "created_at"),
     updatedAt: requiredString(row, "updated_at"),
     ...(optionalString(row, "ended_at") ? { endedAt: optionalString(row, "ended_at")! } : {}),
   };
 }
 
-function scopeCallFromRow(row: SqlRow): WorkflowScopeCallRecord {
-  const sourceRunId = optionalString(row, "source_run_id");
+function operationBoundaryFromRow(
+  row: SqlRow,
+): WorkflowOperationBoundaryRecord {
+  const sourceRunId = optionalString(row, "replay_source_run_id");
   return {
     operationId: requiredString(row, "operation_id"),
     runId: requiredString(row, "run_id"),
@@ -11432,40 +9242,70 @@ function scopeCallFromRow(row: SqlRow): WorkflowScopeCallRecord {
     previousCallKey: requiredString(row, "previous_call_key"),
     semanticKey: requiredString(row, "semantic_key"),
     callKey: requiredString(row, "call_key"),
-    outcome: requiredString(row, "outcome") as WorkflowScopeCallRecord["outcome"],
-    completionAuthority: requiredString(row, "completion_authority") as WorkflowScopeCallRecord["completionAuthority"],
-    replayPolicy: requiredString(row, "replay_policy") as WorkflowScopeCallRecord["replayPolicy"],
+    outcome: requiredString(row, "status") === "completed"
+      ? "success"
+      : "failure",
+    completionAuthority: requiredString(row, "completion_authority") as WorkflowOperationBoundaryRecord["completionAuthority"],
+    replayPolicy: requiredString(row, "replay_policy") as WorkflowOperationBoundaryRecord["replayPolicy"],
     resultHash: requiredString(row, "result_hash"),
-    ...(optionalString(row, "post_workspace_checkpoint_id") ? {
-      postWorkspaceCheckpointId: optionalString(row, "post_workspace_checkpoint_id")!,
+    ...(optionalString(row, "checkpoint_id") ? {
+      checkpointId: optionalString(row, "checkpoint_id")!,
     } : {}),
     ...(sourceRunId ? {
       replay: {
         sourceRunId,
-        sourceOperationId: requiredString(row, "source_operation_id"),
-        sourceScopePath: requiredString(row, "source_scope_path"),
-        sourceCursor: requiredNumber(row, "source_cursor"),
-        sourceCallKey: requiredString(row, "source_call_key"),
+        sourceOperationId: requiredString(
+          row,
+          "replay_source_operation_id",
+        ),
+        sourceScopePath: requiredString(
+          row,
+          "replay_source_scope_path",
+        ),
+        sourceCursor: requiredNumber(row, "replay_source_cursor"),
+        sourceCallKey: requiredString(row, "replay_source_call_key"),
       },
     } : {}),
-    committedAt: requiredString(row, "committed_at"),
+    committedAt: requiredString(row, "ended_at"),
   };
 }
 
-function effectSettlementFromRow(row: SqlRow): WorkflowEffectSettlementRecord {
-  const outcome = requiredString(row, "outcome") as WorkflowEffectSettlementRecord["outcome"];
+function effectSettlementFromOperationRow(
+  row: SqlRow,
+): WorkflowEffectSettlementRecord {
+  const outcome = requiredString(
+    row,
+    "settlement_outcome",
+  ) as WorkflowEffectSettlementRecord["outcome"];
   return {
     operationId: requiredString(row, "operation_id"),
     runId: requiredString(row, "run_id"),
-    semanticKey: requiredString(row, "semantic_key"),
+    semanticKey: requiredString(row, "settlement_semantic_key"),
     outcome,
-    completionAuthority: requiredString(row, "completion_authority") as WorkflowEffectSettlementRecord["completionAuthority"],
-    replayPolicy: requiredString(row, "replay_policy") as WorkflowEffectSettlementRecord["replayPolicy"],
-    ...(outcome === "success" ? { result: jsonColumnRequired<JsonValue>(row, "result_json") } : {}),
-    ...(outcome === "failure" ? { failure: jsonColumnRequired<JsonObject>(row, "failure_json") } : {}),
-    ...(optionalString(row, "post_workspace_checkpoint_id") ? {
-      postWorkspaceCheckpointId: optionalString(row, "post_workspace_checkpoint_id")!,
-    } : {}),
+    completionAuthority: requiredString(
+      row,
+      "settlement_completion_authority",
+    ) as WorkflowEffectSettlementRecord["completionAuthority"],
+    replayPolicy: requiredString(
+      row,
+      "settlement_replay_policy",
+    ) as WorkflowEffectSettlementRecord["replayPolicy"],
+    ...(outcome === "success"
+      ? {
+          result: jsonColumnRequired<JsonValue>(
+            row,
+            "result_json",
+          ),
+        }
+      : {}),
+    ...(outcome === "failure"
+      ? {
+          failure: jsonColumnRequired<JsonObject>(
+            row,
+            "failure_json",
+          ),
+        }
+      : {}),
     settledAt: requiredString(row, "settled_at"),
   };
 }
@@ -11541,6 +9381,10 @@ function agentHandoffFromRow(row: SqlRow): WorkflowAgentHandoffRecord {
     instructionHash: requiredString(row, "instruction_hash"),
     outputSchemaHash: requiredString(row, "output_schema_hash"),
     finishSchemaHash: requiredString(row, "finish_schema_hash"),
+    evidenceIndexHash: requiredString(row, "evidence_index_hash"),
+    ...(optionalString(row, "checkpoint_id")
+      ? { checkpointId: optionalString(row, "checkpoint_id")! }
+      : {}),
     output: jsonColumnRequired<JsonObject>(row, "output_json"),
     outputHash: requiredString(row, "output_hash"),
     handoff: requiredString(row, "handoff"),
@@ -11557,6 +9401,12 @@ function scopeWorkspaceFromRow(row: SqlRow): WorkflowScopeWorkspaceRecord {
     objectId: requiredString(row, "object_id"),
     ...(optionalString(row, "fork_checkpoint_id")
       ? { forkCheckpointId: optionalString(row, "fork_checkpoint_id")! }
+      : {}),
+    ...(optionalString(row, "current_checkpoint_id")
+      ? {
+          currentCheckpointId:
+            optionalString(row, "current_checkpoint_id")!,
+        }
       : {}),
     state: requiredString(row, "state") as WorkflowScopeWorkspaceRecord["state"],
     authorityHash: requiredString(row, "authority_hash"),
@@ -11818,292 +9668,6 @@ function subvolumeObjectFromRow(row: SqlRow): WorkflowSubvolumeObjectRecord {
   };
 }
 
-function workspaceCheckpointFromRow(row: SqlRow): WorkflowWorkspaceCheckpointRecord {
-  return {
-    checkpointId: requiredString(row, "checkpoint_id"),
-    runId: requiredString(row, "run_id"),
-    operationId: requiredString(row, "operation_id"),
-    workspaceId: requiredString(row, "workspace_id"),
-    sourceEpoch: requiredNumber(row, "source_epoch"),
-    sourceObjectId: requiredString(row, "source_object_id"),
-    mutationHead: requiredString(row, "mutation_head"),
-    checkpointObjectId: requiredString(row, "checkpoint_object_id"),
-    ...(optionalString(row, "lineage_hash") ? { lineageHash: optionalString(row, "lineage_hash")! } : {}),
-    ...(optionalString(row, "write_scope_hash") ? { writeScopeHash: optionalString(row, "write_scope_hash")! } : {}),
-    createdAt: requiredString(row, "created_at"),
-  };
-}
-
-function candidateWorkspaceFromRow(row: SqlRow): WorkflowCandidateWorkspaceRecord {
-  const failure = jsonColumn<JsonObject>(row, "failure_json");
-  return {
-    workspaceId: requiredString(row, "workspace_id"),
-    runId: requiredString(row, "run_id"),
-    candidateOperationId: requiredString(row, "candidate_operation_id"),
-    bodyScopeId: requiredString(row, "body_scope_id"),
-    ...(optionalString(row, "parent_candidate_id") ? { parentCandidateId: optionalString(row, "parent_candidate_id")! } : {}),
-    state: requiredString(row, "state") as WorkflowCandidateWorkspaceRecord["state"],
-    baseObjectId: requiredString(row, "base_object_id"),
-    baseLineageHash: requiredString(row, "base_lineage_hash"),
-    inheritedMutationHead: requiredString(row, "inherited_mutation_head"),
-    writeScope: jsonColumnRequired<JsonValue>(row, "write_scope_json"),
-    writeScopeHash: requiredString(row, "write_scope_hash"),
-    initialActionId: requiredString(row, "initial_action_id"),
-    initialObjectId: requiredString(row, "initial_object_id"),
-    ...(failure ? { failure } : {}),
-    createdAt: requiredString(row, "created_at"),
-    ...(optionalString(row, "ended_at") ? { endedAt: optionalString(row, "ended_at")! } : {}),
-  };
-}
-
-function workspaceEpochFromRow(row: SqlRow): WorkflowWorkspaceEpochRecord {
-  const failure = jsonColumn<JsonObject>(row, "failure_json");
-  return {
-    workspaceId: requiredString(row, "workspace_id"),
-    epoch: requiredNumber(row, "epoch"),
-    runId: requiredString(row, "run_id"),
-    objectId: requiredString(row, "object_id"),
-    baseObjectId: requiredString(row, "base_object_id"),
-    inheritedMutationHead: requiredString(row, "inherited_mutation_head"),
-    currentMutationHead: requiredString(row, "current_mutation_head"),
-    state: requiredString(row, "state") as WorkflowWorkspaceEpochRecord["state"],
-    ...(failure ? { failure } : {}),
-    createdAt: requiredString(row, "created_at"),
-    ...(optionalString(row, "ended_at")
-      ? { endedAt: optionalString(row, "ended_at")! }
-      : {}),
-  };
-}
-
-function workspaceMutationFromRow(
-  row: SqlRow,
-): WorkflowWorkspaceMutationRecord {
-  const failure = jsonColumn<JsonObject>(row, "failure_json");
-  return {
-    mutationId: requiredString(row, "mutation_id"),
-    runId: requiredString(row, "run_id"),
-    workspaceId: requiredString(row, "workspace_id"),
-    epoch: requiredNumber(row, "epoch"),
-    executionId: requiredString(row, "execution_id"),
-    attemptId: requiredString(row, "attempt_id"),
-    toolCallId: requiredString(row, "tool_call_id"),
-    toolName: requiredString(
-      row,
-      "tool_name",
-    ) as WorkflowWorkspaceMutationRecord["toolName"],
-    requestHash: requiredString(row, "request_hash"),
-    parentHead: requiredString(row, "parent_head"),
-    resultHead: requiredString(row, "result_head"),
-    path: requiredString(row, "path"),
-    steps: jsonColumnRequired<JsonValue>(row, "steps_json"),
-    beforeFingerprint: jsonColumnRequired<JsonObject>(
-      row,
-      "before_fingerprint_json",
-    ),
-    beforeFingerprintHash: requiredString(
-      row,
-      "before_fingerprint_hash",
-    ),
-    afterFingerprint: jsonColumnRequired<JsonObject>(
-      row,
-      "after_fingerprint_json",
-    ),
-    afterFingerprintHash: requiredString(row, "after_fingerprint_hash"),
-    ...(optionalString(row, "postimage_path")
-      ? { postimagePath: optionalString(row, "postimage_path")! }
-      : {}),
-    response: jsonColumnRequired<JsonValue>(row, "response_json"),
-    responseHash: requiredString(row, "response_hash"),
-    state: requiredString(
-      row,
-      "state",
-    ) as WorkflowWorkspaceMutationRecord["state"],
-    ...(failure ? { failure } : {}),
-    intentAt: requiredString(row, "intent_at"),
-    ...(optionalString(row, "committed_at")
-      ? { committedAt: optionalString(row, "committed_at")! }
-      : {}),
-    ...(optionalString(row, "quarantined_at")
-      ? { quarantinedAt: optionalString(row, "quarantined_at")! }
-      : {}),
-  };
-}
-
-function candidatePathStateFromRow(
-  row: SqlRow,
-): WorkflowCandidatePathStateRecord {
-  return {
-    ordinal: requiredNumber(row, "ordinal"),
-    path: requiredString(row, "path"),
-    launchFingerprint: jsonColumnRequired<JsonObject>(
-      row,
-      "launch_fingerprint_json",
-    ),
-    launchFingerprintHash: requiredString(row, "launch_fingerprint_hash"),
-    finalFingerprint: jsonColumnRequired<JsonObject>(
-      row,
-      "final_fingerprint_json",
-    ),
-    finalFingerprintHash: requiredString(row, "final_fingerprint_hash"),
-    lastMutationId: requiredString(row, "last_mutation_id"),
-  };
-}
-
-function candidateDispositionFromRow(row: SqlRow): WorkflowCandidateDispositionRecord {
-  const reason = jsonColumn<JsonObject>(row, "reason_json");
-  return {
-    candidateId: requiredString(row, "candidate_id"),
-    runId: requiredString(row, "run_id"),
-    ...(optionalString(row, "operation_id") ? { operationId: optionalString(row, "operation_id")! } : {}),
-    disposition: requiredString(row, "disposition") as WorkflowCandidateDispositionRecord["disposition"],
-    authorityHash: requiredString(row, "authority_hash"),
-    ...(optionalString(row, "verification_id") ? { verificationId: optionalString(row, "verification_id")! } : {}),
-    ...(optionalString(row, "measurement_id") ? { measurementId: optionalString(row, "measurement_id")! } : {}),
-    ...(reason ? { reason } : {}),
-    disposedAt: requiredString(row, "disposed_at"),
-  };
-}
-
-function candidateMeasurementFromRow(row: SqlRow): WorkflowCandidateMeasurementRecord {
-  return {
-    measurementId: requiredString(row, "measurement_id"),
-    runId: requiredString(row, "run_id"),
-    candidateId: requiredString(row, "candidate_id"),
-    operationId: requiredString(row, "operation_id"),
-    bindingHash: requiredString(row, "binding_hash"),
-    status: requiredString(row, "status") as WorkflowCandidateMeasurementRecord["status"],
-    createdAt: requiredString(row, "created_at"),
-    ...(optionalString(row, "finalized_at") ? { finalizedAt: optionalString(row, "finalized_at")! } : {}),
-  };
-}
-
-function metricSetFromRow(row: SqlRow): WorkflowMetricSetRecord {
-  return {
-    metricSetId: requiredString(row, "metric_set_id"),
-    runId: requiredString(row, "run_id"),
-    authorityId: requiredString(row, "authority_id"),
-    sourceSite: requiredString(row, "source_site"),
-    occurrence: requiredNumber(row, "occurrence"),
-    policy: jsonColumnRequired<JsonObject>(row, "policy_json"),
-    policyHash: requiredString(row, "policy_hash"),
-    sampling: jsonColumnRequired<JsonObject>(row, "sampling_json"),
-    samplingHash: requiredString(row, "sampling_hash"),
-    states: jsonColumnRequired<JsonValue>(row, "states_json") as unknown as PersistedMetricState[],
-    stateHash: requiredString(row, "state_hash"),
-    createdAt: requiredString(row, "created_at"),
-    updatedAt: requiredString(row, "updated_at"),
-  };
-}
-
-function measurementFromRow(row: SqlRow): WorkflowMeasurementRecord {
-  return {
-    measurementId: requiredString(row, "measurement_id"),
-    runId: requiredString(row, "run_id"),
-    operationId: requiredString(row, "operation_id"),
-    metricSetId: requiredString(row, "metric_set_id"),
-    profile: jsonColumnRequired<JsonValue>(row, "profile_json") as unknown as WorkflowMeasurementRecord["profile"],
-    profileHash: requiredString(row, "profile_hash"),
-    commandHash: requiredString(row, "command_hash"),
-    environment: jsonColumnRequired<JsonObject>(row, "environment_json"),
-    environmentHash: requiredString(row, "environment_hash"),
-    workspaceObjectId: requiredString(row, "workspace_object_id"),
-    workspaceAuthorityHash: requiredString(row, "workspace_authority_hash"),
-    ...(optionalString(row, "candidate_id") ? { candidateId: optionalString(row, "candidate_id")! } : {}),
-    bindingHash: requiredString(row, "binding_hash"),
-    delta: jsonColumnRequired<JsonValue>(row, "delta_json") as unknown as WorkflowMeasurementRecord["delta"],
-    observations: jsonColumnRequired<JsonObject>(row, "observations_json"),
-    artifactDigest: requiredString(row, "artifact_digest"),
-    ...(optionalString(row, "diagnostics_artifact_digest") ? {
-      diagnosticsArtifactDigest: optionalString(row, "diagnostics_artifact_digest")!,
-    } : {}),
-    samples: jsonColumnRequired<JsonValue>(row, "samples_json") as unknown as WorkflowMeasurementSampleRecord[],
-    createdAt: requiredString(row, "created_at"),
-  };
-}
-
-function experimentFromRow(row: SqlRow): WorkflowExperimentRecord {
-  return {
-    experimentId: requiredString(row, "experiment_id"),
-    runId: requiredString(row, "run_id"),
-    operationId: requiredString(row, "operation_id"),
-    candidateId: requiredString(row, "candidate_id"),
-    measurementId: requiredString(row, "measurement_id"),
-    disposition: requiredString(row, "disposition") as WorkflowExperimentRecord["disposition"],
-    learned: requiredString(row, "learned"),
-    bindingHash: requiredString(row, "binding_hash"),
-    artifactDigest: requiredString(row, "artifact_digest"),
-    createdAt: requiredString(row, "created_at"),
-  };
-}
-
-function candidateVerificationFromRow(row: SqlRow): WorkflowCandidateVerificationRecord {
-  return {
-    verificationId: requiredString(row, "verification_id"),
-    runId: requiredString(row, "run_id"),
-    candidateId: requiredString(row, "candidate_id"),
-    operationId: requiredString(row, "operation_id"),
-    status: requiredString(row, "status") as WorkflowCandidateVerificationRecord["status"],
-    bindingHash: requiredString(row, "binding_hash"),
-    evidenceHash: requiredString(row, "evidence_hash"),
-    artifactDigest: requiredString(row, "artifact_digest"),
-    createdAt: requiredString(row, "created_at"),
-  };
-}
-
-function candidateApplyFromRow(row: SqlRow): WorkflowCandidateApplyRecord {
-  return {
-    receiptId: requiredString(row, "receipt_id"),
-    runId: requiredString(row, "run_id"),
-    candidateId: requiredString(row, "candidate_id"),
-    operationId: requiredString(row, "operation_id"),
-    approvalId: requiredString(row, "approval_id"),
-    preApplyObjectId: requiredString(row, "pre_apply_object_id"),
-    verificationBindingHash: requiredString(row, "verification_binding_hash"),
-    authorityHash: requiredString(row, "authority_hash"),
-    appliedAt: requiredString(row, "applied_at"),
-  };
-}
-
-function candidateDispositionSemantic(
-  candidate: WorkflowCandidateRecord,
-  disposition: WorkflowCandidateDispositionRecord["disposition"],
-  reason: JsonObject | undefined,
-  verification: WorkflowCandidateVerificationRecord | undefined,
-  measurement: WorkflowCandidateMeasurementRecord | undefined,
-): JsonObject {
-  return {
-    candidateId: candidate.candidateId,
-    candidateObjectId: candidate.finalObjectId,
-    candidateMutationHead: candidate.mutationHead,
-    candidateLineageHash: candidate.lineageHash,
-    candidateWriteScopeHash: candidate.writeScopeHash,
-    disposition,
-    ...(verification ? {
-      verificationId: verification.verificationId,
-      verificationBindingHash: verification.bindingHash,
-    } : {}),
-    ...(measurement ? {
-      measurementId: measurement.measurementId,
-      measurementBindingHash: measurement.bindingHash,
-    } : {}),
-    ...(reason ? { reason } : {}),
-  };
-}
-
-function candidateApplyAuthority(
-  candidate: WorkflowCandidateRecord,
-  apply: WorkflowCandidateApplyRecord,
-): string {
-  return stableHash({
-    candidateId: candidate.candidateId,
-    approvalId: apply.approvalId,
-    receiptId: apply.receiptId,
-    preApplyObjectId: apply.preApplyObjectId,
-    verificationBindingHash: apply.verificationBindingHash,
-    changedPaths: candidate.changedPaths,
-  });
-}
-
 function assertCreateOptions(
   options: CreateWorkflowRunDatabaseOptions,
   origin: WorkflowLaunchOrigin,
@@ -12233,8 +9797,8 @@ function assertClaimInput(input: ClaimWorkflowOperationInput): void {
   assertNonNegativeInteger(input.cursor, "workflow operation cursor");
   if (input.cursor > 999_999) throw new TypeError("Workflow operation cursor exceeds path bound");
   if (!new Set<WorkflowOperationKind>([
-    "parallel", "map", "agent", "command", "ask", "measure", "candidate",
-    "verify", "accept", "reject", "record-experiment", "apply",
+    "parallel", "map", "agent", "command", "ask", "measure",
+    "record-experiment",
   ]).has(input.kind)) throw new TypeError("Invalid workflow operation kind");
   assertSourceSite(input.sourceSite);
   if (input.descriptorSourceSite) assertSourceSite(input.descriptorSourceSite);
@@ -12258,7 +9822,7 @@ function assertSettleEffectInput(input: SettleWorkflowEffectInput): void {
   assertHash(input.semanticKey, "workflow settlement semantic key");
   if (!new Set(["success", "failure"]).has(input.outcome)
     || !new Set(["finish-work", "host-effect"]).has(input.completionAuthority)
-    || !new Set(["immutable", "workspace", "never"]).has(input.replayPolicy)) {
+    || !new Set(["immutable", "never"]).has(input.replayPolicy)) {
     throw new TypeError("Invalid workflow effect settlement policy");
   }
   if ((input.outcome === "success") !== Object.prototype.hasOwnProperty.call(input, "result")
@@ -12267,12 +9831,6 @@ function assertSettleEffectInput(input: SettleWorkflowEffectInput): void {
   }
   if (input.outcome === "failure" && input.replayPolicy !== "never") {
     throw new TypeError("Failed workflow settlements must never be replayable");
-  }
-  if ((input.replayPolicy === "workspace") !== Boolean(input.postWorkspaceCheckpointId)) {
-    throw new TypeError("Workflow workspace settlement requires exactly one post-workspace checkpoint");
-  }
-  if (input.postWorkspaceCheckpointId) {
-    assertIdentifier(input.postWorkspaceCheckpointId, "workflow settlement checkpoint id");
   }
   canonicalJsonValue(input.outcome === "success" ? input.result! : input.failure!, jsonLimits());
   assertIsoDate(input.at, "workflow effect settlement time");
@@ -12286,7 +9844,6 @@ function sameEffectSettlement(
     && current.outcome === input.outcome
     && current.completionAuthority === input.completionAuthority
     && current.replayPolicy === input.replayPolicy
-    && current.postWorkspaceCheckpointId === input.postWorkspaceCheckpointId
     && stableHash(current.outcome === "success" ? current.result! : current.failure!)
       === stableHash(input.outcome === "success" ? input.result! : input.failure!);
 }
@@ -12299,21 +9856,13 @@ function assertCompleteCallInput(input: CompleteWorkflowCallInput): void {
   assertHash(input.callKey, "workflow call key");
   if (!new Set(["success", "failure"]).has(input.outcome)
     || !new Set(["finish-work", "host-effect", "structural-join"]).has(input.completionAuthority)
-    || !new Set(["immutable", "workspace", "never"]).has(input.replayPolicy)) {
+    || !new Set(["immutable", "never"]).has(input.replayPolicy)) {
     throw new TypeError("Invalid workflow call policy");
   }
   if ((input.outcome === "success") !== Object.prototype.hasOwnProperty.call(input, "result")
     || (input.outcome === "failure") !== Object.prototype.hasOwnProperty.call(input, "failure")) {
     throw new TypeError("Workflow call requires exactly its success result or failure");
   }
-  if (input.postWorkspaceCheckpointId) assertIdentifier(input.postWorkspaceCheckpointId, "workflow checkpoint id");
-  if (input.replayPolicy === "workspace" && !input.postWorkspaceCheckpointId) {
-    throw new TypeError("Workflow workspace call requires a post-workspace checkpoint");
-  }
-  if (input.replayPolicy !== "workspace" && input.postWorkspaceCheckpointId) {
-    throw new TypeError("Only workflow workspace calls may bind a post-workspace checkpoint");
-  }
-  if (input.workspaceCheckpoint) assertWorkspaceCheckpoint(input.workspaceCheckpoint);
   const artifactKeys = new Set<string>();
   for (const link of input.artifacts ?? []) {
     if (!new Set(["input", "output", "evidence", "progress"]).has(link.role)) {
@@ -12343,13 +9892,15 @@ function assertCompleteStructuralJoinInput(input: CompleteWorkflowStructuralJoin
     completionAuthority: "structural-join",
     replayPolicy: "immutable",
   });
-  if (!new Set(["parallel", "map", "candidate"]).has(input.kind)) throw new TypeError("Invalid workflow join kind");
+  if (!new Set(["parallel", "map"]).has(input.kind)) {
+    throw new TypeError("Invalid workflow join kind");
+  }
   assertHash(input.policyHash, "workflow structural policy hash");
   assertHash(input.joinKey, "workflow structural join key");
   if (!Array.isArray(input.outputOrder) || !Array.isArray(input.lanes)) throw new TypeError("Invalid workflow structural lanes");
-  for (const key of input.outputOrder) assertLaneOrCandidateKey(key);
+  for (const key of input.outputOrder) assertLaneKey(key);
   for (const lane of input.lanes) {
-    assertLaneOrCandidateKey(lane.laneKey);
+    assertLaneKey(lane.laneKey);
     assertIdentifier(lane.scopeId, "workflow structural lane scope id");
     assertHash(lane.terminalKey, "workflow structural lane terminal key");
     if (!new Set(["success", "failure", "cancelled"]).has(lane.outcome)) throw new TypeError("Invalid structural lane outcome");
@@ -12363,7 +9914,7 @@ function assertCompleteStructuralFailureInput(input: CompleteWorkflowStructuralF
     completionAuthority: "structural-join",
     replayPolicy: "never",
   });
-  if (!new Set(["parallel", "map", "candidate"]).has(input.kind)) {
+  if (!new Set(["parallel", "map"]).has(input.kind)) {
     throw new TypeError("Invalid workflow failed join kind");
   }
   assertHash(input.policyHash, "workflow failed structural policy hash");
@@ -12371,9 +9922,9 @@ function assertCompleteStructuralFailureInput(input: CompleteWorkflowStructuralF
   if (!Array.isArray(input.outputOrder) || !Array.isArray(input.lanes)) {
     throw new TypeError("Invalid workflow failed structural lanes");
   }
-  for (const key of input.outputOrder) assertLaneOrCandidateKey(key);
+  for (const key of input.outputOrder) assertLaneKey(key);
   for (const lane of input.lanes) {
-    assertLaneOrCandidateKey(lane.laneKey);
+    assertLaneKey(lane.laneKey);
     assertIdentifier(lane.scopeId, "workflow failed structural lane scope id");
     assertHash(lane.terminalKey, "workflow failed structural lane terminal key");
     if (!new Set(["success", "failure", "cancelled"]).has(lane.outcome)) {
@@ -12386,17 +9937,17 @@ function assertChildScopeSpecs(specs: readonly CreateWorkflowChildScopeSpec[]): 
   if (!Array.isArray(specs) || specs.length > 1_024) throw new TypeError("Invalid workflow child scope count");
   const keys = new Set<string>();
   for (const spec of specs) {
-    if (!new Set(["parallel-branch", "map-item", "candidate-body"]).has(spec.kind)) {
+    if (!new Set(["parallel-branch", "map-item"]).has(spec.kind)) {
       throw new TypeError("Invalid workflow child scope kind");
     }
-    if (spec.kind === "candidate-body") {
-      if (spec.laneKey !== undefined) throw new TypeError("Candidate body scope cannot have a lane key");
-    } else {
-      if (spec.laneKey === undefined) throw new TypeError("Concurrent child scope requires a lane key");
-      assertLaneKey(spec.laneKey);
-      if (keys.has(spec.laneKey)) throw new TypeError(`Duplicate workflow child lane ${spec.laneKey}`);
-      keys.add(spec.laneKey);
+    if (spec.laneKey === undefined) {
+      throw new TypeError("Concurrent child scope requires a lane key");
     }
+    assertLaneKey(spec.laneKey);
+    if (keys.has(spec.laneKey)) {
+      throw new TypeError(`Duplicate workflow child lane ${spec.laneKey}`);
+    }
+    keys.add(spec.laneKey);
     assertHash(spec.seedKey, "workflow child scope seed");
   }
 }
@@ -12407,11 +9958,8 @@ function assertChildKinds(
 ): void {
   const expected = ownerKind === "parallel"
     ? "parallel-branch"
-    : ownerKind === "map"
-      ? "map-item"
-      : "candidate-body";
-  if (specs.some((spec) => spec.kind !== expected)
-    || (ownerKind === "candidate" && specs.length !== 1)) {
+    : "map-item";
+  if (specs.some((spec) => spec.kind !== expected)) {
     throw state(`${ownerKind} operation received incompatible child scopes`);
   }
 }
@@ -12430,102 +9978,6 @@ function assertExistingChildScopes(
       throw state(`Child scope ${index} for ${owner.path} changed identity`);
     }
   }
-}
-
-function assertCreateCandidateWorkspaceInput(input: CreateCandidateWorkspaceInput): void {
-  assertPositiveRevision(input.expectedRevision);
-  assertIdentifier(input.workspaceId, "workflow candidate workspace id");
-  assertIdentifier(input.candidateOperationId, "workflow candidate operation id");
-  assertIdentifier(input.bodyScopeId, "workflow candidate body scope id");
-  if (input.parentCandidateId) assertIdentifier(input.parentCandidateId, "workflow parent candidate id");
-  assertSubvolumeObjectId(input.baseObjectId);
-  assertHash(input.baseLineageHash, "workflow candidate base lineage hash");
-  assertHash(input.inheritedMutationHead, "workflow candidate inherited mutation head");
-  canonicalJsonValue(input.writeScope, jsonLimits());
-  assertHash(input.writeScopeHash, "workflow candidate write scope hash");
-  assertSubvolumeActionId(input.initialActionId);
-  assertSubvolumeObjectId(input.initialObjectId);
-  assertIsoDate(input.at, "workflow candidate workspace time");
-}
-
-function assertFreezeCandidateInput(input: FreezeCandidateInput): void {
-  assertPositiveRevision(input.expectedRevision);
-  assertIdentifier(input.workspaceId, "workflow candidate workspace id");
-  assertHash(input.bodyTerminalKey, "workflow candidate body terminal key");
-  assertSubvolumeObjectId(input.finalObjectId);
-  assertHash(input.mutationHead, "workflow candidate mutation head");
-  assertHash(input.lineageHash, "workflow candidate lineage hash");
-  canonicalJsonValue(input.output, jsonLimits());
-  assertHash(input.authorityArtifactDigest, "workflow candidate authority digest");
-  assertHash(input.changesArtifactDigest, "workflow candidate changes digest");
-  assertCandidatePathStates(input.pathStates);
-  assertIsoDate(input.at, "workflow candidate freeze time");
-}
-
-function assertCandidatePathStates(
-  pathStates: WorkflowCandidatePathStateRecord[],
-): void {
-  if (!Array.isArray(pathStates) || pathStates.length > 10_000) {
-    throw new TypeError("Invalid workflow candidate path states");
-  }
-  const sorted = pathStates.map(state => state.path).sort((left, right) =>
-    Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8")));
-  if (new Set(sorted).size !== sorted.length
-    || sorted.some((entry, index) => entry !== pathStates[index]?.path)) {
-    throw new TypeError("Workflow candidate path states must be unique and sorted");
-  }
-  for (let ordinal = 0; ordinal < pathStates.length; ordinal++) {
-    const state = pathStates[ordinal]!;
-    if (state.ordinal !== ordinal) {
-      throw new TypeError("Workflow candidate path-state ordinals are invalid");
-    }
-    assertSemanticPath(state.path);
-    canonicalJsonValue(state.launchFingerprint, jsonLimits());
-    canonicalJsonValue(state.finalFingerprint, jsonLimits());
-    if (state.launchFingerprintHash !== stableHash(state.launchFingerprint)
-      || state.finalFingerprintHash !== stableHash(state.finalFingerprint)) {
-      throw new TypeError("Workflow candidate path fingerprint is invalid");
-    }
-    assertIdentifier(state.lastMutationId, "workflow candidate last mutation id");
-  }
-}
-
-function assertDisposeCandidateInput(input: DisposeCandidateInput): void {
-  assertPositiveRevision(input.expectedRevision);
-  assertIdentifier(input.candidateId, "workflow candidate id");
-  if (input.operationId) assertIdentifier(input.operationId, "workflow disposition operation id");
-  if (input.measurementId) assertIdentifier(input.measurementId, "workflow disposition measurement id");
-  if ("verificationId" in input && input.verificationId) {
-    assertIdentifier(input.verificationId, "workflow disposition verification id");
-  }
-  if ("reason" in input) canonicalJsonValue(input.reason, jsonLimits());
-  assertIsoDate(input.at, "workflow candidate disposition time");
-}
-
-function assertVerificationRecord(
-  verification: Omit<WorkflowCandidateVerificationRecord, "runId">,
-): void {
-  assertIdentifier(verification.verificationId, "workflow verification id");
-  assertIdentifier(verification.candidateId, "workflow candidate id");
-  assertIdentifier(verification.operationId, "workflow verification operation id");
-  if (!new Set(["passed", "failed", "blocked"]).has(verification.status)) {
-    throw new TypeError("Invalid workflow verification status");
-  }
-  assertHash(verification.bindingHash, "workflow verification binding hash");
-  assertHash(verification.evidenceHash, "workflow verification evidence hash");
-  assertHash(verification.artifactDigest, "workflow verification artifact digest");
-  assertIsoDate(verification.createdAt, "workflow verification time");
-}
-
-function assertCandidateApplyRecord(apply: Omit<WorkflowCandidateApplyRecord, "runId">): void {
-  assertIdentifier(apply.receiptId, "workflow apply receipt id");
-  assertIdentifier(apply.candidateId, "workflow apply candidate id");
-  assertIdentifier(apply.operationId, "workflow apply operation id");
-  assertIdentifier(apply.approvalId, "workflow approval id");
-  assertSubvolumeObjectId(apply.preApplyObjectId);
-  assertHash(apply.verificationBindingHash, "workflow apply verification binding hash");
-  assertHash(apply.authorityHash, "workflow apply authority hash");
-  assertIsoDate(apply.appliedAt, "workflow apply time");
 }
 
 function assertArtifactRecord(artifact: WorkflowArtifactRecord): void {
@@ -12559,7 +10011,7 @@ function assertAttemptRecord(attempt: WorkflowAttemptRecord): void {
   assertIdentifier(attempt.runId, "workflow attempt run id");
   assertIdentifier(attempt.operationId, "workflow attempt operation id");
   assertPositiveInteger(attempt.number, "workflow attempt number");
-  if (!new Set(["agent", "command", "measurement", "verification", "apply"]).has(attempt.effect)
+  if (!new Set(["agent", "command"]).has(attempt.effect)
     || !new Set(["running", "waiting", "completed", "failed", "stopped", "cancelled"]).has(attempt.status)) {
     throw new TypeError("Invalid workflow attempt kind or status");
   }
@@ -12743,7 +10195,7 @@ function assertControlRequestRecord(request: WorkflowControlRequestRecord): void
   assertIdentifier(request.requestId, "workflow control request id");
   assertIdentifier(request.runId, "workflow control request run id");
   if (!new Set([
-    "pause", "resume", "stop", "stop-effect", "ask-response", "apply-approve", "apply-reject",
+    "pause", "resume", "stop", "stop-effect", "ask-response",
   ]).has(request.kind)) throw new TypeError("Workflow control request kind is invalid");
   if (request.targetId) assertIdentifier(request.targetId, "workflow control target id");
   if (request.challengeHash) assertHash(request.challengeHash, "workflow control challenge hash");
@@ -12761,7 +10213,7 @@ function assertHumanInteractionRequest(input: WorkflowHumanInteractionRequest): 
   assertPositiveRevision(input.expectedRevision);
   assertIdentifier(input.interactionId, "workflow human interaction id");
   assertIdentifier(input.operationId, "workflow human operation id");
-  if (input.kind !== "ask" && input.kind !== "apply") {
+  if (input.kind !== "ask") {
     throw new TypeError("Workflow human interaction kind is invalid");
   }
   assertHash(input.challengeHash, "workflow human challenge hash");
@@ -12797,83 +10249,6 @@ function assertSubvolumeActionId(value: string): void {
 function assertProjectId(value: string): void {
   if (typeof value !== "string" || !BTRFS_PROJECT_ID.test(value)) {
     throw new TypeError("Invalid Btrfs project id");
-  }
-}
-
-function assertWorkspaceMutationId(value: string): void {
-  if (typeof value !== "string" || !WORKSPACE_MUTATION_ID.test(value)) {
-    throw new TypeError("Invalid workflow workspace mutation id");
-  }
-}
-
-function assertBeginWorkspaceMutation(
-  input: BeginWorkflowWorkspaceMutationInput,
-): void {
-  assertWorkspaceMutationId(input.mutationId);
-  assertIdentifier(input.workspaceId, "workflow mutation workspace id");
-  assertPositiveInteger(input.epoch, "workflow mutation epoch");
-  assertIdentifier(input.executionId, "workflow mutation execution id");
-  assertIdentifier(input.attemptId, "workflow mutation attempt id");
-  if (!isAgentToolCallId(input.toolCallId)) {
-    throw new TypeError("Invalid workflow mutation tool call id");
-  }
-  if (!new Set(["edit", "write", "delete_file"]).has(input.toolName)) {
-    throw new TypeError("Invalid workflow mutation tool name");
-  }
-  assertHash(input.requestHash, "workflow mutation request hash");
-  assertHash(input.parentHead, "workflow mutation parent head");
-  assertHash(input.resultHead, "workflow mutation result head");
-  assertSemanticPath(input.path);
-  canonicalJsonValue(input.steps, jsonLimits());
-  canonicalJsonValue(input.beforeFingerprint, jsonLimits());
-  canonicalJsonValue(input.afterFingerprint, jsonLimits());
-  const beforeFingerprintHash = stableHash(input.beforeFingerprint);
-  const afterFingerprintHash = stableHash(input.afterFingerprint);
-  if (input.resultHead !== workflowWorkspaceMutationHead({
-    mutationId: input.mutationId,
-    parentHead: input.parentHead,
-    requestHash: input.requestHash,
-    beforeFingerprintHash,
-    afterFingerprintHash,
-  })) {
-    throw new TypeError("Workflow mutation result head is invalid");
-  }
-  if (input.postimagePath) {
-    assertRelativeStoragePath(
-      input.postimagePath,
-      "workflow mutation postimage path",
-    );
-    if (!input.postimagePath.startsWith("mutation-blobs/")) {
-      throw new TypeError("Workflow mutation postimage is outside private storage");
-    }
-  }
-  canonicalJsonValue(input.response, jsonLimits());
-  assertIsoDate(input.intentAt, "workflow mutation intent time");
-}
-
-function assertWorkspaceMutationIdentity(
-  existing: WorkflowWorkspaceMutationRecord,
-  input: BeginWorkflowWorkspaceMutationInput,
-): void {
-  if (existing.mutationId !== input.mutationId
-    || existing.workspaceId !== input.workspaceId
-    || existing.epoch !== input.epoch
-    || existing.executionId !== input.executionId
-    || existing.attemptId !== input.attemptId
-    || existing.toolCallId !== input.toolCallId
-    || existing.toolName !== input.toolName
-    || existing.requestHash !== input.requestHash
-    || existing.parentHead !== input.parentHead
-    || existing.resultHead !== input.resultHead
-    || existing.path !== input.path
-    || stableJson(existing.steps) !== stableJson(input.steps)
-    || stableJson(existing.beforeFingerprint)
-      !== stableJson(input.beforeFingerprint)
-    || stableJson(existing.afterFingerprint)
-      !== stableJson(input.afterFingerprint)
-    || existing.postimagePath !== input.postimagePath
-    || stableJson(existing.response) !== stableJson(input.response)) {
-    throw state("Workflow workspace mutation changed identity");
   }
 }
 
@@ -13355,20 +10730,6 @@ function assertSubvolumeObjectRecord(object: WorkflowSubvolumeObjectRecord): voi
   }
 }
 
-function assertWorkspaceCheckpoint(checkpoint: WorkflowWorkspaceCheckpointRecord): void {
-  assertIdentifier(checkpoint.checkpointId, "workflow checkpoint id");
-  assertIdentifier(checkpoint.runId, "workflow checkpoint run id");
-  assertIdentifier(checkpoint.operationId, "workflow checkpoint operation id");
-  assertIdentifier(checkpoint.workspaceId, "workflow checkpoint workspace id");
-  assertPositiveInteger(checkpoint.sourceEpoch, "workflow checkpoint source epoch");
-  assertSubvolumeObjectId(checkpoint.sourceObjectId);
-  assertHash(checkpoint.mutationHead, "workflow checkpoint mutation head");
-  assertSubvolumeObjectId(checkpoint.checkpointObjectId);
-  if (checkpoint.lineageHash) assertHash(checkpoint.lineageHash, "workflow checkpoint lineage hash");
-  if (checkpoint.writeScopeHash) assertHash(checkpoint.writeScopeHash, "workflow checkpoint write scope hash");
-  assertIsoDate(checkpoint.createdAt, "workflow checkpoint time");
-}
-
 function assertRunTransitionInput(input: TransitionWorkflowRunInput): void {
   if (!new Set<WorkflowRunStatus>(["queued", "running", "waiting", "paused", "completed", "failed", "stopped"]).has(input.status)) {
     throw new TypeError("Invalid workflow run transition status");
@@ -13404,7 +10765,6 @@ function childScopePath(
   owner: WorkflowOperationRecord,
   spec: CreateWorkflowChildScopeSpec,
 ): string {
-  if (spec.kind === "candidate-body") return `${owner.path}/candidate`;
   return `${owner.path}/${spec.kind === "parallel-branch" ? "branch" : "item"}:${spec.laneKey!}`;
 }
 
@@ -13423,7 +10783,6 @@ function assertScopePath(value: string): void {
   if (segments[0] !== "run" || segments.some((segment, index) => {
     if (index === 0) return false;
     return !/^\d{6}$/u.test(segment)
-      && segment !== "candidate"
       && !/^(?:branch|item):[a-z][a-z0-9_-]{0,63}$/u.test(segment);
   })) throw new TypeError("Invalid workflow scope path");
   const tail = segments.at(-1)!;
@@ -13449,107 +10808,14 @@ function assertLaneKey(value: string): void {
   if (typeof value !== "string" || !LANE_KEY.test(value)) throw new TypeError("Invalid workflow lane key");
 }
 
-function assertLaneOrCandidateKey(value: string): void {
-  if (value !== "candidate") assertLaneKey(value);
-}
-
 function assertSourceSite(value: string): void {
   if (typeof value !== "string" || !SOURCE_SITE.test(value)) throw new TypeError("Invalid workflow source site");
-}
-
-function assertWorkflowMeasurement(input: Omit<WorkflowMeasurementRecord, "runId">): void {
-  assertIdentifier(input.measurementId, "workflow measurement id");
-  assertIdentifier(input.operationId, "workflow measurement operation id");
-  assertIdentifier(input.metricSetId, "workflow measurement metric-set id");
-  assertHash(input.profileHash, "workflow measurement profile hash");
-  assertHash(input.commandHash, "workflow measurement command hash");
-  assertHash(input.environmentHash, "workflow measurement environment hash");
-  assertSubvolumeObjectId(input.workspaceObjectId);
-  assertHash(
-    input.workspaceAuthorityHash,
-    "workflow measurement workspace authority hash",
-  );
-  assertHash(input.bindingHash, "workflow measurement binding hash");
-  assertHash(input.artifactDigest, "workflow measurement artifact digest");
-  if (input.diagnosticsArtifactDigest) {
-    assertHash(input.diagnosticsArtifactDigest, "workflow measurement diagnostics artifact digest");
-  }
-  if (input.candidateId) assertIdentifier(input.candidateId, "workflow measurement candidate id");
-  const profile = input.profile;
-  if (!profile || profile.id !== `${profile.namespace}:${profile.name}` || profile.hash !== input.profileHash) {
-    throw new TypeError("Workflow measurement profile identity is invalid");
-  }
-  const { id: _id, namespace, path: _path, hash, ...definition } = profile;
-  const normalized = normalizeMeasurementProfile(definition);
-  if (stableJson(normalized) !== stableJson(definition)
-    || stableHash({ namespace, definition }) !== hash) {
-    throw new TypeError("Workflow measurement profile snapshot is corrupt");
-  }
-  const environment = canonicalJsonValue(input.environment, jsonLimits()) as JsonObject;
-  if (stableHash(environment) !== input.environmentHash) {
-    throw new TypeError("Workflow measurement environment fingerprint is invalid");
-  }
-  const delta = normalizeMetricCohortDelta(input.delta);
-  const observations = canonicalJsonValue(input.observations, jsonLimits()) as JsonObject;
-  const expectedObservations = Object.fromEntries(delta.observations.map(value => [value.outputId, {
-    observationId: value.observationId,
-    metricId: value.metricId,
-    outputId: value.outputId,
-    value: value.value,
-    samples: value.samples,
-  }]));
-  if (stableJson(observations) !== stableJson(expectedObservations)) {
-    throw new TypeError("Workflow measurement observations differ from their cohort");
-  }
-  if (!Array.isArray(input.samples) || input.samples.length < 1) {
-    throw new TypeError("Workflow measurement samples are empty");
-  }
-  for (let ordinal = 0; ordinal < input.samples.length; ordinal++) {
-    const sample = input.samples[ordinal]!;
-    if (sample.ordinal !== ordinal || !["warmup", "sample"].includes(sample.kind)
-      || !Number.isSafeInteger(sample.sampleIndex) || sample.sampleIndex < 0
-      || !["completed", "timed-out", "output-limited", "infrastructure-failure", "cancelled"].includes(sample.status)
-      || (sample.exitCode !== null && !Number.isSafeInteger(sample.exitCode))
-      || typeof sample.timedOut !== "boolean") {
-      throw new TypeError(`Workflow measurement sample ${ordinal} is invalid`);
-    }
-    assertIdentifier(sample.executionId, `workflow measurement sample ${ordinal} execution id`);
-    assertHash(sample.stdoutArtifactDigest, `workflow measurement sample ${ordinal} stdout artifact`);
-    assertHash(sample.stderrArtifactDigest, `workflow measurement sample ${ordinal} stderr artifact`);
-    assertIsoDate(sample.startedAt, `workflow measurement sample ${ordinal} start`);
-    assertIsoDate(sample.endedAt, `workflow measurement sample ${ordinal} end`);
-    if (sample.resources) canonicalJsonValue(sample.resources, jsonLimits());
-  }
-  assertIsoDate(input.createdAt, "workflow measurement time");
-}
-
-function assertWorkflowExperiment(input: Omit<WorkflowExperimentRecord, "runId">): void {
-  assertIdentifier(input.experimentId, "workflow experiment id");
-  assertIdentifier(input.operationId, "workflow experiment operation id");
-  assertIdentifier(input.candidateId, "workflow experiment candidate id");
-  assertIdentifier(input.measurementId, "workflow experiment measurement id");
-  if (input.disposition !== "accepted" && input.disposition !== "rejected") {
-    throw new TypeError("Workflow experiment disposition is invalid");
-  }
-  assertText(input.learned, "workflow experiment lesson", 8_000);
-  if (!input.learned.trim()) throw new TypeError("Workflow experiment lesson is empty");
-  assertHash(input.bindingHash, "workflow experiment binding hash");
-  assertHash(input.artifactDigest, "workflow experiment artifact digest");
-  assertIsoDate(input.createdAt, "workflow experiment time");
 }
 
 function assertDisplayTitle(value: string): void {
   if (typeof value !== "string" || !value.trim() || Array.from(value).length > 192
     || /[\u0000-\u001f\u007f]/u.test(value)) {
     throw new TypeError("Invalid workflow operation title");
-  }
-}
-
-function assertSemanticPath(value: string): void {
-  if (typeof value !== "string" || !value || value.length > 4_096 || path.isAbsolute(value)
-    || value.split("/").some((part) => !part || part === "." || part === "..")
-    || /[\u0000-\u001f\u007f]/u.test(value)) {
-    throw new TypeError("Invalid workflow semantic project path");
   }
 }
 
@@ -13575,7 +10841,6 @@ function assertEvent(event: WorkflowRunEvent): void {
   assertEventType(event.type);
   if (event.operationId) assertIdentifier(event.operationId, "workflow event operation id");
   if (event.scopeId) assertIdentifier(event.scopeId, "workflow event scope id");
-  if (event.candidateId) assertIdentifier(event.candidateId, "workflow event candidate id");
   canonicalJsonValue(event.payload, jsonLimits());
   assertIsoDate(event.at, "workflow event time");
 }

@@ -22,26 +22,6 @@ export function renderDraftPromotionConfirmation(
   ], width, 96);
 }
 
-/** Exact apply binding. Approval text is derived from the same run projection as RPC. */
-export function renderApplyApprovalConfirmation(
-  projection: WorkflowRunProjection,
-  challengeToken: string,
-  decision: "approve" | "reject" = "approve",
-  width = 100,
-): readonly string[] {
-  const apply = projection.humanInteractions.find(item => item.kind === "apply" && item.status === "waiting");
-  if (!apply) throw new Error("Run has no waiting apply approval");
-  return bound([
-    `${decision === "approve" ? "Apply" : "Reject"} ${projection.workflowId} · run ${projection.shortRunId} · revision ${projection.revision}`,
-    `operation    ${apply.operationId}`,
-    `approval     ${apply.approvalId}`,
-    `challenge    ${challengeToken}`,
-    decision === "approve"
-      ? "This exact verified delta changes working-tree files only."
-      : "The candidate and verification remain as durable evidence.",
-  ], width, 64);
-}
-
 export function renderFlowCommandFeedback(
   value: { ok: boolean; message: string; projection?: WorkflowRunProjection; error?: { message: string } },
   width = 120,

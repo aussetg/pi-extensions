@@ -31,6 +31,11 @@ SQLite is the durable semantic authority. A workflow run contains:
 Filesystem and systemd notifications are wake-up edges only. Recovery always
 re-reads SQLite and validates physical authority.
 
+The run database has one incompatible format and no migration path.
+`operations` owns staged effects and committed causal boundaries.
+`physical_workspace_checkpoints` is the sole workspace-checkpoint authority;
+scope workspaces and graph edges reference those immutable records directly.
+
 Every agent descriptor declares only:
 
 - `access: "read" | "write"`;
@@ -75,10 +80,10 @@ evidence, and published artifacts form one agent-boundary record.
 
 ## Sequential work
 
-Sequential agents in one scope continue the same mutable W. They do not receive
-fresh candidate copies. Each boundary leaves an immutable checkpoint, so later
-agents can inspect exact predecessor state and recovery can rebind physical
-evidence.
+Sequential agents in one scope continue the same mutable W. They do not
+receive fresh workspace derivatives. Each boundary leaves an immutable
+checkpoint, so later agents can inspect exact predecessor state and recovery
+can rebind physical evidence.
 
 Read-only agents inspect the scope workspace but do not create continuation
 state.
@@ -117,10 +122,10 @@ Settlement is runtime-owned and runs before semantic completion:
 2. recover and validate the workspace graph;
 3. capture final immutable P from root W;
 4. inventory exact Q→P state;
-5. apply the fixed host curation policy;
+5. select every non-protected change with the fixed host policy;
 6. project C and immutable F;
 7. verify clean F and process absence;
-8. record one acknowledgement;
+8. commit atomic settlement;
 9. apply conflict-safely to the live project; and
 10. retire mutable and temporary physical objects.
 

@@ -93,7 +93,7 @@ export interface WorkflowProposalTerminalSelectedPathEvidence {
 
 export interface WorkflowProposalTerminalEvidence {
   format: "pi-workflow-proposal-terminal-evidence";
-  formatVersion: 2;
+  formatVersion: 3;
   runId: string;
   proposalContextHash: string;
   sourceReceiptHash: string;
@@ -109,7 +109,6 @@ export interface WorkflowProposalTerminalEvidence {
   settlementHash: string | null;
   workflowSettlementHash: string | null;
   liveApplicationHash: string | null;
-  rejectionAcknowledgementHash: string | null;
   failureHashes: string[];
   selectedPaths: WorkflowProposalTerminalSelectedPathEvidence[];
   objects: WorkflowProposalTerminalObjectEvidence[];
@@ -432,14 +431,11 @@ function terminalSemanticEvidence(
     }
     outcome = liveApplication.status as "applied" | "conflicted";
   } else {
-    const rejection = [...state.acknowledgements].reverse().find(
-      acknowledgement => acknowledgement.disposition === "reject",
-    );
     if (
       state.settlement
       || workflowSettlement
       || liveApplication
-      || (state.failures.length === 0 && !rejection)
+      || state.failures.length === 0
     ) {
       throw new Error("Rejected proposal cleanup changed terminal evidence");
     }
@@ -447,7 +443,7 @@ function terminalSemanticEvidence(
   }
   return {
     format: "pi-workflow-proposal-terminal-evidence",
-    formatVersion: 2,
+    formatVersion: 3,
     runId: run.runId,
     proposalContextHash: context.contextHash,
     sourceReceiptHash: source.receiptHash,
@@ -466,9 +462,6 @@ function terminalSemanticEvidence(
     settlementHash: state.settlement?.settlementHash ?? null,
     workflowSettlementHash: workflowSettlement?.settlementHash ?? null,
     liveApplicationHash: liveApplication?.recordHash ?? null,
-    rejectionAcknowledgementHash: state.acknowledgements.find(
-      acknowledgement => acknowledgement.disposition === "reject",
-    )?.acknowledgementHash ?? null,
     failureHashes: state.failures.map(failure => failure.failureHash).sort(),
     selectedPaths: selectedPathEvidence(
       state,
@@ -617,10 +610,12 @@ function transitionBindings(
   const values = [
     state.reservation.writableObject,
     state.reservation.proposalObject,
-    ...state.selectionObjects.flatMap(selection => [
-      selection.candidateObject,
-      selection.finalObject,
-    ]),
+    ...(state.selectionObjects
+      ? [
+          state.selectionObjects.candidateObject,
+          state.selectionObjects.finalObject,
+        ]
+      : []),
   ];
   return new Map(values.map(binding => [binding.objectId, binding]));
 }
@@ -660,7 +655,7 @@ function selectedPathEvidence(
   conflictPaths: ReadonlySet<string>,
 ): WorkflowProposalTerminalSelectedPathEvidence[] {
   if (state.status !== "accepted") return [];
-  const selection = state.selections.at(-1);
+  const selection = state.selection;
   const manifest = selection
     ? state.publicationManifests.find(entry =>
         entry.selectionId === selection.selectionId)
@@ -1415,7 +1410,7 @@ export function normalizeWorkflowProposalTerminalEvidence(
   const evidence = input as WorkflowProposalTerminalEvidence;
   if (
     evidence.format !== "pi-workflow-proposal-terminal-evidence"
-    || evidence.formatVersion !== 2
+    || evidence.formatVersion !== 3
     || !/^flow_[a-f0-9]{32}$/u.test(evidence.runId)
     || !HASH.test(evidence.proposalContextHash)
     || !HASH.test(evidence.sourceReceiptHash)
@@ -1432,7 +1427,6 @@ export function normalizeWorkflowProposalTerminalEvidence(
     || !nullableHash(evidence.settlementHash)
     || !nullableHash(evidence.workflowSettlementHash)
     || !nullableHash(evidence.liveApplicationHash)
-    || !nullableHash(evidence.rejectionAcknowledgementHash)
     || !exactTime(evidence.recordedAt)
     || !HASH.test(evidence.evidenceHash)
     || !Array.isArray(evidence.objects)

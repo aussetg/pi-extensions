@@ -1,12 +1,12 @@
 import type { JsonObject } from "../types.js";
 
-/** Durable JSON shapes for the receiver-acknowledged proposal lifecycle. */
-export const PROPOSAL_HANDOFF_FORMAT_VERSION = 1 as const;
+/** Durable JSON shapes for the host-settled proposal lifecycle. */
+export const PROPOSAL_HANDOFF_FORMAT_VERSION = 3 as const;
 
 export const PROPOSAL_TRANSITION_STATUSES = Object.freeze([
   "preparing",
   "proposal-ready",
-  "curating",
+  "projecting",
   "physical-ready",
   "accepted",
   "rejected",
@@ -27,12 +27,10 @@ export type ProposalObjectRole = (typeof PROPOSAL_OBJECT_ROLES)[number];
 
 export const PROPOSAL_FAILURE_CLASSES = Object.freeze([
   "incomplete-inventory",
-  "protected-selection",
   "unsupported-selected-state",
   "publisher-failure",
   "final-policy-failure",
   "verification-failure",
-  "stale-acknowledgement",
   "unresolved-physical-work",
   "orphaned-physical-object",
   "invalid-transition",
@@ -53,7 +51,7 @@ export const PROPOSAL_RECOVERY_CLASSIFICATIONS = Object.freeze([
   "absent",
   "resume-preparing",
   "proposal-unresolved",
-  "resume-curating",
+  "resume-projecting",
   "resume-settlement",
   "accepted",
   "retained-rejected",
@@ -121,7 +119,6 @@ export interface ProposalPhysicalObjectBinding {
   objectId: string;
   storageName: string;
   role: Exclude<ProposalObjectRole, "Q">;
-  selectionRevision: number | null;
   selectionId: string | null;
   sourceObjectId: string;
   expectedReadOnly: boolean;
@@ -160,8 +157,7 @@ export interface ProposalTransitionReservation {
   transitionId: string;
   projectId: string;
   source: ProposalSourceCheckpointReference;
-  producerTaskId: string;
-  producerSessionId: string;
+  runId: string;
   policyHash: string;
   writableObject: ProposalPhysicalObjectBinding;
   proposalObject: ProposalPhysicalObjectBinding;
@@ -256,128 +252,13 @@ export interface ProposalProtectedSet {
   protectedSetHash: string;
 }
 
-export interface ProposalIntentPath {
-  path: string;
-  scope: "exact" | "prefix";
-}
-
-export interface ProposalClaimedCheck {
-  label: string;
-  command: string | null;
-  outcome: "passed" | "failed" | "not-run" | "unknown";
-}
-
-export interface ProposalProducerHandoffBody {
-  summary: string;
-  details: string;
-  intendedPaths: ProposalIntentPath[];
-  artifactPaths: ProposalIntentPath[];
-  noisePaths: ProposalIntentPath[];
-  checks: ProposalClaimedCheck[];
-  unresolvedQuestions: string[];
-}
-
-export interface ProposalReceiverNoteBody {
-  summary: string;
-  selectionId: string | null;
-  changeIds: string[];
-  unresolvedQuestions: string[];
-}
-
-export interface ProposalClarificationRequestBody {
-  clarificationId: string;
-  question: string;
-  paths: string[];
-  changeIds: string[];
-}
-
-export interface ProposalClarificationAnswerBody {
-  clarificationId: string;
-  requestMessageId: string;
-  answer: string;
-  paths: string[];
-  changeIds: string[];
-}
-
-export interface ProposalMessageBodies {
-  "producer-handoff": ProposalProducerHandoffBody;
-  "receiver-note": ProposalReceiverNoteBody;
-  "clarification-request": ProposalClarificationRequestBody;
-  "clarification-answer": ProposalClarificationAnswerBody;
-}
-
-export type ProposalMessageKind = keyof ProposalMessageBodies;
-export type ProposalMessageSenderRole = "producer" | "receiver";
-
-export type ProposalMessageRecord<K extends ProposalMessageKind = ProposalMessageKind> = {
-  format: "pi-workflow-proposal-message";
-  formatVersion: typeof PROPOSAL_HANDOFF_FORMAT_VERSION;
-  messageId: string;
-  transitionId: string;
-  proposalObjectId: string;
-  kind: K;
-  senderRole: ProposalMessageSenderRole;
-  senderSessionId: string;
-  causalParentIds: string[];
-  body: ProposalMessageBodies[K];
-  createdAt: string;
-  messageHash: string;
-};
-
-export type AnyProposalMessageRecord = {
-  [K in ProposalMessageKind]: ProposalMessageRecord<K>;
-}[ProposalMessageKind];
-
-export interface ProposalMessageDelivery {
-  format: "pi-workflow-proposal-message-delivery";
-  formatVersion: typeof PROPOSAL_HANDOFF_FORMAT_VERSION;
-  deliveryId: string;
-  messageId: string;
-  recipientRole: ProposalMessageSenderRole;
-  recipientSessionId: string;
-  status: "pending" | "delivered" | "failed";
-  attemptId: string;
-  failureHash: string | null;
-  recordedAt: string;
-  deliveryHash: string;
-}
-
-export interface ProposalProjectDecision {
-  decisionId: string;
-  action: "promote" | "discard" | "defer" | "protected";
-  scope: "exact" | "prefix";
-  path: string;
-  changeIds: string[];
-  reason: string;
-  decisionHash: string;
-}
-
-export interface ProposalArtifactSelection {
-  artifactSelectionId: string;
-  scope: "exact" | "prefix";
-  path: string;
-  changeIds: string[];
-  name: string;
-  mediaType:
-    | "text/plain; charset=utf-8"
-    | "application/json"
-    | "application/octet-stream";
-  reason: string;
-  selectionHash: string;
-}
-
-export interface ProposalSelectionRevision {
+export interface ProposalSelection {
   format: "pi-workflow-proposal-selection";
   formatVersion: typeof PROPOSAL_HANDOFF_FORMAT_VERSION;
   transitionId: string;
   proposalObjectId: string;
   inventoryHash: string;
   protectedSetHash: string;
-  revision: number;
-  parentSelectionId: string | null;
-  receiverSessionId: string;
-  projectDecisions: ProposalProjectDecision[];
-  artifactSelections: ProposalArtifactSelection[];
   createdAt: string;
   selectionId: string;
   selectionHash: string;
@@ -397,7 +278,6 @@ export interface ProposalPublicationManifest {
   formatVersion: typeof PROPOSAL_HANDOFF_FORMAT_VERSION;
   transitionId: string;
   selectionId: string;
-  selectionRevision: number;
   sourceObjectId: string;
   proposalObjectId: string;
   candidateBindingHash: string;
@@ -506,26 +386,6 @@ export interface ProposalProcessAbsenceEvidence {
   processAbsenceHash: string;
 }
 
-export interface ProposalReceiverAcknowledgement {
-  format: "pi-workflow-proposal-acknowledgement";
-  formatVersion: typeof PROPOSAL_HANDOFF_FORMAT_VERSION;
-  acknowledgementId: string;
-  transitionId: string;
-  selectionId: string;
-  selectionRevision: number;
-  finalObjectId: string;
-  finalObjectReceiptHash: string;
-  policyHash: string;
-  finalInspectionHash: string;
-  verificationResultHash: string;
-  processAbsenceHash: string;
-  receiverSessionId: string;
-  disposition: "acknowledge" | "reject" | "revise";
-  summary: string;
-  acknowledgedAt: string;
-  acknowledgementHash: string;
-}
-
 export interface ProposalFailureRecord {
   format: "pi-workflow-proposal-failure";
   formatVersion: typeof PROPOSAL_HANDOFF_FORMAT_VERSION;
@@ -551,16 +411,12 @@ export interface ProposalSettlementRecord {
   acceptedObjectReceiptHash: string;
   inventoryHash: string;
   protectedSetHash: string;
-  producerMessageId: string;
   selectionId: string;
-  selectionRevision: number;
-  artifactSelectionHashes: string[];
   manifestHash: string;
   publicationReceiptHash: string;
   finalInspectionHash: string;
   verificationResultHash: string;
   processAbsenceHash: string;
-  acknowledgementHash: string;
   policyHash: string;
   classification: "committed";
   settledAt: string;
@@ -605,13 +461,11 @@ export interface ProposalStatusTransitionRecord {
 }
 
 export interface ProposalCommandPayloads {
-  "record-message": { message: AnyProposalMessageRecord };
   "record-object": { receipt: ProposalPhysicalObjectReceipt };
   "record-inventory": {
     inventory: ProposalObservedInventory;
     protectedSet: ProposalProtectedSet;
   };
-  "record-selection": { selection: ProposalSelectionRevision };
   "record-publication": {
     manifest: ProposalPublicationManifest;
     receipt: ProposalPublicationReceipt;
@@ -620,9 +474,6 @@ export interface ProposalCommandPayloads {
   "record-verification": { verification: ProposalVerificationResult };
   "record-process-absence": { evidence: ProposalProcessAbsenceEvidence };
   "mark-physical-ready": Record<string, never>;
-  "record-acknowledgement": {
-    acknowledgement: ProposalReceiverAcknowledgement;
-  };
   settle: { settledAt: string };
   reject: { failure: ProposalFailureRecord };
 }
@@ -680,7 +531,6 @@ export interface ProposalCommittedCommand {
 
 export interface ProposalSelectionObjectBindings {
   selectionId: string;
-  revision: number;
   candidateObject: ProposalPhysicalObjectBinding;
   finalObject: ProposalPhysicalObjectBinding;
 }
@@ -695,15 +545,13 @@ export interface ProposalTransitionState {
   objectReceipts: ProposalPhysicalObjectReceipt[];
   inventory: ProposalObservedInventory | null;
   protectedSet: ProposalProtectedSet | null;
-  messages: AnyProposalMessageRecord[];
-  selections: ProposalSelectionRevision[];
-  selectionObjects: ProposalSelectionObjectBindings[];
+  selection: ProposalSelection | null;
+  selectionObjects: ProposalSelectionObjectBindings | null;
   publicationManifests: ProposalPublicationManifest[];
   publicationReceipts: ProposalPublicationReceipt[];
   finalInspections: ProposalFinalInspection[];
   verifications: ProposalVerificationResult[];
   processAbsenceEvidence: ProposalProcessAbsenceEvidence[];
-  acknowledgements: ProposalReceiverAcknowledgement[];
   failures: ProposalFailureRecord[];
   settlement: ProposalSettlementRecord | null;
   committedCommands: ProposalCommittedCommand[];

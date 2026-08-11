@@ -23,7 +23,7 @@ export function readWorkflowInspectorPage(
           .map(operation => boundedEntry({
             ...operation,
             scope: database.readScope(operation.scopeId),
-            call: database.readScopeCall(operation.operationId),
+            call: database.readOperationBoundary(operation.operationId),
             join: database.readStructuralJoin(operation.operationId),
             artifacts: database.listOperationArtifacts(operation.operationId),
           }));
@@ -108,49 +108,52 @@ export function readWorkflowInspectorPage(
           digest: (entry as any).digest,
         }));
       }
-      case "measurements": {
-        const after = pairCursor(cursor, "createdAt", "measurementId");
-        const rows = database.listMeasurementsPage({ ...(after ? { after } : {}), limit: limit + 1 })
-          .map(measurement => boundedEntry({
-            measurementId: measurement.measurementId,
-            operationId: measurement.operationId,
-            metricSetId: measurement.metricSetId,
-            profileId: measurement.profile.id,
-            profileHash: measurement.profileHash,
-            candidateId: measurement.candidateId ?? null,
-            workspaceObjectId: measurement.workspaceObjectId,
-            workspaceAuthorityHash: measurement.workspaceAuthorityHash,
-            observations: measurement.observations,
-            sampleCount: measurement.samples.length,
-            artifactDigest: measurement.artifactDigest,
-            createdAt: measurement.createdAt,
-          }));
+      case "workspaces": {
+        const after = pairCursor(cursor, "updatedAt", "scopeId");
+        const rows = database.listScopeWorkspaces()
+          .filter(workspace => !after
+            || workspace.updatedAt > after.updatedAt
+            || (
+              workspace.updatedAt === after.updatedAt
+              && workspace.scopeId > after.scopeId
+            ))
+          .slice(0, limit + 1)
+          .map(boundedEntry);
         return page(run.runId, run.revision, kind, rows, limit, entry => ({
-          createdAt: (entry as any).createdAt,
-          measurementId: (entry as any).measurementId,
+          updatedAt: (entry as any).updatedAt,
+          scopeId: (entry as any).scopeId,
         }));
       }
-      case "experiments": {
-        const after = pairCursor(cursor, "createdAt", "experimentId");
-        const rows = database.listExperimentsPage({ ...(after ? { after } : {}), limit: limit + 1 })
+      case "checkpoints": {
+        const after = pairCursor(cursor, "createdAt", "checkpointId");
+        const rows = database.listPhysicalWorkspaceCheckpoints()
+          .filter(checkpoint => !after
+            || checkpoint.createdAt > after.createdAt
+            || (
+              checkpoint.createdAt === after.createdAt
+              && checkpoint.checkpointId > after.checkpointId
+            ))
+          .slice(0, limit + 1)
           .map(boundedEntry);
         return page(run.runId, run.revision, kind, rows, limit, entry => ({
           createdAt: (entry as any).createdAt,
-          experimentId: (entry as any).experimentId,
+          checkpointId: (entry as any).checkpointId,
         }));
       }
-      case "candidates": {
-        const after = pairCursor(cursor, "frozenAt", "candidateId");
-        const rows = database.listCandidatesPage({ ...(after ? { after } : {}), limit: limit + 1 })
-          .map(candidate => boundedEntry({
-            ...candidate,
-            verifications: database.listCandidateVerifications(candidate.candidateId),
-            measurement: database.readCandidateMeasurement(candidate.candidateId) ?? null,
-            apply: database.readCandidateApply(candidate.candidateId) ?? null,
-          }));
+      case "workspace-edges": {
+        const after = pairCursor(cursor, "createdAt", "edgeId");
+        const rows = database.listWorkspaceEdges()
+          .filter(edge => !after
+            || edge.createdAt > after.createdAt
+            || (
+              edge.createdAt === after.createdAt
+              && edge.edgeId > after.edgeId
+            ))
+          .slice(0, limit + 1)
+          .map(boundedEntry);
         return page(run.runId, run.revision, kind, rows, limit, entry => ({
-          frozenAt: (entry as any).frozenAt,
-          candidateId: (entry as any).candidateId,
+          createdAt: (entry as any).createdAt,
+          edgeId: (entry as any).edgeId,
         }));
       }
       case "resources": {

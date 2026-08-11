@@ -1,7 +1,7 @@
 import type {
   WorkflowOperationKind,
   WorkflowOperationRecord,
-  WorkflowScopeCallRecord,
+  WorkflowOperationBoundaryRecord,
   WorkflowScopeKind,
   WorkflowStructuralJoinLaneRecord,
   WorkflowStructuralJoinRecord,
@@ -22,22 +22,17 @@ export interface WorkflowCausalOperationIdentity {
 export function workflowLaneSeed(input: {
   parentPreviousCallKey: string;
   ownerOperationPath: string;
-  ownerKind: "parallel" | "map" | "candidate";
+  ownerKind: "parallel" | "map";
   childKind: Exclude<WorkflowScopeKind, "root">;
   laneKey?: string;
 }): string {
   const expectedChild = input.ownerKind === "parallel"
     ? "parallel-branch"
-    : input.ownerKind === "map"
-      ? "map-item"
-      : "candidate-body";
+    : "map-item";
   if (input.childKind !== expectedChild) {
     throw new TypeError(`Workflow ${input.ownerKind} cannot own ${input.childKind}`);
   }
-  if (input.ownerKind === "candidate" && input.laneKey !== undefined) {
-    throw new TypeError("Workflow candidate body does not have an author lane key");
-  }
-  if (input.ownerKind !== "candidate" && !input.laneKey) {
+  if (!input.laneKey) {
     throw new TypeError(`Workflow ${input.ownerKind} lane requires a key`);
   }
   return stableHash({
@@ -46,7 +41,7 @@ export function workflowLaneSeed(input: {
     ownerOperationPath: input.ownerOperationPath,
     ownerKind: input.ownerKind,
     childKind: input.childKind,
-    laneKey: input.laneKey ?? "candidate",
+    laneKey: input.laneKey,
   });
 }
 
@@ -55,9 +50,9 @@ export function workflowFreshCallKey(input: {
   previousCallKey: string;
   operation: WorkflowCausalOperationIdentity;
   semanticKey: string;
-  outcome: WorkflowScopeCallRecord["outcome"];
-  completionAuthority: WorkflowScopeCallRecord["completionAuthority"];
-  replayPolicy: WorkflowScopeCallRecord["replayPolicy"];
+  outcome: WorkflowOperationBoundaryRecord["outcome"];
+  completionAuthority: WorkflowOperationBoundaryRecord["completionAuthority"];
+  replayPolicy: WorkflowOperationBoundaryRecord["replayPolicy"];
   result: JsonValue | JsonObject;
 }): string {
   if (input.completionAuthority === "structural-join") {
@@ -88,8 +83,10 @@ export function workflowStructuralJoinKey(input: {
   | { outcome?: "success"; result: JsonValue; failure?: never }
   | { outcome: "failure"; result?: never; failure: JsonObject }
 )): string {
-  if (input.operation.kind !== "parallel" && input.operation.kind !== "map"
-    && input.operation.kind !== "candidate") {
+  if (
+    input.operation.kind !== "parallel"
+    && input.operation.kind !== "map"
+  ) {
     throw new TypeError(`Workflow ${input.operation.kind} is not structural`);
   }
   const outcome = input.outcome ?? "success";

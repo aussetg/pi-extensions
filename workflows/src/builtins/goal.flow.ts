@@ -193,7 +193,7 @@ export default workflow({
             `Accumulated outputs: ${JSON.stringify(outputs)}`,
             "Inspect current proposal W without editing it.",
             "Review objective coverage, scope, correctness, and available check evidence.",
-            "Return passed only when the accumulated work is ready for final host curation and clean verification.",
+            "Return passed only when the accumulated work is ready for fixed host selection and clean verification.",
             "Otherwise return a concrete bounded correction plan.",
           ].join("\n\n"),
         });

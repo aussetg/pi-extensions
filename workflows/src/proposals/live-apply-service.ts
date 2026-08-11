@@ -298,14 +298,16 @@ function acceptedAuthority(
     );
   }
   const accepted = database.readAcceptedLineage(state.reservation.projectId);
-  const selection = state.selections.at(-1);
+  const selection = state.selection;
   const manifest = selection
     ? state.publicationManifests.find(entry =>
         entry.selectionId === selection.selectionId)
     : undefined;
-  const finalBinding = state.selectionObjects.find(binding =>
-    binding.selectionId === selection?.selectionId
-      && binding.revision === selection.revision)?.finalObject;
+  const objectBindings = state.selectionObjects;
+  const finalBinding = objectBindings
+    && objectBindings.selectionId === selection?.selectionId
+    ? objectBindings.finalObject
+    : undefined;
   const finalReceipt = state.objectReceipts.find(receipt =>
     receipt.objectId === state.settlement!.acceptedObjectId);
   if (

@@ -6,7 +6,7 @@ import type {
   WorkflowOperationKind,
   WorkflowOperationRecord,
   WorkflowRunRecord,
-  WorkflowScopeCallRecord,
+  WorkflowOperationBoundaryRecord,
   WorkflowScopeRecord,
   WorkflowStructuralJoinLaneRecord,
   WorkflowCallArtifactInput,
@@ -70,8 +70,8 @@ export interface WorkflowMapOptions extends WorkflowStructuredOptions {
 
 export interface WorkflowEffectIdentity {
   semanticKey: string;
-  completionAuthority: Exclude<WorkflowScopeCallRecord["completionAuthority"], "structural-join">;
-  replayPolicy: WorkflowScopeCallRecord["replayPolicy"];
+  completionAuthority: Exclude<WorkflowOperationBoundaryRecord["completionAuthority"], "structural-join">;
+  replayPolicy: WorkflowOperationBoundaryRecord["replayPolicy"];
 }
 
 export interface WorkflowEffectAdapterContext {
@@ -84,7 +84,7 @@ export interface WorkflowEffectAdapterContext {
 
 export interface WorkflowEffectRestoreContext extends WorkflowEffectAdapterContext {
   operation: WorkflowOperationRecord;
-  call: WorkflowScopeCallRecord;
+  call: WorkflowOperationBoundaryRecord;
   result: JsonValue;
 }
 
@@ -671,7 +671,7 @@ export class WorkflowSemanticEngine {
     policyHash: string,
     outputOrder: readonly string[],
   ): unknown {
-    const call = this.database.readScopeCall(operation.operationId);
+    const call = this.database.readOperationBoundary(operation.operationId);
     const join = this.database.readStructuralJoin(operation.operationId);
     if (!call || !join || call.previousCallKey !== parent.previousCallKey
       || call.semanticKey !== semanticKey || call.completionAuthority !== "structural-join"
@@ -703,11 +703,11 @@ export class WorkflowSemanticEngine {
     operation: WorkflowOperationRecord,
     identity: WorkflowEffectIdentity,
   ): Promise<unknown> {
-    const call = this.database.readScopeCall(operation.operationId);
+    const call = this.database.readOperationBoundary(operation.operationId);
     if (!call || call.previousCallKey !== scope.previousCallKey || call.semanticKey !== identity.semanticKey
       || call.completionAuthority !== identity.completionAuthority
       || (call.outcome === "success" && call.replayPolicy !== identity.replayPolicy)
-      || (call.outcome === "failure" && (call.replayPolicy !== "never" || call.postWorkspaceCheckpointId !== undefined))) {
+      || (call.outcome === "failure" && call.replayPolicy !== "never")) {
       throw new WorkflowSemanticDriftError(
         `Workflow same-run call changed identity at ${operation.path}`,
         operation.path,

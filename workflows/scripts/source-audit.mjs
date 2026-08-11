@@ -1,0 +1,210 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const release = JSON.parse(await fs.readFile(
+  path.join(root, "dist", "release.json"),
+  "utf8",
+));
+const generatedRuntimeArtifacts = new Set([
+  ...release.bundledRuntime.entrypoints,
+  ...release.bundledRuntime.assets,
+].map(relative => path.resolve(root, "dist", relative)));
+
+const retiredPaths = [
+  "native/workflow-btrfs-observer.bpf.c",
+  "native/workflow-btrfs-observer-broker.c",
+  "native/workflow-btrfs-observer-client.c",
+  "native/workflow-btrfs-observer-shared.h",
+  "scripts/btrfs-observer-probe.mjs",
+  "scripts/btrfs-checkpoint-lab.mjs",
+  "src/experiments/btrfs-observer.ts",
+  "src/experiments/btrfs-observer-coverage.ts",
+  "src/experiments/btrfs-observer-one-shot-plan.ts",
+  "src/experiments/btrfs-checkpoint-policy.ts",
+  "src/experiments/btrfs-checkpoint-lab.ts",
+  "src/experiments/btrfs-one-shot-privilege-plan.ts",
+  "src/workspaces/bubblewrap-project-view.ts",
+  "src/candidates",
+  "src/measurements/metrics.ts",
+  "src/ui/workflow-approval-dialog.ts",
+  "src/workspaces/mutations.ts",
+];
+
+for (const relative of retiredPaths) {
+  try {
+    await fs.lstat(path.join(root, relative));
+  } catch (error) {
+    if (error?.code === "ENOENT") continue;
+    throw error;
+  }
+  throw new Error(`Retired source path is present: ${relative}`);
+}
+
+const retiredSourceRoots = ["src", "native", "scripts", "dist"];
+const chronologyRoots = [...retiredSourceRoots, "tests"];
+const retiredTerms = [
+  "workflow-btrfs-observer",
+  "btrfs-observer",
+  "compileBpfProgram",
+  "bubblewrap-project-view",
+  "/usr/bin/bwrap",
+  "bwrapPath",
+  "privileged-brokers.json",
+  "@ts-nocheck",
+  "bootstrapVersion",
+  "pi-workflow-btrfs-physical-authority-v1",
+  "pi-workflow-btrfs-inspection-v1",
+  "pi-workflow-btrfs-send-stream-evidence-v1",
+  "pi-workflow-btrfs-send-parser-receipt-v1",
+  "pi-workflow-btrfs-send-parser-v1",
+  "metric-call",
+  "sync-call",
+  "candidate_workspaces",
+  "workspace_epochs",
+  "workspace_mutations",
+  "workspace_checkpoint_path_states",
+  "workspace_path_states",
+  "candidate_workspace_lanes",
+  "candidate_workspace_paths",
+  "candidate_measurements",
+  "candidate_verifications",
+  "candidate_dispositions",
+  "candidate_applies",
+  "metric_sets",
+  "workflow_measurements",
+  "workflow_experiments",
+  "scope_calls",
+  "effect_settlements",
+  "settlement_result_json",
+  "settlement_failure_json",
+  "run-waiting-apply",
+  "approvalId",
+  "workspace replay is retired",
+];
+
+const implementationWord = "implementation";
+const phaseWord = "phase";
+const chronologyTerms = [
+  {
+    label: "numbered implementation milestone",
+    pattern: /(?:^|[^A-Za-z0-9_])M(?:1[01]|[0-9])(?:[^A-Za-z0-9_]|$)/iu,
+  },
+  {
+    label: "phased implementation wording",
+    pattern: new RegExp(`\\b${implementationWord} ${phaseWord}s?\\b`, "iu"),
+  },
+  {
+    label: "planned implementation wording",
+    pattern: new RegExp(`\\b${implementationWord} plan\\b`, "iu"),
+  },
+  {
+    label: "chronological implementation wording",
+    pattern: new RegExp(`\\b(?:next open|later) ${phaseWord}s?\\b`, "iu"),
+  },
+  {
+    label: "historical validation wording",
+    pattern: new RegExp(
+      `\\b(?:${[
+        "pre-" + "cutover",
+        "runtime " + "cutover",
+        "guest " + "experiment",
+        "guest " + "series",
+      ].join("|")})\\b`,
+      "iu",
+    ),
+  },
+];
+
+const maintainedFiles = [
+  ...await Promise.all(chronologyRoots.map(relative => walk(path.join(root, relative)))),
+  ["README.md", "SECURITY.md", "package.json"].map(relative => path.join(root, relative)),
+].flat();
+
+for (const file of await walk(path.join(root, "src"))) {
+  const body = await fs.readFile(file);
+  if (body.includes(0)) continue;
+  if (body.toString("utf8").includes("process.execPath")) {
+    throw new Error(
+      `Standalone runtime source may not execute Pi as Node: ${path.relative(root, file)}`,
+    );
+  }
+}
+
+for (const relative of retiredSourceRoots) {
+  const directory = path.join(root, relative);
+  const files = await walk(directory);
+  for (const file of files) {
+    if (
+      path.resolve(file) === path.resolve(fileURLToPath(import.meta.url))
+      || generatedRuntimeArtifacts.has(path.resolve(file))
+    ) {
+      continue;
+    }
+    const source = await fs.readFile(file, "utf8");
+    for (const term of retiredTerms) {
+      if (source.includes(term)) {
+        throw new Error(`Retired source term ${term} remains in ${path.relative(root, file)}`);
+      }
+    }
+  }
+}
+
+for (const file of maintainedFiles) {
+  const relative = path.relative(root, file);
+  if (generatedRuntimeArtifacts.has(path.resolve(file))) continue;
+  for (const term of chronologyTerms) {
+    if (term.pattern.test(relative)) {
+      throw new Error(`${term.label} remains in path ${relative}`);
+    }
+  }
+  const body = await fs.readFile(file);
+  if (body.includes(0)) continue;
+  const source = body.toString("utf8");
+  for (const term of chronologyTerms) {
+    if (term.pattern.test(source)) {
+      throw new Error(`${term.label} remains in ${relative}`);
+    }
+  }
+}
+
+for (const relative of [
+  "dist/native/btrfs-helper.json",
+  "dist/native/proposal-inventory.json",
+  "dist/native/proposal-projection.json",
+  "dist/native/workflow-btrfs-helper",
+  "dist/native/workflow-idmap-mount",
+  "dist/native/workflow-proposal-collector",
+  "dist/native/workflow-proposal-inventory-runner",
+  "dist/native/workflow-proposal-publisher",
+  "dist/native/workflow-proposal-publisher-runner",
+]) {
+  const target = path.join(root, relative);
+  const status = await fs.lstat(target).catch(error => {
+    if (error?.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (!status?.isFile()) {
+    throw new Error(`Required proposal-native build output is absent: ${relative}`);
+  }
+}
+
+console.log("Workflow source audit passed");
+
+async function walk(directory) {
+  const result = [];
+  let entries;
+  try {
+    entries = await fs.readdir(directory, { withFileTypes: true });
+  } catch (error) {
+    if (error?.code === "ENOENT") return result;
+    throw error;
+  }
+  for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
+    const file = path.join(directory, entry.name);
+    if (entry.isDirectory()) result.push(...await walk(file));
+    else if (entry.isFile()) result.push(file);
+  }
+  return result;
+}

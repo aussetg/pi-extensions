@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { WorkflowArtifactStore } from "../artifacts/store.js";
 import {
   WorkflowProposalDatabase,
   WorkflowProposalDatabaseStateError,
@@ -31,11 +30,9 @@ import {
   projectionObjectView,
   projectionSourceView,
   publicationReceiptFromExecution,
-  publishProposalArtifacts,
   type ProposalFinalInspectionEvidence,
   type ProposalProjectionInspector,
   type ProposalProjectionPlan,
-  type ProposalPublishedArtifacts,
   type ProposalPublisher,
   type ProposalPublisherBoundaryEvidence,
 } from "./projection.js";
@@ -48,7 +45,6 @@ export interface WorkflowProposalProjectionResult {
   plan: ProposalProjectionPlan;
   candidate: WorkflowProposalBtrfsObject;
   publicationReceipt: ProposalPublicationReceipt;
-  publishedArtifacts: ProposalPublishedArtifacts;
   final: WorkflowProposalBtrfsObject;
   finalInspection: ProposalTransitionState["finalInspections"][number];
   finalInspectionEvidence: ProposalFinalInspectionEvidence;
@@ -60,7 +56,7 @@ export interface WorkflowProposalProjectionResult {
  * Physical projection coordinator.
  *
  * It deliberately stops after final inspection. Verification,
- * acknowledgement, physical readiness, settlement, and live apply belong to
+ * physical readiness, settlement, and live apply belong to
  * later lifecycle steps.
  */
 export class WorkflowProposalProjectionService {
@@ -69,7 +65,6 @@ export class WorkflowProposalProjectionService {
     readonly objects: WorkflowProposalBtrfsObjectStore,
     readonly publisher: ProposalPublisher,
     readonly inspector: ProposalProjectionInspector,
-    readonly artifactStore?: WorkflowArtifactStore,
     private readonly now: () => Date = () => new Date(),
   ) {}
 
@@ -82,7 +77,6 @@ export class WorkflowProposalProjectionService {
       receipt: ProposalPhysicalObjectReceipt;
       path: string;
     };
-    artifactProposalRoot?: string;
     evidenceDirectory: string;
     publicationAttemptId?: string;
     signal?: AbortSignal;
@@ -91,20 +85,16 @@ export class WorkflowProposalProjectionService {
     await assertPrivateEvidenceDirectory(input.evidenceDirectory);
     let state = this.requiredState(input.transitionId);
     if (
-      state.status !== "curating"
+      state.status !== "projecting"
       || !state.inventory
       || !state.protectedSet
     ) {
       throw new WorkflowProposalDatabaseStateError(
-        "Projection requires a curating proposal with complete O/H",
+        "Projection requires a projecting proposal with complete O/H",
       );
     }
-    const selection = state.selections.at(-1);
-    const selectionObjects = selection
-      ? state.selectionObjects.find(
-          entry => entry.selectionId === selection.selectionId,
-        )
-      : undefined;
+    const selection = state.selection;
+    const selectionObjects = state.selectionObjects ?? undefined;
     if (!selection || !selectionObjects) {
       throw new WorkflowProposalDatabaseStateError(
         "Projection requires one current exact selection",
@@ -221,29 +211,6 @@ export class WorkflowProposalProjectionService {
       publicationReceipt.receiptHash,
     );
 
-    const publishedArtifacts = selection.artifactSelections.length
-      ? await this.publishArtifacts({
-          selection,
-          inventory: state.inventory!,
-          proposalRoot: input.artifactProposalRoot ?? semanticRoot(
-            input.proposal.path,
-            input.projectRelative ?? ".",
-          ),
-          publishedAt: this.timestamp(),
-          signal: input.signal,
-        })
-      : emptyPublishedArtifacts(
-          selection.transitionId,
-          selection.selectionId,
-          selection.proposalObjectId,
-          this.timestamp(),
-        );
-    await writeExactFile(
-      path.join(attemptDirectory, "artifacts.json"),
-      Buffer.from(`${stableJson(publishedArtifacts)}\n`, "utf8"),
-      0o400,
-    );
-
     const final = await this.objects.createSnapshot({
       binding: selectionObjects.finalObject,
       source: candidate,
@@ -303,28 +270,12 @@ export class WorkflowProposalProjectionService {
       plan,
       candidate,
       publicationReceipt,
-      publishedArtifacts,
       final,
       finalInspection: inspectionResult.inspection,
       finalInspectionEvidence: inspectionResult.evidence,
       boundaryEvidence: execution.boundaryEvidence,
       state,
     };
-  }
-
-  private async publishArtifacts(input: Omit<
-    Parameters<typeof publishProposalArtifacts>[0],
-    "store"
-  >): Promise<ProposalPublishedArtifacts> {
-    if (!this.artifactStore) {
-      throw new WorkflowProposalDatabaseStateError(
-        "Artifact selection requires the content-addressed artifact store",
-      );
-    }
-    return await publishProposalArtifacts({
-      ...input,
-      store: this.artifactStore,
-    });
   }
 
   private apply<K extends ProposalCommandKind>(
@@ -337,7 +288,7 @@ export class WorkflowProposalProjectionService {
     const commandHash = stableHash({
       format: "pi-workflow-projection-command-identity",
       transitionId: state.reservation.transitionId,
-      selectionId: state.selections.at(-1)?.selectionId ?? null,
+      selectionId: state.selection?.selectionId ?? null,
       kind,
       evidenceHash,
     });
@@ -384,12 +335,6 @@ export class WorkflowProposalProjectionService {
   private timestamp(): string {
     return this.now().toISOString();
   }
-}
-
-function semanticRoot(root: string, relative: string): string {
-  return relative === "."
-    ? root
-    : path.join(root, ...relative.split("/"));
 }
 
 async function assertPrivateEvidenceDirectory(directoryInput: string): Promise<void> {
@@ -452,28 +397,4 @@ async function writeExactFile(
   } finally {
     await parent.close();
   }
-}
-
-function emptyPublishedArtifacts(
-  transitionId: string,
-  selectionId: string,
-  proposalObjectId: string,
-  publishedAt: string,
-): ProposalPublishedArtifacts {
-  const body = {
-    format: "pi-workflow-proposal-published-artifacts" as const,
-    formatVersion: 1 as const,
-    transitionId,
-    selectionId,
-    proposalObjectId,
-    entries: [],
-    publishedAt,
-  };
-  return {
-    ...body,
-    publicationHash: stableHash({
-      format: "pi-workflow-proposal-published-artifacts-hash",
-      value: body,
-    }),
-  };
 }

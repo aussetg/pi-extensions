@@ -18,13 +18,9 @@ import type { JsonObject, JsonValue } from "../types.js";
 import {
   WORKFLOW_PROJECTION_LIMITS as LIMITS,
   type WorkflowArtifactProjection,
-  type WorkflowCandidateProjection,
   type WorkflowDefinitionReviewProjection,
-  type WorkflowExperimentProjection,
   type WorkflowHumanInteractionProjection,
   type WorkflowAttemptProjection,
-  type WorkflowMeasurementProjection,
-  type WorkflowMetricSetProjection,
   type WorkflowOperationProjection,
   type WorkflowPresentationGroupProjection,
   type WorkflowResourceProjection,
@@ -49,34 +45,10 @@ export function readWorkflowRunProjection(
     const projectedOperations = operations.map(operation => projectOperation(
       database, operation, scopes, descriptorBySite,
     ));
-    const candidateRecords = database.listCandidates().slice(-LIMITS.overviewCandidates);
-    const candidates = candidateRecords.map(candidate => projectCandidate(database, candidate));
-    const metricSets = database.listMetricSets().map(metricSet => ({
-      metricSetId: metricSet.metricSetId,
-      sourceSite: metricSet.sourceSite,
-      occurrence: metricSet.occurrence,
-      policy: structuredClone(metricSet.policy),
-      sampling: structuredClone(metricSet.sampling),
-      metrics: metricSet.states.map(state => ({
-        metricId: state.metricId,
-        title: state.definition.title,
-        role: state.role,
-        direction: state.definition.direction,
-        ...(state.definition.unit ? { unit: state.definition.unit } : {}),
-        baseline: state.baseline,
-        current: state.current,
-        best: state.best,
-        relativeGain: state.relativeGain,
-        observationCount: state.observationCount,
-      })),
-    })) satisfies WorkflowMetricSetProjection[];
-    const measurements = database.listMeasurements().slice(-LIMITS.overviewMeasurements)
-      .map(measurement => projectMeasurement(database, measurement));
-    const experiments = database.listExperiments().slice(-LIMITS.overviewExperiments)
-      .map(experiment => projectExperiment(database, experiment));
     const resources = database.listInvocationResources().map(record => projectResource(record.resource, record.resourceId));
     const structures = projectedOperations
-      .filter(operation => operation.kind === "parallel" || operation.kind === "map" || operation.kind === "candidate")
+      .filter(operation =>
+        operation.kind === "parallel" || operation.kind === "map")
       .map(operation => projectStructure(database, operation, projectedOperations));
     const presentations = selectPresentationGroups(
       database.listPresentationGroups(),
@@ -117,11 +89,18 @@ export function readWorkflowRunProjection(
         ...(state.endedAt ? { endedAt: state.endedAt } : {}),
       } satisfies WorkflowPresentationGroupProjection;
     });
-    const humanInteractions = projectHumanInteractions(database, projectedOperations, candidates);
+    const humanInteractions = projectHumanInteractions(
+      database,
+      projectedOperations,
+    );
     const attemptRecords = database.listOverviewAttempts(LIMITS.overviewAttempts);
     const attempts = attemptRecords.map(attempt => projectAttempt(database, attempt));
     const coordinator = database.readCoordinatorTelemetry();
-    const attention = projectAttention(run.reason, projectedOperations, candidates, humanInteractions);
+    const attention = projectAttention(
+      run.reason,
+      projectedOperations,
+      humanInteractions,
+    );
     const projection: WorkflowRunProjection = {
       runId: run.runId,
       shortRunId: options.shortRunId ?? shortRunId(run.runId),
@@ -143,10 +122,6 @@ export function readWorkflowRunProjection(
       operationOmittedCount: Math.max(0, database.countOperations() - projectedOperations.length),
       structures,
       presentations,
-      candidates,
-      metricSets,
-      measurements,
-      experiments,
       resources,
       humanInteractions,
       artifacts: database.listArtifacts({ limit: LIMITS.overviewArtifacts }).map(projectArtifact),
@@ -313,13 +288,12 @@ function projectOperation(
   const descriptor = operation.descriptorSourceSite
     ? descriptors.get(operation.descriptorSourceSite)
     : undefined;
-  const call = database.readScopeCall(operation.operationId);
+  const call = database.readOperationBoundary(operation.operationId);
   const links = database.listOperationArtifacts(operation.operationId)
     .filter(link => link.role === "output" || link.role === "evidence")
     .slice(0, 16);
-  const settlement = database.readEffectSettlement(operation.operationId);
-  const checkpoint = settlement?.postWorkspaceCheckpointId
-    ? database.readWorkspaceCheckpoint(settlement.postWorkspaceCheckpointId)
+  const checkpoint = operation.checkpointId
+    ? database.readPhysicalWorkspaceCheckpoint(operation.checkpointId)
     : undefined;
   return {
     operationId: operation.operationId,
@@ -351,14 +325,14 @@ function projectOperation(
       sourceOperationId: call.replay.sourceOperationId,
       sourceScopePath: call.replay.sourceScopePath,
       sourceCursor: call.replay.sourceCursor,
-      workspaceRestored: call.postWorkspaceCheckpointId !== undefined,
     } } : {}),
     outputArtifacts: links.map(link => projectArtifact(link.artifact)),
     ...(checkpoint ? { checkpoint: {
       checkpointId: checkpoint.checkpointId,
-      workspaceId: checkpoint.workspaceId,
-      checkpointObjectId: checkpoint.checkpointObjectId,
-      mutationHead: checkpoint.mutationHead,
+      objectId: checkpoint.objectId,
+      stateHash: checkpoint.stateHash,
+      checkpointHash: checkpoint.checkpointHash,
+      changedPathCount: checkpoint.changedPaths.length,
     } } : {}),
     ...(operation.failure ? { failure: structuredClone(operation.failure) } : {}),
     createdAt: operation.createdAt,
@@ -381,9 +355,11 @@ function projectStructure(
     path: operation.path,
     ...(operation.title ? { title: operation.title } : {}),
     status: operation.status,
-    outputOrder: join ? [...join.outputOrder] : children.map(child => child.laneKey ?? "candidate"),
+    outputOrder: join
+      ? [...join.outputOrder]
+      : children.map(child => child.laneKey!),
     lanes: children.map(child => ({
-      key: child.laneKey ?? "candidate",
+      key: child.laneKey!,
       scopeId: child.scopeId,
       scopePath: child.path,
       scopeKind: child.kind as Exclude<WorkflowScopeRecord["kind"], "root">,
@@ -394,101 +370,9 @@ function projectStructure(
   };
 }
 
-function projectCandidate(
-  database: WorkflowRunDatabaseReader,
-  candidate: ReturnType<WorkflowRunDatabaseReader["listCandidates"]>[number],
-): WorkflowCandidateProjection {
-  const authority = requireArtifact(database, candidate.authorityArtifactDigest);
-  const changes = requireArtifact(database, candidate.changesArtifactDigest);
-  const verifications = database.listCandidateVerifications(candidate.candidateId).map(verification => ({
-    verificationId: verification.verificationId,
-    operationId: verification.operationId,
-    status: verification.status,
-    artifact: projectArtifact(requireArtifact(database, verification.artifactDigest)),
-  }));
-  const measurement = database.readCandidateMeasurement(candidate.candidateId);
-  const apply = database.readCandidateApply(candidate.candidateId);
-  return {
-    candidateId: candidate.candidateId,
-    ...(candidate.parentCandidateId ? { parentCandidateId: candidate.parentCandidateId } : {}),
-    operationId: candidate.operationId,
-    state: candidate.state,
-    finalObjectId: candidate.finalObjectId,
-    mutationHead: candidate.mutationHead,
-    lineageHash: candidate.lineageHash,
-    writeScopeHash: candidate.writeScopeHash,
-    changedPathCount: candidate.changedPaths.length,
-    changedPathPreview: candidate.changedPaths.slice(0, LIMITS.changedPathPreview),
-    output: boundedJson(candidate.output),
-    authority: projectArtifact(authority),
-    changes: projectArtifact(changes),
-    verification: verifications,
-    ...(measurement ? { measurement: {
-      measurementId: measurement.measurementId,
-      operationId: measurement.operationId,
-      status: measurement.status,
-    } } : {}),
-    ...(candidate.disposition ? { disposition: {
-      disposition: candidate.disposition.disposition,
-      ...(candidate.disposition.operationId ? { operationId: candidate.disposition.operationId } : {}),
-      ...(candidate.disposition.verificationId ? { verificationId: candidate.disposition.verificationId } : {}),
-      ...(candidate.disposition.measurementId ? { measurementId: candidate.disposition.measurementId } : {}),
-      ...(candidate.disposition.reason ? { reason: structuredClone(candidate.disposition.reason) } : {}),
-      disposedAt: candidate.disposition.disposedAt,
-    } } : {}),
-    ...(apply ? { apply: {
-      operationId: apply.operationId,
-      approvalId: apply.approvalId,
-      receiptId: apply.receiptId,
-      appliedAt: apply.appliedAt,
-    } } : {}),
-    frozenAt: candidate.frozenAt,
-  };
-}
-
-function projectMeasurement(
-  database: WorkflowRunDatabaseReader,
-  measurement: ReturnType<WorkflowRunDatabaseReader["listMeasurements"]>[number],
-): WorkflowMeasurementProjection {
-  return {
-    measurementId: measurement.measurementId,
-    operationId: measurement.operationId,
-    metricSetId: measurement.metricSetId,
-    profileId: measurement.profile.id,
-    profileHash: measurement.profileHash,
-    ...(measurement.candidateId ? { candidateId: measurement.candidateId } : {}),
-    workspaceObjectId: measurement.workspaceObjectId,
-    workspaceAuthorityHash: measurement.workspaceAuthorityHash,
-    observations: structuredClone(measurement.observations),
-    sampleCount: measurement.samples.length,
-    artifact: projectArtifact(requireArtifact(database, measurement.artifactDigest)),
-    ...(measurement.diagnosticsArtifactDigest ? {
-      diagnostics: projectArtifact(requireArtifact(database, measurement.diagnosticsArtifactDigest)),
-    } : {}),
-    createdAt: measurement.createdAt,
-  };
-}
-
-function projectExperiment(
-  database: WorkflowRunDatabaseReader,
-  experiment: ReturnType<WorkflowRunDatabaseReader["listExperiments"]>[number],
-): WorkflowExperimentProjection {
-  return {
-    experimentId: experiment.experimentId,
-    operationId: experiment.operationId,
-    candidateId: experiment.candidateId,
-    measurementId: experiment.measurementId,
-    disposition: experiment.disposition,
-    learned: bounded(experiment.learned, 4_000),
-    artifact: projectArtifact(requireArtifact(database, experiment.artifactDigest)),
-    createdAt: experiment.createdAt,
-  };
-}
-
 function projectHumanInteractions(
   database: WorkflowRunDatabaseReader,
   operations: readonly WorkflowOperationProjection[],
-  candidates: readonly WorkflowCandidateProjection[],
 ): WorkflowHumanInteractionProjection[] {
   const waiting = database.listWaitingHumanInteractions();
   const waitingByOperation = new Map(waiting.map(interaction => [
@@ -498,9 +382,9 @@ function projectHumanInteractions(
   const asks = operations.filter(operation => operation.kind === "ask").map(operation => {
     const result = database.readOperation(operation.operationId)?.result;
     const interaction = waitingByOperation.get(operation.operationId);
-    const approvalId = interaction?.interactionId
-      ?? (plainRecord(result) && typeof result.approvalId === "string"
-        ? result.approvalId
+    const responseId = interaction?.interactionId
+      ?? (plainRecord(result) && typeof result.responseId === "string"
+        ? result.responseId
         : undefined);
     return {
       operationId: operation.operationId,
@@ -512,7 +396,7 @@ function projectHumanInteractions(
         request: boundedJson(interaction.request, 32 * 1024) as JsonObject,
         requestedAt: interaction.requestedAt,
       } : {}),
-      ...(approvalId ? { approvalId: bounded(approvalId, 512) } : {}),
+      ...(responseId ? { responseId: bounded(responseId, 512) } : {}),
     };
   });
   const askOperationIds = new Set(asks.map(ask => ask.operationId));
@@ -524,28 +408,11 @@ function projectHumanInteractions(
       kind: "ask" as const,
       status: "waiting" as const,
       interactionId: bounded(interaction.interactionId, 512),
-      approvalId: bounded(interaction.interactionId, 512),
+      responseId: bounded(interaction.interactionId, 512),
       request: boundedJson(interaction.request, 32 * 1024) as JsonObject,
       requestedAt: interaction.requestedAt,
     }));
-  const waitingApplies = waiting.filter(interaction => interaction.kind === "apply")
-    .map(interaction => ({
-      operationId: interaction.operationId,
-      kind: "apply" as const,
-      status: "waiting" as const,
-      interactionId: bounded(interaction.interactionId, 512),
-      approvalId: bounded(interaction.interactionId, 512),
-      request: boundedJson(interaction.request, 32 * 1024) as JsonObject,
-      requestedAt: interaction.requestedAt,
-    }));
-  const completedApplies = candidates.flatMap(candidate => candidate.apply ? [{
-    operationId: candidate.apply.operationId,
-    kind: "apply" as const,
-    status: "completed" as const,
-    approvalId: candidate.apply.approvalId,
-    receiptId: candidate.apply.receiptId,
-  }] : []);
-  return [...asks, ...omittedWaitingAsks, ...waitingApplies, ...completedApplies];
+  return [...asks, ...omittedWaitingAsks];
 }
 
 function projectResource(
@@ -570,7 +437,6 @@ function projectResource(
 function projectAttention(
   reason: JsonObject | undefined,
   operations: readonly WorkflowOperationProjection[],
-  candidates: readonly WorkflowCandidateProjection[],
   human: readonly WorkflowHumanInteractionProjection[],
 ): WorkflowRunProjection["attention"] {
   const result: WorkflowRunProjection["attention"] = [];
@@ -586,9 +452,6 @@ function projectAttention(
       operationId: operation.operationId,
     });
   }
-  for (const candidate of candidates.filter(value => value.state === "pending")) {
-    result.push({ code: "candidate-pending", summary: "Changed candidate has no disposition", operationId: candidate.operationId });
-  }
   for (const interaction of human.filter(value => value.status === "waiting")) {
     result.push({ code: `${interaction.kind}-waiting`, summary: `${interaction.kind} requires a human response`, operationId: interaction.operationId });
   }
@@ -603,12 +466,6 @@ function projectArtifact(record: WorkflowArtifactRecord): WorkflowArtifactProjec
     bytes: record.bytes,
     createdAt: record.createdAt,
   };
-}
-
-function requireArtifact(database: WorkflowRunDatabaseReader, digest: string): WorkflowArtifactRecord {
-  const record = database.readArtifact(digest);
-  if (!record) throw new Error(`Workflow projection is missing artifact ${digest}`);
-  return record;
 }
 
 function scopeDepth(
@@ -669,9 +526,6 @@ function boundProjection(projection: WorkflowRunProjection): void {
     projection.operationOmittedCount++;
   }
   while (bytes(projection) > LIMITS.projectionBytes && projection.artifacts.length > 0) projection.artifacts.pop();
-  while (bytes(projection) > LIMITS.projectionBytes && projection.measurements.length > 0) projection.measurements.shift();
-  while (bytes(projection) > LIMITS.projectionBytes && projection.experiments.length > 0) projection.experiments.shift();
-  while (bytes(projection) > LIMITS.projectionBytes && projection.candidates.length > 1) projection.candidates.shift();
   while (bytes(projection) > LIMITS.projectionBytes && projection.structures.length > 0) projection.structures.pop();
   while (bytes(projection) > LIMITS.projectionBytes
     && projection.presentations.length > 1) {
@@ -680,7 +534,6 @@ function boundProjection(projection: WorkflowRunProjection): void {
     if (terminal < 0) break;
     projection.presentations.splice(terminal, 1);
   }
-  while (bytes(projection) > LIMITS.projectionBytes && projection.metricSets.length > 0) projection.metricSets.pop();
   while (bytes(projection) > LIMITS.projectionBytes && projection.resources.length > 0) projection.resources.pop();
   while (bytes(projection) > LIMITS.projectionBytes) {
     const presentation = projection.presentations.find(value =>

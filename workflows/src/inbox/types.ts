@@ -17,11 +17,10 @@ import type {
 import type { JsonObject, JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 
-export const WORKFLOW_SCHEDULE_INBOX_FORMAT_VERSION = 1 as const;
+export const WORKFLOW_SCHEDULE_INBOX_FORMAT_VERSION = 2 as const;
 
 export const WORKFLOW_SCHEDULE_ATTENTION_KINDS = [
   "run-waiting-ask",
-  "run-waiting-apply",
   "run-completed",
   "run-failed",
   "run-stopped",
@@ -239,8 +238,7 @@ function assertBody(body: WorkflowScheduleAttentionBody): void {
   assertHash(body.definitionHash, "workflow schedule attention definition hash");
   const runKind = body.kind.startsWith("run-");
   const occurrenceKind = body.kind.startsWith("occurrence-");
-  const waitingKind = body.kind === "run-waiting-ask"
-    || body.kind === "run-waiting-apply";
+  const waitingKind = body.kind === "run-waiting-ask";
   if (runKind !== Boolean(body.runId)
     || (runKind || occurrenceKind) !== Boolean(body.occurrenceId)
     || runKind !== Boolean(body.workflowId)

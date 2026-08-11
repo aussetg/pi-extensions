@@ -29,7 +29,7 @@ export interface WorkflowHumanChallenge {
   summary: WorkflowRunSummary;
   interactionId: string;
   operationId: string;
-  kind: "ask" | "apply";
+  kind: "ask";
   token: string;
   request: JsonObject;
 }
@@ -58,9 +58,8 @@ export interface WorkflowNamedClient {
   resume(runRef: string, ctx: ExtensionContext): Promise<WorkflowRunSummary>;
   stop(runRef: string, ctx: ExtensionContext): Promise<WorkflowRunSummary>;
   stopEffect(runRef: string, operationRef: string, ctx: ExtensionContext): Promise<WorkflowRunSummary>;
-  humanChallenge(runRef: string, kind: "ask" | "apply", ctx: ExtensionContext): Promise<WorkflowHumanChallenge>;
+  humanChallenge(runRef: string, kind: "ask", ctx: ExtensionContext): Promise<WorkflowHumanChallenge>;
   respond(runRef: string, interactionId: string | undefined, challenge: string, value: JsonValue, ctx: ExtensionContext): Promise<WorkflowRunSummary>;
-  decideApproval(runRef: string, decision: "approve" | "reject", challenge: string, ctx: ExtensionContext): Promise<WorkflowRunSummary>;
   deletionChallenge(runRef: string, ctx: ExtensionContext): Promise<WorkflowDeletionChallenge>;
   deleteRun(runRef: string, challenge: string, ctx: ExtensionContext): Promise<void>;
 }

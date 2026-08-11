@@ -119,7 +119,7 @@ level. Pin profile-specific routes in
       "model": "openai-codex/gpt-5.6-luna",
       "thinking": "low"
     },
-    "builtin:proposal-producer": {
+    "builtin:implementer": {
       "model": "openai-codex/gpt-5.6-luna",
       "thinking": "low"
     }
@@ -266,9 +266,9 @@ timer, and user-manager behavior.
 | --- | --- | --- |
 | `builtin:research` | `question`; optional keyed `angles` | Researches independent angles, synthesizes, challenges, and revises. Read-only. |
 | `builtin:package-audit` | One to twelve `{ id, path }` packages | Inventories packages concurrently and produces risks, test plans, and portfolio priorities. Read-only. |
-| `builtin:coding` | `objective` | Produces one durable proposal, curates it, verifies clean immutable state, and applies without overwriting conflicts. |
-| `builtin:goal` | `objective` | Pursues one objective through the proposal producer and receiver lifecycle. |
-| `builtin:execute-plan` | `objective` | Creates a stable plan, executes it in one proposal, then curates it. |
+| `builtin:coding` | `objective` | Produces one durable proposal, projects every non-protected change, verifies clean immutable state, and applies without overwriting conflicts. |
+| `builtin:goal` | `objective` | Pursues one objective through bounded handoffs, corrections, and automatic settlement. |
+| `builtin:execute-plan` | `objective` | Creates a stable plan, executes it in one workspace, and settles the resulting proposal. |
 | `builtin:optimize` | Objective, write paths, evaluator, metrics; optional sampling and iteration limit | Performs bounded optimization and retains the accepted best proposal. |
 
 Use `/flow explain ID` for the exact schema. The four proposal-native
@@ -382,9 +382,9 @@ argv tokens only. They never choose an executable or pass through a shell.
 | `flow.map` | Runs keyed items with stable output order and explicit failure policy. |
 | `flow.ask` | Suspends for a schema-validated human response. |
 
-Proposal capture, inventory, curation, verification, settlement, and live
-apply are host-owned parts of proposal agent operations. They are not public
-workflow effects. See [WORKSPACE.md](WORKSPACE.md).
+Proposal capture, inventory, fixed host selection, projection, verification,
+settlement, and live apply are host-owned parts of proposal agent operations.
+They are not public workflow effects. See [WORKSPACE.md](WORKSPACE.md).
 
 ## Profiles and pinned resources
 
@@ -453,8 +453,8 @@ settled calls from durable state. Cross-run replay is explicit:
 
 Replay is conservative, lane-local, and prefix-only. Changed source, input,
 resources, artifacts, workspace authority, causal ancestry, or joins stop
-reuse at the affected prefix. Proposal producer and receiver calls are never
-replayed across runs.
+reuse at the affected prefix. Writable agent calls are never replayed across
+runs; eligible read-only calls can reuse immutable results.
 
 Terminal evidence remains until explicit deletion:
 

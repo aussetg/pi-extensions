@@ -99,7 +99,7 @@ export interface WorkspaceRef {
   writeScopeHash?: string;
 }
 
-export type CandidateWriteScope =
+export type WorkspaceWriteScope =
   | "all-semantic-project-paths"
   | { allow: string[]; deny?: string[] };
 

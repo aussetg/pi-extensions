@@ -5,7 +5,7 @@ import {
   PROPOSAL_HANDOFF_LIMITS,
   PROPOSAL_HANDOFF_POLICY_HASH,
 } from "./handoff-contract.js";
-import { PROPOSAL_CURATION_POLICY_HASH } from "./curation-contract.js";
+import { PROPOSAL_SELECTION_POLICY_HASH } from "./selection-policy.js";
 import { PROPOSAL_PROJECTION_POLICY_HASH } from "./projection-policy.js";
 import { PROPOSAL_VERIFICATION_POLICY_HASH } from "./verification-policy.js";
 
@@ -35,7 +35,7 @@ export const PROPOSAL_SETTLEMENT_POLICY = deepFreezeJson({
   formatVersion: 1,
   policyHashes: {
     handoff: PROPOSAL_HANDOFF_POLICY_HASH,
-    curation: PROPOSAL_CURATION_POLICY_HASH,
+    selection: PROPOSAL_SELECTION_POLICY_HASH,
     projection: PROPOSAL_PROJECTION_POLICY_HASH,
     verification: PROPOSAL_VERIFICATION_POLICY_HASH,
   },
@@ -46,10 +46,8 @@ export const PROPOSAL_SETTLEMENT_POLICY = deepFreezeJson({
     acceptedLineage: "same-transaction",
     exactFinalObject: "same-transaction",
     inventoryAndProtectedArtifacts: "exact-content-addressed-references",
-    producerIntentAndCausalMessages: "exact-append-only-hashes",
-    selectionAndArtifacts: "exact-selection-and-publication-receipts",
-    projectionInspectionVerificationAndAcknowledgement:
-      "exact-current-hashes",
+    fixedSelection: "exact-selection-and-publication-receipts",
+    projectionInspectionAndVerification: "exact-current-hashes",
     processAbsence: "complete-current-selection",
     workflowOutcome: "success-in-same-transaction",
     directReducerSettlement: false,

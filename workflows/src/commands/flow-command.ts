@@ -22,7 +22,6 @@ import {
   registerWorkflowStatusRenderer,
 } from "../ui/workflow-status-renderer.js";
 import {
-  renderApplyApprovalConfirmation,
   renderDraftPromotionConfirmation,
   renderFlowCommandFeedback,
 } from "../ui/flow-confirmations.js";
@@ -193,9 +192,6 @@ export async function routeFlowCommand(
     }
     case "respond":
       return await respond(command, workflows, ctx);
-    case "approve":
-    case "reject":
-      return await decide(command, workflows, ctx);
     case "drafts": {
       if (command.draftId) {
         const draft = await dependencies.drafts.inspect(command.draftId, ctx);
@@ -256,39 +252,6 @@ async function respond(
   const exactChallenge = ctx.mode === "tui" ? prepared.token : command.challenge!;
   const summary = await workflows.respond(command.runRef, command.interactionId, exactChallenge, value, ctx);
   return projectionEnvelope("flow-respond", `Ask response committed for ${summary.shortRunId}`, await workflows.open(summary.runId, ctx));
-}
-
-async function decide(
-  command: Extract<FlowCommand, { action: "approve" | "reject" }>,
-  workflows: WorkflowNamedClient,
-  ctx: ExtensionCommandContext,
-): Promise<FlowProtocolEnvelope> {
-  const prepared = await workflows.humanChallenge(command.runRef, "apply", ctx);
-  if (ctx.mode === "tui") {
-    const projection = await workflows.open(command.runRef, ctx);
-    const confirmed = await ctx.ui.confirm(
-      command.action === "approve" ? "Approve this exact apply?" : "Reject this exact apply?",
-      renderApplyApprovalConfirmation(projection, prepared.token, command.action).join("\n"),
-    );
-    if (!confirmed) return envelope(`flow-${command.action}-cancelled`, "Apply decision cancelled", prepared.summary);
-  } else if (!command.challenge) {
-    return challengeEnvelope(`flow-${command.action}-challenge`, `Apply ${command.action} requires an exact second submission`, {
-      kind: command.action === "approve" ? "apply-approval" : "apply-rejection",
-      runId: prepared.summary.runId,
-      shortRunId: prepared.summary.shortRunId,
-      revision: prepared.summary.revision,
-      token: prepared.token,
-      summary: `${command.action} exact apply ${prepared.interactionId}`,
-      request: {
-        interactionId: prepared.interactionId,
-        operationId: prepared.operationId,
-        request: prepared.request,
-      },
-    });
-  }
-  const challenge = command.challenge ?? prepared.token;
-  const summary = await workflows.decideApproval(command.runRef, command.action, challenge, ctx);
-  return projectionEnvelope(`flow-${command.action}`, `Apply ${command.action} committed for ${summary.shortRunId}`, await workflows.open(summary.runId, ctx));
 }
 
 async function promote(

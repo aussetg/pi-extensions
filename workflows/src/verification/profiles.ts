@@ -6,7 +6,7 @@ import { getAgentDir, projectRoot, PROJECT_CONFIG_DIR_NAME } from "../persistenc
 import { readBoundedTextFile } from "../persistence/safe-paths.js";
 import type { JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
-import type { CandidateWriteScope } from "../runtime/durable-types.js";
+import type { WorkspaceWriteScope } from "../runtime/durable-types.js";
 import type { VerificationPackageRoot } from "./package-resources.js";
 
 export type VerificationProfileNamespace = "builtin" | "user" | "project";
@@ -25,7 +25,7 @@ export interface VerificationDiffPolicy {
   maximumChangedPaths: number;
   maximumFileBytes: number;
   forbidSecrets: boolean;
-  paths: "all-semantic-project-paths" | CandidateWriteScope;
+  paths: "all-semantic-project-paths" | WorkspaceWriteScope;
 }
 
 export type VerificationReviewPolicy =
@@ -212,7 +212,7 @@ function normalizeDiffPolicy(value: unknown): VerificationDiffPolicy {
   const forbidSecrets = boolean(record.forbidSecrets, "verification diffInspection forbidSecrets", true);
   const paths = record.paths === undefined || record.paths === "all-semantic-project-paths"
     ? "all-semantic-project-paths"
-    : normalizePathScope(record.paths as CandidateWriteScope);
+    : normalizePathScope(record.paths as WorkspaceWriteScope);
   return { requireChanges, maximumChangedPaths, maximumFileBytes, forbidSecrets, paths };
 }
 
@@ -238,8 +238,8 @@ function normalizeScratchPaths(value: unknown): string[] {
 }
 
 function normalizePathScope(
-  value: CandidateWriteScope | undefined,
-): CandidateWriteScope {
+  value: WorkspaceWriteScope | undefined,
+): WorkspaceWriteScope {
   if (value === undefined || value === "all-semantic-project-paths") {
     return "all-semantic-project-paths";
   }

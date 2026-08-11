@@ -18,11 +18,9 @@ export interface WorkflowProposalUiProjection {
   state:
     | "proposal-capture"
     | "unresolved-inventory"
-    | "curation"
-    | "clarification"
     | "projection"
     | "verification-failure"
-    | "acknowledgement"
+    | "settlement"
     | "accepted-but-unapplied"
     | "live-apply-conflict"
     | "retained-accounting";
@@ -86,9 +84,7 @@ export function readWorkflowProposalUi(
           transitionId: accepted.sourceTransitionId,
           ...(acceptedTransition
             ? {
-                runId: proposalRunId(
-                  acceptedTransition.reservation.producerTaskId,
-                ),
+                runId: acceptedTransition.reservation.runId,
               }
             : {}),
           facts: [
@@ -155,32 +151,25 @@ export function workflowProposalAttention(
     facts: projection.facts,
   };
 }
-
 function projectActiveState(
   projectId: string,
   transition: ReturnType<
     WorkflowProposalDatabase["listProposalTransitions"]
   >[number],
 ): WorkflowProposalUiProjection {
-  const selection = transition.selections.at(-1);
+  const selection = transition.selection;
   const verification = selection
     ? transition.verifications.find(entry =>
         entry.selectionId === selection.selectionId)
     : undefined;
-  const latestMessage = transition.messages.at(-1);
+  if (transition.inventory && !selection) {
+    throw new Error("Proposal inventory lacks fixed host selection");
+  }
+  const selectionId = selection?.selectionId;
   let state: WorkflowProposalUiProjection["state"];
   let title: string;
   let summary: string;
-  if (
-    latestMessage?.kind === "clarification-request"
-    && !transition.messages.some(message =>
-      message.kind === "clarification-answer"
-      && message.causalParentIds.includes(latestMessage.messageId))
-  ) {
-    state = "clarification";
-    title = "Proposal clarification is pending";
-    summary = latestMessage.body.question;
-  } else if (!transition.objectReceipts.some(entry => entry.role === "P")) {
+  if (!transition.objectReceipts.some(entry => entry.role === "P")) {
     state = "proposal-capture";
     title = "Capturing producer proposal";
     summary = "Automatic settlement has not yet captured immutable P.";
@@ -188,12 +177,8 @@ function projectActiveState(
     state = "unresolved-inventory";
     title = "Proposal inventory is unresolved";
     summary = "No complete O/H inventory is authoritative yet.";
-  } else if (!selection) {
-    state = "curation";
-    title = "Proposal awaits receiver curation";
-    summary = `${transition.inventory.entries.length} observed change(s) require complete decisions.`;
   } else if (!transition.publicationReceipts.some(entry =>
-    entry.selectionId === selection.selectionId)) {
+    entry.selectionId === selectionId)) {
     state = "projection";
     title = "Projecting selected proposal paths";
     summary = "The selected manifest has not produced exact immutable F.";
@@ -203,13 +188,13 @@ function projectActiveState(
     summary = `${verification.checks.filter(check =>
       check.outcome !== "passed").length} verification check(s) did not pass.`;
   } else {
-    state = "acknowledgement";
-    title = "Proposal awaits receiver acknowledgement";
-    summary = "Clean F evidence is ready, but receiver acknowledgement is not committed.";
+    state = "settlement";
+    title = "Proposal awaits atomic settlement";
+    summary = "Clean F evidence is ready, but accepted lineage is not committed.";
   }
   return {
     projectId,
-    runId: proposalRunId(transition.reservation.producerTaskId),
+    runId: transition.reservation.runId,
     state,
     title,
     summary,
@@ -227,12 +212,4 @@ function projectActiveState(
       },
     ],
   };
-}
-
-function proposalRunId(producerTaskId: string): string {
-  const match = /^task:(flow_[a-f0-9]{32})$/u.exec(producerTaskId);
-  if (!match) {
-    throw new Error("Proposal producer task lacks its durable run identity");
-  }
-  return match[1]!;
 }

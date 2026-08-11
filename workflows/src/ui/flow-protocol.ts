@@ -6,7 +6,7 @@ import type { WorkflowRunProjection } from "../projection/types.js";
 export const FLOW_PROTOCOL_MAX_BYTES = 256 * 1024;
 
 export interface FlowChallengeProjection {
-  kind: "ask-response" | "apply-approval" | "apply-rejection" | "run-deletion";
+  kind: "ask-response" | "run-deletion";
   runId: string;
   shortRunId: string;
   revision: number;

@@ -123,14 +123,14 @@ checks before F can authorize application.
 
 ## Automatic settlement
 
-Workflow source cannot select or acknowledge changes. The host:
+Workflow source cannot select or settle changes. The host:
 
 1. captures immutable P;
 2. inventories exact Q→P state;
-3. applies one fixed curation policy;
+3. selects every non-protected change with one fixed host policy;
 4. projects C and immutable F;
 5. verifies F;
-6. records an acknowledgement only when policy allows it; and
+6. commits settlement only when all exact evidence passes; and
 7. applies with exact live conflict checks.
 
 An empty run is a no-op only when Q and P are exactly equal. Application never

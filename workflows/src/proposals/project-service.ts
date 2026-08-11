@@ -4,17 +4,12 @@ import {
   WorkflowProposalDatabase,
 } from "../persistence/run-database.js";
 import {
-  getAgentDir,
   workflowApplyLockRoot,
-  workflowProposalDatabasePath,
-  workflowProposalProjectRoot,
 } from "../persistence/paths.js";
 import {
-  WorkflowManagedBtrfsProjectStorage,
   WORKFLOW_STORAGE_GID,
   WORKFLOW_STORAGE_UID,
   workflowManagedHostProjectId,
-  type WorkflowManagedBtrfsProject,
 } from "../workspaces/btrfs-project-storage.js";
 import type {
   WorkflowProposalBtrfsSourceObject,
@@ -70,7 +65,6 @@ export interface WorkflowProposalProjectContext {
   database: WorkflowProposalDatabase;
   storage: WorkflowProposalPhysicalStorage;
   auxiliaryRoots: WorkflowAuxiliaryProposalRoot[];
-  managed?: WorkflowManagedBtrfsProject;
   accepted: WorkflowProposalBtrfsSourceObject & {
     physicalPath: string;
     path: string;
@@ -161,171 +155,6 @@ export function createWorkflowProposalLiveApply(
     ),
     ...(now ? { now } : {}),
   });
-}
-
-/**
- * Open the one machine-local proposal authority shared by interactive and
- * scheduled coordinators. Only bootstrap/mutation admission takes the project
- * lock; detached reads continue concurrently.
- */
-export async function openWorkflowProposalProject(input: {
-  projectRoot: string;
-  projectCwd: string;
-  agentDir?: string;
-  helper?: BtrfsNativeHelper;
-  now?: () => Date;
-  signal: AbortSignal;
-}): Promise<WorkflowProposalProjectContext> {
-  input.signal.throwIfAborted();
-  const [projectRoot, projectCwd] = await Promise.all([
-    exactDirectory(input.projectRoot, "proposal host project"),
-    exactDirectory(input.projectCwd, "proposal host cwd"),
-  ]);
-  const relativeCwd = path.relative(projectRoot, projectCwd);
-  if (
-    relativeCwd === ".."
-    || relativeCwd.startsWith(`..${path.sep}`)
-    || path.isAbsolute(relativeCwd)
-  ) {
-    throw new Error("Proposal cwd is outside its host project");
-  }
-  const projectId = workflowManagedHostProjectId(projectRoot);
-  const agentDir = path.resolve(input.agentDir ?? getAgentDir());
-  const storageRoot = workflowProposalProjectRoot(projectId, agentDir);
-  const databasePath = workflowProposalDatabasePath(projectId, agentDir);
-  let result: WorkflowProposalProjectContext | undefined;
-  await withWorkflowApplyLock(projectRoot, input.signal, async () => {
-    await controlledDirectory(path.dirname(storageRoot));
-    await controlledDirectory(storageRoot);
-    const database = openOrCreateDatabase(
-      databasePath,
-      input.now?.().toISOString(),
-    );
-    try {
-      const storage = new WorkflowManagedBtrfsProjectStorage(
-        storageRoot,
-        database,
-        input.helper,
-      );
-      const managed = await storage.bootstrap({
-        projectRoot,
-        projectCwd,
-        createdAt: (input.now?.() ?? new Date()).toISOString(),
-        signal: input.signal,
-      });
-      if (
-        managed.project.projectId !== projectId
-        || managed.receipt.sourceBinding.canonicalRoot !== projectRoot
-      ) {
-        throw new Error("Managed proposal bootstrap changed project identity");
-      }
-      const accepted = await acceptedSource({
-        database,
-        storage,
-        managed,
-        signal: input.signal,
-      });
-      result = {
-        projectId,
-        agentDir,
-        projectRoot,
-        projectCwd,
-        storageRoot,
-        evidenceRoot: storageRoot,
-        projectRelative: ".",
-        cwdRelative: managed.receipt.sourceBinding.cwdRelative,
-        database,
-        storage,
-        auxiliaryRoots: [],
-        managed,
-        accepted,
-      };
-    } catch (error) {
-      database.close();
-      throw error;
-    }
-  }, { lockRoot: workflowApplyLockRoot(agentDir) });
-  if (!result) throw new Error("Proposal project bootstrap did not complete");
-  return result;
-}
-
-async function acceptedSource(input: {
-  database: WorkflowProposalDatabase;
-  storage: WorkflowManagedBtrfsProjectStorage;
-  managed: WorkflowManagedBtrfsProject;
-  signal: AbortSignal;
-}): Promise<WorkflowProposalBtrfsSourceObject & {
-  physicalPath: string;
-  path: string;
-  cwd: string;
-}> {
-  const lineage = input.database.readAcceptedLineage(
-    input.managed.project.projectId,
-  );
-  if (!lineage) {
-    throw new Error("Managed proposal project lost accepted lineage");
-  }
-  const relativeCwd = input.managed.receipt.sourceBinding.cwdRelative;
-  if (lineage.sourceTransitionId === null) {
-    if (
-      lineage.acceptedObjectId !== input.managed.object.objectId
-      || lineage.acceptedObjectReceiptHash
-        !== input.managed.object.receiptHash
-      || lineage.acceptedAuthorityHash
-        !== input.managed.object.authorityHash
-    ) {
-      throw new Error("Initial accepted proposal source changed identity");
-    }
-    return {
-      ...input.managed.object,
-      physicalPath: input.managed.root,
-      path: input.managed.root,
-      cwd: path.join(
-        input.managed.root,
-        relativeCwd === "." ? "" : relativeCwd,
-      ),
-    };
-  }
-  const transition = input.database.readProposalTransition(
-    lineage.sourceTransitionId,
-  );
-  const receipt = transition?.objectReceipts.find(entry =>
-    entry.objectId === lineage.acceptedObjectId);
-  const selectionObjects = transition?.selectionObjects.find(entry =>
-    entry.finalObject.objectId === lineage.acceptedObjectId);
-  if (
-    !transition
-    || transition.status !== "accepted"
-    || !receipt
-    || !selectionObjects
-    || receipt.role !== "F"
-    || !receipt.readOnly
-    || receipt.receiptHash !== lineage.acceptedObjectReceiptHash
-    || receipt.authorityHash !== lineage.acceptedAuthorityHash
-  ) {
-    throw new Error("Accepted proposal source lost exact F authority");
-  }
-  await input.storage.objects.validateObject({
-    binding: selectionObjects.finalObject,
-    receipt,
-  }, input.signal);
-  const objectPath = input.storage.objects.objectPath(
-    lineage.acceptedObjectId,
-  );
-  return {
-    objectId: lineage.acceptedObjectId,
-    role: "F",
-    authority: receipt.authority,
-    authorityHash: receipt.authorityHash,
-    receiptHash: receipt.receiptHash,
-    readOnly: true,
-    physicalPath: objectPath,
-    path: objectPath,
-    cwd: path.join(
-      objectPath,
-      relativeCwd === "." ? "" : relativeCwd,
-    ),
-  };
 }
 
 /**
@@ -492,20 +321,6 @@ export async function openWorkflowAncestorProposalProject(input: {
   }
 }
 
-function openOrCreateDatabase(
-  databasePath: string,
-  createdAt?: string,
-): WorkflowProposalDatabase {
-  try {
-    return WorkflowProposalDatabase.create(databasePath, {
-      ...(createdAt ? { createdAt } : {}),
-    });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    return WorkflowProposalDatabase.open(databasePath);
-  }
-}
-
 async function exactControlledDirectory(
   target: string,
   uid: number,
@@ -533,24 +348,6 @@ function semanticRoot(root: string, relative: string): string {
   return relative === "."
     ? root
     : path.join(root, ...relative.split("/"));
-}
-
-async function controlledDirectory(directory: string): Promise<void> {
-  await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
-  const [stat, real] = await Promise.all([
-    fs.promises.lstat(directory),
-    fs.promises.realpath(directory),
-  ]);
-  if (
-    !stat.isDirectory()
-    || stat.isSymbolicLink()
-    || path.resolve(real) !== path.resolve(directory)
-    || stat.uid !== WORKFLOW_STORAGE_UID
-    || stat.gid !== WORKFLOW_STORAGE_GID
-  ) {
-    throw new Error(`Unsafe proposal storage directory ${directory}`);
-  }
-  await fs.promises.chmod(directory, 0o700);
 }
 
 async function exactDirectory(input: string, label: string): Promise<string> {

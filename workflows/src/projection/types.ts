@@ -1,7 +1,6 @@
 import type { WorkflowCapability } from "../definition/workflow-types.js";
 import type {
   WorkflowArtifactRecord,
-  WorkflowCandidateState,
   WorkflowOperationKind,
   WorkflowOperationStatus,
   WorkflowRunStatus,
@@ -22,15 +21,10 @@ import type { JsonObject, JsonSchema, JsonValue } from "../types.js";
 export const WORKFLOW_PROJECTION_LIMITS = Object.freeze({
   overviewOperations: 128,
   overviewArtifacts: 32,
-  overviewCandidates: 32,
-  overviewMeasurements: 64,
-  overviewExperiments: 64,
-  overviewCheckpoints: 32,
   overviewAttempts: 64,
   overviewAgentActivities: 8,
   overviewPresentationGroups: 8,
   overviewPresentationItems: 6,
-  changedPathPreview: 16,
   pageEntries: 64,
   pageBytes: 256 * 1024,
   projectionBytes: 256 * 1024,
@@ -66,7 +60,7 @@ export interface WorkflowOperationProjection {
     profile: string;
     access?: "read" | "write";
     network?: "none" | "research";
-    effect?: "read-only" | "temporary" | "candidate";
+    effect?: "read-only" | "temporary";
   };
   title?: string;
   replay?: {
@@ -74,14 +68,14 @@ export interface WorkflowOperationProjection {
     sourceOperationId: string;
     sourceScopePath: string;
     sourceCursor: number;
-    workspaceRestored: boolean;
   };
   outputArtifacts: WorkflowArtifactProjection[];
   checkpoint?: {
     checkpointId: string;
-    workspaceId: string;
-    checkpointObjectId: string;
-    mutationHead: string;
+    objectId: string;
+    stateHash: string;
+    checkpointHash: string;
+    changedPathCount: number;
   };
   failure?: JsonObject;
   createdAt: string;
@@ -91,7 +85,7 @@ export interface WorkflowOperationProjection {
 
 export interface WorkflowStructureProjection {
   operationId: string;
-  kind: "parallel" | "map" | "candidate";
+  kind: "parallel" | "map";
   path: string;
   title?: string;
   status: WorkflowOperationStatus;
@@ -130,95 +124,6 @@ export interface WorkflowPresentationGroupProjection {
   endedAt?: string;
 }
 
-export interface WorkflowCandidateProjection {
-  candidateId: string;
-  parentCandidateId?: string;
-  operationId: string;
-  state: WorkflowCandidateState;
-  finalObjectId: string;
-  mutationHead: string;
-  lineageHash: string;
-  writeScopeHash: string;
-  changedPathCount: number;
-  changedPathPreview: string[];
-  output: JsonValue;
-  authority: WorkflowArtifactProjection;
-  changes: WorkflowArtifactProjection;
-  verification: Array<{
-    verificationId: string;
-    operationId: string;
-    status: "passed" | "failed" | "blocked";
-    artifact: WorkflowArtifactProjection;
-  }>;
-  measurement?: {
-    measurementId: string;
-    operationId: string;
-    status: "pending" | "accepted" | "rejected";
-  };
-  disposition?: {
-    disposition: "accepted" | "rejected" | "discarded" | "abandoned";
-    operationId?: string;
-    verificationId?: string;
-    measurementId?: string;
-    reason?: JsonObject;
-    disposedAt: string;
-  };
-  apply?: {
-    operationId: string;
-    approvalId: string;
-    receiptId: string;
-    appliedAt: string;
-  };
-  frozenAt: string;
-}
-
-export interface WorkflowMetricSetProjection {
-  metricSetId: string;
-  sourceSite: string;
-  occurrence: number;
-  policy: JsonObject;
-  sampling: JsonObject;
-  metrics: Array<{
-    metricId: string;
-    title: string;
-    role: "primary" | "guardrail" | "secondary";
-    direction: "minimize" | "maximize";
-    unit?: string;
-    baseline: number | null;
-    current: number | null;
-    best: number | null;
-    relativeGain: number | null;
-    observationCount: number;
-  }>;
-}
-
-export interface WorkflowMeasurementProjection {
-  measurementId: string;
-  operationId: string;
-  metricSetId: string;
-  profileId: string;
-  profileHash: string;
-  candidateId?: string;
-  workspaceObjectId: string;
-  workspaceAuthorityHash: string;
-  observations: JsonObject;
-  sampleCount: number;
-  artifact: WorkflowArtifactProjection;
-  diagnostics?: WorkflowArtifactProjection;
-  createdAt: string;
-}
-
-export interface WorkflowExperimentProjection {
-  experimentId: string;
-  operationId: string;
-  candidateId: string;
-  measurementId: string;
-  disposition: "accepted" | "rejected";
-  learned: string;
-  artifact: WorkflowArtifactProjection;
-  createdAt: string;
-}
-
 export interface WorkflowResourceProjection {
   resourceId: string;
   kind: "measurement-profile";
@@ -231,12 +136,11 @@ export interface WorkflowResourceProjection {
 
 export interface WorkflowHumanInteractionProjection {
   operationId: string;
-  kind: "ask" | "apply";
+  kind: "ask";
   status: WorkflowOperationStatus;
   title?: string;
   interactionId?: string;
-  approvalId?: string;
-  receiptId?: string;
+  responseId?: string;
   request?: JsonObject;
   requestedAt?: string;
 }
@@ -252,7 +156,7 @@ export interface WorkflowAttemptProjection {
   attemptId: string;
   operationId: string;
   number: number;
-  effect: "agent" | "command" | "measurement" | "verification" | "apply";
+  effect: "agent" | "command";
   executionId?: string;
   status: "running" | "waiting" | "completed" | "failed" | "stopped" | "cancelled";
   usage: JsonObject;
@@ -308,10 +212,6 @@ export interface WorkflowRunProjection {
   operationOmittedCount: number;
   structures: WorkflowStructureProjection[];
   presentations: WorkflowPresentationGroupProjection[];
-  candidates: WorkflowCandidateProjection[];
-  metricSets: WorkflowMetricSetProjection[];
-  measurements: WorkflowMeasurementProjection[];
-  experiments: WorkflowExperimentProjection[];
   resources: WorkflowResourceProjection[];
   humanInteractions: WorkflowHumanInteractionProjection[];
   artifacts: WorkflowArtifactProjection[];
@@ -372,9 +272,9 @@ export type WorkflowInspectorPageKind =
   | "presentations"
   | "attempts"
   | "artifacts"
-  | "measurements"
-  | "experiments"
-  | "candidates"
+  | "workspaces"
+  | "checkpoints"
+  | "workspace-edges"
   | "resources"
   | "events";
 

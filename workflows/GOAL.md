@@ -620,13 +620,13 @@ Start from these facts:
   inventory, projection, verification, apply, and cleanup already exist and
   are worth preserving.
 - The semantic engine already has durable scopes and structured joins.
-- `scope_calls` and effect settlements already have a dormant
-  `post_workspace_checkpoint_id` seam.
-- Existing checkpoint persistence is coupled to retired candidate workspaces
-  and writer mutation heads; replace its invariants rather than reviving the
-  generic candidate runtime.
-- The writer, producer handoff, explicit receiver, and artifact input bundle
-  are superseded.
+- Operation rows own current-run call and settlement authority and bind
+  directly to physical workspace checkpoints.
+- Candidate workspaces, workspace epochs, per-path mutation journals, old
+  checkpoints, candidate dispositions, and metric-state persistence are
+  deleted.
+- The writer, producer handoff, explicit receiver, artifact input bundle, and
+  candidate UI are superseded.
 - The current writer-side JIT and Git-index failures are symptoms of the old
   design. Do not patch them into permanence.
 - The sealed extension-loader build invariant still needs a fail-closed
@@ -637,25 +637,17 @@ Start from these facts:
 
 Recommended execution order:
 
-1. Define the new workspace graph, checkpoint, handoff, and evidence
-   contracts.
-2. Rebuild the SQLite schema without migration code.
-3. Implement one direct read-write sequential agent workspace.
-4. Bind an immutable post-agent checkpoint atomically to each successful
-   call.
-5. Add the evidence namespace and universal handoff.
-6. Implement structured fork, lane workspace, terminal checkpoint, and join
-   evidence mounts.
-7. Move final proposal capture and settlement outside authored workflow
-   source.
-8. Simplify the built-ins and remove manual artifact threading.
-9. Convert optimization restore to checkpoint replacement.
-10. Delete the complete writer, candidate mutation, explicit curation, and
-    obsolete artifact transport stacks.
-11. Rebuild release manifests, native policy, source audit, documentation,
-    and UI around the new model.
-12. Install only after sequential build validation and run the full
-    disposable-host acceptance matrix.
+1. Checkpoint every successful agent boundary, including read-only agents,
+   and give read-only work a read-only scope-workspace view.
+2. Require exact terminal lane checkpoints and durable join-evidence edges.
+3. Implement cross-run replay by deriving a fresh workspace from an immutable
+   checkpoint.
+4. Convert optimization restore from tar replacement to checkpoint
+   derivation.
+5. Build the selective immutable Pi resource capsule and close remaining
+   worker visibility.
+6. Finish quotas, graph UI, packaging, and disposable-host acceptance before
+   any production-admission review.
 
 Do not preserve both architectures. The desired end state is smaller, direct,
 and physically legible: mutable scope workspaces, immutable checkpoints,

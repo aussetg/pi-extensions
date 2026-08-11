@@ -31,7 +31,7 @@ export type WorkflowConsoleTheme = Pick<Theme, "fg" | "bg" | "bold">;
 
 export interface WorkflowConsoleAttention {
   id: string;
-  kind: "ask" | "apply" | "failure" | "blocked";
+  kind: "ask" | "failure" | "blocked";
   title: string;
   summary: string;
   createdAt: string;
@@ -505,25 +505,6 @@ export class WorkflowConsoleComponent implements Component {
         if (agent.activityOmittedCount) {
           lines.push(this.theme.fg("dim", `  … ${agent.activityOmittedCount} earlier activities omitted`));
         }
-      }
-    }
-
-    for (const candidate of run.candidates) {
-      lines.push(
-        "",
-        sectionHeading("Candidate", this.theme),
-        field("state", `${candidate.state} · ${candidate.changedPathCount} changed path${candidate.changedPathCount === 1 ? "" : "s"}`, this.theme),
-      );
-      for (const path of candidate.changedPathPreview) {
-        lines.push(`  ${this.theme.fg("muted", clean(path, 1_024))}`);
-      }
-      for (const verification of candidate.verification) {
-        const color = verification.status === "passed"
-          ? "success"
-          : verification.status === "blocked"
-            ? "warning"
-            : "error";
-        lines.push(field("verify", verification.status, this.theme, color));
       }
     }
 

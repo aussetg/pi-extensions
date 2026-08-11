@@ -8,31 +8,22 @@ import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
 import type { VerificationProfileSnapshot } from "../verification/profiles.js";
 import {
-  PROPOSAL_HANDOFF_LIMITS,
-  PROPOSAL_HANDOFF_POLICY_HASH,
   PROPOSAL_PROCESS_ROLES,
   createProposalCommandAttempt,
-  createProposalFailure,
-  createProposalMessage,
   createProposalProcessAbsenceEvidence,
-  createProposalReceiverAcknowledgement,
   createProposalTransitionCommand,
   createProposalVerificationResult,
   normalizeProposalPhysicalObjectBinding,
   normalizeProposalPhysicalObjectReceipt,
   type ProposalCommandKind,
   type ProposalCommandPayloads,
-  type ProposalFailureRecord,
-  type ProposalMessageRecord,
   type ProposalPhysicalObjectBinding,
   type ProposalPhysicalObjectReceipt,
-  type ProposalReceiverAcknowledgement,
   type ProposalTransitionState,
   type ProposalVerificationResult,
 } from "./handoff-contract.js";
 import {
-  assertProposalVerificationSummary,
-  createProposalReceiverVerificationReview,
+  createProposalSettlementReview,
   createProposalVerificationBoundary,
   createProposalVerificationPlan,
   normalizeProposalVerificationBoundary,
@@ -41,7 +32,7 @@ import {
   proposalVerificationResultFromBoundary,
   type ProposalCleanVerificationExecutor,
   type ProposalProcessAbsenceProbeResult,
-  type ProposalReceiverVerificationReview,
+  type ProposalSettlementReview,
   type ProposalVerificationBoundaryEvidence,
   type ProposalVerificationPlan,
 } from "./verification.js";
@@ -81,34 +72,14 @@ export interface WorkflowProposalVerificationResult {
   verificationAttemptId: string | null;
   verification: ProposalVerificationResult;
   boundaryEvidence?: ProposalVerificationBoundaryEvidence;
-  review: ProposalReceiverVerificationReview;
+  review: ProposalSettlementReview;
   state: ProposalTransitionState;
   replayedVerification: boolean;
 }
 
-export type ProposalReceiverDispositionResult =
-  | {
-      kind: "acknowledgement";
-      acknowledgement: ProposalReceiverAcknowledgement;
-      state: ProposalTransitionState;
-      replayed: boolean;
-    }
-  | {
-      kind: "revision-request";
-      message: ProposalMessageRecord<"receiver-note">;
-      state: ProposalTransitionState;
-      replayed: boolean;
-    }
-  | {
-      kind: "rejection";
-      failure: ProposalFailureRecord;
-      state: ProposalTransitionState;
-      replayed: boolean;
-    };
-
 /**
  * Verification coordinator. It receives an exact F path but has no P path parameter.
- * Verification evidence commits before receiver disposition. Settlement is
+ * Verification commits complete host-owned settlement evidence. Settlement is
  * intentionally absent.
  */
 export class WorkflowProposalVerificationService {
@@ -149,7 +120,7 @@ export class WorkflowProposalVerificationService {
       },
       input.signal,
     );
-    const selection = state.selections.at(-1)!;
+    const selection = state.selection!;
     const expectedProfileHash = proposalVerificationProfileBindingHash(
       profile,
       this.executor.describe(),
@@ -172,7 +143,7 @@ export class WorkflowProposalVerificationService {
         );
       }
     } else {
-      if (state.status !== "curating") {
+      if (state.status !== "projecting") {
         throw new WorkflowProposalDatabaseStateError(
           `Cannot start clean verification while proposal is ${state.status}`,
         );
@@ -205,20 +176,15 @@ export class WorkflowProposalVerificationService {
       replayedVerification = false;
     }
 
-    const acknowledgement = state.acknowledgements.find(entry =>
-      entry.selectionId === selection.selectionId);
     if (
-      acknowledgement
-      && (
-        acknowledgement.disposition !== "acknowledge"
-        || state.status !== "physical-ready"
-      )
+      verification.outcome === "passed"
+      && !["projecting", "physical-ready"].includes(state.status)
     ) {
       throw new WorkflowProposalDatabaseStateError(
         "Reviewed selection is no longer current verification authority",
       );
     }
-    if (verification.outcome === "passed" && !acknowledgement) {
+    if (verification.outcome === "passed" && state.status === "projecting") {
       state = await this.completePhysicalEvidence({
         state,
         verification,
@@ -227,7 +193,7 @@ export class WorkflowProposalVerificationService {
         ...(input.signal ? { signal: input.signal } : {}),
       });
     }
-    const review = createProposalReceiverVerificationReview(state);
+    const review = createProposalSettlementReview(state);
     await writeOrVerifyReview(input.evidenceDirectory, review);
     return {
       transitionId: state.reservation.transitionId,
@@ -238,161 +204,6 @@ export class WorkflowProposalVerificationService {
       review,
       state,
       replayedVerification,
-    };
-  }
-
-  review(
-    transitionId: string,
-    selectionId?: string,
-  ): ProposalReceiverVerificationReview {
-    return createProposalReceiverVerificationReview(
-      this.requiredState(transitionId),
-      selectionId,
-    );
-  }
-
-  recordReceiverDisposition(input: {
-    transitionId: string;
-    receiverSessionId: string;
-    toolCallId: string;
-    expectedReviewHash: string;
-    disposition: "acknowledge" | "reject" | "revise";
-    summary: string;
-  }): ProposalReceiverDispositionResult {
-    const summary = assertProposalVerificationSummary(input.summary);
-    const commandId = receiverDispositionCommandId(input);
-    const existing = this.existingDisposition(
-      input.transitionId,
-      commandId,
-    );
-    if (existing) {
-      return this.replayDisposition(existing, {
-        ...input,
-        summary,
-      });
-    }
-    const state = this.requiredState(input.transitionId);
-    const review = createProposalReceiverVerificationReview(state);
-    if (
-      review.reviewHash !== input.expectedReviewHash
-      || review.receiverSessionId !== input.receiverSessionId
-      || !review.allowedDispositions.includes(input.disposition)
-    ) {
-      throw new WorkflowProposalDatabaseStateError(
-        "Receiver disposition uses stale or mismatched review authority",
-      );
-    }
-    if (review.readyForAcknowledgement) {
-      if (state.status !== "physical-ready" || !review.processAbsence) {
-        throw new WorkflowProposalDatabaseStateError(
-          "Receiver acknowledgement requires physical-ready evidence",
-        );
-      }
-      const acknowledgement = createProposalReceiverAcknowledgement({
-        transitionId: review.transitionId,
-        selectionId: review.selectionId,
-        selectionRevision: review.selectionRevision,
-        finalObjectId: review.finalObject.objectId,
-        finalObjectReceiptHash: review.finalObject.receiptHash,
-        policyHash: PROPOSAL_HANDOFF_POLICY_HASH,
-        finalInspectionHash: review.finalPolicy.inspectionHash,
-        verificationResultHash: review.verification.resultHash,
-        processAbsenceHash: review.processAbsence.processAbsenceHash,
-        receiverSessionId: review.receiverSessionId,
-        disposition: input.disposition,
-        summary,
-        acknowledgedAt: this.timestamp(),
-      });
-      const application = this.applyCommand({
-        state,
-        commandId,
-        kind: "record-acknowledgement",
-        payload: { acknowledgement },
-        issuedAt: acknowledgement.acknowledgedAt,
-        evidenceHash: review.reviewHash,
-      });
-      return {
-        kind: "acknowledgement",
-        acknowledgement,
-        state: application.state,
-        replayed: false,
-      };
-    }
-    if (input.disposition === "acknowledge") {
-      throw new WorkflowProposalDatabaseStateError(
-        "Failed clean verification cannot be acknowledged",
-      );
-    }
-    if (input.disposition === "revise") {
-      const message = createProposalMessage({
-        transitionId: review.transitionId,
-        proposalObjectId: review.proposalObjectId,
-        kind: "receiver-note",
-        senderRole: "receiver",
-        senderSessionId: review.receiverSessionId,
-        causalParentIds: state.messages
-          .slice(-PROPOSAL_HANDOFF_LIMITS.message.maximumCausalParents)
-          .map(entry => entry.messageId),
-        body: {
-          summary,
-          selectionId: review.selectionId,
-          changeIds: [],
-          unresolvedQuestions: [
-            `Revise selection against verification review ${review.reviewHash}.`,
-          ],
-        },
-        createdAt: this.timestamp(),
-      });
-      const application = this.applyCommand({
-        state,
-        commandId,
-        kind: "record-message",
-        payload: { message },
-        issuedAt: message.createdAt,
-        evidenceHash: review.reviewHash,
-      });
-      return {
-        kind: "revision-request",
-        message,
-        state: application.state,
-        replayed: false,
-      };
-    }
-    const attemptId = receiverDispositionAttemptId(
-      commandId,
-      review.reviewHash,
-    );
-    const occurredAt = this.timestamp();
-    const failure = createProposalFailure({
-      transitionId: review.transitionId,
-      attemptId,
-      failureClass: "verification-failure",
-      retryable: false,
-      summary,
-      details: {
-        disposition: "reject",
-        receiverSessionId: review.receiverSessionId,
-        selectionId: review.selectionId,
-        selectionRevision: review.selectionRevision,
-        verificationResultHash: review.verification.resultHash,
-        reviewHash: review.reviewHash,
-      },
-      occurredAt,
-    });
-    const application = this.applyCommand({
-      state,
-      commandId,
-      attemptId,
-      kind: "reject",
-      payload: { failure },
-      issuedAt: occurredAt,
-      evidenceHash: review.reviewHash,
-    });
-    return {
-      kind: "rejection",
-      failure,
-      state: application.state,
-      replayed: false,
     };
   }
 
@@ -503,7 +314,7 @@ export class WorkflowProposalVerificationService {
     signal?: AbortSignal;
   }): Promise<ProposalTransitionState> {
     let state = input.state;
-    const selection = state.selections.at(-1)!;
+    const selection = state.selection!;
     let processAbsence = state.processAbsenceEvidence.find(entry =>
       entry.selectionId === selection.selectionId);
     if (!processAbsence) {
@@ -544,7 +355,7 @@ export class WorkflowProposalVerificationService {
         processAbsence.processAbsenceHash,
       );
     }
-    if (state.status === "curating") {
+    if (state.status === "projecting") {
       state = this.apply(
         state,
         "mark-physical-ready",
@@ -580,11 +391,8 @@ export class WorkflowProposalVerificationService {
       input.receipt,
       binding,
     );
-    const selection = state.selections.at(-1);
-    const objects = selection
-      ? state.selectionObjects.find(entry =>
-          entry.selectionId === selection.selectionId)
-      : undefined;
+    const selection = state.selection;
+    const objects = state.selectionObjects ?? undefined;
     const stored = state.objectReceipts.find(entry =>
       entry.objectId === binding.objectId);
     const inspection = selection
@@ -632,7 +440,7 @@ export class WorkflowProposalVerificationService {
     const commandHash = stableHash({
       format: "pi-workflow-proposal-verification-command-identity",
       transitionId: state.reservation.transitionId,
-      selectionId: state.selections.at(-1)?.selectionId ?? null,
+      selectionId: state.selection?.selectionId ?? null,
       kind,
       evidenceHash,
     });
@@ -655,7 +463,7 @@ export class WorkflowProposalVerificationService {
     issuedAt: string;
     evidenceHash: string;
   }) {
-    const attemptId = input.attemptId ?? receiverDispositionAttemptId(
+    const attemptId = input.attemptId ?? proposalCommandAttemptId(
       input.commandId,
       input.evidenceHash,
     );
@@ -684,115 +492,6 @@ export class WorkflowProposalVerificationService {
       );
     }
     return application;
-  }
-
-  private existingDisposition(
-    transitionId: string,
-    commandId: string,
-  ) {
-    for (const kind of [
-      "record-acknowledgement",
-      "record-message",
-      "reject",
-    ] as const) {
-      const existing = this.database.listProposalCommandAttempts(
-        transitionId,
-        { kind, limit: 1_024 },
-      ).find(entry => entry.attempt.command.commandId === commandId);
-      if (existing) return existing;
-    }
-    return undefined;
-  }
-
-  private replayDisposition(
-    existing: NonNullable<
-      ReturnType<WorkflowProposalVerificationService["existingDisposition"]>
-    >,
-    input: {
-      transitionId: string;
-      receiverSessionId: string;
-      toolCallId: string;
-      expectedReviewHash: string;
-      disposition: "acknowledge" | "reject" | "revise";
-      summary: string;
-    },
-  ): ProposalReceiverDispositionResult {
-    const state = this.requiredState(input.transitionId);
-    const command = existing.attempt.command;
-    if (command.kind === "record-acknowledgement") {
-      const acknowledgement = command.payload.acknowledgement;
-      const review = createProposalReceiverVerificationReview(
-        state,
-        acknowledgement.selectionId,
-      );
-      if (
-        review.reviewHash !== input.expectedReviewHash
-        || acknowledgement.receiverSessionId !== input.receiverSessionId
-        || acknowledgement.disposition !== input.disposition
-        || acknowledgement.summary !== input.summary
-      ) {
-        throw new WorkflowProposalDatabaseStateError(
-          "Receiver disposition tool call changed identity",
-        );
-      }
-      return {
-        kind: "acknowledgement",
-        acknowledgement,
-        state,
-        replayed: true,
-      };
-    }
-    if (command.kind === "record-message") {
-      const message = command.payload.message;
-      const review = message.kind === "receiver-note"
-        && message.body.selectionId
-        ? createProposalReceiverVerificationReview(
-            state,
-            message.body.selectionId,
-          )
-        : undefined;
-      if (
-        message.kind !== "receiver-note"
-        || !review
-        || review.reviewHash !== input.expectedReviewHash
-        || message.senderSessionId !== input.receiverSessionId
-        || input.disposition !== "revise"
-        || message.body.summary !== input.summary
-      ) {
-        throw new WorkflowProposalDatabaseStateError(
-          "Receiver revision tool call changed identity",
-        );
-      }
-      return {
-        kind: "revision-request",
-        message,
-        state,
-        replayed: true,
-      };
-    }
-    if (command.kind === "reject") {
-      const failure = command.payload.failure;
-      const details = failure.details;
-      if (
-        details.reviewHash !== input.expectedReviewHash
-        || details.receiverSessionId !== input.receiverSessionId
-        || input.disposition !== "reject"
-        || failure.summary !== input.summary
-      ) {
-        throw new WorkflowProposalDatabaseStateError(
-          "Receiver rejection tool call changed identity",
-        );
-      }
-      return {
-        kind: "rejection",
-        failure,
-        state,
-        replayed: true,
-      };
-    }
-    throw new WorkflowProposalDatabaseStateError(
-      "Receiver disposition command changed kind",
-    );
   }
 
   private requiredState(transitionId: string): ProposalTransitionState {
@@ -829,26 +528,12 @@ function semanticRoot(root: string, relative: string): string {
     : path.resolve(root, ...relative.split("/"));
 }
 
-function receiverDispositionCommandId(input: {
-  transitionId: string;
-  receiverSessionId: string;
-  toolCallId: string;
-}): string {
-  const hash = stableHash({
-    format: "pi-workflow-proposal-receiver-disposition-command",
-    transitionId: input.transitionId,
-    receiverSessionId: input.receiverSessionId,
-    toolCallId: input.toolCallId,
-  });
-  return `command_${hash.slice(7, 39)}`;
-}
-
-function receiverDispositionAttemptId(
+function proposalCommandAttemptId(
   commandId: string,
   evidenceHash: string,
 ): string {
   const hash = stableHash({
-    format: "pi-workflow-proposal-receiver-disposition-attempt",
+    format: "pi-workflow-proposal-command-attempt",
     commandId,
     evidenceHash,
   });
@@ -916,7 +601,7 @@ async function writeExactFile(target: string, bytes: Buffer): Promise<void> {
 
 async function writeOrVerifyReview(
   evidenceDirectory: string,
-  review: ProposalReceiverVerificationReview,
+  review: ProposalSettlementReview,
 ): Promise<void> {
   const target = path.join(
     evidenceDirectory,
@@ -930,7 +615,7 @@ async function writeOrVerifyReview(
     const existing = await fs.promises.readFile(target);
     if (!existing.equals(bytes)) {
       throw new WorkflowProposalDatabaseStateError(
-        "Retained receiver verification review changed",
+        "Retained settlement review changed",
       );
     }
   }

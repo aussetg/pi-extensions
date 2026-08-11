@@ -21,19 +21,15 @@ import type {
   ProposalProtectedSet,
   ProposalTransitionState,
 } from "./handoff-types.js";
-import {
-  WorkflowProposalCuration,
-} from "./curation.js";
 import type {
   WorkflowProposalProjectContext,
 } from "./project-service.js";
 import type {
-  ProposalReceiverVerificationReview,
+  ProposalSettlementReview,
 } from "./verification.js";
 
 export interface ProposalCodingCaptureResult {
   proposal: WorkflowProposalBtrfsObject;
-  semanticRoot?: string;
 }
 
 export interface ProposalCodingInventoryResult {
@@ -42,7 +38,7 @@ export interface ProposalCodingInventoryResult {
 }
 
 export interface ProposalCodingReviewedResult {
-  review: ProposalReceiverVerificationReview;
+  review: ProposalSettlementReview;
 }
 
 export interface ProposalCodingApplicationResult {
@@ -85,11 +81,6 @@ export interface ProposalCodingPhysicalBoundary {
     proposal: WorkflowProposalBtrfsObject;
     signal: AbortSignal;
   }): Promise<ProposalCodingInventoryResult>;
-  proposalRoot?(input: {
-    state: ProposalTransitionState;
-    proposal: WorkflowProposalBtrfsObject;
-    signal: AbortSignal;
-  }): Promise<string>;
   recoverWorkspaceGraph?(input: {
     state: ProposalTransitionState;
     writable: WorkflowProposalBtrfsObject;
@@ -99,14 +90,6 @@ export interface ProposalCodingPhysicalBoundary {
     state: ProposalTransitionState;
     signal: AbortSignal;
   }): Promise<ProposalCodingReviewedResult>;
-  recordDisposition(input: {
-    state: ProposalTransitionState;
-    review: ProposalReceiverVerificationReview;
-    toolCallId: string;
-    disposition: "acknowledge" | "reject" | "revise";
-    summary: string;
-    signal: AbortSignal;
-  }): Promise<ProposalTransitionState>;
   settleAndApply(input: {
     state: ProposalTransitionState;
     signal: AbortSignal;
@@ -116,7 +99,6 @@ export interface ProposalCodingPhysicalBoundary {
 
 export interface WorkflowProposalCodingLifecycleOptions {
   runId: string;
-  objective: string;
   project: WorkflowProposalProjectContext;
   physical: ProposalCodingPhysicalBoundary;
   now?: () => Date;
@@ -125,19 +107,15 @@ export interface WorkflowProposalCodingLifecycleOptions {
 /**
  * One proposal-native coding session.
  *
- * The runtime captures the final workspace, applies one fixed curation
+ * The runtime captures the final workspace, applies one fixed selection
  * policy, verifies exact projection evidence, and settles before semantic
  * workflow completion. Every stage first consults durable proposal state.
  */
 export class WorkflowProposalCodingLifecycle {
-  readonly producerSessionId: string;
-  readonly receiverSessionId: string;
-  readonly producerTaskId: string;
   private readonly now: () => Date;
   private transitionId?: string;
   private writable?: WorkflowProposalBtrfsObject;
   private proposal?: WorkflowProposalBtrfsObject;
-  private proposalSemanticRoot?: string;
   private producerRuntime?: ProposalCodingProducerRuntime;
 
   constructor(readonly options: WorkflowProposalCodingLifecycleOptions) {
@@ -145,15 +123,6 @@ export class WorkflowProposalCodingLifecycle {
       throw new TypeError("Proposal coding run id is invalid");
     }
     this.now = options.now ?? (() => new Date());
-    const identity = stableHash({
-      format: "pi-workflow-proposal-coding-roles",
-      runId: options.runId,
-      projectId: options.project.projectId,
-      objective: options.objective,
-    });
-    this.producerTaskId = `task:${options.runId}`;
-    this.producerSessionId = `session:producer:${identity.slice(7, 39)}`;
-    this.receiverSessionId = `session:receiver:${identity.slice(39, 71)}`;
   }
 
   async initialize(signal: AbortSignal): Promise<ProposalTransitionState> {
@@ -185,16 +154,14 @@ export class WorkflowProposalCodingLifecycle {
           acceptedLineageHash: lineage.lineageHash,
           readOnly: true,
         },
-        producerTaskId: this.producerTaskId,
-        producerSessionId: this.producerSessionId,
+        runId: this.options.runId,
         reservedAt: this.timestamp(),
       });
       state = this.options.project.database.reserveProposalTransition(
         reservation,
       );
     } else if (
-      state.reservation.producerTaskId !== this.producerTaskId
-      || state.reservation.producerSessionId !== this.producerSessionId
+      state.reservation.runId !== this.options.runId
     ) {
       throw new Error(
         `Project mutation epoch ${state.reservation.transitionId} belongs to another run`,
@@ -268,7 +235,7 @@ export class WorkflowProposalCodingLifecycle {
   /**
    * Fixed host-owned settlement policy. Filesystem evidence has already
    * crossed the agent boundary, so workflow source does not author a
-   * receiver merely to transport it.
+   * semantic agent merely to transport it.
    */
   async settleAutomatically(
     signal: AbortSignal,
@@ -288,56 +255,17 @@ export class WorkflowProposalCodingLifecycle {
       writable: this.writable!,
       signal,
     });
-    const curation = this.curation(state);
-    const binding = curation.createReceiverBinding(
-      state.reservation.transitionId,
-      this.receiverSessionId,
-    );
-    const protectedIds = new Set(
-      state.protectedSet!.entries.map(entry => entry.changeId),
-    );
-    const actorTurnId = `turn:${this.options.runId}:automatic-settlement`;
-    for (const entry of state.inventory!.entries) {
-      if (protectedIds.has(entry.changeId)) continue;
-      await curation.executeTool({
-        binding,
-        actorTurnId,
-        toolCallId: `automatic-promote:${entry.changeId}`,
-        toolName: "changes.promote",
-        params: {
-          path: entry.path,
-          scope: "exact",
-          reason:
-            "Selected by the fixed automatic filesystem settlement policy.",
-        },
-        signal,
-      });
-    }
-    curation.finalizeSelection({
-      binding,
-      actorTurnId,
-      toolCallId: `automatic-finalize:${this.options.runId}`,
-    });
     const reviewed = await this.options.physical.projectAndVerify({
-      state: this.state(),
+      state,
       signal,
     });
-    if (!reviewed.review.allowedDispositions.includes("acknowledge")) {
+    if (!reviewed.review.readyForSettlement) {
       throw new Error(
-        "Automatic settlement verification did not permit acknowledgement",
+        "Automatic settlement verification did not produce admissible evidence",
       );
     }
-    state = await this.options.physical.recordDisposition({
-      state: this.state(),
-      review: reviewed.review,
-      toolCallId: `automatic-acknowledge:${this.options.runId}`,
-      disposition: "acknowledge",
-      summary:
-        "Automatically acknowledged exact clean verification evidence.",
-      signal,
-    });
     return await this.options.physical.settleAndApply({
-      state,
+      state: this.state(),
       signal,
     });
   }
@@ -378,7 +306,6 @@ export class WorkflowProposalCodingLifecycle {
         throw new Error("Producer capture returned another immutable P");
       }
       this.proposal = captured.proposal;
-      this.proposalSemanticRoot = captured.semanticRoot;
       state = this.apply(
         state,
         "record-object",
@@ -393,11 +320,6 @@ export class WorkflowProposalCodingLifecycle {
         signal,
       );
     }
-    this.proposalSemanticRoot = await this.options.physical.proposalRoot?.({
-      state,
-      proposal: this.proposal,
-      signal,
-    }) ?? this.proposalSemanticRoot;
     if (!state.inventory || !state.protectedSet) {
       const observed = await this.options.physical.inventory({
         state,
@@ -445,7 +367,7 @@ export class WorkflowProposalCodingLifecycle {
       limit: 1_024,
     });
     const matching = transitions.filter(state =>
-      state.reservation.producerTaskId === this.producerTaskId);
+      state.reservation.runId === this.options.runId);
     if (matching.length > 1) {
       throw new Error("Workflow run has multiple proposal transitions");
     }
@@ -453,41 +375,13 @@ export class WorkflowProposalCodingLifecycle {
     const open = transitions.filter(state => [
       "preparing",
       "proposal-ready",
-      "curating",
+      "projecting",
       "physical-ready",
     ].includes(state.status));
     if (open.length > 1) {
       throw new Error("Project has multiple open mutation epochs");
     }
     return open[0];
-  }
-
-  private curation(state: ProposalTransitionState): WorkflowProposalCuration {
-    return new WorkflowProposalCuration(
-      this.options.project.database,
-      {
-        source: {
-          objectId: state.reservation.source.objectId,
-          rootPath: this.options.project.storage.objects.objectPath(
-            state.reservation.source.objectId,
-          ),
-          validate: async signal => {
-            signal?.throwIfAborted();
-          },
-        },
-        proposal: {
-          objectId: state.reservation.proposalObject.objectId,
-          rootPath: this.proposalSemanticRoot
-            ?? this.options.project.storage.objects.objectPath(
-              state.reservation.proposalObject.objectId,
-            ),
-          validate: async signal => {
-            signal?.throwIfAborted();
-          },
-        },
-      },
-      this.now,
-    );
   }
 
   private apply<K extends ProposalCommandKind>(

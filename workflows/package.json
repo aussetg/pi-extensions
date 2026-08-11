@@ -21,7 +21,7 @@
     "test:coordinator": "vitest run tests/workflow-coordinator.test.ts",
     "test:semantic-engine": "vitest run tests/workflow-semantic-engine.test.ts",
     "test:production": "npm run build && node scripts/production-smoke.mjs",
-    "lab:btrfs": "npm run build --silent && node scripts/btrfs-checkpoint-lab.mjs",
+    "test:source-audit": "npm run build && node scripts/source-audit.mjs",
     "test:unit": "vitest run --no-file-parallelism",
     "test": "npm run test:unit && npm run test:conformance",
     "check": "npm run typecheck && npm run typecheck:flows && npm run typecheck:conformance && npm run test:production && npm run test:schedule-systemd && npm test"

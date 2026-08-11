@@ -12,11 +12,6 @@ import type {
   WorkflowRunSummary,
 } from "../runtime/named-workflow-types.js";
 import type { JsonObject, JsonSchema, JsonValue } from "../types.js";
-import { renderApplyApprovalConfirmation } from "./flow-confirmations.js";
-import {
-  showWorkflowApplyApproval,
-  type WorkflowApplyDecision,
-} from "./workflow-approval-dialog.js";
 import type {
   WorkflowConsoleAction,
   WorkflowConsoleAttention,
@@ -26,9 +21,6 @@ import type {
 const REPLAY_REUSE = "Replay with durable prefix reuse";
 const REPLAY_FRESH = "Start fresh without reuse";
 const REPLAY_CANCEL = "Cancel";
-const APPLY_APPROVE = "Approve exact candidate and apply";
-const APPLY_REJECT = "Reject candidate";
-const APPLY_LEAVE = "Leave waiting";
 const BLOCKED_STOP = "Stop run";
 const BLOCKED_LEAVE = "Leave waiting";
 
@@ -248,7 +240,6 @@ export class WorkflowConsoleActionDispatcher {
     }
     const run = requireRun(snapshot, attention.runId);
     if (attention.kind === "ask") return await this.reviewAsk(attention, run);
-    if (attention.kind === "apply") return await this.reviewApply(attention, run);
     if (attention.kind === "failure") return await this.replay(run);
     return await this.reviewBlocked(attention, run);
   }
@@ -285,60 +276,6 @@ export class WorkflowConsoleActionDispatcher {
     return committedSummary("Response", summary);
   }
 
-  private async reviewApply(
-    attention: WorkflowConsoleAttention,
-    run: WorkflowRunProjection,
-  ): Promise<WorkflowConsoleActionOutcome> {
-    const prepared = await this.freshChallenge(attention, run, "apply");
-    const projection = await this.workflows.open(run.runId, this.context);
-    if (projection.runId !== prepared.summary.runId
-      || projection.revision !== prepared.summary.revision) {
-      throw new Error("Workflow apply review changed while it was being prepared");
-    }
-    const decision = await this.applyDecision(projection, prepared);
-    if (decision === "leave") {
-      return { status: "cancelled", message: "Workflow apply left waiting" };
-    }
-    const summary = await this.workflows.decideApproval(
-      run.runId,
-      decision,
-      prepared.token,
-      this.context,
-    );
-    return committedSummary(
-      decision === "approve" ? "Apply approval" : "Apply rejection",
-      summary,
-    );
-  }
-
-  private async applyDecision(
-    projection: WorkflowRunProjection,
-    prepared: WorkflowHumanChallenge,
-  ): Promise<WorkflowApplyDecision> {
-    if (typeof this.context.ui.custom === "function") {
-      return await showWorkflowApplyApproval(
-        this.context,
-        projection,
-        prepared,
-      );
-    }
-
-    // Text-mode fallback retained for hosts without custom TUI support.
-    const review = renderApplyApprovalConfirmation(
-      projection,
-      prepared.token,
-      "approve",
-    ).join("\n");
-    const choice = await this.context.ui.select(
-      `Review exact apply\n${review}`,
-      [APPLY_APPROVE, APPLY_REJECT, APPLY_LEAVE],
-    );
-    if (choice === undefined || choice === APPLY_LEAVE) return "leave";
-    if (choice === APPLY_APPROVE) return "approve";
-    if (choice === APPLY_REJECT) return "reject";
-    throw new Error("Unknown workflow apply decision");
-  }
-
   private async reviewBlocked(
     attention: WorkflowConsoleAttention,
     run: WorkflowRunProjection,
@@ -363,7 +300,7 @@ export class WorkflowConsoleActionDispatcher {
   private async freshChallenge(
     attention: WorkflowConsoleAttention,
     run: WorkflowRunProjection,
-    kind: "ask" | "apply",
+    kind: "ask",
   ): Promise<WorkflowHumanChallenge> {
     const prepared = await this.workflows.humanChallenge(
       run.runId,

@@ -222,9 +222,7 @@ export class WorkflowBtrfsObjectStore {
     if (!action.sourceObjectId && await exists(targetPath)) {
       return await this.receiptExistingTarget(action, options.signal);
     }
-    if (!action.sourceObjectId
-      && (action.targetRole === "launch"
-        || action.targetRole === "pre-apply")) {
+    if (!action.sourceObjectId && action.targetRole === "launch") {
       throw new WorkflowBtrfsObjectAuthorityError(
         `Btrfs ${action.targetRole} action ${actionId} has no recoverable target`,
       );
@@ -687,10 +685,12 @@ export class WorkflowProposalBtrfsPhysicalObserver {
       const bindings = [
         state.reservation.writableObject,
         state.reservation.proposalObject,
-        ...state.selectionObjects.flatMap(entry => [
-          entry.candidateObject,
-          entry.finalObject,
-        ]),
+        ...(state.selectionObjects
+          ? [
+              state.selectionObjects.candidateObject,
+              state.selectionObjects.finalObject,
+            ]
+          : []),
       ];
       const observations: ProposalPhysicalObservation[] = [];
       for (const binding of bindings) {

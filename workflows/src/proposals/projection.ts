@@ -1,8 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { WorkflowArtifactRecord } from "../persistence/run-database-types.js";
-import type { WorkflowArtifactStore } from "../artifacts/store.js";
 import { sha256, stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
 import {
@@ -28,7 +26,7 @@ import {
   normalizeProposalPhysicalObjectBinding,
   normalizeProposalProtectedSet,
   normalizeProposalPublicationManifest,
-  normalizeProposalSelectionRevision,
+  normalizeProposalSelection,
   type ProposalFinalInspection,
   type ProposalObservedChange,
   type ProposalObservedInventory,
@@ -39,7 +37,7 @@ import {
   type ProposalPublicationEntryReceipt,
   type ProposalPublicationManifest,
   type ProposalPublicationReceipt,
-  type ProposalSelectionRevision,
+  type ProposalSelection,
 } from "./handoff-contract.js";
 import { proposalPathStateFromBtrfs } from "./inventory.js";
 import {
@@ -67,7 +65,6 @@ export interface ProposalProjectionPlan {
   formatVersion: 1;
   transitionId: string;
   selectionId: string;
-  selectionRevision: number;
   sourceObjectId: string;
   proposalObjectId: string;
   candidateBindingHash: string;
@@ -173,29 +170,6 @@ export interface ProposalPublisher {
   }): Promise<ProposalPublisherExecution>;
 }
 
-export interface ProposalPublishedArtifactEntry {
-  artifactSelectionId: string;
-  selectionHash: string;
-  name: string;
-  path: string;
-  changeId: string;
-  mediaType: WorkflowArtifactRecord["mediaType"];
-  digest: string;
-  bytes: number;
-  recordHash: string;
-}
-
-export interface ProposalPublishedArtifacts {
-  format: "pi-workflow-proposal-published-artifacts";
-  formatVersion: 1;
-  transitionId: string;
-  selectionId: string;
-  proposalObjectId: string;
-  entries: ProposalPublishedArtifactEntry[];
-  publishedAt: string;
-  publicationHash: string;
-}
-
 export interface ProposalFinalInspectionEvidence {
   format: "pi-workflow-projection-final-evidence";
   formatVersion: 1;
@@ -274,13 +248,12 @@ export interface ProposalProjectionInspector {
 }
 
 /**
- * Expands curated prefix decisions into the one exact native publisher plan.
- * Curation already stores expanded change IDs; this function independently
- * checks coverage, structural closure, selected-state support, and all
- * handoff bindings.
+ * Builds the exact native publisher plan from fixed host selection. This
+ * function independently checks structural closure, selected-state support,
+ * and all handoff bindings.
  */
 export function createProposalProjectionPlan(input: {
-  selection: ProposalSelectionRevision;
+  selection: ProposalSelection;
   inventory: ProposalObservedInventory;
   protectedSet: ProposalProtectedSet;
   candidateObject: ProposalPhysicalObjectBinding;
@@ -297,7 +270,7 @@ export function createProposalProjectionPlan(input: {
     input.protectedSet,
     inventory,
   );
-  const selection = normalizeProposalSelectionRevision(input.selection, {
+  const selection = normalizeProposalSelection(input.selection, {
     inventory,
     protectedSet,
   });
@@ -308,6 +281,7 @@ export function createProposalProjectionPlan(input: {
   const manifest = createProposalPublicationManifest({
     selection,
     inventory,
+    protectedSet,
     candidateObject: candidate,
     finalObject: final,
     sourceObjectId: input.sourceObjectId,
@@ -372,7 +346,6 @@ export function createProposalProjectionPlan(input: {
     formatVersion: 1 as const,
     transitionId: selection.transitionId,
     selectionId: selection.selectionId,
-    selectionRevision: selection.revision,
     sourceObjectId: manifest.sourceObjectId,
     proposalObjectId: manifest.proposalObjectId,
     candidateBindingHash: manifest.candidateBindingHash,
@@ -740,93 +713,6 @@ function projectionUnitName(plan: ProposalProjectionPlan): string {
     "selection_".length,
     "selection_".length + 8,
   )}.service`;
-}
-
-/**
- * Publishes A outside C/F. Each selected regular file becomes an immutable
- * CAS body; a prefix decision becomes one logical bundle with exact leaves.
- */
-export async function publishProposalArtifacts(input: {
-  store: WorkflowArtifactStore;
-  selection: ProposalSelectionRevision;
-  inventory: ProposalObservedInventory;
-  proposalRoot: string;
-  publishedAt: string;
-  signal?: AbortSignal;
-}): Promise<ProposalPublishedArtifacts> {
-  const inventory = normalizeProposalObservedInventory(input.inventory);
-  const selection = normalizeProposalSelectionRevision(input.selection);
-  const changes = new Map(
-    inventory.entries.map(entry => [entry.changeId, entry]),
-  );
-  const entries: ProposalPublishedArtifactEntry[] = [];
-  for (const selected of selection.artifactSelections) {
-    for (const changeId of selected.changeIds) {
-      input.signal?.throwIfAborted();
-      const change = changes.get(changeId);
-      if (!change || change.after.kind !== "file") {
-        throw new ProposalProjectionError(
-          "Selected artifact is not an exact proposed regular file",
-        );
-      }
-      const source = await exactObjectPath(input.proposalRoot, change.path);
-      const stored = await input.store.putFile({
-        kind: "proposal-published-artifact",
-        filePath: source,
-        mediaType: selected.mediaType,
-        maximumBytes: Math.max(1, change.after.bytes),
-        createdAt: input.publishedAt,
-        metadata: {
-          transitionId: selection.transitionId,
-          selectionId: selection.selectionId,
-          artifactSelectionId: selected.artifactSelectionId,
-          selectionHash: selected.selectionHash,
-          name: selected.name,
-          path: change.path,
-          changeId,
-        },
-      });
-      if (
-        stored.record.digest !== change.after.contentHash
-        || stored.record.bytes !== change.after.bytes
-        || stored.record.mediaType !== selected.mediaType
-      ) {
-        throw new ProposalProjectionError(
-          `Published artifact ${change.path} changed immutable bytes`,
-        );
-      }
-      entries.push({
-        artifactSelectionId: selected.artifactSelectionId,
-        selectionHash: selected.selectionHash,
-        name: selected.name,
-        path: change.path,
-        changeId,
-        mediaType: selected.mediaType,
-        digest: stored.record.digest,
-        bytes: stored.record.bytes,
-        recordHash: stableHash(stored.record),
-      });
-    }
-  }
-  entries.sort((left, right) =>
-    utf8Compare(left.artifactSelectionId, right.artifactSelectionId)
-    || utf8Compare(left.path, right.path));
-  const body = {
-    format: "pi-workflow-proposal-published-artifacts" as const,
-    formatVersion: 1 as const,
-    transitionId: selection.transitionId,
-    selectionId: selection.selectionId,
-    proposalObjectId: selection.proposalObjectId,
-    entries,
-    publishedAt: exactTime(input.publishedAt),
-  };
-  return {
-    ...body,
-    publicationHash: stableHash({
-      format: "pi-workflow-proposal-published-artifacts-hash",
-      value: body,
-    }),
-  };
 }
 
 export class BtrfsProposalProjectionInspector
@@ -1468,33 +1354,6 @@ function prefixed(projectRelative: string, semanticPath: string): string {
   return projectRelative === "."
     ? semanticPath
     : path.posix.join(projectRelative, semanticPath);
-}
-
-async function exactObjectPath(
-  rootInput: string,
-  semanticPath: string,
-): Promise<string> {
-  assertProposalPath(semanticPath);
-  const root = path.resolve(rootInput);
-  const [status, real] = await Promise.all([
-    fs.promises.lstat(root),
-    fs.promises.realpath(root),
-  ]);
-  if (!status.isDirectory() || status.isSymbolicLink() || real !== root) {
-    throw new ProposalProjectionError("Artifact proposal root is unsafe");
-  }
-  const components = semanticPath.split("/");
-  let current = root;
-  for (let index = 0; index < components.length - 1; index++) {
-    current = path.join(current, components[index]!);
-    const ancestor = await fs.promises.lstat(current);
-    if (!ancestor.isDirectory() || ancestor.isSymbolicLink()) {
-      throw new ProposalProjectionError(
-        "Artifact path traverses a symlink or non-directory",
-      );
-    }
-  }
-  return path.join(root, ...components);
 }
 
 async function writeImmutableEvidence(

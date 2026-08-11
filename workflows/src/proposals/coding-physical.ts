@@ -6,9 +6,6 @@ import type {
   AgentWorkspaceHandle,
 } from "../agents/executor.js";
 import {
-  WorkflowArtifactStore,
-} from "../artifacts/store.js";
-import {
   SandboxedCommandExecutor,
 } from "../commands/executor.js";
 import type {
@@ -67,7 +64,6 @@ import type {
 } from "./handoff-types.js";
 import {
   BtrfsProposalProjectionInspector,
-  type ProposalPublishedArtifacts,
   type ProposalPublisher,
 } from "./projection.js";
 import {
@@ -81,7 +77,7 @@ import {
   type ProposalProcessAbsenceProbe,
 } from "./verification-service.js";
 import type {
-  ProposalReceiverVerificationReview,
+  ProposalSettlementReview,
 } from "./verification.js";
 import {
   WorkflowProposalSettlementService,
@@ -132,7 +128,6 @@ interface BranchWorkspaceRuntime {
 
 interface ProjectionRuntime {
   final: WorkflowProposalBtrfsObject;
-  publishedArtifacts: ProposalPublishedArtifacts;
 }
 
 export interface ProposalExperimentCheckpointRoot {
@@ -196,14 +191,7 @@ implements ProposalCodingPhysicalBoundary {
     string,
     ProjectionRuntime
   >();
-  private readonly verificationServices = new Map<
-    string,
-    WorkflowProposalVerificationService
-  >();
   private treeSequestered = false;
-  private proposalView?: Awaited<
-    ReturnType<typeof createWorkflowProjectPrefixView>
-  >;
   private readonly experimentCheckpoints = new Map<
     string,
     ProposalExperimentCheckpoint
@@ -220,7 +208,6 @@ implements ProposalCodingPhysicalBoundary {
   constructor(readonly options: {
     runDir: string;
     runDatabase: WorkflowRunDatabase;
-    artifacts: WorkflowArtifactStore;
     resources: WorkflowStaticEffectResources;
     safety: SafetyConfiguration;
     project: WorkflowProposalProjectContext;
@@ -268,13 +255,17 @@ implements ProposalCodingPhysicalBoundary {
       ),
     };
     const rootScopeId = this.options.runDatabase.readRun().rootScopeId;
+    const existingWorkspace = this.options.runDatabase
+      .readScopeWorkspace(rootScopeId);
+    const workspaceCreatedAt = existingWorkspace?.createdAt
+      ?? this.timestamp();
     this.options.runDatabase.recordScopeWorkspace({
       scopeId: rootScopeId,
       objectId: input.writable.objectId,
       state: "mutable",
       authorityHash: input.writable.authorityHash,
-      createdAt: input.state.reservation.reservedAt,
-      updatedAt: input.state.reservation.reservedAt,
+      createdAt: workspaceCreatedAt,
+      updatedAt: existingWorkspace?.updatedAt ?? workspaceCreatedAt,
     });
     return producerRuntime(this.directRuntime, this.options.project);
   }
@@ -388,29 +379,15 @@ implements ProposalCodingPhysicalBoundary {
           authority: btrfsPhysicalAuthority(root.inspection),
         })),
       });
+      const branchCreatedAt = this.timestamp();
       this.options.runDatabase.recordScopeWorkspace({
         scopeId: child.scopeId,
         objectId,
         forkCheckpointId: checkpoint.checkpointId,
         state: "mutable",
         authorityHash: branchAuthorityHash,
-        createdAt: checkpoint.createdAt,
-        updatedAt: checkpoint.createdAt,
-      });
-      this.options.runDatabase.recordWorkspaceEdge({
-        edgeId: `edge_${stableHash({
-          format: "pi-workflow-branch-derive-edge",
-          operationId: input.operationId,
-          parentScopeId: input.parentScopeId,
-          childScopeId: child.scopeId,
-          checkpointId: checkpoint.checkpointId,
-        }).slice(7, 39)}`,
-        kind: "derive",
-        operationId: input.operationId,
-        parentScopeId: input.parentScopeId,
-        childScopeId: child.scopeId,
-        sourceCheckpointId: checkpoint.checkpointId,
-        createdAt: checkpoint.createdAt,
+        createdAt: branchCreatedAt,
+        updatedAt: branchCreatedAt,
       });
     }
   }
@@ -420,7 +397,8 @@ implements ProposalCodingPhysicalBoundary {
     childScopeIds: string[];
     signal: AbortSignal;
   }): Promise<void> {
-    if (!this.forkCheckpoints.has(input.operationId)) {
+    const forkCheckpoint = this.forkCheckpoints.get(input.operationId);
+    if (!forkCheckpoint) {
       throw new Error(
         `Workflow join ${input.operationId} lacks its fork checkpoint`,
       );
@@ -431,42 +409,65 @@ implements ProposalCodingPhysicalBoundary {
         throw new Error(`Workflow join lost branch ${scopeId}`);
       }
       await this.validateMutableRoots(branch.roots, input.signal);
-      const terminal = [...this.experimentCheckpoints.values()]
-        .filter(checkpoint => checkpoint.scopeId === scopeId)
-        .sort((left, right) =>
-          left.operationId.localeCompare(right.operationId))
-        .at(-1);
-      if (terminal) {
-        const operation = this.options.runDatabase.readOperation(
-          input.operationId,
+      const scope = this.options.runDatabase.readScope(scopeId);
+      const terminalOperation = this.options.runDatabase
+        .readTerminalOperation(scopeId);
+      const workspace = this.options.runDatabase.readScopeWorkspace(scopeId);
+      const terminal = workspace?.currentCheckpointId
+        ? this.options.runDatabase.readPhysicalWorkspaceCheckpoint(
+            workspace.currentCheckpointId,
+          )
+        : undefined;
+      const checkpointOperation = terminal
+        ? this.options.runDatabase.readOperation(
+            terminal.ownerOperationId,
+          )
+        : undefined;
+      if (
+        !scope
+        || scope.status !== "completed"
+        || !terminalOperation
+        || terminalOperation.status !== "completed"
+        || !terminal
+        || !checkpointOperation
+        || terminal.scopeId !== scopeId
+        || checkpointOperation.scopeId !== scopeId
+        || checkpointOperation.cursor > terminalOperation.cursor
+      ) {
+        throw new Error(
+          `Workflow join lane ${scopeId} lacks its terminal checkpoint`,
         );
-        if (!operation) {
-          throw new Error("Workflow join operation disappeared");
-        }
-        this.options.runDatabase.recordWorkspaceEdge({
-          edgeId: `edge_${stableHash({
-            format: "pi-workflow-join-edge",
-            operationId: input.operationId,
-            parentScopeId: operation.scopeId,
-            childScopeId: scopeId,
-            checkpointId: terminal.checkpointId,
-          }).slice(7, 39)}`,
-          kind: "join",
+      }
+      const operation = this.options.runDatabase.readOperation(
+        input.operationId,
+      );
+      if (!operation) {
+        throw new Error("Workflow join operation disappeared");
+      }
+      this.options.runDatabase.recordWorkspaceEdge({
+        edgeId: `edge_${stableHash({
+          format: "pi-workflow-join-evidence-edge",
           operationId: input.operationId,
           parentScopeId: operation.scopeId,
           childScopeId: scopeId,
-          sourceCheckpointId: terminal.checkpointId,
-          createdAt: terminal.createdAt,
-        });
-      }
+          checkpointId: terminal.checkpointId,
+        }).slice(7, 39)}`,
+        kind: "join-evidence",
+        operationId: input.operationId,
+        parentScopeId: operation.scopeId,
+        childScopeId: scopeId,
+        sourceCheckpointId: terminal.checkpointId,
+        createdAt: terminal.createdAt,
+      });
     }
     const operation = this.options.runDatabase.readOperation(
       input.operationId,
     );
     if (!operation) throw new Error("Workflow join operation disappeared");
-    this.options.runDatabase.updateScopeWorkspaceState({
+    this.options.runDatabase.resumeScopeWorkspaceAtJoin({
       scopeId: operation.scopeId,
-      state: "mutable",
+      operationId: input.operationId,
+      forkCheckpointId: forkCheckpoint.checkpointId,
       at: this.timestamp(),
     });
   }
@@ -644,7 +645,6 @@ implements ProposalCodingPhysicalBoundary {
         !== this.options.project.accepted.objectId
       || checkpoint.objectId !== expectedObjectId
       || checkpoint.checkpointId !== expectedCheckpointId
-      || checkpoint.createdAt !== state.reservation.reservedAt
       || checkpoint.roots.length !== expectedRoots.length
       || checkpoint.roots.some((root, index) => {
         const expected = expectedRoots[index];
@@ -743,19 +743,6 @@ implements ProposalCodingPhysicalBoundary {
         authorityHash: root.authorityHash,
         receiptHash: root.receiptHash,
       })),
-    });
-    this.options.runDatabase.recordWorkspaceEdge({
-      edgeId: `edge_${stableHash({
-        format: "pi-workflow-checkpoint-edge",
-        ownerOperationId,
-        checkpointId: checkpoint.checkpointId,
-        scopeId: checkpoint.scopeId,
-      }).slice(7, 39)}`,
-      kind: "checkpoint",
-      operationId: ownerOperationId,
-      parentScopeId: checkpoint.scopeId,
-      targetCheckpointId: checkpoint.checkpointId,
-      createdAt: checkpoint.createdAt,
     });
   }
 
@@ -917,6 +904,15 @@ implements ProposalCodingPhysicalBoundary {
         input.signal,
       );
     }
+    const rootScopeId = this.options.runDatabase.readRun().rootScopeId;
+    const restoredAt = this.timestamp();
+    this.options.runDatabase.restoreScopeWorkspaceCheckpoint({
+      scopeId: rootScopeId,
+      operationId: input.operationId,
+      sourceCheckpointId: candidate.checkpointId,
+      targetCheckpointId: reference.checkpointId,
+      at: restoredAt,
+    });
     return {
       stateHash: reference.stateHash,
       receiptHash: stableHash({
@@ -1031,12 +1027,13 @@ implements ProposalCodingPhysicalBoundary {
           signal: input.signal,
         }));
       }
+      const createdAt = this.timestamp();
       const observed = mergeRootInventories(
         input.state.reservation.transitionId,
         input.state.reservation.source.objectId,
         input.objectId,
         collected,
-        input.state.reservation.reservedAt,
+        createdAt,
       );
       const body = {
         format:
@@ -1058,7 +1055,7 @@ implements ProposalCodingPhysicalBoundary {
           observed.inventory.entries.map(entry => entry.path),
         ),
         roots,
-        createdAt: input.state.reservation.reservedAt,
+        createdAt,
       };
       return normalizeExperimentCheckpoint({
         ...body,
@@ -1150,56 +1147,7 @@ implements ProposalCodingPhysicalBoundary {
         createdAt: this.timestamp(),
         signal: input.signal,
       });
-    const objects = this.options.project.storage.objects;
-    if (
-      objects instanceof WorkflowCompositeProposalObjectStore
-      && objects.auxiliaryRoots.length
-    ) {
-      this.proposalView ??= await createWorkflowProjectPrefixView({
-        runId: this.options.runDatabase.readRun().runId,
-        viewSuffix: `proposal-${
-          input.state.reservation.transitionId.slice(
-            "transition_".length,
-            "transition_".length + 16,
-          )
-        }`,
-        objectParent: this.options.project.storage.treesDir,
-        objectId: proposal.objectId,
-        projectRelative: this.options.project.projectRelative,
-        cwdRelative: ".",
-        inspection: proposal.inspection,
-        helperPath: path.join(
-          this.nativeRoot,
-          "native",
-          "workflow-idmap-mount",
-        ),
-        auxiliaryRoots: objects.auxiliaryRoots.map(root => {
-          const auxiliary = objects.auxiliaryObject(
-            root,
-            proposal.objectId,
-          );
-          if (!auxiliary || auxiliary.role !== "P") {
-            throw new Error(
-              `Auxiliary root ${root.semanticPath} lacks exact P`,
-            );
-          }
-          return {
-            semanticPath: root.semanticPath,
-            objectParent: root.objects.treesDir,
-            objectId: auxiliary.objectId,
-            projectRelative: root.projectRelative,
-            inspection: auxiliary.inspection,
-          };
-        }),
-        signal: input.signal,
-      });
-    }
-    return {
-      proposal,
-      ...(this.proposalView
-        ? { semanticRoot: this.proposalView.root }
-        : {}),
-    };
+    return { proposal };
   }
 
   async inventory(input: {
@@ -1270,62 +1218,6 @@ implements ProposalCodingPhysicalBoundary {
       collected,
       this.timestamp(),
     );
-  }
-
-  async proposalRoot(input: {
-    state: ProposalTransitionState;
-    proposal: WorkflowProposalBtrfsObject;
-    signal: AbortSignal;
-  }): Promise<string> {
-    const objects = this.options.project.storage.objects;
-    if (
-      !(objects instanceof WorkflowCompositeProposalObjectStore)
-      || !objects.auxiliaryRoots.length
-    ) {
-      return semanticObjectPath(
-        input.proposal.path,
-        this.options.project.projectRelative,
-      );
-    }
-    this.proposalView ??= await createWorkflowProjectPrefixView({
-      runId: this.options.runDatabase.readRun().runId,
-      viewSuffix: `proposal-${
-        input.state.reservation.transitionId.slice(
-          "transition_".length,
-          "transition_".length + 16,
-        )
-      }`,
-      objectParent: this.options.project.storage.treesDir,
-      objectId: input.proposal.objectId,
-      projectRelative: this.options.project.projectRelative,
-      cwdRelative: ".",
-      inspection: input.proposal.inspection,
-      helperPath: path.join(
-        this.nativeRoot,
-        "native",
-        "workflow-idmap-mount",
-      ),
-      auxiliaryRoots: objects.auxiliaryRoots.map(root => {
-        const proposal = objects.auxiliaryObject(
-          root,
-          input.proposal.objectId,
-        );
-        if (!proposal || proposal.role !== "P") {
-          throw new Error(
-            `Auxiliary root ${root.semanticPath} lacks exact P`,
-          );
-        }
-        return {
-          semanticPath: root.semanticPath,
-          objectParent: root.objects.treesDir,
-          objectId: proposal.objectId,
-          projectRelative: root.projectRelative,
-          inspection: proposal.inspection,
-        };
-      }),
-      signal: input.signal,
-    });
-    return this.proposalView.root;
   }
 
   private async collectInventoryRoot(input: {
@@ -1482,9 +1374,9 @@ implements ProposalCodingPhysicalBoundary {
   async projectAndVerify(input: {
     state: ProposalTransitionState;
     signal: AbortSignal;
-  }): Promise<{ review: ProposalReceiverVerificationReview }> {
+  }): Promise<{ review: ProposalSettlementReview }> {
     let state = this.state(input.state.reservation.transitionId);
-    const selection = state.selections.at(-1);
+    const selection = state.selection;
     if (!selection) throw new Error("Projection lacks current selection");
     let projection = this.projections.get(selection.selectionId);
     if (!projection) {
@@ -1536,49 +1428,6 @@ implements ProposalCodingPhysicalBoundary {
             compositeObjects,
           )
         : publisher;
-      const proposalAuxiliaryView = compositeObjects?.auxiliaryRoots.length
-        ? await createWorkflowProjectPrefixView({
-            runId: this.options.runDatabase.readRun().runId,
-            viewSuffix: `proposal-${selection.selectionId.slice(
-              "selection_".length,
-              "selection_".length + 16,
-            )}`,
-            objectParent: this.options.project.storage.treesDir,
-            objectId: state.reservation.proposalObject.objectId,
-            projectRelative: this.options.project.projectRelative,
-            cwdRelative: ".",
-            inspection: await this.helper.inspect(
-              this.options.project.storage.objects.objectPath(
-                state.reservation.proposalObject.objectId,
-              ),
-              input.signal,
-            ),
-            helperPath: path.join(
-              this.nativeRoot,
-              "native",
-              "workflow-idmap-mount",
-            ),
-            auxiliaryRoots: compositeObjects.auxiliaryRoots.map(root => {
-              const proposal = compositeObjects.auxiliaryObject(
-                root,
-                state.reservation.proposalObject.objectId,
-              );
-              if (!proposal || proposal.role !== "P") {
-                throw new Error(
-                  `Auxiliary root ${root.semanticPath} lacks exact P`,
-                );
-              }
-              return {
-                semanticPath: root.semanticPath,
-                objectParent: root.objects.treesDir,
-                objectId: proposal.objectId,
-                projectRelative: root.projectRelative,
-                inspection: proposal.inspection,
-              };
-            }),
-            signal: input.signal,
-          })
-        : undefined;
       const projectionDirectory = await storageDirectory(path.join(
         this.options.project.evidenceRoot,
         "projection-evidence",
@@ -1598,7 +1447,6 @@ implements ProposalCodingPhysicalBoundary {
                 compositeObjects,
               )
             : new BtrfsProposalProjectionInspector(this.helper),
-          this.options.artifacts,
           this.options.now,
         ).project({
           transitionId: state.reservation.transitionId,
@@ -1614,9 +1462,6 @@ implements ProposalCodingPhysicalBoundary {
               state.reservation.proposalObject.objectId,
             ),
           },
-          ...(proposalAuxiliaryView
-            ? { artifactProposalRoot: proposalAuxiliaryView.root }
-            : {}),
           evidenceDirectory: projectionDirectory,
           publicationAttemptId: `publication_${stableHash({
             transitionId: state.reservation.transitionId,
@@ -1625,13 +1470,11 @@ implements ProposalCodingPhysicalBoundary {
           signal: input.signal,
         });
       } finally {
-        await proposalAuxiliaryView?.close().catch(() => undefined);
         await removePublisherViews(publisherViewParent)
           .catch(() => undefined);
       }
       projection = {
         final: created.final,
-        publishedArtifacts: created.publishedArtifacts,
       };
       this.projections.set(selection.selectionId, projection);
     }
@@ -1654,7 +1497,6 @@ implements ProposalCodingPhysicalBoundary {
       this.options.now,
       this.options.project.projectRelative,
     );
-    this.verificationServices.set(selection.selectionId, service);
     const composite = this.options.project.storage.objects
       instanceof WorkflowCompositeProposalObjectStore
       ? this.options.project.storage.objects
@@ -1723,34 +1565,11 @@ implements ProposalCodingPhysicalBoundary {
     }
   }
 
-  async recordDisposition(input: {
-    state: ProposalTransitionState;
-    review: ProposalReceiverVerificationReview;
-    toolCallId: string;
-    disposition: "acknowledge" | "reject" | "revise";
-    summary: string;
-    signal: AbortSignal;
-  }): Promise<ProposalTransitionState> {
-    input.signal.throwIfAborted();
-    const service = this.verificationServices.get(input.review.selectionId);
-    if (!service) {
-      throw new Error("Receiver disposition lacks verification service");
-    }
-    return service.recordReceiverDisposition({
-      transitionId: input.state.reservation.transitionId,
-      receiverSessionId: input.review.receiverSessionId,
-      toolCallId: input.toolCallId,
-      expectedReviewHash: input.review.reviewHash,
-      disposition: input.disposition,
-      summary: input.summary,
-    }).state;
-  }
-
   async settleAndApply(input: {
     state: ProposalTransitionState;
     signal: AbortSignal;
   }): Promise<ProposalCodingApplicationResult> {
-    const selection = input.state.selections.at(-1);
+    const selection = input.state.selection;
     if (!selection) throw new Error("Settlement lacks selection");
     const projection = this.projections.get(selection.selectionId)
       ?? await this.restoreProjection(
@@ -1770,7 +1589,6 @@ implements ProposalCodingPhysicalBoundary {
       this.options.now,
     ).settle({
       transitionId: input.state.reservation.transitionId,
-      publishedArtifacts: projection.publishedArtifacts,
       signal: input.signal,
     });
     const application = await createWorkflowProposalLiveApply(
@@ -1809,9 +1627,6 @@ implements ProposalCodingPhysicalBoundary {
     const direct = this.directRuntime;
     this.directRuntime = undefined;
     await direct?.agentView.close();
-    const view = this.proposalView;
-    this.proposalView = undefined;
-    await view?.close();
     for (const checkpoint of [...this.experimentCheckpoints.values()]) {
       await this.retireExperimentCheckpoint(checkpoint);
     }
@@ -2025,8 +1840,9 @@ implements ProposalCodingPhysicalBoundary {
     state: ProposalTransitionState,
     selectionId: string,
   ): Promise<ProjectionRuntime | undefined> {
-    const selectionObjects = state.selectionObjects.find(entry =>
-      entry.selectionId === selectionId);
+    const selectionObjects = state.selectionObjects?.selectionId === selectionId
+      ? state.selectionObjects
+      : undefined;
     const inspection = state.finalInspections.find(entry =>
       entry.selectionId === selectionId && entry.outcome === "passed");
     const finalReceipt = selectionObjects
@@ -2048,38 +1864,6 @@ implements ProposalCodingPhysicalBoundary {
         binding: selectionObjects.finalObject,
         receipt: finalReceipt,
       });
-    const publicationAttemptId = `publication_${stableHash({
-      transitionId: state.reservation.transitionId,
-      selectionId,
-    }).slice(7, 39)}`;
-    const publishedArtifacts = await readJson(path.join(
-      this.options.project.evidenceRoot,
-      "projection-evidence",
-      state.reservation.transitionId,
-      publicationAttemptId,
-      "artifacts.json",
-    )) as ProposalPublishedArtifacts;
-    if (
-      publishedArtifacts.transitionId
-        !== state.reservation.transitionId
-      || publishedArtifacts.selectionId !== selectionId
-      || publishedArtifacts.proposalObjectId
-        !== state.reservation.proposalObject.objectId
-      || publishedArtifacts.publicationHash !== stableHash({
-        format: "pi-workflow-proposal-published-artifacts-hash",
-        value: {
-          format: publishedArtifacts.format,
-          formatVersion: publishedArtifacts.formatVersion,
-          transitionId: publishedArtifacts.transitionId,
-          selectionId: publishedArtifacts.selectionId,
-          proposalObjectId: publishedArtifacts.proposalObjectId,
-          entries: publishedArtifacts.entries,
-          publishedAt: publishedArtifacts.publishedAt,
-        },
-      })
-    ) {
-      throw new Error("Restored proposal artifacts changed authority");
-    }
     const result = {
       final: objectFromPhysical(
         this.options.project,
@@ -2088,7 +1872,6 @@ implements ProposalCodingPhysicalBoundary {
         physical,
         17,
       ),
-      publishedArtifacts,
     };
     this.projections.set(selectionId, result);
     return result;
@@ -2139,7 +1922,7 @@ implements ProposalCodingPhysicalBoundary {
         this.nativeRoot,
       )
     );
-    const selection = state.selectionObjects.at(-1);
+    const selection = state.selectionObjects;
     const objectIds = [
       selection?.candidateObject.objectId,
       state.reservation.writableObject.objectId,

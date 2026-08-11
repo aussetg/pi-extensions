@@ -1,19 +1,18 @@
-export const WORKFLOW_SCHEDULE_INBOX_DATABASE_FORMAT_VERSION = 1;
+export const WORKFLOW_SCHEDULE_INBOX_DATABASE_FORMAT_VERSION = 2;
 export const WORKFLOW_SCHEDULE_INBOX_DATABASE_BUSY_TIMEOUT_MS = 5_000;
 
 export const WORKFLOW_SCHEDULE_INBOX_DATABASE_SQL = String.raw`
 CREATE TABLE inbox_metadata (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-  format_version INTEGER NOT NULL CHECK (format_version = 1)
+  format_version INTEGER NOT NULL CHECK (format_version = 2)
 ) STRICT;
 
 CREATE TABLE schedule_attention (
   attention_id TEXT PRIMARY KEY,
-  format_version INTEGER NOT NULL CHECK (format_version = 1),
+  format_version INTEGER NOT NULL CHECK (format_version = 2),
   project_root TEXT NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN (
     'run-waiting-ask',
-    'run-waiting-apply',
     'run-completed',
     'run-failed',
     'run-stopped',

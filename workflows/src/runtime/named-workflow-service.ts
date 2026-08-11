@@ -161,12 +161,9 @@ export class WorkflowNamedService implements WorkflowNamedClient {
   resume(runRef: string, ctx: ExtensionContext) { this.assertPrimary(ctx); return this.controls.resume(runRef, ctx); }
   stop(runRef: string, ctx: ExtensionContext) { this.assertPrimary(ctx); return this.controls.stop(runRef, ctx); }
   stopEffect(runRef: string, operationRef: string, ctx: ExtensionContext) { this.assertPrimary(ctx); return this.controls.stopEffect(runRef, operationRef, ctx); }
-  humanChallenge(runRef: string, kind: "ask" | "apply", ctx: ExtensionContext) { this.assertPrimary(ctx); return this.controls.humanChallenge(runRef, kind, ctx); }
+  humanChallenge(runRef: string, kind: "ask", ctx: ExtensionContext) { this.assertPrimary(ctx); return this.controls.humanChallenge(runRef, kind, ctx); }
   respond(runRef: string, interactionId: string | undefined, challenge: string, value: JsonValue, ctx: ExtensionContext) {
     this.assertPrimary(ctx); return this.controls.respond(runRef, interactionId, challenge, value, ctx);
-  }
-  decideApproval(runRef: string, decision: "approve" | "reject", challenge: string, ctx: ExtensionContext) {
-    this.assertPrimary(ctx); return this.controls.decideApproval(runRef, decision, challenge, ctx);
   }
   deletionChallenge(runRef: string, ctx: ExtensionContext) { this.assertPrimary(ctx); return this.controls.deletionChallenge(runRef, ctx); }
   deleteRun(runRef: string, challenge: string, ctx: ExtensionContext) { this.assertPrimary(ctx); return this.controls.deleteRun(runRef, challenge, ctx); }

@@ -38,7 +38,7 @@ export class WorkflowControlClient {
     return await this.summary(entry);
   }
 
-  async humanChallenge(runRef: string, kind: "ask" | "apply", _ctx: ExtensionContext): Promise<WorkflowHumanChallenge> {
+  async humanChallenge(runRef: string, kind: "ask", _ctx: ExtensionContext): Promise<WorkflowHumanChallenge> {
     const entry = await this.catalog.resolve(runRef);
     const database = WorkflowRunDatabase.open(entry.paths.database);
     try {
@@ -74,26 +74,6 @@ export class WorkflowControlClient {
       if (interaction.challengeHash !== challenge) throw new Error("Workflow ask challenge is stale");
       requestId = this.enqueue(database, "ask-response", ctx, {
         targetId: interaction.interactionId, challengeHash: challenge, value,
-      });
-    } finally { database.close(); }
-    await this.awaitControlRequest(entry, requestId, ctx.signal);
-    return await this.summary(entry);
-  }
-
-  async decideApproval(
-    runRef: string,
-    decision: "approve" | "reject",
-    challenge: string,
-    ctx: ExtensionContext,
-  ): Promise<WorkflowRunSummary> {
-    const entry = await this.catalog.resolve(runRef);
-    const database = WorkflowRunDatabase.open(entry.paths.database);
-    let requestId: string;
-    try {
-      const interaction = database.listWaitingHumanInteractions().find(item => item.kind === "apply");
-      if (!interaction || interaction.challengeHash !== challenge) throw new Error("Workflow apply challenge is stale");
-      requestId = this.enqueue(database, decision === "approve" ? "apply-approve" : "apply-reject", ctx, {
-        targetId: interaction.interactionId, challengeHash: challenge,
       });
     } finally { database.close(); }
     await this.awaitControlRequest(entry, requestId, ctx.signal);

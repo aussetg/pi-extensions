@@ -2,17 +2,10 @@ import { deepFreezeJson } from "../definition/canonical-json.js";
 import type { JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
-import type { ProposalPublishedArtifacts } from "./projection.js";
-import type {
-  ProposalTransitionState,
-} from "./handoff-types.js";
 import {
   PROPOSAL_HANDOFF_POLICY_HASH,
-  normalizeProposalObservedInventory,
-  normalizeProposalProtectedSet,
-  normalizeProposalSelectionRevision,
 } from "./handoff-contract.js";
-import { PROPOSAL_CURATION_POLICY_HASH } from "./curation-contract.js";
+import { PROPOSAL_SELECTION_POLICY_HASH } from "./selection-policy.js";
 import { PROPOSAL_PROJECTION_POLICY_HASH } from "./projection-policy.js";
 import {
   PROPOSAL_SETTLEMENT_LIMITS,
@@ -66,7 +59,7 @@ export interface WorkflowProposalAcceptedObjectRecovery {
 
 export interface WorkflowProposalSettlementPolicyHashes {
   handoff: string;
-  curation: string;
+  selection: string;
   projection: string;
   verification: string;
   settlement: string;
@@ -74,7 +67,7 @@ export interface WorkflowProposalSettlementPolicyHashes {
 
 export interface WorkflowProposalWorkflowSettlementRecord {
   format: "pi-workflow-successful-proposal-settlement";
-  formatVersion: 1;
+  formatVersion: 2;
   workflowSettlementId: string;
   transitionId: string;
   projectId: string;
@@ -88,22 +81,14 @@ export interface WorkflowProposalWorkflowSettlementRecord {
   protectedSetHash: string;
   inventoryArtifactDigest: string;
   protectedArtifactDigest: string;
-  producerMessageId: string;
-  messageHashes: string[];
-  messageDeliveryHashes: string[];
-  curationReceiptHashes: string[];
   selectionId: string;
-  selectionRevision: number;
   selectionHash: string;
-  artifactSelectionHashes: string[];
-  publishedArtifactsHash: string;
   manifestHash: string;
   publicationReceiptHash: string;
   finalInspectionHash: string;
   verificationResultHash: string;
   verificationProfileHash: string;
   processAbsenceHash: string;
-  acknowledgementHash: string;
   policyHashes: WorkflowProposalSettlementPolicyHashes;
   outcome: "success";
   settledAt: string;
@@ -351,95 +336,6 @@ export function normalizeWorkflowProposalAcceptedObjectRecovery(
   ) as unknown as WorkflowProposalAcceptedObjectRecovery;
 }
 
-export function normalizePublishedArtifactsForSettlement(
-  input: ProposalPublishedArtifacts,
-  state: ProposalTransitionState,
-): ProposalPublishedArtifacts {
-  const value = structuredClone(input);
-  const selection = normalizeProposalSelectionRevision(
-    state.selections.at(-1),
-    state.inventory && state.protectedSet
-      ? {
-          inventory: state.inventory,
-          protectedSet: state.protectedSet,
-        }
-      : undefined,
-  );
-  const inventory = normalizeProposalObservedInventory(state.inventory);
-  normalizeProposalProtectedSet(state.protectedSet, inventory);
-  if (
-    value.format !== "pi-workflow-proposal-published-artifacts"
-    || value.formatVersion !== 1
-    || value.transitionId !== state.reservation.transitionId
-    || value.selectionId !== selection.selectionId
-    || value.proposalObjectId !== selection.proposalObjectId
-    || !Array.isArray(value.entries)
-  ) {
-    throw new TypeError("Published artifacts use stale settlement authority");
-  }
-  exactTime(value.publishedAt, "published-artifact time");
-  const selectedById = new Map(
-    selection.artifactSelections.map(entry => [
-      entry.artifactSelectionId,
-      entry,
-    ]),
-  );
-  const changes = new Map(
-    inventory.entries.map(entry => [entry.changeId, entry]),
-  );
-  const expectedPairs = selection.artifactSelections.flatMap(selected =>
-    selected.changeIds.map(changeId =>
-      `${selected.artifactSelectionId}\0${changeId}`));
-  const actualPairs = new Set<string>();
-  for (const entry of value.entries) {
-    const selected = selectedById.get(entry.artifactSelectionId);
-    const change = changes.get(entry.changeId);
-    const pair = `${entry.artifactSelectionId}\0${entry.changeId}`;
-    if (
-      !selected
-      || !change
-      || change.after.kind !== "file"
-      || actualPairs.has(pair)
-      || !selected.changeIds.includes(entry.changeId)
-      || entry.selectionHash !== selected.selectionHash
-      || entry.name !== selected.name
-      || entry.path !== change.path
-      || entry.mediaType !== selected.mediaType
-      || entry.digest !== change.after.contentHash
-      || entry.bytes !== change.after.bytes
-      || !HASH.test(entry.recordHash)
-    ) {
-      throw new TypeError("Published artifact receipt is not exact A");
-    }
-    actualPairs.add(pair);
-  }
-  if (
-    expectedPairs.length !== actualPairs.size
-    || expectedPairs.some(pair => !actualPairs.has(pair))
-  ) {
-    throw new TypeError("Published artifact receipt does not cover exact A");
-  }
-  const sorted = [...value.entries].sort((left, right) =>
-    Buffer.compare(
-      Buffer.from(`${left.artifactSelectionId}\0${left.path}`),
-      Buffer.from(`${right.artifactSelectionId}\0${right.path}`),
-    ));
-  if (stableJson(sorted) !== stableJson(value.entries)) {
-    throw new TypeError("Published artifact receipts are not canonical");
-  }
-  const { publicationHash: _publicationHash, ...body } = value;
-  const expectedHash = stableHash({
-    format: "pi-workflow-proposal-published-artifacts-hash",
-    value: body,
-  });
-  if (value.publicationHash !== expectedHash) {
-    throw new TypeError("Published artifact receipt hash changed");
-  }
-  return deepFreezeJson(
-    value as unknown as JsonValue,
-  ) as unknown as ProposalPublishedArtifacts;
-}
-
 export function createWorkflowProposalWorkflowSettlement(input: Omit<
   WorkflowProposalWorkflowSettlementRecord,
   | "format"
@@ -451,7 +347,7 @@ export function createWorkflowProposalWorkflowSettlement(input: Omit<
 >): WorkflowProposalWorkflowSettlementRecord {
   const body = {
     format: "pi-workflow-successful-proposal-settlement" as const,
-    formatVersion: 1 as const,
+    formatVersion: 2 as const,
     ...structuredClone(input),
     policyHashes: currentSettlementPolicyHashes(),
     outcome: "success" as const,
@@ -488,22 +384,14 @@ export function normalizeWorkflowProposalWorkflowSettlement(
     "protectedSetHash",
     "inventoryArtifactDigest",
     "protectedArtifactDigest",
-    "producerMessageId",
-    "messageHashes",
-    "messageDeliveryHashes",
-    "curationReceiptHashes",
     "selectionId",
-    "selectionRevision",
     "selectionHash",
-    "artifactSelectionHashes",
-    "publishedArtifactsHash",
     "manifestHash",
     "publicationReceiptHash",
     "finalInspectionHash",
     "verificationResultHash",
     "verificationProfileHash",
     "processAbsenceHash",
-    "acknowledgementHash",
     "policyHashes",
     "outcome",
     "settledAt",
@@ -511,7 +399,7 @@ export function normalizeWorkflowProposalWorkflowSettlement(
   ], "successful proposal settlement");
   if (
     value.format !== "pi-workflow-successful-proposal-settlement"
-    || value.formatVersion !== 1
+    || value.formatVersion !== 2
     || value.outcome !== "success"
     || typeof value.workflowSettlementId !== "string"
     || !WORKFLOW_SETTLEMENT_ID.test(value.workflowSettlementId)
@@ -521,8 +409,6 @@ export function normalizeWorkflowProposalWorkflowSettlement(
     || !PROJECT_ID.test(value.projectId)
     || typeof value.acceptedObjectId !== "string"
     || !OBJECT_ID.test(value.acceptedObjectId)
-    || !Number.isSafeInteger(value.selectionRevision)
-    || Number(value.selectionRevision) < 1
   ) {
     throw new TypeError("Successful proposal settlement has invalid identity");
   }
@@ -537,38 +423,19 @@ export function normalizeWorkflowProposalWorkflowSettlement(
     "inventoryArtifactDigest",
     "protectedArtifactDigest",
     "selectionHash",
-    "publishedArtifactsHash",
     "manifestHash",
     "publicationReceiptHash",
     "finalInspectionHash",
     "verificationResultHash",
     "verificationProfileHash",
     "processAbsenceHash",
-    "acknowledgementHash",
     "settlementHash",
   ] as const) {
     if (typeof value[field] !== "string" || !HASH.test(value[field])) {
       throw new TypeError(`Successful proposal settlement has invalid ${field}`);
     }
   }
-  for (const field of [
-    "messageHashes",
-    "messageDeliveryHashes",
-    "curationReceiptHashes",
-    "artifactSelectionHashes",
-  ] as const) {
-    const entries = value[field];
-    if (
-      !Array.isArray(entries)
-      || entries.some(entry => typeof entry !== "string" || !HASH.test(entry))
-      || stableJson(entries) !== stableJson([...entries].sort())
-      || new Set(entries).size !== entries.length
-    ) {
-      throw new TypeError(`Successful proposal settlement has invalid ${field}`);
-    }
-  }
-  if (typeof value.producerMessageId !== "string"
-    || typeof value.selectionId !== "string") {
+  if (typeof value.selectionId !== "string") {
     throw new TypeError("Successful proposal settlement lost semantic identity");
   }
   exactTime(
@@ -600,7 +467,7 @@ export function normalizeWorkflowProposalWorkflowSettlement(
 function currentSettlementPolicyHashes(): WorkflowProposalSettlementPolicyHashes {
   return {
     handoff: PROPOSAL_HANDOFF_POLICY_HASH,
-    curation: PROPOSAL_CURATION_POLICY_HASH,
+    selection: PROPOSAL_SELECTION_POLICY_HASH,
     projection: PROPOSAL_PROJECTION_POLICY_HASH,
     verification: PROPOSAL_VERIFICATION_POLICY_HASH,
     settlement: PROPOSAL_SETTLEMENT_POLICY_HASH,

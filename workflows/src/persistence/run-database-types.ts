@@ -4,8 +4,6 @@ import type {
   AgentProgress,
   SafetyConfiguration,
 } from "../runtime/durable-types.js";
-import type { MetricCohortDelta, PersistedMetricState } from "../measurements/metrics.js";
-import type { MeasurementProfileSnapshot } from "../measurements/profiles.js";
 import type {
   WorkflowLaunchAuthority,
   WorkflowLaunchOrigin,
@@ -15,24 +13,17 @@ import type {
   WorkflowPresentationItemStatus,
 } from "../runtime/presentation-contract.js";
 import type {
-  AnyProposalMessageRecord,
   ProposalCommandAttempt,
   ProposalCommandAttemptResult,
-  ProposalMessageDelivery,
   ProposalObservedInventory,
   ProposalPhysicalObservation,
   ProposalProtectedSet,
   ProposalRecoveryRecord,
-  ProposalSelectionRevision,
+  ProposalSelection,
   ProposalSourceCheckpointReference,
   ProposalTransitionReservation,
   ProposalTransitionState,
 } from "../proposals/handoff-types.js";
-import type {
-  AppendProposalCurationToolReceiptInput,
-  ProposalCurationToolReceipt,
-} from "../proposals/curation-contract.js";
-import type { ProposalPublishedArtifacts } from "../proposals/projection.js";
 import type {
   WorkflowProposalAcceptedObjectObservation,
   WorkflowProposalAcceptedObjectRecovery,
@@ -57,7 +48,7 @@ export type WorkflowRunStatus =
   | "failed"
   | "stopped";
 
-export type WorkflowScopeKind = "root" | "parallel-branch" | "map-item" | "candidate-body";
+export type WorkflowScopeKind = "root" | "parallel-branch" | "map-item";
 export type WorkflowScopeStatus = "active" | "completed" | "failed" | "cancelled";
 
 export type WorkflowOperationKind =
@@ -67,12 +58,7 @@ export type WorkflowOperationKind =
   | "command"
   | "ask"
   | "measure"
-  | "candidate"
-  | "verify"
-  | "accept"
-  | "reject"
-  | "record-experiment"
-  | "apply";
+  | "record-experiment";
 
 export type WorkflowOperationStatus =
   | "running"
@@ -127,7 +113,6 @@ export interface WorkflowRunEvent {
   type: string;
   operationId?: string;
   scopeId?: string;
-  candidateId?: string;
   payload: JsonObject;
   at: string;
 }
@@ -163,8 +148,8 @@ export interface WorkflowHumanInteractionRecord {
   interactionId: string;
   runId: string;
   operationId: string;
-  kind: "ask" | "apply";
-  status: "waiting" | "answered" | "approved" | "rejected";
+  kind: "ask";
+  status: "waiting" | "answered";
   challengeHash: string;
   request: JsonObject;
   response?: JsonValue;
@@ -175,7 +160,7 @@ export interface WorkflowHumanInteractionRecord {
 export interface WorkflowControlRequestRecord {
   requestId: string;
   runId: string;
-  kind: "pause" | "resume" | "stop" | "stop-effect" | "ask-response" | "apply-approve" | "apply-reject";
+  kind: "pause" | "resume" | "stop" | "stop-effect" | "ask-response";
   targetId?: string;
   challengeHash?: string;
   value?: JsonValue;
@@ -218,13 +203,27 @@ export interface WorkflowOperationRecord {
   status: WorkflowOperationStatus;
   result?: JsonValue;
   failure?: JsonObject;
+  previousCallKey?: string;
+  semanticKey?: string;
   callKey?: string;
+  completionAuthority?: "finish-work" | "host-effect" | "structural-join";
+  replayPolicy?: "immutable" | "never";
+  resultHash?: string;
+  checkpointId?: string;
+  replay?: {
+    sourceRunId: string;
+    sourceOperationId: string;
+    sourceScopePath: string;
+    sourceCursor: number;
+    sourceCallKey: string;
+  };
+  settlement?: WorkflowEffectSettlementRecord;
   createdAt: string;
   updatedAt: string;
   endedAt?: string;
 }
 
-export interface WorkflowScopeCallRecord {
+export interface WorkflowOperationBoundaryRecord {
   operationId: string;
   runId: string;
   scopeId: string;
@@ -234,9 +233,9 @@ export interface WorkflowScopeCallRecord {
   callKey: string;
   outcome: "success" | "failure";
   completionAuthority: "finish-work" | "host-effect" | "structural-join";
-  replayPolicy: "immutable" | "workspace" | "never";
+  replayPolicy: "immutable" | "never";
   resultHash: string;
-  postWorkspaceCheckpointId?: string;
+  checkpointId?: string;
   replay?: {
     sourceRunId: string;
     sourceOperationId: string;
@@ -247,17 +246,16 @@ export interface WorkflowScopeCallRecord {
   committedAt: string;
 }
 
-/** Durable host settlement consumed before a scope call is committed. */
+/** Durable host settlement consumed before its operation boundary commits. */
 export interface WorkflowEffectSettlementRecord {
   operationId: string;
   runId: string;
   semanticKey: string;
   outcome: "success" | "failure";
-  completionAuthority: Exclude<WorkflowScopeCallRecord["completionAuthority"], "structural-join">;
-  replayPolicy: WorkflowScopeCallRecord["replayPolicy"];
+  completionAuthority: Exclude<WorkflowOperationBoundaryRecord["completionAuthority"], "structural-join">;
+  replayPolicy: WorkflowOperationBoundaryRecord["replayPolicy"];
   result?: JsonValue;
   failure?: JsonObject;
-  postWorkspaceCheckpointId?: string;
   settledAt: string;
 }
 
@@ -274,7 +272,7 @@ export interface WorkflowStructuralJoinRecord {
   runId: string;
   scopeId: string;
   cursor: number;
-  kind: "parallel" | "map" | "candidate";
+  kind: "parallel" | "map";
   previousCallKey: string;
   policyHash: string;
   outputOrder: string[];
@@ -325,7 +323,7 @@ export interface WorkflowAttemptRecord {
   runId: string;
   operationId: string;
   number: number;
-  effect: "agent" | "command" | "measurement" | "verification" | "apply";
+  effect: "agent" | "command";
   executionId?: string;
   status: "running" | "waiting" | "completed" | "failed" | "stopped" | "cancelled";
   usage: JsonObject;
@@ -344,6 +342,8 @@ export interface WorkflowAgentHandoffRecord {
   instructionHash: string;
   outputSchemaHash: string;
   finishSchemaHash: string;
+  evidenceIndexHash: string;
+  checkpointId?: string;
   output: JsonObject;
   outputHash: string;
   handoff: string;
@@ -357,6 +357,7 @@ export interface WorkflowScopeWorkspaceRecord {
   runId: string;
   objectId: string;
   forkCheckpointId?: string;
+  currentCheckpointId?: string;
   state: "mutable" | "dormant" | "retired";
   authorityHash: string;
   createdAt: string;
@@ -396,7 +397,13 @@ export interface WorkflowPhysicalWorkspaceCheckpointRecord {
 export interface WorkflowWorkspaceEdgeRecord {
   edgeId: string;
   runId: string;
-  kind: "fork" | "derive" | "checkpoint" | "join" | "restore";
+  kind:
+    | "sequential"
+    | "fork"
+    | "join-evidence"
+    | "join"
+    | "replay"
+    | "restore";
   operationId: string;
   parentScopeId: string;
   childScopeId?: string;
@@ -479,10 +486,7 @@ export type WorkflowBtrfsSubvolumeInspectionRecord = Omit<
 export type WorkflowSubvolumeObjectRole =
   | "launch"
   | "workspace"
-  | "checkpoint"
-  | "candidate"
-  | "pre-apply"
-  | "replay";
+  | "checkpoint";
 
 export type WorkflowSubvolumeObjectLifecycle =
   | "active"
@@ -494,10 +498,7 @@ export type WorkflowSubvolumeObjectLifecycle =
 export type WorkflowSubvolumeActionOwnerKind =
   | "launch"
   | "operation"
-  | "workspace-epoch"
   | "checkpoint"
-  | "candidate"
-  | "apply"
   | "run-deletion";
 
 /** Durable intent/receipt around one Btrfs namespace operation. */
@@ -569,236 +570,6 @@ export interface WorkflowProjectBindingRecord {
   launchObjectId: string;
   bindingHash: string;
   admittedAt: string;
-}
-
-export interface WorkflowWorkspaceCheckpointRecord {
-  checkpointId: string;
-  runId: string;
-  operationId: string;
-  workspaceId: string;
-  sourceEpoch: number;
-  sourceObjectId: string;
-  mutationHead: string;
-  checkpointObjectId: string;
-  lineageHash?: string;
-  writeScopeHash?: string;
-  createdAt: string;
-}
-
-export interface WorkflowCandidateWorkspaceRecord {
-  workspaceId: string;
-  runId: string;
-  candidateOperationId: string;
-  bodyScopeId: string;
-  parentCandidateId?: string;
-  state: "planned" | "mutable" | "frozen" | "abandoned";
-  baseObjectId: string;
-  baseLineageHash: string;
-  inheritedMutationHead: string;
-  writeScope: JsonValue;
-  writeScopeHash: string;
-  initialActionId: string;
-  initialObjectId: string;
-  failure?: JsonObject;
-  createdAt: string;
-  endedAt?: string;
-}
-
-export interface WorkflowWorkspaceEpochRecord {
-  workspaceId: string;
-  epoch: number;
-  runId: string;
-  objectId: string;
-  baseObjectId: string;
-  inheritedMutationHead: string;
-  currentMutationHead: string;
-  state: "active" | "retired" | "frozen" | "abandoned";
-  failure?: JsonObject;
-  createdAt: string;
-  endedAt?: string;
-}
-
-export interface WorkflowWorkspaceMutationRecord {
-  mutationId: string;
-  runId: string;
-  workspaceId: string;
-  epoch: number;
-  executionId: string;
-  attemptId: string;
-  toolCallId: string;
-  toolName: "edit" | "write" | "delete_file";
-  requestHash: string;
-  parentHead: string;
-  resultHead: string;
-  path: string;
-  steps: JsonValue;
-  beforeFingerprint: JsonObject;
-  beforeFingerprintHash: string;
-  afterFingerprint: JsonObject;
-  afterFingerprintHash: string;
-  postimagePath?: string;
-  response: JsonValue;
-  responseHash: string;
-  state: "pending" | "committed" | "quarantined";
-  failure?: JsonObject;
-  intentAt: string;
-  committedAt?: string;
-  quarantinedAt?: string;
-}
-
-export interface WorkflowCandidatePathStateRecord {
-  ordinal: number;
-  path: string;
-  launchFingerprint: JsonObject;
-  launchFingerprintHash: string;
-  finalFingerprint: JsonObject;
-  finalFingerprintHash: string;
-  lastMutationId: string;
-}
-
-export type WorkflowCandidateState =
-  | "pending"
-  | "accepted"
-  | "rejected"
-  | "discarded"
-  | "abandoned"
-  | "applied";
-
-export interface WorkflowCandidateRecord {
-  candidateId: string;
-  runId: string;
-  operationId: string;
-  workspaceId: string;
-  bodyScopeId: string;
-  parentCandidateId?: string;
-  finalObjectId: string;
-  mutationHead: string;
-  lineageHash: string;
-  writeScopeHash: string;
-  output: JsonValue;
-  outputHash: string;
-  changedPaths: string[];
-  pathStates: WorkflowCandidatePathStateRecord[];
-  authorityArtifactDigest: string;
-  changesArtifactDigest: string;
-  state: WorkflowCandidateState;
-  disposition?: WorkflowCandidateDispositionRecord;
-  appliedReceiptId?: string;
-  frozenAt: string;
-}
-
-export interface WorkflowCandidateDispositionRecord {
-  candidateId: string;
-  runId: string;
-  operationId?: string;
-  disposition: "accepted" | "rejected" | "discarded" | "abandoned";
-  authorityHash: string;
-  verificationId?: string;
-  measurementId?: string;
-  reason?: JsonObject;
-  disposedAt: string;
-}
-
-export interface WorkflowCandidateMeasurementRecord {
-  measurementId: string;
-  runId: string;
-  candidateId: string;
-  operationId: string;
-  bindingHash: string;
-  status: "pending" | "accepted" | "rejected";
-  createdAt: string;
-  finalizedAt?: string;
-}
-
-export interface WorkflowMetricSetRecord {
-  metricSetId: string;
-  runId: string;
-  authorityId: string;
-  sourceSite: string;
-  occurrence: number;
-  policy: JsonObject;
-  policyHash: string;
-  sampling: JsonObject;
-  samplingHash: string;
-  states: PersistedMetricState[];
-  stateHash: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface WorkflowMeasurementSampleRecord {
-  ordinal: number;
-  kind: "warmup" | "sample";
-  sampleIndex: number;
-  executionId: string;
-  status: "completed" | "timed-out" | "output-limited" | "infrastructure-failure" | "cancelled";
-  exitCode: number | null;
-  signal?: string;
-  timedOut: boolean;
-  stdoutArtifactDigest: string;
-  stderrArtifactDigest: string;
-  resources?: JsonObject;
-  startedAt: string;
-  endedAt: string;
-}
-
-export interface WorkflowMeasurementRecord {
-  measurementId: string;
-  runId: string;
-  operationId: string;
-  metricSetId: string;
-  profile: MeasurementProfileSnapshot;
-  profileHash: string;
-  commandHash: string;
-  environment: JsonObject;
-  environmentHash: string;
-  workspaceObjectId: string;
-  workspaceAuthorityHash: string;
-  candidateId?: string;
-  bindingHash: string;
-  delta: MetricCohortDelta;
-  observations: JsonObject;
-  artifactDigest: string;
-  diagnosticsArtifactDigest?: string;
-  samples: WorkflowMeasurementSampleRecord[];
-  createdAt: string;
-}
-
-export interface WorkflowExperimentRecord {
-  experimentId: string;
-  runId: string;
-  operationId: string;
-  candidateId: string;
-  measurementId: string;
-  disposition: "accepted" | "rejected";
-  learned: string;
-  bindingHash: string;
-  artifactDigest: string;
-  createdAt: string;
-}
-
-export interface WorkflowCandidateVerificationRecord {
-  verificationId: string;
-  runId: string;
-  candidateId: string;
-  operationId: string;
-  status: "passed" | "failed" | "blocked";
-  bindingHash: string;
-  evidenceHash: string;
-  artifactDigest: string;
-  createdAt: string;
-}
-
-export interface WorkflowCandidateApplyRecord {
-  receiptId: string;
-  runId: string;
-  candidateId: string;
-  operationId: string;
-  approvalId: string;
-  preApplyObjectId: string;
-  verificationBindingHash: string;
-  authorityHash: string;
-  appliedAt: string;
 }
 
 /** Initial immutable Q and policy binding for one managed project. */
@@ -880,23 +651,6 @@ export interface WorkflowProposalInventoryPage {
   nextOrdinal?: number;
 }
 
-export interface WorkflowProposalSelectionDecisionIndexRecord {
-  selectionRevision: number;
-  ordinal: number;
-  kind: "project" | "artifact";
-  decisionId: string;
-  action:
-    | "promote"
-    | "discard"
-    | "defer"
-    | "protected"
-    | "publish-artifact";
-  scope: "exact" | "prefix";
-  path: string;
-  changeCount: number;
-  decisionHash: string;
-}
-
 export interface WorkflowProposalCommandApplication {
   state: ProposalTransitionState;
   attempt: ProposalCommandAttemptResult;
@@ -906,20 +660,6 @@ export interface WorkflowProposalCommandApplication {
 export interface WorkflowProposalCommandInput {
   attempt: ProposalCommandAttempt;
   inventoryArtifacts?: WorkflowProposalInventoryArtifacts;
-}
-
-export interface WorkflowProposalCurationToolApplication {
-  receipt: ProposalCurationToolReceipt;
-  replayed: boolean;
-}
-
-export interface WorkflowProposalCurationToolInput {
-  receipt: AppendProposalCurationToolReceiptInput;
-}
-
-export interface WorkflowProposalMessageDeliveryRecord {
-  transitionId: string;
-  delivery: ProposalMessageDelivery;
 }
 
 export type WorkflowProposalRetentionClassification =
@@ -975,7 +715,6 @@ export interface WorkflowProposalSettlementInput {
   physicalObjects: ProposalPhysicalObservation[];
   acceptedSource: WorkflowProposalAcceptedObjectObservation;
   storage: WorkflowProposalStorageObservation;
-  publishedArtifacts: ProposalPublishedArtifacts;
 }
 
 export interface WorkflowProposalSettlementApplication {
@@ -989,11 +728,6 @@ export interface WorkflowProposalInventoryArtifactInput {
   createdAt: string;
 }
 
-export interface WorkflowProposalMessagePage {
-  messages: AnyProposalMessageRecord[];
-  deliveries: ProposalMessageDelivery[];
-}
-
 export interface WorkflowProposalTransitionSummary {
   reservation: ProposalTransitionReservation;
   status: ProposalTransitionState["status"];
@@ -1001,7 +735,7 @@ export interface WorkflowProposalTransitionSummary {
   stateHash: string;
   inventoryHash: string | null;
   protectedSetHash: string | null;
-  currentSelection: ProposalSelectionRevision | null;
+  currentSelection: ProposalSelection | null;
 }
 
 export interface WorkflowProposalLiveApplicationInput {
@@ -1039,11 +773,10 @@ export interface SettleWorkflowEffectInput {
   operationId: string;
   semanticKey: string;
   outcome: "success" | "failure";
-  completionAuthority: Exclude<WorkflowScopeCallRecord["completionAuthority"], "structural-join">;
-  replayPolicy: WorkflowScopeCallRecord["replayPolicy"];
+  completionAuthority: Exclude<WorkflowOperationBoundaryRecord["completionAuthority"], "structural-join">;
+  replayPolicy: WorkflowOperationBoundaryRecord["replayPolicy"];
   result?: JsonValue;
   failure?: JsonObject;
-  postWorkspaceCheckpointId?: string;
   at: string;
 }
 
@@ -1060,14 +793,12 @@ export interface CompleteWorkflowCallInput {
   semanticKey: string;
   callKey: string;
   outcome: "success" | "failure";
-  completionAuthority: WorkflowScopeCallRecord["completionAuthority"];
-  replayPolicy: WorkflowScopeCallRecord["replayPolicy"];
+  completionAuthority: WorkflowOperationBoundaryRecord["completionAuthority"];
+  replayPolicy: WorkflowOperationBoundaryRecord["replayPolicy"];
   result?: JsonValue;
   failure?: JsonObject;
-  postWorkspaceCheckpointId?: string;
-  workspaceCheckpoint?: WorkflowWorkspaceCheckpointRecord;
   artifacts?: WorkflowCallArtifactInput[];
-  replay?: NonNullable<WorkflowScopeCallRecord["replay"]>;
+  replay?: NonNullable<WorkflowOperationBoundaryRecord["replay"]>;
   at: string;
 }
 

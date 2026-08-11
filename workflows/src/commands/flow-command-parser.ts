@@ -11,7 +11,6 @@ export type FlowCommand =
   | { action: "pause" | "resume" | "stop"; runRef: string }
   | { action: "stop-effect"; runRef: string; operationRef: string }
   | { action: "respond"; runRef: string; interactionId?: string; challenge?: string; value?: string }
-  | { action: "approve" | "reject"; runRef: string; challenge?: string }
   | { action: "replay" | "fresh-run"; sourceRunRef: string; args?: Record<string, unknown>; mode: "await" | "async" }
   | { action: "drafts"; draftId?: string; namespace?: "user" | "project" }
   | { action: "validate"; draftId: string }
@@ -21,7 +20,7 @@ export type FlowCommand =
 
 export const FLOW_SUBCOMMANDS = [
   "console", "list", "explain", "run", "status", "open", "pause", "resume", "stop", "stop-effect",
-  "respond", "approve", "reject", "replay", "fresh-run", "drafts", "validate", "promote",
+  "respond", "replay", "fresh-run", "drafts", "validate", "promote",
   "discard-draft", "delete", "help",
 ] as const;
 
@@ -69,9 +68,6 @@ export function parseFlowCommand(raw: string): FlowCommand {
     }
     case "respond":
       return parseRespond(argv);
-    case "approve":
-    case "reject":
-      return parseDecision(action, argv);
     case "replay":
     case "fresh-run":
       return parseReplay(action, argv);
@@ -109,8 +105,6 @@ export function flowHelpText(): string {
     "/flow stop RUN",
     "/flow stop-effect RUN OPERATION",
     "/flow respond RUN [INTERACTION] [--challenge HASH] [--value JSON]",
-    "/flow approve RUN [--challenge HASH]",
-    "/flow reject RUN [--challenge HASH]",
     "/flow replay RUN [--await|--async] [--args JSON]",
     "/flow fresh-run RUN [--await|--async] [--args JSON]",
     "/flow drafts [user:NAME|project:NAME] [--namespace user|project]",
@@ -177,12 +171,6 @@ function parseRespond(argv: string[]): FlowCommand {
     else throw new Error(`Unknown /flow respond option: ${option}`);
   }
   return { action: "respond", runRef, ...(interactionId ? { interactionId } : {}), ...(challenge ? { challenge } : {}), ...(value !== undefined ? { value } : {}) };
-}
-
-function parseDecision(action: "approve" | "reject", argv: string[]): FlowCommand {
-  const runRef = positional(argv, `/flow ${action} RUN [--challenge HASH]`);
-  const challenge = oneOption(argv, "--challenge");
-  return { action, runRef, ...(challenge ? { challenge } : {}) };
 }
 
 function parseDrafts(argv: string[]): FlowCommand {

@@ -352,7 +352,7 @@ export interface WorkflowAskExecutor {
     title?: string;
     responseSchema: JsonSchema;
     signal: AbortSignal;
-  }): Promise<{ response: JsonValue; approvalId: string }>;
+  }): Promise<{ response: JsonValue; responseId: string }>;
 }
 
 interface AdapterOptions {
@@ -770,14 +770,14 @@ export class WorkflowAskEffectAdapter implements WorkflowSemanticEffectAdapter {
       responseSchema: input.responseSchema,
       signal: context.signal,
     });
-    boundedText(answered.approvalId, "ask approval id", 512);
+    boundedText(answered.responseId, "ask response id", 512);
     validateSchema(input.responseSchema, answered.response, "ask response");
-    return { approvalId: answered.approvalId, response: answered.response };
+    return { responseId: answered.responseId, response: answered.response };
   }
 
   restore(context: WorkflowEffectRestoreContext): unknown {
     const value = plainRecord(context.result, "workflow ask result");
-    exactKeys(value, ["approvalId", "response"], "workflow ask result");
+    exactKeys(value, ["response", "responseId"], "workflow ask result");
     return structuredClone(value.response);
   }
 }

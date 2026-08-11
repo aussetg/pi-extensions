@@ -10,15 +10,10 @@ import type {
   WorkflowProposalStartupReconciliation,
 } from "../persistence/run-database-types.js";
 import { stableHash } from "../utils/hashes.js";
-import { stableJson } from "../utils/stable-json.js";
 import {
   createProposalCommandAttempt,
   createProposalTransitionCommand,
 } from "./handoff-contract.js";
-import type { ProposalPublishedArtifacts } from "./projection.js";
-import {
-  normalizePublishedArtifactsForSettlement,
-} from "./settlement.js";
 
 export interface WorkflowProposalSettlementObserver {
   observe(input: {
@@ -48,7 +43,6 @@ export class WorkflowProposalSettlementService {
 
   async settle(input: {
     transitionId: string;
-    publishedArtifacts: ProposalPublishedArtifacts;
     commandId?: string;
     attemptId?: string;
     settledAt?: string;
@@ -65,21 +59,6 @@ export class WorkflowProposalSettlementService {
       input.transitionId,
     );
     if (existing) {
-      const storedArtifacts = this.database.readProposalPublishedArtifacts(
-        input.transitionId,
-      );
-      const proposed = normalizePublishedArtifactsForSettlement(
-        input.publishedArtifacts,
-        state,
-      );
-      if (
-        !storedArtifacts
-        || stableJson(storedArtifacts) !== stableJson(proposed)
-      ) {
-        throw new WorkflowProposalDatabaseStateError(
-          "Successful settlement replay changed published artifact evidence",
-        );
-      }
       const attempt = this.database.listProposalCommandAttempts(
         input.transitionId,
         { kind: "settle", limit: 1_024 },
@@ -104,10 +83,6 @@ export class WorkflowProposalSettlementService {
         `Cannot settle proposal while ${state.status}`,
       );
     }
-    normalizePublishedArtifactsForSettlement(
-      input.publishedArtifacts,
-      state,
-    );
     const snapshot = this.database.snapshotProposalDatabase();
     const observation = await this.observer.observe({
       snapshot,
@@ -127,20 +102,10 @@ export class WorkflowProposalSettlementService {
     const settledAt = exactTimestamp(
       input.settledAt ?? this.now().toISOString(),
     );
-    const acknowledgement = [...state.acknowledgements].reverse().find(
-      entry => entry.disposition === "acknowledge",
-    );
-    if (!acknowledgement) {
-      throw new WorkflowProposalDatabaseStateError(
-        "Atomic settlement lacks receiver acknowledgement",
-      );
-    }
     const commandIdentity = stableHash({
       format: "pi-workflow-atomic-settlement-command",
       transitionId: state.reservation.transitionId,
       stateHash: state.stateHash,
-      acknowledgementHash: acknowledgement.acknowledgementHash,
-      publishedArtifactsHash: input.publishedArtifacts.publicationHash,
     });
     const commandId =
       input.commandId ?? `command_${commandIdentity.slice(7, 39)}`;
@@ -164,7 +129,6 @@ export class WorkflowProposalSettlementService {
       physicalObjects,
       acceptedSource,
       storage: observation.storage,
-      publishedArtifacts: input.publishedArtifacts,
     });
     return { ...result, replayed: false };
   }

@@ -523,19 +523,6 @@ class SequentialReader {
   }
 }
 
-export async function parseBtrfsNoDataSendBuffer(
-  input: Uint8Array,
-  options: ParseBtrfsNoDataSendStreamOptions,
-): Promise<BtrfsNoDataSendParserResult> {
-  const bytes = Buffer.from(input.buffer, input.byteOffset, input.byteLength);
-  return parseSource({
-    length: bytes.length,
-    async read(position, length) {
-      return bytes.subarray(position, position + length);
-    },
-  }, options);
-}
-
 export async function parseBtrfsNoDataSendFile(
   handle: fs.promises.FileHandle,
   options: ParseBtrfsNoDataSendStreamOptions,
