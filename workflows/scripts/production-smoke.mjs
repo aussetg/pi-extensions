@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { agentWorkerEntryPath } from "../dist/src/agents/entry-paths.js";
 import { workflowCoordinatorEntryPath } from "../dist/src/runtime/entry-paths.js";
@@ -14,15 +16,33 @@ if (typeof manifest.version !== "string"
   throw new Error("Compiled workflow runtime manifest is invalid");
 }
 
-const [extension, agentWorker, coordinator] = await Promise.all([
+const [extension, agentWorker, coordinator, inboxRuntime] = await Promise.all([
   import(`../dist/src/extension.js?v=${manifest.version}`),
   import("../dist/src/agents/sdk-worker.js"),
   import("../dist/src/runtime/run-coordinator.js"),
+  import("../dist/src/inbox/database.js"),
 ]);
 if (typeof extension.createWorkflowExtension !== "function"
   || typeof agentWorker.agentWorkerMain !== "function"
-  || typeof coordinator.workflowCoordinatorMain !== "function") {
+  || typeof coordinator.workflowCoordinatorMain !== "function"
+  || typeof inboxRuntime.WorkflowScheduleInboxDatabase?.open !== "function") {
   throw new Error("Compiled workflow runtime exports are incomplete");
+}
+
+const smokeRoot = await fs.promises.mkdtemp(
+  path.join(os.tmpdir(), "pi-workflow-production-smoke-"),
+);
+try {
+  const inbox = await inboxRuntime.WorkflowScheduleInboxDatabase.open(
+    path.join(smokeRoot, "inbox"),
+  );
+  try {
+    inbox.validateIntegrity();
+  } finally {
+    inbox.close();
+  }
+} finally {
+  await fs.promises.rm(smokeRoot, { recursive: true, force: true });
 }
 
 for (const entryPath of [agentWorkerEntryPath(), workflowCoordinatorEntryPath()]) {

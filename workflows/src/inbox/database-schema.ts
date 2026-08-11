@@ -43,5 +43,5 @@ CREATE INDEX schedule_attention_schedule
 CREATE INDEX schedule_attention_run
   ON schedule_attention(run_id, source_at, attention_id);
 
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 `;
