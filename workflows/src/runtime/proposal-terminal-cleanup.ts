@@ -1117,8 +1117,8 @@ async function inspectExactTerminalObject(
   if (
     inspection.readOnly !== evidence.readOnly
     || !samePhysicalIdentity(authority, evidence.authority)
-    || (evidence.readOnly
-      && stableJson(authority) !== stableJson(evidence.authority))
+    || BigInt(authority.generation)
+      < BigInt(evidence.authority.generation)
   ) {
     throw new Error(
       `Proposal terminal object ${objectKey(evidence)} changed physical authority`,
