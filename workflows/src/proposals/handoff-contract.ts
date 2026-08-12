@@ -713,7 +713,10 @@ export function createProposalPhysicalObjectReceipt(input: {
 }): ProposalPhysicalObjectReceipt {
   const binding = normalizeProposalPhysicalObjectBinding(input.binding);
   const authority = normalizePhysicalAuthority(input.authority);
-  const authorityHash = recordHash("physical-authority", authority);
+  const authorityHash = recordHash(
+    "physical-authority",
+    physicalAuthorityIdentity(authority),
+  );
   const body = {
     format: "pi-workflow-proposal-object-receipt" as const,
     formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
@@ -756,7 +759,12 @@ export function normalizeProposalPhysicalObjectReceipt(
   }
   assertHash(value.bindingHash, "proposal object binding hash");
   const authority = normalizePhysicalAuthority(value.authority);
-  if (value.authorityHash !== recordHash("physical-authority", authority)) {
+  if (
+    value.authorityHash !== recordHash(
+      "physical-authority",
+      physicalAuthorityIdentity(authority),
+    )
+  ) {
     throw new TypeError("Proposal physical authority hash changed");
   }
   assertBoolean(value.readOnly, "proposal object read-only state");
@@ -2135,6 +2143,13 @@ function normalizePhysicalAuthority(input: unknown): ProposalPhysicalAuthority {
   assertDecimal(value.subvolumeId, "physical authority subvolume id");
   assertDecimal(value.generation, "physical authority generation");
   return deepFreezeJson(value) as unknown as ProposalPhysicalAuthority;
+}
+
+function physicalAuthorityIdentity(
+  authority: ProposalPhysicalAuthority,
+): Omit<ProposalPhysicalAuthority, "generation"> {
+  const { generation: _generation, ...identity } = authority;
+  return identity;
 }
 
 function deriveObjectIdFromBinding(

@@ -612,17 +612,10 @@ export class WorkflowProposalBtrfsObjectStore {
     if (
       !sameProposalPhysicalIdentity(authority, source.authority)
       || inspection.readOnly !== source.readOnly
+      || BigInt(authority.generation) < BigInt(source.authority.generation)
     ) {
       throw new WorkflowBtrfsObjectAuthorityError(
         `Proposal source ${source.objectId} changed physical authority`,
-      );
-    }
-    if (
-      source.readOnly
-      && stableJson(authority) !== stableJson(source.authority)
-    ) {
-      throw new WorkflowBtrfsObjectAuthorityError(
-        `Immutable proposal source ${source.objectId} changed generation`,
       );
     }
     const children = await this.helper.children(
@@ -886,10 +879,11 @@ export function proposalPhysicalAuthority(
 export function proposalPhysicalAuthorityHash(
   authority: ProposalPhysicalAuthority,
 ): string {
+  const { generation: _generation, ...identity } = authority;
   return stableHash({
     format: "pi-workflow-proposal-record-hash",
     domain: "physical-authority",
-    value: authority,
+    value: identity,
   });
 }
 
