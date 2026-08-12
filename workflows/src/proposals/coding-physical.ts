@@ -262,6 +262,12 @@ implements ProposalCodingPhysicalBoundary {
     this.options.runDatabase.recordScopeWorkspace({
       scopeId: rootScopeId,
       objectId: input.writable.objectId,
+      ...(existingWorkspace?.forkCheckpointId
+        ? { forkCheckpointId: existingWorkspace.forkCheckpointId }
+        : {}),
+      ...(existingWorkspace?.currentCheckpointId
+        ? { currentCheckpointId: existingWorkspace.currentCheckpointId }
+        : {}),
       state: "mutable",
       authorityHash: input.writable.authorityHash,
       createdAt: workspaceCreatedAt,
@@ -379,15 +385,21 @@ implements ProposalCodingPhysicalBoundary {
           authority: btrfsPhysicalAuthority(root.inspection),
         })),
       });
-      const branchCreatedAt = this.timestamp();
+      const existingWorkspace = this.options.runDatabase
+        .readScopeWorkspace(child.scopeId);
+      const branchCreatedAt = existingWorkspace?.createdAt
+        ?? this.timestamp();
       this.options.runDatabase.recordScopeWorkspace({
         scopeId: child.scopeId,
         objectId,
         forkCheckpointId: checkpoint.checkpointId,
+        ...(existingWorkspace?.currentCheckpointId
+          ? { currentCheckpointId: existingWorkspace.currentCheckpointId }
+          : {}),
         state: "mutable",
         authorityHash: branchAuthorityHash,
         createdAt: branchCreatedAt,
-        updatedAt: branchCreatedAt,
+        updatedAt: existingWorkspace?.updatedAt ?? branchCreatedAt,
       });
     }
   }
@@ -2213,15 +2225,29 @@ function experimentRoot(input: {
   inspection: WorkflowProposalBtrfsObject["inspection"];
   transitionId: string;
 }): ProposalExperimentCheckpointRoot {
+  const inspection = {
+    format: input.inspection.format,
+    filesystemUuid: input.inspection.filesystemUuid,
+    metadataUuid: input.inspection.metadataUuid,
+    subvolumeUuid: input.inspection.subvolumeUuid,
+    parentUuid: input.inspection.parentUuid,
+    receivedUuid: input.inspection.receivedUuid,
+    readOnly: input.inspection.readOnly,
+    subvolumeId: input.inspection.subvolumeId,
+    generation: input.inspection.generation,
+    changeTransaction: input.inspection.changeTransaction,
+    creationTransaction: input.inspection.creationTransaction,
+    rootItemFlags: input.inspection.rootItemFlags,
+  };
   const authorityHash = stableHash(
-    btrfsPhysicalAuthority(input.inspection),
+    btrfsPhysicalAuthority(inspection),
   );
   return {
     semanticPath: input.semanticPath,
     objectParent: input.objectParent,
     projectRelative: input.projectRelative,
     path: path.join(input.objectParent, input.objectId),
-    inspection: input.inspection,
+    inspection,
     authorityHash,
     receiptHash: stableHash({
       format: "pi-workflow-proposal-experiment-root",

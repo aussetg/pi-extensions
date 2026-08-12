@@ -9,6 +9,11 @@ const FIXED_LAUNCHER_ROOT = "/usr/lib/pi-workflows/launcher";
 const FIXED_BINDING_ROOT = "/var/lib/pi-workflows/bindings";
 const FIXED_CONFIG_ROOT = "/etc/pi-workflows";
 const FIXED_SYSTEMD_ROOT = "/etc/systemd/system";
+const FIXED_WORKER_MOUNT_TARGETS = [
+  "/workspace",
+  "/evidence",
+  "/outputs",
+];
 const FIXED_RELEASE_ATTESTATION = path.join(
   FIXED_CONFIG_ROOT,
   "release-attestation.json",
@@ -45,6 +50,9 @@ await Promise.all([
   controlledDirectory(path.dirname(FIXED_BINDING_ROOT), 0o711),
   controlledDirectory(FIXED_BINDING_ROOT, 0o711),
   controlledDirectory(FIXED_CONFIG_ROOT, 0o700),
+  ...FIXED_WORKER_MOUNT_TARGETS.map(target =>
+    controlledDirectory(target, 0o755)
+  ),
 ]);
 await installRelease(source, installedRelease, verifiedSource.manifest);
 const nodeCompileCache = await installNodeCompileCache(
