@@ -284,12 +284,12 @@ export interface WorkflowStructuralJoinRecord {
 export interface WorkflowInvocationResourceRecord {
   resourceId: string;
   runId: string;
-  kind: "measurement-profile";
+  kind: "measurement-profile" | "agent-capsule";
   inputPath: string;
   selector: string;
   snapshotHash: string;
   bindingHash: string;
-  resource: WorkflowMeasurementResourceBinding;
+  resource: WorkflowMeasurementResourceBinding | JsonObject;
 }
 
 export interface WorkflowArtifactRecord {
@@ -343,7 +343,7 @@ export interface WorkflowAgentHandoffRecord {
   outputSchemaHash: string;
   finishSchemaHash: string;
   evidenceIndexHash: string;
-  checkpointId?: string;
+  checkpointId: string;
   output: JsonObject;
   outputHash: string;
   handoff: string;
@@ -355,6 +355,7 @@ export interface WorkflowAgentHandoffRecord {
 export interface WorkflowScopeWorkspaceRecord {
   scopeId: string;
   runId: string;
+  generationId: string;
   objectId: string;
   forkCheckpointId?: string;
   currentCheckpointId?: string;
@@ -363,6 +364,52 @@ export interface WorkflowScopeWorkspaceRecord {
   createdAt: string;
   updatedAt: string;
   recordHash: string;
+}
+
+export interface WorkflowWorkspaceReplacementRecord {
+  replacementId: string;
+  runId: string;
+  scopeId: string;
+  operationId: string;
+  sourceCheckpointId: string;
+  targetCheckpointId: string;
+  oldGenerationId: string;
+  oldObjectId: string;
+  oldAuthorityHash: string;
+  newGenerationId: string;
+  newObjectId: string;
+  state: "pending" | "prepared" | "active" | "retired";
+  createdAt: string;
+  updatedAt: string;
+  recordHash: string;
+}
+
+export interface WorkflowWorkspaceGenerationRootRecord {
+  generationId: string;
+  ordinal: number;
+  semanticPath: string;
+  objectParent: string;
+  projectRelative: string;
+  inspection: JsonObject;
+  authorityHash: string;
+  rootHash: string;
+}
+
+export interface WorkflowWorkspaceGenerationRecord {
+  generationId: string;
+  runId: string;
+  scopeId: string;
+  objectId: string;
+  storageName: string;
+  sourceCheckpointId?: string;
+  state: "active" | "staged" | "displaced" | "retired";
+  authorityHash: string;
+  lineageHash: string;
+  mutationHead: string;
+  createdAt: string;
+  updatedAt: string;
+  recordHash: string;
+  roots: WorkflowWorkspaceGenerationRootRecord[];
 }
 
 export interface WorkflowPhysicalWorkspaceCheckpointRootRecord {
@@ -384,8 +431,8 @@ export interface WorkflowPhysicalWorkspaceCheckpointRecord {
   ownerOperationId: string;
   operationId: string;
   scopeId: string;
+  generationId: string;
   objectId: string;
-  transitionId: string;
   stateHash: string;
   inventoryHash: string;
   changedPaths: string[];
@@ -497,6 +544,7 @@ export type WorkflowSubvolumeObjectLifecycle =
 
 export type WorkflowSubvolumeActionOwnerKind =
   | "launch"
+  | "workspace"
   | "operation"
   | "checkpoint"
   | "run-deletion";

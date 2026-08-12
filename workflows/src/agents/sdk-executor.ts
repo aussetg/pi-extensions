@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { zeroUsage } from "../runtime/durable-types.js";
 import { toResourceMeasurement, type CgroupMetrics } from "../systemd/cgroup-metrics.js";
 import {
@@ -21,10 +20,12 @@ import type {
   AgentExecutionResult,
   AgentExecutor,
   AgentExecutorDescriptor,
+  AgentWorkerExecutionRequest,
 } from "./executor.js";
 import { agentWorkerEntryPath } from "./entry-paths.js";
 import { sdkAgentWorkerDescriptor } from "./sdk-descriptor.js";
 import type { SdkAgentWorkerConfig } from "./sdk-worker.js";
+import { AGENT_WORKER_PROTOCOL_SOCKET } from "./sdk-protocol.js";
 import {
   AgentSessionSupervisor,
   type AgentSupervisionStore,
@@ -32,13 +33,16 @@ import {
 } from "./supervisor.js";
 
 const MAX_WORKER_RESULT_BYTES = 1024 * 1024;
-const MODULE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-const PACKAGE_ROOT = path.basename(MODULE_ROOT) === "dist" ? path.dirname(MODULE_ROOT) : MODULE_ROOT;
+const SEALED_WORKER_ENTRY = "/runtime/agent-worker-entry.js";
+const SEALED_WORKER_ASSETS = [
+  "agent-worker-entry.js",
+  "image-resize-worker.js",
+  "photon_rs_bg.wasm",
+] as const;
 
 export interface SdkAgentWorkerExecutorOptions {
   nodePath?: string;
   entryPath?: string;
-  agentDir?: string;
   launcher?: SystemdUserUnitLauncher;
   maximumInfrastructureFailures?: number;
   backoffMs?: readonly number[];
@@ -77,6 +81,14 @@ export class SdkAgentWorkerExecutor implements AgentExecutor {
       ...(this.backoffMs ? { backoffMs: this.backoffMs } : {}),
     });
   }
+
+  async assertQuiescent(input: {
+    runId: string;
+    executionId: string;
+    signal: AbortSignal;
+  }): Promise<void> {
+    await this.cycleExecutor.assertQuiescent(input);
+  }
 }
 
 export interface AgentSystemdLaunch {
@@ -108,14 +120,36 @@ export async function buildAgentSystemdLaunch(
   options: {
     nodePath?: string;
     entryPath?: string;
-    agentDir?: string;
   } = {},
 ): Promise<AgentSystemdLaunch> {
   validateLogicalRequest(request);
   const nodePath = path.resolve(options.nodePath ?? "/usr/bin/node");
   const entryPath = path.resolve(options.entryPath ?? agentWorkerEntryPath());
-  const agentDir = path.resolve(options.agentDir ?? process.env.PI_CODING_AGENT_DIR
-    ?? path.join(process.env.HOME ?? "/", ".pi", "agent"));
+  const workerRoot = path.dirname(entryPath);
+  const workerRuntimeFiles = SEALED_WORKER_ASSETS.map(file => ({
+    source: path.join(workerRoot, file),
+    destination: path.join("/runtime", file),
+  }));
+  const releaseRoot = process.env.PI_WORKFLOW_RELEASE_ROOT;
+  if (releaseRoot) {
+    const expectedEntry = path.join(
+      path.resolve(releaseRoot),
+      "src",
+      "agents",
+      "agent-worker-entry.js",
+    );
+    if (entryPath !== expectedEntry) {
+      throw new Error("SDK worker entry differs from the sealed release");
+    }
+    const releaseHash = process.env.PI_WORKFLOW_RELEASE_HASH;
+    if (
+      !releaseHash
+      || !/^sha256:[a-f0-9]{64}$/u.test(releaseHash)
+      || path.basename(path.resolve(releaseRoot)) !== releaseHash.slice(7)
+    ) {
+      throw new Error("SDK worker sealed release environment is invalid");
+    }
+  }
   const runDir = runDirectory(request);
   const sessionRoot = path.join(runDir, "sessions", request.executionId);
   const outputRoot = path.join(runDir, "outputs", request.executionId);
@@ -128,11 +162,15 @@ export async function buildAgentSystemdLaunch(
     ensureRealDirectory(outputRoot),
     realDirectory(evidenceRoot, "evidence"),
     realDirectory(evidenceNotes, "evidence notes"),
+    realDirectory(request.resources.hostRoot, "resource capsule"),
+    realFile(request.protocol.hostSocketPath, "agent protocol socket", true),
     ...request.evidence.workspaceMounts.map(mount =>
       realDirectory(mount.source, "evidence workspace")),
     fs.promises.access(nodePath, fs.constants.X_OK),
-    fs.promises.access(entryPath, fs.constants.R_OK),
+    ...workerRuntimeFiles.map(file =>
+      realFile(file.source, "sealed worker runtime")),
   ]);
+  await assertImmutableCapsuleCustody(request.resources.hostRoot);
 
   containedRelative(
     request.workspace.hostRoot,
@@ -141,16 +179,15 @@ export async function buildAgentSystemdLaunch(
   );
   const configPath = path.join(sessionRoot, "worker-config.json");
   const resultPath = path.join(sessionRoot, "worker-result.json");
+  const workerConfigPath = `/state/sessions/${request.executionId}/worker-config.json`;
+  const workerResultPath = `/state/sessions/${request.executionId}/worker-result.json`;
   const config: SdkAgentWorkerConfig = {
-    runDir,
-    agentDir,
-    credentialMode: "read-only-snapshot",
-    resultPath,
-    request,
+    runDir: "/state",
+    resultPath: workerResultPath,
+    request: workerExecutionRequest(request),
   };
   const home = path.join(sessionRoot, "home");
   await ensureRealDirectory(home);
-  const providerEnvironment = operationalProviderEnvironment();
   const nodeCompileCache = await admittedNodeCompileCache();
   const protectedGit = path.join(request.workspace.hostRoot, ".git");
   const gitPresent = await exists(protectedGit);
@@ -158,26 +195,23 @@ export async function buildAgentSystemdLaunch(
   const argv = [
     "/usr/bin/env",
     "-i",
-    `HOME=${home}`,
+    "HOME=/state/home",
     "PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/bin",
     "LANG=C.UTF-8",
     "LC_ALL=C.UTF-8",
     "GIT_OPTIONAL_LOCKS=0",
     "GIT_CONFIG_NOSYSTEM=1",
     "PI_RICH_TOOLS_DISABLE_COLOR_PTY=1",
-    `PI_CODING_AGENT_DIR=${agentDir}`,
+    "PI_OFFLINE=1",
     "NODE_NO_WARNINGS=1",
     ...(nodeCompileCache
       ? [`NODE_COMPILE_CACHE=${nodeCompileCache}`]
       : []),
-    ...Object.entries(providerEnvironment).map(([name, value]) =>
-      `${name}=${value}`
-    ),
     nodePath,
     "--experimental-transform-types",
-    entryPath,
+    SEALED_WORKER_ENTRY,
     "--config",
-    configPath,
+    workerConfigPath,
   ];
   return {
     config,
@@ -188,15 +222,23 @@ export async function buildAgentSystemdLaunch(
     workingDirectory: request.workspace.cwd,
     sandbox: {
       network: "host",
-      inaccessiblePaths: [],
+      inaccessiblePaths: [
+        "/run/user",
+        "/run/dbus",
+        "/run/systemd",
+        "/run/pi-workflows",
+        "/var/lib/pi-workflows",
+        "/usr/lib/node_modules",
+        "/opt/pi-coding-agent",
+        "/usr/lib/pi-workflows/releases",
+      ],
       readOnlyPaths: [
         ...(request.workspace.mode === "read-only"
           ? [request.workspace.hostRoot]
           : []),
         evidenceRoot,
         ...(gitPresent ? [protectedGit] : []),
-        agentDir,
-        PACKAGE_ROOT,
+        request.resources.hostRoot,
         ...(nodeCompileCache ? [nodeCompileCache] : []),
       ],
       readWritePaths: [
@@ -207,9 +249,15 @@ export async function buildAgentSystemdLaunch(
           ? [request.workspace.hostRoot]
           : []),
       ],
-      bindReadOnlyPaths: [{
+      bindReadOnlyPaths: [...workerRuntimeFiles, {
         source: evidenceRoot,
         destination: "/evidence",
+      }, {
+        source: request.resources.hostRoot,
+        destination: request.resources.root,
+      }, {
+        source: request.protocol.hostSocketPath,
+        destination: request.protocol.socketPath,
       }, ...request.evidence.workspaceMounts.map(mount => ({
         source: mount.source,
         destination: mount.destination,
@@ -225,6 +273,14 @@ export async function buildAgentSystemdLaunch(
           }]
         : [])],
       bindReadWritePaths: [
+        {
+          source: sessionRoot,
+          destination: `/state/sessions/${request.executionId}`,
+        },
+        {
+          source: home,
+          destination: "/state/home",
+        },
         {
           source: evidenceNotes,
           destination: "/evidence/current/notes",
@@ -242,6 +298,31 @@ export async function buildAgentSystemdLaunch(
       ],
     },
   };
+}
+
+function workerExecutionRequest(
+  request: AgentExecutionRequest,
+): AgentWorkerExecutionRequest {
+  const {
+    hostRoot: _workspaceHostRoot,
+    hostCwd: _workspaceHostCwd,
+    ...workspace
+  } = request.workspace;
+  const {
+    hostRoot: _evidenceHostRoot,
+    hostCurrentNotes: _evidenceHostCurrentNotes,
+    workspaceMounts: _evidenceWorkspaceMounts,
+    ...evidence
+  } = request.evidence;
+  const { hostRoot: _capsuleHostRoot, ...resources } = request.resources;
+  const { hostSocketPath: _hostSocketPath, ...protocol } = request.protocol;
+  return {
+    ...request,
+    workspace,
+    evidence,
+    resources,
+    protocol,
+  } as AgentWorkerExecutionRequest;
 }
 
 async function admittedNodeCompileCache(): Promise<string | undefined> {
@@ -274,7 +355,7 @@ export class SystemdSdkCycleExecutor implements AgentWorkerCycleExecutor {
   private readonly launcher: SystemdUserUnitLauncher;
   private readonly paths: Pick<
     SdkAgentWorkerExecutorOptions,
-    "nodePath" | "entryPath" | "agentDir"
+    "nodePath" | "entryPath"
   >;
 
   constructor(options: SdkAgentWorkerExecutorOptions = {}) {
@@ -286,7 +367,6 @@ export class SystemdSdkCycleExecutor implements AgentWorkerCycleExecutor {
     this.paths = {
       nodePath: options.nodePath,
       entryPath: options.entryPath,
-      agentDir: options.agentDir,
     };
   }
 
@@ -314,7 +394,7 @@ export class SystemdSdkCycleExecutor implements AgentWorkerCycleExecutor {
           { uid: 1_000, gid: 1_000 },
         ),
         chownTree(
-          launch.config.request.evidence.hostCurrentNotes,
+          request.evidence.hostCurrentNotes,
           { uid: 1_000, gid: 1_000 },
         ),
       ]);
@@ -329,6 +409,46 @@ export class SystemdSdkCycleExecutor implements AgentWorkerCycleExecutor {
       sandbox: launch.sandbox,
     });
     return new LaunchedSystemdCycle(service, request, launch.resultPath);
+  }
+
+  async assertQuiescent(input: {
+    runId: string;
+    executionId: string;
+    signal: AbortSignal;
+  }): Promise<void> {
+    input.signal.throwIfAborted();
+    const unit = agentWorkerUnitName(input.runId, input.executionId);
+    const inactive = await this.launcher.waitForState(
+      unit,
+      "inactive",
+      30_000,
+      input.signal,
+    );
+    if (!inactive) {
+      throw new Error(`Agent worker ${unit} did not become inactive`);
+    }
+    const state = await this.launcher.inspect(unit);
+    if (
+      state.loadState !== "not-found"
+      && state.activeState !== "inactive"
+      && state.activeState !== "failed"
+    ) {
+      throw new Error(`Agent worker ${unit} is still active`);
+    }
+    if (state.loadState !== "not-found" && !state.controlGroup) {
+      throw new Error(`Agent worker ${unit} cgroup is not observable`);
+    }
+    if (state.controlGroup) {
+      const metrics = await this.launcher.metricsForState(state);
+      if (!metrics) {
+        throw new Error(
+          `Agent worker ${unit} cgroup emptiness is not observable`,
+        );
+      }
+      if (metrics.pids.current !== 0) {
+        throw new Error(`Agent worker ${unit} cgroup is not empty`);
+      }
+    }
   }
 }
 
@@ -426,8 +546,14 @@ class SettledCycle extends SystemdCycle {
 function validateLogicalRequest(request: AgentExecutionRequest): void {
   if (!request || typeof request !== "object") throw new TypeError("SDK worker request is missing");
   const socketPath = path.resolve(request.protocol.socketPath);
-  if (path.basename(socketPath) !== "agent-protocol.sock") throw new Error("SDK worker protocol socket is not canonical");
-  const runDir = path.dirname(socketPath);
+  if (socketPath !== AGENT_WORKER_PROTOCOL_SOCKET) {
+    throw new Error("SDK worker protocol socket is not canonical");
+  }
+  const hostSocketPath = path.resolve(request.protocol.hostSocketPath);
+  if (path.basename(hostSocketPath) !== "agent-protocol.sock") {
+    throw new Error("SDK worker host protocol socket is not canonical");
+  }
+  const runDir = path.dirname(hostSocketPath);
   if (path.basename(runDir) !== request.runId || !/^flow_[a-f0-9]{32}$/.test(request.runId)) {
     throw new Error("SDK worker request and run directory differ");
   }
@@ -439,7 +565,7 @@ function validateLogicalRequest(request: AgentExecutionRequest): void {
 }
 
 function runDirectory(request: AgentExecutionRequest): string {
-  return path.dirname(path.resolve(request.protocol.socketPath));
+  return path.dirname(path.resolve(request.protocol.hostSocketPath));
 }
 
 function agentUnitIdentity(runId: string, executionId: string): string {
@@ -541,24 +667,40 @@ async function realDirectory(directory: string, label: string): Promise<void> {
   if (!stat.isDirectory() || stat.isSymbolicLink() || real !== absolute) throw new Error(`SDK worker ${label} must be a real directory`);
 }
 
-/** Exact credential values are process input only and are absent from config, descriptors, and call keys. */
-function operationalProviderEnvironment(): Record<string, string> {
-  const result: Record<string, string> = {};
-  for (const name of [
-    "ANTHROPIC_API_KEY",
-    "OPENAI_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "MISTRAL_API_KEY",
-    "GROQ_API_KEY",
-    "XAI_API_KEY",
-    "OPENROUTER_API_KEY",
-    "AZURE_OPENAI_API_KEY",
-  ]) {
-    const value = process.env[name];
-    if (value && value.length <= 16_384 && !/[\u0000\r\n]/.test(value)) result[name] = value;
+async function realFile(
+  file: string,
+  label: string,
+  socket = false,
+): Promise<void> {
+  const absolute = path.resolve(file);
+  const [stat, real] = await Promise.all([
+    fs.promises.lstat(absolute),
+    fs.promises.realpath(absolute),
+  ]);
+  if (
+    real !== absolute
+    || stat.isSymbolicLink()
+    || (socket ? !stat.isSocket() : !stat.isFile())
+  ) {
+    throw new Error(`SDK worker ${label} must be a real ${socket ? "socket" : "file"}`);
   }
-  return result;
+}
+
+async function assertImmutableCapsuleCustody(root: string): Promise<void> {
+  const entries = await fs.promises.readdir(root, { recursive: true });
+  if (entries.length > 32_769) {
+    throw new Error("SDK worker resource capsule exceeds its file bound");
+  }
+  for (const relative of entries) {
+    const target = path.join(root, relative);
+    const stat = await fs.promises.lstat(target);
+    if (stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile())) {
+      throw new Error("SDK worker resource capsule has an unsafe entry");
+    }
+    if ((stat.mode & 0o222) !== 0) {
+      throw new Error("SDK worker resource capsule is not immutable");
+    }
+  }
 }
 
 function containedRelative(rootInput: string, targetInput: string, label: string): string {

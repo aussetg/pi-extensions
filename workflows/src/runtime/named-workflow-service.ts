@@ -2,6 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sdkAgentWorkerDescriptor } from "../agents/sdk-descriptor.js";
+import {
+  makeAgentResourceCapsuleTreeWritable,
+  snapshotAgentResourceModel,
+} from "../agents/resource-capsule.js";
 import { sandboxedCommandExecutorDescriptor } from "../commands/executor-descriptor.js";
 import { HostMeasurementEnvironmentProvider, type MeasurementEnvironmentDescriptor } from "../measurements/environment.js";
 import { WorkflowRunCatalog, workflowShortRunIds, type WorkflowRunCatalogEntry } from "../persistence/run-catalog.js";
@@ -14,6 +18,7 @@ import { readWorkflowInspectorPage } from "../projection/inspector-pages.js";
 import { readWorkflowRunProjection } from "../projection/run-projection.js";
 import type { WorkflowInspectorPageKind, WorkflowRunProjection } from "../projection/types.js";
 import { projectRoot } from "../persistence/paths.js";
+import { getAgentDir } from "../persistence/paths.js";
 import { WorkflowRegistry } from "../registry/structured-workflows.js";
 import type { JsonObject, JsonValue } from "../types.js";
 import {
@@ -217,7 +222,15 @@ export class WorkflowNamedService implements WorkflowNamedClient {
       import("./workflow-run-materializer.js"),
     ]);
     const ref = this.registry.resolve(workflowId);
-    const availableModels = ctx.modelRegistry.getAvailable().map(model => `${model.provider}/${model.id}`);
+    const availableModelObjects = ctx.modelRegistry.getAvailable();
+    const availableModels = availableModelObjects.map(model =>
+      `${model.provider}/${model.id}`);
+    const availableModelSnapshots = Object.fromEntries(
+      availableModelObjects.map(model => [
+        `${model.provider}/${model.id}`,
+        snapshotAgentResourceModel(model),
+      ]),
+    );
     const defaultModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : availableModels[0];
     const template = await prepareWorkflowLaunchTemplate({
       definition: ref,
@@ -226,6 +239,8 @@ export class WorkflowNamedService implements WorkflowNamedClient {
       cwd: ctx.cwd,
       projectTrusted: ctx.isProjectTrusted(),
       availableModels,
+      availableModelSnapshots,
+      agentDir: getAgentDir(),
       ...(defaultModel ? { defaultModel } : {}),
       thinking: this.pi.getThinkingLevel(),
       agentExecutor: this.agentExecutorDescriptor,
@@ -271,6 +286,9 @@ export class WorkflowNamedService implements WorkflowNamedClient {
       }
     } catch (error) {
       if (!coordinatorStarted) {
+        await makeAgentResourceCapsuleTreeWritable(
+          path.join(materialized.paths.root, "resources"),
+        ).catch(() => undefined);
         await fs.promises.rm(materialized.paths.root, {
           recursive: true,
           force: true,
@@ -311,6 +329,17 @@ export class WorkflowNamedService implements WorkflowNamedClient {
         launched.entry.paths.root,
       );
       if (!["active", "activating", "deactivating", "reloading"].includes(unit.activeState)) {
+        const latestReader = WorkflowRunDatabaseReader.open(
+          launched.entry.paths.database,
+        );
+        const latest = (() => {
+          try {
+            return latestReader.readRun();
+          } finally {
+            latestReader.close();
+          }
+        })();
+        if (latest.revision !== run.revision) continue;
         try { await this.coordinator.launch(launched.entry.paths.root); }
         catch (error) { if (!(error instanceof WorkflowCoordinatorAlreadyRunningError)) throw error; }
       }

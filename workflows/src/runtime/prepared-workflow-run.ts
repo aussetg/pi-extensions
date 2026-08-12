@@ -58,6 +58,17 @@ import {
   createWorkflowProjectPrefixView,
 } from "../workspaces/project-prefix-view.js";
 import { BtrfsNativeHelper } from "../workspaces/btrfs-native.js";
+import { WorkflowWorkspaceGraph } from "../workspaces/workspace-graph.js";
+import {
+  createWorkflowWorkspaceCheckpointInspector,
+} from "../workspaces/checkpoint-inspector.js";
+import {
+  openWorkflowOrdinaryRootWorkspace,
+  workflowHasAgentOperations,
+} from "../workspaces/root-workspace.js";
+import {
+  verifyAgentResourceCapsule,
+} from "../agents/resource-capsule.js";
 
 const SEALED_PROPOSAL_RUNTIME =
   (globalThis as {
@@ -107,7 +118,9 @@ export async function executePreparedWorkflowRun(
   const workflow = proposalNative || SEALED_PROPOSAL_RUNTIME
     ? reviewedWorkflowFromInvocationSnapshot(snapshot)
     : await parseOrdinaryWorkflow(snapshot);
+  const usesAgents = workflowHasAgentOperations(workflow);
   assertWorkflowStaticEffectResources(workflow, resources);
+  await verifyPreparedAgentCapsules(runDir, database);
   const projectBinding = database.readProjectBinding();
   if (
     !projectBinding
@@ -124,13 +137,16 @@ export async function executePreparedWorkflowRun(
         run.runId,
       )
     : undefined;
-  const launch = proposalSource
+  const projectStorage = proposalSource
     ? undefined
-    : await new WorkflowBtrfsProjectStorage(
+    : new WorkflowBtrfsProjectStorage(
         runDir,
         run.runId,
         database,
-      ).reconcile(signal);
+      );
+  const launch = projectStorage
+    ? await projectStorage.reconcile(signal)
+    : undefined;
   if (
     proposalSource
       ? projectBinding.bootstrapFormat !== "pi-workflow-ancestor-source"
@@ -181,6 +197,7 @@ export async function executePreparedWorkflowRun(
   let proposalProject: WorkflowProposalProjectContext | undefined;
   let proposalLifecycle: WorkflowProposalCodingLifecycle | undefined;
   let proposalPhysical: WorkflowProposalCodingPhysicalBoundary | undefined;
+  let workspaceGraph: WorkflowWorkspaceGraph | undefined;
   if (proposalRunContext) {
     if (!isProposalNativeWorkflow(snapshot.workflowId)) {
       throw new Error("Only proposal-native workflows may carry proposal run authority");
@@ -210,20 +227,94 @@ export async function executePreparedWorkflowRun(
       proposalProject = undefined;
       throw new Error("Prepared proposal run source is no longer current");
     }
+    const proposalSourceRoots = [{
+      semanticPath: ".",
+      objectParent: path.dirname(proposalSource.objectRoot),
+      projectRelative: proposalSource.projectRelative,
+      path: proposalSource.objectRoot,
+      inspection: proposalSource.snapshot,
+      authorityHash: proposalSource.receiptHash,
+      receiptHash: proposalSource.receiptHash,
+    }, ...proposalSource.auxiliaryRoots.map(root => ({
+      semanticPath: root.semanticPath,
+      objectParent: path.dirname(root.objectRoot),
+      projectRelative: root.projectRelative,
+      path: root.objectRoot,
+      inspection: root.snapshot,
+      authorityHash: root.rootHash,
+      receiptHash: root.rootHash,
+    }))];
+    workspaceGraph = new WorkflowWorkspaceGraph({
+      database,
+      helper: sourceHelper!,
+      nativeRoot: exactReleaseRoot(),
+      cwdRelative: proposalProject.cwdRelative,
+      inspect: createWorkflowWorkspaceCheckpointInspector({
+        sourceRoots: proposalSourceRoots,
+      }),
+    });
     proposalPhysical = new WorkflowProposalCodingPhysicalBoundary({
       runDir,
       runDatabase: database,
       resources,
       safety: run.safety,
       project: proposalProject,
+      workspaceGraph,
     });
     proposalLifecycle = new WorkflowProposalCodingLifecycle({
       runId: run.runId,
       project: proposalProject,
       physical: proposalPhysical,
     });
+    if (usesAgents) {
+      // Proposal authority supplies W, but the runtime opens it before the
+      // first possible agent boundary instead of waiting for a write agent.
+      const workspaceSignal = signal ?? new AbortController().signal;
+      const state = await proposalLifecycle.initialize(workspaceSignal);
+      if (state.status !== "accepted" && state.status !== "rejected") {
+        await proposalPhysical.openRootWorkspace(
+          await proposalLifecycle.writableObject(workspaceSignal),
+          workspaceSignal,
+        );
+      }
+    }
   } else if (isProposalNativeWorkflow(snapshot.workflowId)) {
     throw new Error("Proposal-native workflow lacks prepared proposal authority");
+  }
+  if (!proposalRunContext && usesAgents) {
+    if (!projectStorage || !launch) {
+      throw new Error("Ordinary agent workflow lacks immutable Q");
+    }
+    // W becomes the only ordinary agent workspace authority here.
+    workspaceGraph = new WorkflowWorkspaceGraph({
+      database,
+      helper: projectStorage.helper,
+      nativeRoot: path.dirname(path.dirname(projectStorage.helper.helperPath)),
+      cwdRelative: launch.binding.cwdRelative,
+      inspect: createWorkflowWorkspaceCheckpointInspector({
+        sourceRoots: [{
+          semanticPath: ".",
+          objectParent: projectStorage.objects.treesDir,
+          projectRelative: ".",
+          path: projectStorage.objects.objectPath(launch.launch),
+          inspection: launch.launch.inspection,
+          authorityHash: launch.launch.authorityHash,
+          receiptHash: launch.launch.bindingHash,
+        }],
+      }),
+    });
+    await openWorkflowOrdinaryRootWorkspace({
+      storage: projectStorage,
+      launch,
+      rootScopeId: run.rootScopeId,
+      graph: workspaceGraph,
+      signal: signal ?? new AbortController().signal,
+    });
+  }
+  if (workspaceGraph) {
+    await workspaceGraph.recover({
+      signal: signal ?? new AbortController().signal,
+    });
   }
   const launchAuthority = new WorkflowLaunchAuthority(
     database,
@@ -258,93 +349,70 @@ export async function executePreparedWorkflowRun(
   }
   const sdkExecutor = proposalPhysical
     ? new SdkAgentWorkerExecutor({
-        agentDir: proposalProject!.agentDir,
-        cycleExecutor: new SystemdSdkCycleExecutor({
-          agentDir: proposalProject!.agentDir,
-        }),
+        cycleExecutor: new SystemdSdkCycleExecutor(),
       })
     : new SdkAgentWorkerExecutor();
   const agent = new WorkflowProductionAgentExecutor(
     sdkExecutor,
     protocol,
-    {
-      root: projectRoot,
-      cwd: projectCwd,
-      objectId: proposalSource?.objectId ?? launch!.launch.objectId,
-      authorityHash:
-        proposalSource?.receiptHash ?? launch!.launch.bindingHash,
-      mutationHead:
-        proposalSource?.receiptHash ?? launch!.launch.bindingHash,
-    },
     telemetry,
-    proposalLifecycle
-      ? {
-          resolveWorkspace: async (request, fallback) => {
-            if (request.descriptor.access !== "write") return fallback;
-            const state = await proposalLifecycle!.initialize(
-              request.signal,
-            );
-            return (await proposalPhysical!.workspaceForScope({
-              state,
-              writable: await proposalLifecycle!.writableObject(
-                request.signal,
-              ),
-              scopeId: request.operation.scopeId,
-              signal: request.signal,
-            })).workspace;
-          },
-          resolveEvidenceWorkspace: async (
-            request,
-            operation,
-          ) => {
-            const result = operation.result;
-            if (
-              !result
-              || typeof result !== "object"
-              || Array.isArray(result)
-              || !("checkpoint" in result)
-            ) {
-              return undefined;
-            }
-            const checkpoint = (
-              result as Record<string, unknown>
-            ).checkpoint;
-            if (!checkpoint) return undefined;
-            const view = await proposalPhysical!
-              .experimentCheckpointView(
-                checkpoint as import("../proposals/coding-physical.js")
-                  .ProposalExperimentCheckpoint,
-                proposalLifecycle!.state(),
-                request.signal,
-              );
-            const checkpointId = (
-              checkpoint as { checkpointId?: unknown }
-            ).checkpointId;
-            if (typeof checkpointId !== "string") {
-              throw new Error(
-                "Agent evidence checkpoint lacks an identity",
-              );
-            }
-            return {
-              checkpointId,
-              root: view.root,
-            };
-          },
-          afterFinish: async request => {
-            const checkpoint = request.descriptor.access === "write"
-              ? await proposalPhysical!.checkpointAgent({
-                  state: proposalLifecycle!.state(),
-                  operationId: request.operation.operationId,
-                  scopeId: request.operation.scopeId,
-                  signal: request.signal,
-                })
-              : undefined;
-            return checkpoint
-              ? structuredClone(checkpoint) as unknown as import("../types.js").JsonObject
-              : undefined;
-          },
+    {
+      resolveWorkspace: async request => {
+        if (
+          request.descriptor.access === "write"
+          && !proposalLifecycle
+        ) {
+          throw new Error(
+            "Ordinary write agents lack proposal settlement authority",
+          );
         }
-      : {},
+        return request.descriptor.access === "write"
+          ? await workspaceGraph!.workspaceForScope({
+              scopeId: request.operation.scopeId,
+              access: "write",
+              signal: request.signal,
+            })
+          : await workspaceGraph!.workspaceForScope({
+              scopeId: request.operation.scopeId,
+              access: "read",
+              signal: request.signal,
+            });
+      },
+      resolveEvidenceWorkspace: async (
+        request,
+        operation,
+      ) => {
+        const checkpointId = operation.checkpointId;
+        if (!checkpointId) return undefined;
+        const view = await workspaceGraph!.checkpointViewById(
+          checkpointId,
+          request.signal,
+        );
+        return {
+          checkpointId,
+          root: view.root,
+        };
+      },
+      resolveEvidenceCheckpoint: async (
+        request,
+        checkpointId,
+      ) => {
+        const view = await workspaceGraph!.checkpointViewById(
+          checkpointId,
+          request.signal,
+        );
+        return { root: view.root };
+      },
+      afterFinish: async request => {
+        const checkpoint = await workspaceGraph!.checkpoint({
+          operationId: request.operation.operationId,
+          scopeId: request.operation.scopeId,
+          signal: request.signal,
+        });
+        return structuredClone(checkpoint) as unknown as
+          import("../types.js").JsonObject;
+      },
+    },
   );
   const command = new WorkflowProductionCommandExecutor(
     runDir,
@@ -399,7 +467,7 @@ export async function executePreparedWorkflowRun(
       products,
       launchAuthority,
       resources,
-      ...(workflow.operations.some(operation => operation.method === "agent") ? { agent } : {}),
+      ...(usesAgents ? { agent } : {}),
       ...(workflow.operations.some(operation => operation.method === "command") ? { command } : {}),
       ...(workflow.operations.some(operation => operation.method === "ask") ? { ask } : {}),
       ...(experimentAdapters ? { experimentAdapters } : {}),
@@ -416,28 +484,29 @@ export async function executePreparedWorkflowRun(
                 completionSignal,
               );
             },
+          }
+        : {}),
+      ...(workspaceGraph
+        ? {
             workspaceStructure: {
               fork: async ({
                 operation,
                 parentScope,
                 childScopes,
                 signal: structureSignal,
+              }: {
+                operation: import("../persistence/run-database-types.js").WorkflowOperationRecord;
+                parentScope: import("../persistence/run-database-types.js").WorkflowScopeRecord;
+                childScopes: import("../persistence/run-database-types.js").WorkflowScopeRecord[];
+                kind: "parallel" | "map";
+                signal: AbortSignal;
               }) => {
-                const state = await proposalLifecycle!.initialize(
-                  structureSignal,
-                );
-                await proposalPhysical!.forkScopes({
-                  state,
-                  writable: await proposalLifecycle!.writableObject(
-                    structureSignal,
-                  ),
+                await workspaceGraph!.fork({
                   operationId: operation.operationId,
                   parentScopeId: parentScope.scopeId,
                   childScopes: childScopes.map(scope => ({
                     scopeId: scope.scopeId,
-                    ...(scope.laneKey
-                      ? { laneKey: scope.laneKey }
-                      : {}),
+                    ...(scope.laneKey ? { laneKey: scope.laneKey } : {}),
                   })),
                   signal: structureSignal,
                 });
@@ -446,11 +515,40 @@ export async function executePreparedWorkflowRun(
                 operation,
                 lanes,
                 signal: structureSignal,
+              }: {
+                operation: import("../persistence/run-database-types.js").WorkflowOperationRecord;
+                parentScope: import("../persistence/run-database-types.js").WorkflowScopeRecord;
+                lanes: Array<{
+                  scope: import("../persistence/run-database-types.js").WorkflowScopeRecord;
+                  outcome: "success" | "failure" | "cancelled";
+                  terminalKey: string;
+                }>;
+                kind: "parallel" | "map";
+                signal: AbortSignal;
               }) => {
-                await proposalPhysical!.joinScopes({
+                const successful = lanes.filter(lane =>
+                  lane.outcome === "success"
+                );
+                await workspaceGraph!.join({
                   operationId: operation.operationId,
-                  childScopeIds: lanes.map(lane =>
-                    lane.scope.scopeId),
+                  childScopeIds: successful.map(lane => lane.scope.scopeId),
+                  signal: structureSignal,
+                });
+              },
+              completeLane: async ({
+                operation,
+                scope,
+                signal: structureSignal,
+              }: {
+                operation: import("../persistence/run-database-types.js").WorkflowOperationRecord;
+                scope: import("../persistence/run-database-types.js").WorkflowScopeRecord;
+                signal: AbortSignal;
+              }) => {
+                await workspaceGraph!.checkpoint({
+                  operationId: `${operation.operationId}:lane-${
+                    scope.scopeId.slice("scope_".length)
+                  }`,
+                  scopeId: scope.scopeId,
                   signal: structureSignal,
                 });
               },
@@ -463,11 +561,24 @@ export async function executePreparedWorkflowRun(
   } finally {
     replay?.close();
     await protocol.close();
-    await proposalPhysical?.close();
+    await workspaceGraph?.close();
     proposalProject?.database.close();
   }
   } finally {
     await sourceView?.close();
+  }
+}
+
+async function verifyPreparedAgentCapsules(
+  runDir: string,
+  database: WorkflowRunDatabase,
+): Promise<void> {
+  for (const resource of database.listInvocationResources()) {
+    if (resource.kind !== "agent-capsule") continue;
+    await verifyAgentResourceCapsule(
+      path.join(runDir, resource.inputPath),
+      resource.snapshotHash,
+    );
   }
 }
 

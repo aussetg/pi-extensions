@@ -148,6 +148,11 @@ export interface WorkflowSemanticEngineOptions {
       kind: "parallel" | "map";
       signal: AbortSignal;
     }): Promise<void>;
+    completeLane(input: {
+      operation: WorkflowOperationRecord;
+      scope: WorkflowScopeRecord;
+      signal: AbortSignal;
+    }): Promise<void>;
   };
   beforeComplete?: (input: {
     result: JsonValue;
@@ -836,6 +841,17 @@ export class WorkflowSemanticEngine {
       const value = await this.storage.run(scope, async () => await lane.body());
       if (this.fatalFault !== undefined) throw this.fatalFault;
       if (signal.aborted) throw signal.reason;
+      const group = this.database.readOperation(lane.groupOperationId);
+      if (!group || group.kind !== "parallel" && group.kind !== "map") {
+        throw new WorkflowSemanticDriftError(
+          `Workflow lane ${current.path} lost its structural owner`,
+        );
+      }
+      await this.options.workspaceStructure?.completeLane({
+        operation: group,
+        scope: current,
+        signal,
+      });
       current = this.database.readScope(current.scopeId)!;
       if (current.status === "completed") {
         if (current.terminalKey !== scope.previousCallKey) {

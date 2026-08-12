@@ -1,6 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { AgentExecutorDescriptor, AgentThinkingLevel } from "../agents/executor.js";
+import type {
+  AgentResourceCapsuleModel,
+} from "../agents/resource-capsule.js";
 import type { HostCommandExecutorDescriptor } from "../commands/executor.js";
 import type { MeasurementEnvironmentDescriptor } from "../measurements/environment.js";
 import { projectRoot } from "../persistence/paths.js";
@@ -26,6 +29,10 @@ export interface ValidateWorkflowScheduleAuthorityOptions {
   registry: WorkflowRegistry;
   registryRefreshOptions?: Omit<WorkflowRegistryRefreshOptions, "includeProject">;
   availableModels: readonly string[];
+  availableModelSnapshots: Readonly<
+    Record<string, AgentResourceCapsuleModel>
+  >;
+  agentDir: string;
   agentExecutor: AgentExecutorDescriptor;
   commandExecutor: HostCommandExecutorDescriptor;
   measurementEnvironment: MeasurementEnvironmentDescriptor;
@@ -96,6 +103,8 @@ export async function validateWorkflowScheduleAuthority(
           cwd,
           projectTrusted: stored.definition.project.projectTrusted,
           availableModels: options.availableModels,
+          availableModelSnapshots: options.availableModelSnapshots,
+          agentDir: options.agentDir,
           ...(choice.defaultModel
             ? { defaultModel: choice.defaultModel }
             : {}),
@@ -104,7 +113,11 @@ export async function validateWorkflowScheduleAuthority(
           commandExecutor: options.commandExecutor,
           measurementEnvironment: options.measurementEnvironment,
         });
-        if (stableJson(rebuilt) === stableJson(stored.template)) {
+        const {
+          resourceCapsuleRoot: _resourceCapsuleRoot,
+          ...storedAuthority
+        } = stored.template;
+        if (stableJson(rebuilt) === stableJson(storedAuthority)) {
           return Object.freeze({ cwd });
         }
       } catch (error) {

@@ -39,6 +39,13 @@ export interface AgentEvidenceHandle {
     destination: string;
     checkpointId: string;
   }>;
+  joinWorkspaces: Array<{
+    id: string;
+    operationId: string;
+    scopeId: string;
+    workspacePath: string;
+    checkpointId: string;
+  }>;
   hash: string;
 }
 
@@ -56,6 +63,9 @@ export async function materializeAgentEvidence(input: {
     checkpointId: string;
     root: string;
   } | undefined>;
+  resolveCheckpoint?: (
+    checkpointId: string,
+  ) => Promise<{ root: string }>;
 }): Promise<AgentEvidenceHandle> {
   const root = path.join(
     path.resolve(input.runDir),
@@ -160,6 +170,53 @@ export async function materializeAgentEvidence(input: {
         : {}),
     });
   }
+  const joinWorkspaces: AgentEvidenceHandle["joinWorkspaces"] = [];
+  for (const edge of visibleJoinEvidenceEdges(
+    input.database,
+    input.operation,
+  )) {
+    if (!input.resolveCheckpoint) {
+      throw new Error("Agent join evidence lacks a checkpoint resolver");
+    }
+    const child = input.database.readScope(edge.childScopeId!);
+    const checkpoint = input.database.readPhysicalWorkspaceCheckpoint(
+      edge.sourceCheckpointId!,
+    );
+    if (!child || !checkpoint) {
+      throw new Error("Agent join evidence lost its durable authority");
+    }
+    const id = `join-${String(child.siblingOrdinal).padStart(4, "0")}-${
+      child.scopeId
+    }`;
+    const target = path.join(incomingRoot, id);
+    const mountPoint = path.join(target, "workspace");
+    await fs.promises.mkdir(mountPoint, {
+      recursive: true,
+      mode: 0o700,
+    });
+    await writeJsonOrVerify(path.join(target, "lane.json"), {
+      operationId: edge.operationId,
+      scopeId: child.scopeId,
+      scopePath: child.path,
+      laneKey: child.laneKey ?? null,
+      terminalKey: child.terminalKey ?? null,
+      checkpointId: checkpoint.checkpointId,
+    });
+    const workspace = await input.resolveCheckpoint(checkpoint.checkpointId);
+    const workspacePath = `/evidence/incoming/${id}/workspace`;
+    workspaceMounts.push({
+      source: path.resolve(workspace.root),
+      destination: workspacePath,
+      checkpointId: checkpoint.checkpointId,
+    });
+    joinWorkspaces.push({
+      id,
+      operationId: edge.operationId,
+      scopeId: child.scopeId,
+      workspacePath,
+      checkpointId: checkpoint.checkpointId,
+    });
+  }
 
   const body = {
     format: COMPLETE_FORMAT,
@@ -187,6 +244,7 @@ export async function materializeAgentEvidence(input: {
           }
         : {}),
     })),
+    joinWorkspaces,
   };
   const hash = stableHash(body);
   await writeJsonOrVerify(path.join(root, "index.json"), {
@@ -202,6 +260,7 @@ export async function materializeAgentEvidence(input: {
     indexPath: "/evidence/index.json",
     inputs,
     workspaceMounts,
+    joinWorkspaces,
     hash,
   };
 }
@@ -287,6 +346,48 @@ function visibleAgentOperations(
     .sort((left, right) =>
       left.ordinal - right.ordinal
       || left.operationId.localeCompare(right.operationId));
+}
+
+function visibleJoinEvidenceEdges(
+  database: WorkflowRunDatabase,
+  current: WorkflowOperationRecord,
+): import("../persistence/run-database-types.js").WorkflowWorkspaceEdgeRecord[] {
+  return database.listWorkspaceEdges().filter(edge => {
+    if (edge.kind !== "join-evidence"
+      || edge.parentScopeId !== current.scopeId
+      || !edge.childScopeId
+      || !edge.sourceCheckpointId) return false;
+    const owner = database.readOperation(edge.operationId);
+    if (
+      !owner
+      || owner.status !== "completed"
+      || owner.scopeId !== current.scopeId
+      || owner.cursor >= current.cursor
+    ) {
+      return false;
+    }
+    const checkpoint = database.readPhysicalWorkspaceCheckpoint(
+      edge.sourceCheckpointId,
+    );
+    const child = database.readScope(edge.childScopeId);
+    const workspace = database.readScopeWorkspace(edge.childScopeId);
+    if (
+      !checkpoint
+      || !child
+      || child.ownerOperationId !== owner.operationId
+      || child.parentScopeId !== current.scopeId
+      || child.status !== "completed"
+      || !workspace
+      || workspace.currentCheckpointId !== checkpoint.checkpointId
+      || checkpoint.scopeId !== child.scopeId
+    ) {
+      throw new Error("Agent join evidence changed checkpoint authority");
+    }
+    return true;
+  }).sort((left, right) =>
+    left.operationId.localeCompare(right.operationId)
+    || left.childScopeId!.localeCompare(right.childScopeId!)
+  );
 }
 
 function setCutoff(

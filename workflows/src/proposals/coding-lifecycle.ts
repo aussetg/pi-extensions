@@ -3,6 +3,7 @@ import type {
 } from "../persistence/run-database.js";
 import { stableHash } from "../utils/hashes.js";
 import type {
+  WorkflowProposalBtrfsSourceObject,
   WorkflowProposalBtrfsObject,
 } from "../workspaces/btrfs-object-store.js";
 import type {
@@ -71,6 +72,11 @@ export interface ProposalCodingPhysicalBoundary {
     writable: WorkflowProposalBtrfsObject;
     signal: AbortSignal;
   }): Promise<ProposalCodingProducerRuntime>;
+  createWorkspace(input: {
+    state: ProposalTransitionState;
+    source: WorkflowProposalBtrfsSourceObject;
+    signal: AbortSignal;
+  }): Promise<WorkflowProposalBtrfsObject>;
   capture(input: {
     state: ProposalTransitionState;
     writable: WorkflowProposalBtrfsObject;
@@ -178,13 +184,11 @@ export class WorkflowProposalCodingLifecycle {
     const writableReceipt = state.objectReceipts.find(entry =>
       entry.objectId === writableObjectId);
     if (!writableReceipt) {
-      this.writable = await this.options.project.storage.objects
-        .createSnapshot({
-          binding: state.reservation.writableObject,
-          source: this.options.project.accepted,
-          createdAt: this.timestamp(),
-          signal,
-        });
+      this.writable = await this.options.physical.createWorkspace({
+        state,
+        source: this.options.project.accepted,
+        signal,
+      });
       state = this.apply(
         state,
         "record-object",
@@ -290,6 +294,9 @@ export class WorkflowProposalCodingLifecycle {
       writable: this.writable!,
       signal,
     });
+    // A checkpoint replacement invalidates every cached W view and physical
+    // receipt. Capture resolves current W through the workspace graph.
+    this.producerRuntime = undefined;
     const proposalReceipt = state.objectReceipts.find(entry =>
       entry.objectId === state.reservation.proposalObject.objectId);
     if (!proposalReceipt) {

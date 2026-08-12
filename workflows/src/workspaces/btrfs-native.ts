@@ -41,6 +41,15 @@ export interface BtrfsSnapshotResult extends BtrfsSubvolumeInspection {
   snapshotIoctlErrno: number;
 }
 
+/** Strip one-shot syscall evidence before persisting stable inspection. */
+export function btrfsSnapshotInspection(
+  result: BtrfsSnapshotResult,
+): BtrfsSubvolumeInspection {
+  const { snapshotIoctlErrno: _snapshotIoctlErrno, ...inspection } = result;
+  assertInspection(inspection);
+  return inspection;
+}
+
 export interface BtrfsWorkflowStoreResult {
   root: string;
   created: boolean;

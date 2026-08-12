@@ -36,11 +36,13 @@ import {
   WorkflowProposalCodingLifecycle,
 } from "./coding-lifecycle.js";
 import {
-  normalizeExperimentCheckpoint as normalizeProposalCheckpoint,
   normalizeExperimentWritePaths,
   WorkflowProposalCodingPhysicalBoundary,
-  type ProposalExperimentCheckpoint,
 } from "./coding-physical.js";
+import {
+  normalizeWorkspaceCheckpoint as normalizeProposalCheckpoint,
+  type WorkflowWorkspaceCheckpoint,
+} from "../workspaces/workspace-graph.js";
 
 interface ProposalMeasurementInput {
   operationSite: string;
@@ -68,7 +70,7 @@ interface ProposalMeasurementResult {
   samplingHash: string;
   writePaths: string[];
   writePathsHash: string;
-  checkpoint: ProposalExperimentCheckpoint;
+  checkpoint: WorkflowWorkspaceCheckpoint;
   observations: JsonObject;
   baselineMeasurementId: string;
   referenceMeasurementId: string | null;

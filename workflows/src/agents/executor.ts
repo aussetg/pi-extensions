@@ -10,6 +10,10 @@ import type {
   WorkspaceRef,
 } from "../runtime/durable-types.js";
 import type { AgentEvidenceHandle } from "../evidence/agent-evidence.js";
+import type {
+  AgentExtensionSelector,
+  AgentResourceCapsuleModel,
+} from "./resource-capsule.js";
 
 export type AgentThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
@@ -40,6 +44,7 @@ export interface AgentProfileSnapshot {
   description: string;
   instructions: string;
   allowedTools: string[];
+  extensions: AgentExtensionSelector[];
   hash: string;
   sourcePath: string;
 }
@@ -66,7 +71,7 @@ interface AgentWorkspaceHandleBase {
 export type AgentWorkspaceHandle =
   | (AgentWorkspaceHandleBase & {
       readonly mode: "read-only";
-      readonly workspace: WorkspaceRef & { kind: "checkpoint" };
+      readonly workspace: WorkspaceRef;
     })
   | (AgentWorkspaceHandleBase & {
       readonly mode: "read-write";
@@ -95,8 +100,23 @@ export type AgentSessionHandle =
   | (AgentSessionHandleBase & { readonly resume: true });
 
 export interface AgentProtocolHandle {
+  /** Stable worker-visible private socket path. */
   readonly socketPath: string;
+  /** Coordinator-side source for the private socket bind. */
+  readonly hostSocketPath: string;
   readonly executionToken: string;
+}
+
+export interface AgentResourceCapsuleHandle {
+  readonly capsuleId: string;
+  readonly capsuleHash: string;
+  /** Coordinator-side immutable capsule tree. */
+  readonly hostRoot: string;
+  /** Stable worker-visible read-only mount. */
+  readonly root: "/runtime/capsule";
+  readonly manifestPath: "/runtime/capsule/manifest.json";
+  readonly entrypoints: string[];
+  readonly model: AgentResourceCapsuleModel;
 }
 
 export const MISSING_RECEIPT_REMINDER =
@@ -121,6 +141,7 @@ interface AgentExecutionRequestBase {
   workspace: AgentWorkspaceHandle;
   evidence: AgentEvidenceHandle;
   context: AgentContextBundle;
+  resources: AgentResourceCapsuleHandle;
   protocol: AgentProtocolHandle;
   semanticCallKey: string;
   safety: SafetyConfiguration;
@@ -137,6 +158,19 @@ export type AgentExecutionRequest = AgentExecutionRequestBase &
         session: AgentSessionHandle & { resume: true };
       }
   );
+
+export type AgentWorkerExecutionRequest = Omit<
+  AgentExecutionRequest,
+  "evidence" | "protocol" | "resources" | "workspace"
+> & {
+  workspace: Omit<AgentWorkspaceHandle, "hostRoot" | "hostCwd">;
+  evidence: Omit<
+    AgentEvidenceHandle,
+    "hostCurrentNotes" | "hostRoot" | "workspaceMounts"
+  >;
+  resources: Omit<AgentResourceCapsuleHandle, "hostRoot">;
+  protocol: Omit<AgentProtocolHandle, "hostSocketPath">;
+};
 
 interface AgentEventBase {
   executionId: string;
@@ -228,4 +262,9 @@ export interface AgentExecutionHandle {
 export interface AgentExecutor {
   describe(): AgentExecutorDescriptor;
   start(request: AgentExecutionRequest, sink: AgentEventSink): Promise<AgentExecutionHandle>;
+  assertQuiescent(request: {
+    runId: string;
+    executionId: string;
+    signal: AbortSignal;
+  }): Promise<void>;
 }

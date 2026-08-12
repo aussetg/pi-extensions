@@ -20,6 +20,7 @@ import {
 import {
   AGENT_PROTOCOL_TOOL_NAMES,
   AGENT_SDK_PROTOCOL_MAX_LINE_BYTES,
+  AGENT_WORKER_PROTOCOL_SOCKET,
   agentProtocolSocketPath,
   executionIdentifier,
   parseAgentProtocolClientMessage,
@@ -34,6 +35,11 @@ import type {
   AgentFinishRecord,
   AgentMediatedToolName,
 } from "../runtime/durable-types.js";
+import type { Credential } from "@earendil-works/pi-ai";
+import {
+  readProviderCredential,
+  writeRefreshedProviderCredential,
+} from "./credential-snapshot.js";
 
 export interface AgentProtocolBinding {
   executionId: string;
@@ -42,6 +48,7 @@ export interface AgentProtocolBinding {
   outputSchema: JsonSchema;
   workspace: AgentProtocolWorkspaceAuthority;
   network: "none" | "research";
+  provider: string;
   signal?: AbortSignal;
 }
 
@@ -60,6 +67,7 @@ interface AuthorizedExecution {
   publishedArtifactBytes: number;
   maximumPublishedArtifactBytes: number;
   detach?: () => void;
+  credential: Credential;
 }
 
 interface ConnectionState {
@@ -123,9 +131,18 @@ export class AgentProtocolServer implements AsyncDisposable {
       throw new Error("Workflow agent protocol authority differs from its operation attempt");
     }
     await assertMediatedWorkspace(binding.workspace);
+    if (
+      !/^[a-z][a-z0-9_-]{0,63}$/u.test(binding.provider)
+      || binding.network !== "none" && binding.network !== "research"
+    ) {
+      throw new Error("Workflow agent protocol provider authority is invalid");
+    }
     const contract = buildFinishWorkContract(binding.outputSchema);
     const ajv = new Ajv({ strict: false, allErrors: true, validateFormats: false });
-    const state = await this.bindingState(binding.executionId);
+    const state = await this.bindingState(
+      binding.executionId,
+      binding.provider,
+    );
     const receipts = await this.receipts(binding.executionId);
     const published = this.publishedFromReceipts(receipts);
     const nonterminalReceipts = receipts.filter(receipt =>
@@ -174,9 +191,17 @@ export class AgentProtocolServer implements AsyncDisposable {
       publishedArtifacts: published.length,
       publishedArtifactBytes,
       maximumPublishedArtifactBytes,
+      credential: await readProviderCredential(
+        agentDirectoryForRun(this.runDir),
+        binding.provider,
+      ),
       ...(detach ? { detach } : {}),
     });
-    return { socketPath: this.socketPath, executionToken: state.executionToken };
+    return {
+      socketPath: AGENT_WORKER_PROTOCOL_SOCKET,
+      hostSocketPath: this.socketPath,
+      executionToken: state.executionToken,
+    };
   }
 
   revoke(executionId: string): void {
@@ -253,7 +278,14 @@ export class AgentProtocolServer implements AsyncDisposable {
             this.failure(socket, "authentication", new Error("Agent authentication failed")); return;
           }
           state.binding = binding;
-          this.send(socket, { type: "authenticated", ok: true });
+          this.send(socket, {
+            type: "authenticated",
+            ok: true,
+            credential: {
+              provider: binding.binding.provider,
+              value: structuredClone(binding.credential),
+            },
+          });
           return;
         }
         if (message.type === "authenticate") { socket.destroy(); return; }
@@ -269,6 +301,36 @@ export class AgentProtocolServer implements AsyncDisposable {
             await this.options.eventSink?.emit(event);
             this.send(socket, { type: "response", requestId: message.requestId, ok: true, result: null });
           } catch (error) { this.responseFailure(socket, message.requestId, error); }
+          return;
+        }
+        if (message.type === "credential-refresh") {
+          try {
+            if (
+              message.provider !== state.binding.binding.provider
+              || message.prior.type !== "oauth"
+              || message.credential.type !== "oauth"
+            ) {
+              throw protocolFailure(
+                "credential-authority",
+                "Credential refresh differs from pinned provider authority",
+              );
+            }
+            await writeRefreshedProviderCredential(
+              agentDirectoryForRun(this.runDir),
+              message.provider,
+              message.prior,
+              message.credential,
+            );
+            state.binding.credential = structuredClone(message.credential);
+            this.send(socket, {
+              type: "response",
+              requestId: message.requestId,
+              ok: true,
+              result: null,
+            });
+          } catch (error) {
+            this.responseFailure(socket, message.requestId, error);
+          }
           return;
         }
         const binding = state.binding;
@@ -442,7 +504,14 @@ export class AgentProtocolServer implements AsyncDisposable {
     });
   }
 
-  private async bindingState(executionId: string): Promise<{ executionToken: string; outputRoot: string }> {
+  private async bindingState(
+    executionId: string,
+    provider: string,
+  ): Promise<{
+    executionToken: string;
+    outputRoot: string;
+    provider: string;
+  }> {
     const root = path.join(this.runDir, "sessions", executionId, "protocol");
     const file = path.join(root, "binding.json");
     const outputRoot = path.join(this.runDir, "outputs", executionId);
@@ -451,14 +520,29 @@ export class AgentProtocolServer implements AsyncDisposable {
       fs.promises.mkdir(outputRoot, { recursive: true, mode: 0o700 }),
     ]);
     try {
-      const parsed = JSON.parse(await fs.promises.readFile(file, "utf8")) as { executionToken?: unknown; outputRoot?: unknown };
+      const parsed = JSON.parse(await fs.promises.readFile(file, "utf8")) as {
+        executionToken?: unknown;
+        outputRoot?: unknown;
+        provider?: unknown;
+      };
       if (typeof parsed.executionToken !== "string" || !/^[a-f0-9]{64}$/u.test(parsed.executionToken)
-        || parsed.outputRoot !== outputRoot) throw new Error("Agent protocol binding file is corrupt");
-      return { executionToken: parsed.executionToken, outputRoot };
+        || parsed.outputRoot !== outputRoot
+        || parsed.provider !== provider) {
+        throw new Error("Agent protocol binding file is corrupt");
+      }
+      return {
+        executionToken: parsed.executionToken,
+        outputRoot,
+        provider,
+      };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-    const state = { executionToken: crypto.randomBytes(32).toString("hex"), outputRoot };
+    const state = {
+      executionToken: crypto.randomBytes(32).toString("hex"),
+      outputRoot,
+      provider,
+    };
     await writeCanonicalExclusive(file, state);
     return state;
   }
@@ -605,4 +689,16 @@ async function writeCanonicalExclusive(file: string, value: unknown): Promise<vo
 function sameSecret(left: string, right: string): boolean {
   const a = Buffer.from(left); const b = Buffer.from(right);
   return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function agentDirectoryForRun(runDirInput: string): string {
+  const runDir = path.resolve(runDirInput);
+  const runRoot = path.dirname(runDir);
+  if (
+    path.basename(runRoot) !== "workflow-runs"
+    || !/^flow_[a-f0-9]{32}$/u.test(path.basename(runDir))
+  ) {
+    throw new Error("Agent protocol run directory lacks canonical storage");
+  }
+  return path.dirname(runRoot);
 }

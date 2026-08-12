@@ -18,6 +18,12 @@ import {
 } from "../runtime/effect-adapters.js";
 import type { WorkflowLaunchTemplate } from "../runtime/workflow-launch-template.js";
 import type { WorkflowScheduleLaunchTemplateBinding } from "./types.js";
+import {
+  agentResourceCapsuleId,
+  assertAgentResourceCapsuleBinding,
+  prepareAgentResourceCapsule,
+  verifyAgentResourceCapsule,
+} from "../agents/resource-capsule.js";
 
 const STATIC_RESOURCES_BYTES = 16 * 1024 * 1024;
 const TEMPLATE_MANIFEST_BYTES = 16 * 1024;
@@ -59,6 +65,39 @@ export async function writeWorkflowScheduleLaunchTemplate(
   await writeWorkflowInvocationSnapshot(directory, template.invocation);
   const context = path.join(directory, "context");
   try {
+    await fs.promises.mkdir(path.join(directory, "resources"), {
+      mode: 0o700,
+    });
+    const capsules = new Map<string, ReturnType<
+      typeof assertAgentResourceCapsuleBinding
+    >>();
+    for (const binding of [
+      ...Object.values(template.staticResources.agents),
+      ...Object.values(template.staticResources.verifications)
+        .flatMap(binding => {
+          const reviewer = binding.authority.reviewer;
+          return reviewer && typeof reviewer === "object"
+            && !Array.isArray(reviewer)
+            ? [{ authority: reviewer }]
+            : [];
+        }),
+    ]) {
+      const capsule = assertAgentResourceCapsuleBinding(
+        binding.authority.capsule,
+      );
+      capsules.set(capsule.capsuleHash, capsule);
+    }
+    for (const capsule of capsules.values()) {
+      const capsuleId = agentResourceCapsuleId(capsule.capsuleHash);
+      const prepared = await prepareAgentResourceCapsule({
+        stagingRoot: path.join(directory, "resources", capsuleId),
+        extensions: capsule.extensions,
+        models: [capsule.model],
+      });
+      if (prepared.manifest.capsuleHash !== capsule.capsuleHash) {
+        throw new Error("Scheduled agent resource capsule changed authority");
+      }
+    }
     await Promise.all([
       writeExclusiveCanonical(
         path.join(context, "static-resources.json"),
@@ -91,7 +130,11 @@ export async function readWorkflowScheduleLaunchTemplate(
   const directory = path.resolve(directoryInput);
   await assertDirectory(directory, "Workflow schedule template root");
   await assertDirectory(path.join(directory, "context"), "Workflow schedule template context");
-  assertExactDirectoryEntries(directory, ["context", "source.flow.ts"]);
+  const rootEntries = await fs.promises.readdir(directory);
+  const exactRoot = ["context", "resources", "source.flow.ts"];
+  if (rootEntries.sort().join(",") !== exactRoot.sort().join(",")) {
+    throw new Error("Workflow schedule template root changed shape");
+  }
   assertExactDirectoryEntries(path.join(directory, "context"), [
     "executable.js",
     "invocation-resources.json",
@@ -118,9 +161,48 @@ export async function readWorkflowScheduleLaunchTemplate(
     staticResources,
     routeSnapshotHash: manifest.routeSnapshotHash,
     contextIdentityHash: manifest.contextIdentityHash,
+    resourceCapsuleRoot: path.join(directory, "resources"),
   } as unknown as JsonValue) as unknown as WorkflowLaunchTemplate;
   workflowScheduleLaunchTemplateBinding(template);
+  await verifyStoredCapsules(directory, template);
   return template;
+}
+
+async function verifyStoredCapsules(
+  directory: string,
+  template: WorkflowLaunchTemplate,
+): Promise<void> {
+  const expected = new Set<string>();
+  for (const binding of [
+    ...Object.values(template.staticResources.agents),
+    ...Object.values(template.staticResources.verifications)
+      .flatMap(binding => {
+        const reviewer = binding.authority.reviewer;
+        return reviewer && typeof reviewer === "object"
+          && !Array.isArray(reviewer)
+          ? [{ authority: reviewer }]
+          : [];
+      }),
+  ]) {
+    const capsule = assertAgentResourceCapsuleBinding(
+      binding.authority.capsule,
+    );
+    const capsuleId = agentResourceCapsuleId(capsule.capsuleHash);
+    expected.add(capsuleId);
+    await verifyAgentResourceCapsule(
+      path.join(directory, "resources", capsuleId),
+      capsule.capsuleHash,
+    );
+  }
+  const actual = await fs.promises.readdir(
+    path.join(directory, "resources"),
+  );
+  if (
+    actual.length !== expected.size
+    || actual.some(entry => !expected.has(entry))
+  ) {
+    throw new Error("Workflow schedule capsule surface changed authority");
+  }
 }
 
 function assertWorkflowLaunchTemplate(template: WorkflowLaunchTemplate): void {
@@ -144,10 +226,37 @@ function assertWorkflowLaunchTemplate(template: WorkflowLaunchTemplate): void {
     definitionHash: template.invocation.definitionHash,
     staticResourcesHash: template.staticResources.hash,
     routeSnapshotHash: template.routeSnapshotHash,
+    capsuleBindingsHash: stableHash(
+      agentCapsuleBindings(template).sort(([left], [right]) =>
+        left.localeCompare(right)),
+    ),
   });
   if (template.contextIdentityHash !== expectedContextIdentity) {
     throw new TypeError("Workflow schedule context identity hash is corrupt");
   }
+}
+
+function agentCapsuleBindings(
+  template: WorkflowLaunchTemplate,
+): Array<[string, JsonValue]> {
+  const bindings = new Map<string, JsonValue>();
+  for (const binding of [
+    ...Object.values(template.staticResources.agents),
+    ...Object.values(template.staticResources.verifications)
+      .flatMap(binding => {
+        const reviewer = binding.authority.reviewer;
+        return reviewer && typeof reviewer === "object"
+          && !Array.isArray(reviewer)
+          ? [{ authority: reviewer }]
+          : [];
+      }),
+  ]) {
+    const capsule = assertAgentResourceCapsuleBinding(
+      binding.authority.capsule,
+    );
+    bindings.set(capsule.hash, capsule as unknown as JsonValue);
+  }
+  return [...bindings.entries()];
 }
 
 async function readCanonical<T>(file: string, maximumBytes: number): Promise<T> {

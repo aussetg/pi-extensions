@@ -48,6 +48,14 @@ import {
 import {
   readWorkflowAuxiliaryRoots,
 } from "../workspaces/auxiliary-roots.js";
+import {
+  agentResourceCapsuleId,
+  assertAgentResourceCapsuleBinding,
+  makeAgentResourceCapsuleTreeWritable,
+  prepareAgentResourceCapsule,
+  verifyAgentResourceCapsule,
+  readAgentResourceCapsuleManifest,
+} from "../agents/resource-capsule.js";
 
 export interface WorkflowReplayBinding {
   sourceRunId: string;
@@ -133,6 +141,12 @@ export async function materializeWorkflowRun(
   let proposalDatabase: WorkflowProposalDatabase | undefined;
   let published = false;
   let nativeObjectPresent = false;
+  const capsules: Array<{
+    capsuleId: string;
+    capsuleHash: string;
+    bindingHash: string;
+    manifest: import("../agents/resource-capsule.js").AgentResourceCapsuleManifest;
+  }> = [];
   try {
     const proposalNative = isProposalNativeWorkflow(
       options.template.invocation.workflowId,
@@ -157,6 +171,7 @@ export async function materializeWorkflowRun(
       "mutation-blobs",
       "artifacts",
       "outputs",
+      "resources",
     ]) {
       await fs.promises.mkdir(path.join(temporary, directory), {
         recursive: true,
@@ -165,6 +180,88 @@ export async function materializeWorkflowRun(
     }
     options.onStage?.("run-layout");
     const createdAt = options.createdAt ?? new Date().toISOString();
+    const capsuleBindings = new Map<string, ReturnType<
+      typeof assertAgentResourceCapsuleBinding
+    >>();
+    for (const binding of [
+      ...Object.values(options.template.staticResources.agents),
+      ...Object.values(options.template.staticResources.verifications)
+        .flatMap(binding => {
+          const reviewer = binding.authority.reviewer;
+          return reviewer && typeof reviewer === "object"
+            && !Array.isArray(reviewer)
+            ? [{ authority: reviewer }]
+            : [];
+        }),
+    ]) {
+      const authority = binding.authority;
+      const capsule = assertAgentResourceCapsuleBinding(
+        authority.capsule,
+      );
+      const prior = capsuleBindings.get(capsule.capsuleHash);
+      if (prior && prior.hash !== capsule.hash) {
+        throw new Error(
+          "Agent capsule hash has conflicting launch bindings",
+        );
+      }
+      capsuleBindings.set(capsule.capsuleHash, capsule);
+    }
+    if (
+      capsuleBindings.size !== 0
+      && options.template.resourceCapsuleRoot
+      && options.origin.kind !== "schedule"
+    ) {
+      throw new Error("Only schedule authority may supply stored capsules");
+    }
+    for (const capsule of [...capsuleBindings.values()].sort((left, right) =>
+      left.hash.localeCompare(right.hash))) {
+      const staging = path.join(
+        temporary,
+        "resources",
+        `.capsule-${capsule.capsuleHash.slice(7, 39)}`,
+      );
+      const capsuleId = agentResourceCapsuleId(
+        capsule.capsuleHash,
+      );
+      const target = path.join(temporary, "resources", capsuleId);
+      let preparedManifest;
+      if (
+        options.origin.kind === "schedule"
+        && options.template.resourceCapsuleRoot
+      ) {
+        const source = path.join(
+          options.template.resourceCapsuleRoot,
+          capsuleId,
+        );
+        await verifyAgentResourceCapsule(source, capsule.capsuleHash);
+        await fs.promises.cp(source, target, {
+          recursive: true,
+          dereference: false,
+          errorOnExist: true,
+        });
+        preparedManifest = await readAgentResourceCapsuleManifest(target);
+      } else {
+        const prepared = await prepareAgentResourceCapsule({
+          stagingRoot: staging,
+          extensions: capsule.extensions,
+          models: [capsule.model],
+        });
+        if (prepared.manifest.capsuleHash !== capsule.capsuleHash) {
+          throw new Error(
+            "Agent resource capsule source changed after launch preparation",
+          );
+        }
+        await fs.promises.rename(staging, target);
+        preparedManifest = prepared.manifest;
+      }
+      await verifyAgentResourceCapsule(target, capsule.capsuleHash);
+      capsules.push({
+        capsuleId,
+        capsuleHash: capsule.capsuleHash,
+        bindingHash: capsule.hash,
+        manifest: preparedManifest,
+      });
+    }
     const auxiliaryRoots = proposalNative
       ? await readWorkflowAuxiliaryRoots(sourceRoot)
       : undefined;
@@ -268,6 +365,10 @@ export async function materializeWorkflowRun(
       safety: options.safety,
       createdAt,
       deferredDurability: proposalNative,
+      capsules: capsules.map(capsule => ({
+        ...capsule,
+        manifest: capsule.manifest as unknown as import("../types.js").JsonObject,
+      })),
     });
     options.onStage?.("run-database");
     if (proposalNative) {
@@ -341,6 +442,9 @@ export async function materializeWorkflowRun(
       path.join(cleanupRoot, "trees"),
     ).then(entries => entries.length > 0).catch(() => false);
     if (!nativeObjectPresent) {
+      await makeAgentResourceCapsuleTreeWritable(
+        path.join(cleanupRoot, "resources"),
+      ).catch(() => undefined);
       await fs.promises.rm(
         cleanupRoot,
         { recursive: true, force: true },

@@ -18,6 +18,15 @@ import {
 export interface WorkflowProposalSettlementObserver {
   observe(input: {
     snapshot: WorkflowProposalDatabaseSnapshot;
+    activeWorkspace?: {
+      objectId: string;
+      inspection: import("../workspaces/btrfs-native.js")
+        .BtrfsSubvolumeInspection;
+      originalReceiptHash?: string;
+      generationId?: string;
+      authorityHash?: string;
+      sourceCheckpointId?: string;
+    };
     signal?: AbortSignal;
   }): Promise<WorkflowProposalStartupObservation>;
 }
@@ -39,6 +48,15 @@ export class WorkflowProposalSettlementService {
     readonly database: WorkflowProposalDatabase,
     readonly observer: WorkflowProposalSettlementObserver,
     private readonly now: () => Date = () => new Date(),
+    private readonly activeWorkspace?: {
+      objectId: string;
+      inspection: import("../workspaces/btrfs-native.js")
+        .BtrfsSubvolumeInspection;
+      originalReceiptHash?: string;
+      generationId?: string;
+      authorityHash?: string;
+      sourceCheckpointId?: string;
+    },
   ) {}
 
   async settle(input: {
@@ -86,6 +104,9 @@ export class WorkflowProposalSettlementService {
     const snapshot = this.database.snapshotProposalDatabase();
     const observation = await this.observer.observe({
       snapshot,
+      ...(this.activeWorkspace
+        ? { activeWorkspace: this.activeWorkspace }
+        : {}),
       ...(input.signal ? { signal: input.signal } : {}),
     });
     input.signal?.throwIfAborted();

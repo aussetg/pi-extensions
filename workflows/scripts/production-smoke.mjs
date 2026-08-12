@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { agentWorkerEntryPath } from "../dist/src/agents/entry-paths.js";
 import { workflowCoordinatorEntryPath } from "../dist/src/runtime/entry-paths.js";
@@ -57,4 +58,63 @@ const btrfsHelper = fileURLToPath(
 const helperStat = fs.statSync(btrfsHelper);
 if (!helperStat.isFile() || !(helperStat.mode & 0o100)) {
   throw new Error(`Compiled native Btrfs helper is unavailable: ${btrfsHelper}`);
+}
+
+const privilegedLauncher = fileURLToPath(
+  new URL(
+    "../dist/src/runtime/privileged-launcher-entry.js",
+    import.meta.url,
+  ),
+);
+const launcherProbe = await run(
+  "/usr/bin/node",
+  [privilegedLauncher, "--run-id", "invalid"],
+);
+if (
+  launcherProbe.code !== 0
+  || launcherProbe.stdout !== "error-v1 run-not-admitted\n"
+  || !launcherProbe.stderr.includes(
+    "Privileged launch policy lacks release root",
+  )
+  || launcherProbe.stdout.includes("launch-failed")
+) {
+  throw new Error(
+    `Compiled privileged launcher startup probe failed: ${
+      JSON.stringify(launcherProbe)
+    }`,
+  );
+}
+
+async function run(executable, args) {
+  return await new Promise((resolve, reject) => {
+    const child = spawn(executable, args, {
+      cwd: os.tmpdir(),
+      env: {
+        HOME: os.tmpdir(),
+        LANG: "C.UTF-8",
+        LC_ALL: "C.UTF-8",
+        NODE_NO_WARNINGS: "1",
+        PATH: "/usr/bin",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", chunk => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", chunk => {
+      stderr += chunk;
+    });
+    child.once("error", reject);
+    child.once("close", (code, signal) => {
+      if (signal) {
+        reject(new Error(`Privileged launcher probe received ${signal}`));
+        return;
+      }
+      resolve({ code, stdout, stderr });
+    });
+  });
 }

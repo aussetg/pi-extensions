@@ -36,16 +36,22 @@ import {
   finalizeAgentEvidence,
   materializeAgentEvidence,
 } from "../evidence/agent-evidence.js";
+import {
+  AGENT_RESOURCE_CAPSULE_MANIFEST,
+  AGENT_RESOURCE_CAPSULE_MOUNT,
+  agentResourceCapsuleId,
+  assertAgentResourceCapsuleBinding,
+  verifyAgentResourceCapsule,
+} from "../agents/resource-capsule.js";
 
 export interface WorkflowProductionAgentExecutorOptions {
-  resolveWorkspace?: (
+  resolveWorkspace: (
     request: WorkflowAgentExecutionRequest,
-    fallback: AgentWorkspaceHandle,
   ) => AgentWorkspaceHandle | Promise<AgentWorkspaceHandle>;
-  afterFinish?: (
+  afterFinish: (
     request: WorkflowAgentExecutionRequest,
     finish: AgentFinishRecord,
-  ) => JsonObject | undefined | Promise<JsonObject | undefined>;
+  ) => JsonObject | Promise<JsonObject>;
   resolveEvidenceWorkspace?: (
     request: WorkflowAgentExecutionRequest,
     operation: WorkflowOperationRecord,
@@ -53,6 +59,10 @@ export interface WorkflowProductionAgentExecutorOptions {
     checkpointId: string;
     root: string;
   } | undefined>;
+  resolveEvidenceCheckpoint?: (
+    request: WorkflowAgentExecutionRequest,
+    checkpointId: string,
+  ) => Promise<{ root: string }>;
 }
 
 /** Production bridge from reviewed agent descriptors to the supervised SDK worker. */
@@ -60,49 +70,24 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
   constructor(
     private readonly executor: AgentExecutor,
     private readonly protocol: AgentProtocolServer,
-    private readonly launchWorkspace: {
-      root: string;
-      cwd: string;
-      objectId: string;
-      authorityHash: string;
-      mutationHead: string;
-    },
     private readonly eventSink: AgentEventSink = { emit: async () => undefined },
-    private readonly options: WorkflowProductionAgentExecutorOptions = {},
+    private readonly options: WorkflowProductionAgentExecutorOptions,
   ) {}
 
   async execute(request: WorkflowAgentExecutionRequest) {
     const authority = agentAuthority(request.binding);
     const executionId = request.attempt.executionId;
     if (!executionId) throw new Error("Workflow agent attempt lacks an execution id");
-    const fallbackWorkspace: AgentWorkspaceHandle = {
-      mode: "read-only",
-      root: "/workspace",
-      cwd: workerCwd(
-        this.launchWorkspace.root,
-        this.launchWorkspace.cwd,
-      ),
-      hostRoot: this.launchWorkspace.root,
-      hostCwd: this.launchWorkspace.cwd,
-      authorityHash: this.launchWorkspace.authorityHash,
-      workspace: {
-        kind: "checkpoint",
-        workspaceId: `snapshot_${this.launchWorkspace.objectId.slice(4)}`,
-        objectId: this.launchWorkspace.objectId,
-        authorityHash: this.launchWorkspace.authorityHash,
-        mutationHead: this.launchWorkspace.mutationHead,
-      },
-    };
     const persistedFinish = await this.protocol.finish(executionId);
-    const workspace = !persistedFinish && this.options.resolveWorkspace
-      ? await this.options.resolveWorkspace(request, fallbackWorkspace)
-      : fallbackWorkspace;
     let observed: AgentExecutionResult | undefined;
     let protocolHandle: AgentProtocolHandle | undefined;
     try {
       let prompt = [
         request.descriptor.instructions,
         request.prompt,
+        request.descriptor.access === "read"
+          ? "The current scope workspace is mounted read-only at /workspace. It is current mutable-scope state, not immutable incoming evidence."
+          : "The current scope workspace is mounted read-write at /workspace.",
         "Finish by calling finish_work with the requested structured output and a concise downstream handoff.",
       ].filter(Boolean).join("\n\n");
       const evidence = await materializeAgentEvidence({
@@ -122,9 +107,20 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
                 ),
             }
           : {}),
+        ...(this.options.resolveEvidenceCheckpoint
+          ? {
+              resolveCheckpoint: async checkpointId =>
+                await this.options.resolveEvidenceCheckpoint!(
+                  request,
+                  checkpointId,
+                ),
+            }
+          : {}),
       });
       let finish = persistedFinish;
+      let workspace: AgentWorkspaceHandle | undefined;
       if (!finish) {
+        workspace = await this.options.resolveWorkspace(request);
         protocolHandle = await this.protocol.authorize({
           executionId,
           operationId: request.operation.operationId,
@@ -140,12 +136,36 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
             mutationHead: workspace.workspace.mutationHead,
           },
           network: request.descriptor.network,
+          provider: authority.route.provider,
           signal: request.signal,
         });
         finish = await this.protocol.finish(executionId);
       }
       if (!finish) {
         const context: AgentContextBundle = { entries: [], hash: stableHash([]) };
+        const capsuleBinding = assertAgentResourceCapsuleBinding(
+          authority.capsule,
+        );
+        const capsuleId = agentResourceCapsuleId(
+          capsuleBinding.capsuleHash,
+        );
+        const capsuleRoot = path.join(
+          this.protocol.runDir,
+          "resources",
+          capsuleId,
+        );
+        const capsuleManifest = await verifyAgentResourceCapsule(
+          capsuleRoot,
+          capsuleBinding.capsuleHash,
+        );
+        if (
+          capsuleManifest.models.length !== 1
+          || `${capsuleManifest.models[0]!.provider}/${
+            capsuleManifest.models[0]!.id
+          }` !== authority.route.model
+        ) {
+          throw new Error("Agent resource capsule model differs from its route");
+        }
         const sessionPath = path.join(
           this.protocol.runDir,
           "sessions",
@@ -174,9 +194,20 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
           tools: authority.tools,
           network: request.descriptor.network,
           outputSchema: request.descriptor.output,
-          workspace,
+          workspace: workspace!,
           evidence,
           context,
+          resources: {
+            capsuleId,
+            capsuleHash: capsuleManifest.capsuleHash,
+            hostRoot: capsuleRoot,
+            root: AGENT_RESOURCE_CAPSULE_MOUNT,
+            manifestPath:
+              `${AGENT_RESOURCE_CAPSULE_MOUNT}/${AGENT_RESOURCE_CAPSULE_MANIFEST}`,
+            entrypoints: capsuleManifest.extensions.map(extension =>
+              `${AGENT_RESOURCE_CAPSULE_MOUNT}/${extension.entrypoint}`),
+            model: capsuleManifest.models[0]!,
+          },
           protocol: protocolHandle!,
           semanticCallKey: request.binding.hash,
           safety: request.run.safety,
@@ -232,6 +263,16 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
       ) {
         throw new Error("Workflow agent completed without its finish_work receipt");
       }
+      await this.executor.assertQuiescent({
+        runId: request.run.runId,
+        executionId,
+        signal: request.signal,
+      });
+      await finalizeAgentEvidence(evidence, finish);
+      const checkpoint = await this.options.afterFinish(request, finish);
+      if (!checkpoint || typeof checkpoint.checkpointId !== "string") {
+        throw new Error("Successful workflow agent lacks its physical checkpoint");
+      }
       this.protocol.database.recordAgentHandoff({
         operationId: request.operation.operationId,
         attemptId: request.attempt.attemptId,
@@ -244,12 +285,11 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
         outputSchemaHash: finish.outputSchemaHash,
         finishSchemaHash: finish.schemaHash,
         evidenceIndexHash: evidence.hash,
+        checkpointId: checkpoint.checkpointId,
         output: structuredClone(finish.value) as JsonObject,
         handoff: finish.handoff,
         committedAt: finish.committedAt,
       });
-      await finalizeAgentEvidence(evidence, finish);
-      const checkpoint = await this.options.afterFinish?.(request, finish);
       const telemetryUsage = this.protocol.database
         .readAgentTelemetry(request.attempt.attemptId)?.progress.usage;
       return {
@@ -266,7 +306,7 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
         ...(observed?.resources
           ? { resources: structuredClone(observed.resources) as unknown as JsonObject }
           : {}),
-        ...(checkpoint ? { checkpoint } : {}),
+        checkpoint,
       };
     } finally {
       if (protocolHandle) this.protocol.revoke(executionId);
@@ -385,21 +425,27 @@ function agentAuthority(binding: WorkflowStaticEffectBinding): {
   profile: AgentProfileSnapshot;
   route: AgentRouteSnapshot;
   tools: AgentToolDescriptor[];
+  capsule: JsonObject;
 } {
   const value = record(binding.authority, "agent authority");
   const profile = value.profile as AgentProfileSnapshot;
   const route = value.route as AgentRouteSnapshot;
   const tools = value.tools as AgentToolDescriptor[];
+  const capsule = value.capsule as JsonObject;
   if (
     !profile
     || !route
     || !Array.isArray(tools)
+    || !capsule
+    || typeof capsule !== "object"
+    || Array.isArray(capsule)
     || profile.hash !== value.profileHash
     || route.hash !== value.routeHash
+    || capsule.hash !== value.capsuleHash
   ) {
     throw new Error("Pinned agent authority is corrupt");
   }
-  return { profile, route, tools };
+  return { profile, route, tools, capsule };
 }
 
 function commandValue(
@@ -442,23 +488,6 @@ function timestamp(now: () => Date): string {
     throw new TypeError("Workflow effect clock is invalid");
   }
   return value.toISOString();
-}
-
-function workerCwd(root: string, cwd: string): string {
-  const relative = path.relative(path.resolve(root), path.resolve(cwd));
-  if (
-    relative === ".."
-    || relative.startsWith(`..${path.sep}`)
-    || path.isAbsolute(relative)
-  ) {
-    throw new Error("Workflow workspace cwd escapes its root");
-  }
-  return relative && relative !== "."
-    ? path.posix.join(
-        "/workspace",
-        ...relative.split(path.sep),
-      )
-    : "/workspace";
 }
 
 async function removeWorkflowAgentTransientStaging(options: {

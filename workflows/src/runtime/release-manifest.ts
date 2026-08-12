@@ -4,6 +4,10 @@ import path from "node:path";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
 import {
+  agentCapsulePiVersion,
+  agentCapsuleVirtualModulesHash,
+} from "../agents/resource-capsule-policy.js";
+import {
   readWorkflowProposalReleaseAuthority,
   type WorkflowProposalReleaseAuthority,
 } from "./proposal-release-authority.js";
@@ -41,9 +45,19 @@ export interface WorkflowReleaseManifest {
   sourceHash: string;
   runtimeVersion: string;
   bundledRuntime: WorkflowBundledRuntime;
+  agentResourcePolicy: WorkflowAgentResourcePolicy;
   dependencies: WorkflowReleaseDependencies;
   files: WorkflowReleaseFile[];
   releaseHash: string;
+}
+
+export interface WorkflowAgentResourcePolicy {
+  format: "pi-workflow-agent-resource-policy";
+  formatVersion: 1;
+  piVersion: string;
+  loaderMode: "virtual-modules-no-native";
+  virtualModulesHash: string;
+  policyHash: string;
 }
 
 export interface WorkflowBundledRuntime {
@@ -459,6 +473,7 @@ export function normalizeWorkflowReleaseManifest(
   }
   const value = input as Record<string, unknown>;
   const keys = [
+    "agentResourcePolicy",
     "bundledRuntime",
     "files",
     "dependencies",
@@ -476,6 +491,7 @@ export function normalizeWorkflowReleaseManifest(
     || value.productionAdmission !== false
     || !value.dependencies
     || !value.bundledRuntime
+    || !value.agentResourcePolicy
     || typeof value.sourceHash !== "string"
     || !HASH.test(value.sourceHash)
     || typeof value.runtimeVersion !== "string"
@@ -491,6 +507,18 @@ export function normalizeWorkflowReleaseManifest(
   const files = value.files.map(normalizeReleaseFile);
   const bundledRuntime = normalizeBundledRuntime(value.bundledRuntime);
   const dependencies = normalizeReleaseDependencies(value.dependencies);
+  const agentResourcePolicy = normalizeAgentResourcePolicy(
+    value.agentResourcePolicy,
+  );
+  if (
+    agentResourcePolicy.piVersion !== agentCapsulePiVersion()
+    || agentResourcePolicy.virtualModulesHash
+      !== agentCapsuleVirtualModulesHash()
+  ) {
+    throw new TypeError(
+      "Workflow agent resource policy differs from this runtime",
+    );
+  }
   for (let index = 0; index < files.length; index++) {
     if (
       index > 0
@@ -531,6 +559,7 @@ export function normalizeWorkflowReleaseManifest(
     sourceHash: value.sourceHash,
     runtimeVersion: value.runtimeVersion,
     bundledRuntime,
+    agentResourcePolicy,
     dependencies,
     files,
   };
@@ -541,6 +570,46 @@ export function normalizeWorkflowReleaseManifest(
     ...body,
     releaseHash: value.releaseHash,
   });
+}
+
+function normalizeAgentResourcePolicy(
+  input: unknown,
+): WorkflowAgentResourcePolicy {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new TypeError("Workflow agent resource policy is invalid");
+  }
+  const value = input as Record<string, unknown>;
+  if (
+    Object.keys(value).sort().join(",")
+      !== "format,formatVersion,loaderMode,piVersion,policyHash,virtualModulesHash"
+    || value.format !== "pi-workflow-agent-resource-policy"
+    || value.formatVersion !== 1
+    || value.loaderMode !== "virtual-modules-no-native"
+    || typeof value.piVersion !== "string"
+    || !/^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$/u.test(
+      value.piVersion,
+    )
+    || typeof value.virtualModulesHash !== "string"
+    || !HASH.test(value.virtualModulesHash)
+    || typeof value.policyHash !== "string"
+    || !HASH.test(value.policyHash)
+  ) {
+    throw new TypeError("Workflow agent resource policy changed authority");
+  }
+  const body = {
+    format: "pi-workflow-agent-resource-policy" as const,
+    formatVersion: 1 as const,
+    piVersion: value.piVersion,
+    loaderMode: "virtual-modules-no-native" as const,
+    virtualModulesHash: value.virtualModulesHash,
+  };
+  if (stableHash(body) !== value.policyHash) {
+    throw new TypeError("Workflow agent resource policy hash is invalid");
+  }
+  return {
+    ...body,
+    policyHash: value.policyHash,
+  };
 }
 
 function normalizeBundledRuntime(input: unknown): WorkflowBundledRuntime {

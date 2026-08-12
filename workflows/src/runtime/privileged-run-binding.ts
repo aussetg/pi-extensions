@@ -558,7 +558,11 @@ async function assertWorkflowPrivilegedRunBinding(
     || binding.workflowId !== run.workflow.id
     || binding.invocationSnapshotHash !== run.workflow.snapshotHash
     || binding.projectBindingHash !== run.projectBindingHash
-    || binding.releaseHash !== policy.releaseHash
+    || !workflowPrivilegedBindingReleaseIsAdmitted(
+      role,
+      binding.releaseHash,
+      policy.releaseHash,
+    )
     || binding.testAdmission !== policy.admission
     || binding.databaseDevice !== String(databaseStatus.dev)
     || binding.databaseInode !== String(databaseStatus.ino)
@@ -566,6 +570,15 @@ async function assertWorkflowPrivilegedRunBinding(
     throw new Error("Proposal coordinator run changed after privileged binding");
   }
   return binding;
+}
+
+export function workflowPrivilegedBindingReleaseIsAdmitted(
+  role: "semantic" | "cleanup",
+  bindingReleaseHash: string,
+  activeReleaseHash: string,
+): boolean {
+  return role === "cleanup"
+    || bindingReleaseHash === activeReleaseHash;
 }
 
 async function assertSemanticCoordinatorCredentials(): Promise<void> {

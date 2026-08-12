@@ -20,6 +20,7 @@ import {
   BtrfsNativeHelper,
   btrfsPhysicalAuthority,
   btrfsPhysicalAuthorityHash,
+  btrfsSnapshotInspection,
   type BtrfsPhysicalAuthority,
   type BtrfsSubvolumeInspection,
   ZERO_BTRFS_UUID,
@@ -531,7 +532,7 @@ export class WorkflowProposalBtrfsObjectStore {
         `Proposal object ${binding.objectId} contains nested subvolumes`,
       );
     }
-    const inspection = withoutSnapshotErrno(result);
+    const inspection = btrfsSnapshotInspection(result);
     const authority = proposalPhysicalAuthority(inspection);
     const receipt = createProposalPhysicalObjectReceipt({
       binding,
@@ -655,6 +656,14 @@ export class WorkflowProposalBtrfsPhysicalObserver {
 
   async observe(input: {
     snapshot: WorkflowProposalDatabaseSnapshot;
+    activeWorkspace?: {
+      objectId: string;
+      inspection: BtrfsSubvolumeInspection;
+      originalReceiptHash?: string;
+      generationId?: string;
+      authorityHash?: string;
+      sourceCheckpointId?: string;
+    };
     signal?: AbortSignal;
   }): Promise<WorkflowProposalStartupObservation> {
     await assertRealDirectory(
@@ -716,9 +725,29 @@ export class WorkflowProposalBtrfsPhysicalObserver {
         const authority = proposalPhysicalAuthority(inspection);
         const receipt = state.objectReceipts.find(entry =>
           entry.objectId === binding.objectId);
+        const activeReplacement = binding.role === "W"
+          && input.activeWorkspace?.objectId === binding.objectId
+          && typeof input.activeWorkspace.originalReceiptHash === "string"
+          && input.activeWorkspace.originalReceiptHash
+            === receipt?.receiptHash
+          && typeof input.activeWorkspace.generationId === "string"
+          && typeof input.activeWorkspace.sourceCheckpointId === "string"
+          && input.activeWorkspace.authorityHash
+            === stableHash({
+              format: "pi-workflow-workspace-authority",
+              roots: [{
+                semanticPath: ".",
+                authority: btrfsPhysicalAuthority(inspection),
+              }],
+            })
+          && stableJson(input.activeWorkspace.inspection)
+            === stableJson(inspection);
         const exactReceipt = receipt
           && receipt.readOnly === inspection.readOnly
-          && sameProposalPhysicalIdentity(receipt.authority, authority)
+          && (
+            sameProposalPhysicalIdentity(receipt.authority, authority)
+            || activeReplacement
+          )
           && (
             !receipt.readOnly
             || (
@@ -735,7 +764,9 @@ export class WorkflowProposalBtrfsPhysicalObserver {
           bindingHash: binding.bindingHash,
           exists: true,
           readOnly: inspection.readOnly,
-          receiptHash: exactReceipt
+          receiptHash: activeReplacement && receipt
+            ? receipt.receiptHash
+            : exactReceipt
             ? receipt.receiptHash
             : observedObjectHash(binding.objectId, authority, inspection.readOnly),
         });
@@ -1092,11 +1123,4 @@ function sameProposalPhysicalIdentity(
     && left.parentUuid === right.parentUuid
     && left.receivedUuid === right.receivedUuid
     && left.subvolumeId === right.subvolumeId;
-}
-
-function withoutSnapshotErrno(
-  input: BtrfsSubvolumeInspection & { snapshotIoctlErrno: number },
-): BtrfsSubvolumeInspection {
-  const { snapshotIoctlErrno: _snapshotIoctlErrno, ...inspection } = input;
-  return inspection;
 }

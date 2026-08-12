@@ -1,5 +1,5 @@
 export const WORKFLOW_RUN_DATABASE_BUSY_TIMEOUT_MS = 5_000;
-export const WORKFLOW_RUN_DATABASE_FORMAT_VERSION = 1 as const;
+export const WORKFLOW_RUN_DATABASE_FORMAT_VERSION = 5 as const;
 
 /**
  * Semantic store for host-settled proposal state.
@@ -364,7 +364,7 @@ export const WORKFLOW_RUN_DATABASE_SQL = String.raw`
 CREATE TABLE run_database_metadata (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   format TEXT NOT NULL CHECK (format = 'pi-workflow-run-database'),
-  format_version INTEGER NOT NULL CHECK (format_version = 1),
+  format_version INTEGER NOT NULL CHECK (format_version = 5),
   created_at TEXT NOT NULL
 ) STRICT;
 
@@ -502,7 +502,7 @@ CREATE INDEX presentation_items_group_status
 CREATE TABLE invocation_resources (
   resource_id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
-  kind TEXT NOT NULL CHECK (kind = 'measurement-profile'),
+  kind TEXT NOT NULL CHECK (kind IN ('measurement-profile', 'agent-capsule')),
   input_path TEXT NOT NULL,
   selector TEXT NOT NULL,
   snapshot_hash TEXT NOT NULL,
@@ -652,6 +652,7 @@ CREATE TABLE operations (
   UNIQUE (run_id, ordinal),
   UNIQUE (run_id, operation_id),
   UNIQUE (run_id, call_key),
+  CHECK (kind != 'agent' OR status != 'completed' OR checkpoint_id IS NOT NULL),
   CHECK ((status = 'completed') = (result_present = 1)),
   CHECK (
     (result_json IS NOT NULL) = (
@@ -718,7 +719,7 @@ CREATE TABLE agent_handoffs (
   output_schema_hash TEXT NOT NULL,
   finish_schema_hash TEXT NOT NULL,
   evidence_index_hash TEXT NOT NULL,
-  checkpoint_id TEXT
+  checkpoint_id TEXT NOT NULL
     REFERENCES physical_workspace_checkpoints(checkpoint_id)
     DEFERRABLE INITIALLY DEFERRED,
   output_json TEXT NOT NULL CHECK (json_valid(output_json)),
@@ -735,6 +736,9 @@ CREATE INDEX agent_handoffs_run_time
 CREATE TABLE scope_workspaces (
   scope_id TEXT PRIMARY KEY REFERENCES scopes(scope_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  generation_id TEXT NOT NULL UNIQUE
+    REFERENCES workspace_generations(generation_id)
+    DEFERRABLE INITIALLY DEFERRED,
   object_id TEXT NOT NULL,
   fork_checkpoint_id TEXT REFERENCES physical_workspace_checkpoints(checkpoint_id) DEFERRABLE INITIALLY DEFERRED,
   current_checkpoint_id TEXT REFERENCES physical_workspace_checkpoints(checkpoint_id) DEFERRABLE INITIALLY DEFERRED,
@@ -746,14 +750,69 @@ CREATE TABLE scope_workspaces (
   UNIQUE (run_id, scope_id)
 ) STRICT;
 
+CREATE TABLE workspace_generations (
+  generation_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  scope_id TEXT NOT NULL REFERENCES scope_workspaces(scope_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  object_id TEXT NOT NULL,
+  storage_name TEXT NOT NULL,
+  source_checkpoint_id TEXT REFERENCES physical_workspace_checkpoints(checkpoint_id) DEFERRABLE INITIALLY DEFERRED,
+  state TEXT NOT NULL CHECK (state IN ('active', 'staged', 'displaced', 'retired')),
+  authority_hash TEXT NOT NULL,
+  lineage_hash TEXT NOT NULL,
+  mutation_head TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  record_hash TEXT NOT NULL,
+  UNIQUE (run_id, generation_id)
+) STRICT;
+CREATE UNIQUE INDEX workspace_generations_one_active
+  ON workspace_generations(scope_id) WHERE state = 'active';
+
+CREATE TABLE workspace_generation_roots (
+  generation_id TEXT NOT NULL REFERENCES workspace_generations(generation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+  semantic_path TEXT NOT NULL,
+  object_parent TEXT NOT NULL,
+  project_relative TEXT NOT NULL,
+  inspection_json TEXT NOT NULL CHECK (json_valid(inspection_json)),
+  authority_hash TEXT NOT NULL,
+  root_hash TEXT NOT NULL,
+  PRIMARY KEY (generation_id, ordinal),
+  UNIQUE (generation_id, semantic_path)
+) STRICT;
+
+CREATE TABLE workspace_replacements (
+  replacement_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  scope_id TEXT NOT NULL REFERENCES scope_workspaces(scope_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  operation_id TEXT NOT NULL REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  source_checkpoint_id TEXT NOT NULL REFERENCES physical_workspace_checkpoints(checkpoint_id) DEFERRABLE INITIALLY DEFERRED,
+  target_checkpoint_id TEXT NOT NULL REFERENCES physical_workspace_checkpoints(checkpoint_id) DEFERRABLE INITIALLY DEFERRED,
+  old_generation_id TEXT NOT NULL,
+  old_object_id TEXT NOT NULL,
+  old_authority_hash TEXT NOT NULL,
+  new_generation_id TEXT NOT NULL UNIQUE,
+  new_object_id TEXT NOT NULL UNIQUE,
+  state TEXT NOT NULL CHECK (state IN ('pending', 'prepared', 'active', 'retired')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  record_hash TEXT NOT NULL,
+  UNIQUE (run_id, operation_id)
+) STRICT;
+CREATE INDEX workspace_replacements_scope_state
+  ON workspace_replacements(scope_id, state, created_at);
+
 CREATE TABLE physical_workspace_checkpoints (
   checkpoint_id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   owner_operation_id TEXT NOT NULL REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   checkpoint_operation_id TEXT NOT NULL,
   scope_id TEXT NOT NULL REFERENCES scopes(scope_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  generation_id TEXT NOT NULL
+    REFERENCES workspace_generations(generation_id)
+    DEFERRABLE INITIALLY DEFERRED,
   object_id TEXT NOT NULL,
-  transition_id TEXT NOT NULL,
   state_hash TEXT NOT NULL,
   inventory_hash TEXT NOT NULL,
   changed_paths_json TEXT NOT NULL CHECK (json_valid(changed_paths_json)),
@@ -914,7 +973,7 @@ CREATE TABLE subvolume_actions (
   target_name TEXT NOT NULL,
   requested_read_only INTEGER NOT NULL CHECK (requested_read_only IN (0, 1)),
   owner_kind TEXT NOT NULL CHECK (owner_kind IN (
-    'launch', 'operation', 'checkpoint', 'run-deletion'
+    'launch', 'workspace', 'operation', 'checkpoint', 'run-deletion'
   )),
   owner_id TEXT NOT NULL,
   syscall_errno INTEGER CHECK (syscall_errno IS NULL OR (syscall_errno >= 0 AND syscall_errno <= 4096)),
@@ -939,6 +998,8 @@ CREATE UNIQUE INDEX subvolume_actions_snapshot_object
   ON subvolume_actions(run_id, object_id) WHERE kind = 'snapshot';
 CREATE UNIQUE INDEX subvolume_actions_one_launch
   ON subvolume_actions(run_id) WHERE kind = 'snapshot' AND target_role = 'launch';
+CREATE UNIQUE INDEX subvolume_actions_one_root_workspace
+  ON subvolume_actions(run_id) WHERE kind = 'snapshot' AND owner_kind = 'workspace';
 CREATE UNIQUE INDEX subvolume_actions_pending_delete
   ON subvolume_actions(run_id, object_id) WHERE kind = 'delete' AND state = 'pending';
 CREATE INDEX subvolume_actions_run_state

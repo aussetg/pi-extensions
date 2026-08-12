@@ -51,7 +51,11 @@ export async function createWorkflowProjectPrefixView(input: {
         "/run/user/1000",
         `pi-workflow-${suffix}-${token}`,
       );
-  const role = input.access === "read-write" ? "workspace" : "inventory";
+  const role = input.access === "read-write"
+    ? "workspace"
+    : input.inspection.readOnly
+      ? "inventory"
+      : "workspace-read-only";
   const root = path.join(parent, role);
   await fs.promises.mkdir(parent, { mode: 0o711 });
   await fs.promises.chmod(parent, 0o711);
@@ -75,7 +79,7 @@ export async function createWorkflowProjectPrefixView(input: {
     response.ok !== true
     || response.operation !== "create-prefix"
     || response.role !== role
-    || response.readOnly !== (role === "inventory")
+    || response.readOnly !== (role !== "workspace")
     || response.viewUid !== "1000"
     || response.viewGid !== "1000"
     || typeof response.viewMountId !== "string"
@@ -126,7 +130,12 @@ export async function createWorkflowProjectPrefixView(input: {
 
 export async function graftWorkflowProjectView(input: {
   helperPath: string;
-  role: "workspace" | "inventory" | "proposal" | "candidate";
+  role:
+    | "workspace"
+    | "workspace-read-only"
+    | "inventory"
+    | "proposal"
+    | "candidate";
   targetRoot: string;
   targetMountId: unknown;
   source: WorkflowAuxiliaryViewSource;
@@ -168,7 +177,7 @@ export async function graftWorkflowProjectView(input: {
 
 async function detachProjectView(
   helperPath: string,
-  role: "inventory" | "workspace",
+  role: "inventory" | "workspace" | "workspace-read-only",
   parent: string,
   mountId: string,
 ): Promise<void> {

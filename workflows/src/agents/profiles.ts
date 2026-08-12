@@ -6,6 +6,10 @@ import { getAgentDir, projectRoot } from "../persistence/paths.js";
 import { readBoundedTextFile } from "../persistence/safe-paths.js";
 import { stableHash } from "../utils/hashes.js";
 import type { AgentProfileSnapshot } from "./executor.js";
+import {
+  encodeAgentExtensionSelector,
+  type AgentExtensionSelector,
+} from "./resource-capsule.js";
 import { FIXED_AGENT_TOOL_SETS, isFixedAgentTool } from "./tool-policy.js";
 
 export type AgentProfileNamespace = "builtin" | "user" | "project";
@@ -17,6 +21,8 @@ export interface AgentProfileDefinition {
   instructions: string;
   /** Maximum semantic tool policy. Launch authority may narrow it further. */
   tools?: string[];
+  /** Exact trusted extension sources admitted into this profile's capsule. */
+  extensions?: AgentExtensionSelector[];
 }
 
 export interface AgentProfileRef extends AgentProfileDefinition {
@@ -41,7 +47,13 @@ export interface AgentProfileRegistryRefreshOptions {
   builtins?: readonly AgentProfileDefinition[];
 }
 
-const PROFILE_FIELDS = new Set(["name", "title", "description", "tools"]);
+const PROFILE_FIELDS = new Set([
+  "name",
+  "title",
+  "description",
+  "extensions",
+  "tools",
+]);
 const TOOL_NAME = /^[a-z][a-z0-9_-]{0,63}$/;
 
 export const BUILTIN_AGENT_PROFILES: readonly AgentProfileDefinition[] = Object.freeze([
@@ -183,12 +195,14 @@ export function parseAgentProfile(text: string, filePath = "<profile>"): AgentPr
 
   const title = optionalString(parsed.frontmatter.title, "title", 200);
   const tools = parseTools(parsed.frontmatter.tools);
+  const extensions = parseExtensions(parsed.frontmatter.extensions);
   return {
     name,
     ...(title !== undefined ? { title } : {}),
     description,
     instructions,
     ...(tools !== undefined ? { tools } : {}),
+    ...(extensions !== undefined ? { extensions } : {}),
   };
 }
 
@@ -202,6 +216,7 @@ export function snapshotAgentProfile(profile: AgentProfileRef): AgentProfileSnap
     description: profile.description,
     instructions: profile.instructions,
     allowedTools: [...allowedTools],
+    extensions: structuredClone(profile.extensions ?? []),
     hash: profile.hash,
     sourcePath: profile.path,
   });
@@ -229,6 +244,9 @@ function normalizeDefinition(definition: AgentProfileDefinition): AgentProfileDe
     ...(definition.title === undefined ? [] : [`title: ${JSON.stringify(definition.title)}`]),
     `description: ${JSON.stringify(definition.description)}`,
     ...(definition.tools === undefined ? [] : [`tools: [${definition.tools.map((tool) => JSON.stringify(tool)).join(", ")}]`]),
+    ...(definition.extensions === undefined
+      ? []
+      : [`extensions: ${JSON.stringify(definition.extensions)}`]),
     "---",
     definition.instructions,
   ].join("\n");
@@ -296,6 +314,41 @@ function parseTools(value: unknown): string[] | undefined {
     tools.push(value);
   }
   return tools;
+}
+
+function parseExtensions(value: unknown): AgentExtensionSelector[] | undefined {
+  if (value === undefined) return undefined;
+  if (
+    !Array.isArray(value)
+    || value.length > DEFINITION_LIMITS.profileExtensions
+  ) {
+    throw new Error(
+      `Agent profile extensions must be an array of at most ${DEFINITION_LIMITS.profileExtensions} selectors`,
+    );
+  }
+  const result: AgentExtensionSelector[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (
+      !entry
+      || typeof entry !== "object"
+      || Array.isArray(entry)
+      || Object.keys(entry).sort().join(",") !== "namespace,value"
+    ) {
+      throw new Error("Agent profile extension selector must contain namespace and value");
+    }
+    const selector = entry as unknown as AgentExtensionSelector;
+    const encoded = encodeAgentExtensionSelector(selector);
+    if (seen.has(encoded)) {
+      throw new Error(`Duplicate agent profile extension ${encoded}`);
+    }
+    seen.add(encoded);
+    result.push({
+      namespace: selector.namespace,
+      value: selector.value,
+    });
+  }
+  return result;
 }
 
 function requiredString(value: unknown, label: string, maximum: number): string {

@@ -1,5 +1,17 @@
-import type { AgentExecutorDescriptor, AgentThinkingLevel } from "../agents/executor.js";
+import type {
+  AgentExecutorDescriptor,
+  AgentThinkingLevel,
+} from "../agents/executor.js";
 import { AgentProfileRegistry, snapshotAgentProfile } from "../agents/profiles.js";
+import {
+  resolveAgentExtensionSelectors,
+  bindAgentExtensionSources,
+  agentExtensionSourceRootHash,
+  completeAgentResourceCapsuleBinding,
+  previewAgentResourceCapsule,
+  snapshotAgentResourceModel,
+  type AgentResourceCapsuleModel,
+} from "../agents/resource-capsule.js";
 import { AgentRouteRegistry } from "../agents/routes.js";
 import { resolveAgentTools } from "../agents/tool-policy.js";
 import type { HostCommandExecutorDescriptor } from "../commands/executor.js";
@@ -23,6 +35,10 @@ export interface PrepareWorkflowResourcesOptions {
   includeProject: boolean;
   availableModels: readonly string[];
   defaultModel?: string;
+  availableModelSnapshots: Readonly<
+    Record<string, AgentResourceCapsuleModel>
+  >;
+  agentDir: string;
   thinking: AgentThinkingLevel;
   agentExecutor: AgentExecutorDescriptor;
   commandExecutor: HostCommandExecutorDescriptor;
@@ -84,6 +100,37 @@ export async function prepareWorkflowResources(
   }
   const routeSnapshot = routes.snapshot([...snapshots.keys()], options.availableModels);
   const routesByProfile = new Map(routeSnapshot.routes.map(route => [route.profileId, route]));
+  const capsuleBindings = new Map<string, JsonObject>();
+  for (const profile of snapshots.values()) {
+    const route = routesByProfile.get(profile.id);
+    if (!route) throw new Error(`No exact route for ${profile.id}`);
+    const model = options.availableModelSnapshots[route.model];
+    if (!model) {
+      throw new Error(`Model ${route.model} lacks a credential-blind snapshot`);
+    }
+    const extensions = await bindAgentExtensionSources(
+      await resolveAgentExtensionSelectors({
+        cwd: options.cwd,
+        agentDir: options.agentDir,
+        includeProject: options.includeProject,
+        selectors: profile.extensions,
+      }),
+    );
+    const resourceModel = snapshotAgentResourceModel(model);
+    const sourceRootHash = agentExtensionSourceRootHash(extensions);
+    const preview = await previewAgentResourceCapsule({
+      extensions,
+      models: [resourceModel],
+    });
+    capsuleBindings.set(profile.id, jsonObject(
+      completeAgentResourceCapsuleBinding({
+        extensions,
+        model: resourceModel,
+        capsuleHash: preview.capsuleHash,
+        sourceRootHash,
+      }),
+    ));
+  }
 
   const agentBindings: Record<string, { selector: string; authority: JsonObject }> = {};
   for (const descriptor of options.workflow.descriptors.filter(value => value.kind === "agent-task")) {
@@ -95,6 +142,8 @@ export async function prepareWorkflowResources(
       access: descriptor.access,
       network: descriptor.network,
     }, options.agentExecutor);
+    const capsule = capsuleBindings.get(profileId);
+    if (!capsule) throw new Error(`No resource capsule for ${descriptor.profile}`);
     agentBindings[descriptor.identity.sourceSite] = {
       selector: descriptor.profile,
       authority: jsonObject({
@@ -102,8 +151,10 @@ export async function prepareWorkflowResources(
         route,
         tools,
         executor: options.agentExecutor,
+        capsule,
         profileHash: profile.hash,
         routeHash: route.hash,
+        capsuleHash: capsule.hash,
       }),
     };
   }
@@ -135,9 +186,17 @@ export async function prepareWorkflowResources(
       const agentProfile = snapshots.get(profileId)!;
       const route = routesByProfile.get(profileId)!;
       const tools = resolveAgentTools(agentProfile, { access: "read", network: "none" }, options.agentExecutor);
+      const capsule = capsuleBindings.get(profileId);
+      if (!capsule) {
+        throw new Error(
+          `No reviewer resource capsule for ${profile.adversarialReview.profile}`,
+        );
+      }
       reviewer = jsonObject({
         profile: agentProfile, route, tools, executor: options.agentExecutor,
+        capsule,
         profileHash: agentProfile.hash, routeHash: route.hash,
+        capsuleHash: capsule.hash,
       });
     }
     const environmentHash = stableHash({
@@ -189,6 +248,15 @@ export async function prepareWorkflowResources(
       definitionHash: options.definitionHash,
       staticResourcesHash: resources.hash,
       routeSnapshotHash: routeSnapshot.hash,
+      capsuleBindingsHash: stableHash(
+        [...new Map(
+          [...capsuleBindings.values()].map(capsule => [
+            String(capsule.hash),
+            capsule,
+          ]),
+        ).entries()].sort(([left], [right]) =>
+          left.localeCompare(right)),
+      ),
     }),
   };
 }

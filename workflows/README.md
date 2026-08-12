@@ -56,6 +56,20 @@ available only in the reviewed guest or disposable-host validation modes.
 Workflow command and verification profiles use absolute executable paths.
 Those paths must exist when a selected profile requires them.
 
+## Agent resources
+
+Workflow agents do not load the interactive Pi home. Each agent profile owns
+an explicit trusted-extension allowlist. Launch preparation builds a
+credential-blind, content-addressed capsule with the selected extension
+entrypoints, supported files, dependency closure, and exact model metadata.
+The worker mounts that capsule read-only at `/runtime/capsule` and fails closed
+instead of discovering ambient settings or packages.
+
+The coordinator delivers only the pinned provider credential through the
+authenticated private agent socket. Credentials never enter workflow SQLite,
+the capsule, worker configuration, argv, environment, transcripts, or
+evidence.
+
 Useful host checks:
 
 ```fish

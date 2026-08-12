@@ -7,6 +7,16 @@ const release = JSON.parse(await fs.readFile(
   path.join(root, "dist", "release.json"),
   "utf8",
 ));
+if (
+  release.productionAdmission !== false
+  || release.agentResourcePolicy?.loaderMode
+    !== "virtual-modules-no-native"
+  || !/^sha256:[a-f0-9]{64}$/u.test(
+    release.agentResourcePolicy?.virtualModulesHash ?? "",
+  )
+) {
+  throw new Error("Release lacks its closed agent resource policy");
+}
 const generatedRuntimeArtifacts = new Set([
   ...release.bundledRuntime.entrypoints,
   ...release.bundledRuntime.assets,
@@ -83,6 +93,77 @@ const retiredTerms = [
   "approvalId",
   "workspace replay is retired",
 ];
+
+for (const term of [
+  "credentialMode",
+  "readOnlyCredentialSnapshot",
+  "operationalProviderEnvironment",
+  "extensionsOverride(result)",
+]) {
+  for (const file of await walk(path.join(root, "src", "agents"))) {
+    const source = await fs.readFile(file, "utf8");
+    if (source.includes(term)) {
+      throw new Error(
+        `Retired ambient worker resource term ${term} remains in ${
+          path.relative(root, file)
+        }`,
+      );
+    }
+  }
+}
+
+const coordinatorSource = await fs.readFile(
+  path.join(root, "src", "runtime", "coordinator-service.ts"),
+  "utf8",
+);
+for (const marker of [
+  "ANTHROPIC_API_KEY",
+  "OPENAI_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "MISTRAL_API_KEY",
+  "GROQ_API_KEY",
+  "XAI_API_KEY",
+  "OPENROUTER_API_KEY",
+  "AZURE_OPENAI_API_KEY",
+]) {
+  if (coordinatorSource.includes(marker)) {
+    throw new Error(
+      `Coordinator still propagates broad provider credential ${marker}`,
+    );
+  }
+}
+
+const agentExecutorSource = await fs.readFile(
+  path.join(root, "src", "agents", "sdk-executor.ts"),
+  "utf8",
+);
+for (const pathMarker of [
+  "/usr/lib/node_modules",
+  "/opt/pi-coding-agent",
+  "/usr/lib/pi-workflows/releases",
+]) {
+  if (!agentExecutorSource.includes(pathMarker)) {
+    throw new Error(
+      `Agent isolation does not mask mutable package path ${pathMarker}`,
+    );
+  }
+}
+
+const runSchemaSource = await fs.readFile(
+  path.join(root, "src", "persistence", "run-database-schema.ts"),
+  "utf8",
+);
+if (
+  !runSchemaSource.includes(
+    "WORKFLOW_RUN_DATABASE_FORMAT_VERSION = 5 as const",
+  )
+  || !runSchemaSource.includes("CHECK (format_version = 5)")
+) {
+  throw new Error(
+    "Workflow run database capsule format is not consistently version 5",
+  );
+}
 
 const implementationWord = "implementation";
 const phaseWord = "phase";

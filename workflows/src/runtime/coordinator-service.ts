@@ -458,13 +458,6 @@ function targetIdentity(
 
 function credentials(): Record<string, string> {
   const result: Record<string, string> = {};
-  for (const name of [
-    "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "MISTRAL_API_KEY",
-    "GROQ_API_KEY", "XAI_API_KEY", "OPENROUTER_API_KEY", "AZURE_OPENAI_API_KEY",
-  ]) {
-    const value = process.env[name];
-    if (value && value.length <= 16_384 && !/[\u0000\r\n]/u.test(value)) result[name] = value;
-  }
   const kagi = process.env.PI_WORKFLOW_KAGI_API_KEY ?? process.env.KAGI_API_KEY;
   if (kagi && kagi.length <= 4_096 && !/[\u0000\r\n]/u.test(kagi)) result.PI_WORKFLOW_KAGI_API_KEY = kagi;
   return result;

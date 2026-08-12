@@ -1,6 +1,9 @@
 import path from "node:path";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { sdkAgentWorkerDescriptor } from "../agents/sdk-descriptor.js";
+import {
+  snapshotAgentResourceModel,
+} from "../agents/resource-capsule.js";
 import { sandboxedCommandExecutorDescriptor } from "../commands/executor-descriptor.js";
 import { HostMeasurementEnvironmentProvider } from "../measurements/environment.js";
 import { WorkflowRegistry } from "../registry/structured-workflows.js";
@@ -31,16 +34,23 @@ export function createStandaloneWorkflowScheduleAuthority(
   return Object.freeze({
     validate: async (stored: StoredWorkflowSchedule) => {
       let availableModels: string[];
+      let availableModelSnapshots: Record<
+        string,
+        ReturnType<typeof snapshotAgentResourceModel>
+      >;
       try {
         const modelRuntime = await ModelRuntime.create({
           authPath: path.join(agentDir, "auth.json"),
           modelsPath: path.join(agentDir, "models.json"),
           allowModelNetwork: false,
         });
-        availableModels = [...new Set(
-          (await modelRuntime.getAvailable())
-            .map(model => `${model.provider}/${model.id}`),
-        )].sort();
+        const models = await modelRuntime.getAvailable();
+        availableModels = [...new Set(models
+          .map(model => `${model.provider}/${model.id}`))].sort();
+        availableModelSnapshots = Object.fromEntries(models.map(model => [
+          `${model.provider}/${model.id}`,
+          snapshotAgentResourceModel(model),
+        ]));
       } catch (error) {
         throw new WorkflowScheduleLogicalError({
           code: "unattended-runtime-unavailable",
@@ -53,6 +63,8 @@ export function createStandaloneWorkflowScheduleAuthority(
         stored,
         registry,
         availableModels,
+        availableModelSnapshots,
+        agentDir,
         agentExecutor,
         commandExecutor,
         measurementEnvironment,

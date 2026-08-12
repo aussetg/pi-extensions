@@ -60,6 +60,28 @@ Writable agents use Pi's native `read`, `bash`, `edit`, and `write` tools.
 There is no writer-mediated command or mutation protocol. Node and other JIT
 runtimes execute normally.
 
+### Agent resource boundary
+
+Static agent authority binds the profile, route, tool schemas, model snapshot,
+and resource-capsule hash. A run materializes the exact capsule under
+`resources/capsule_<hash>`. Scheduled templates retain the same immutable
+capsules, so future occurrences do not reopen mutable extension sources.
+
+The worker namespace exposes only:
+
+```text
+/workspace
+/evidence
+/outputs
+/runtime/capsule
+/state
+/run/pi-workflow/agent.sock
+```
+
+The worker uses exact capsule entrypoints with in-memory Pi settings.
+Authentication on the private socket consumes a one-shot provider credential.
+OAuth rotation returns through a provider-scoped compare-and-swap request.
+
 An agent completes only through:
 
 ```ts

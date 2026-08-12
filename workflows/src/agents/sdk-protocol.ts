@@ -3,10 +3,13 @@ import path from "node:path";
 import type { JsonValue } from "../types.js";
 import type { AgentProtocolToolName } from "../runtime/durable-types.js";
 import type { AgentEvent } from "./executor.js";
+import type { Credential } from "@earendil-works/pi-ai";
 import { stableJson, toStableJsonValue } from "../utils/stable-json.js";
 import { isAgentToolCallId } from "./tool-call-id.js";
 
 export const AGENT_SDK_PROTOCOL_MAX_LINE_BYTES = 1024 * 1024;
+export const AGENT_WORKER_PROTOCOL_SOCKET =
+  "/run/pi-workflow/agent.sock" as const;
 export const AGENT_PROTOCOL_TOOL_NAMES: readonly string[] = [
   "finish_work",
   "report_progress",
@@ -39,10 +42,24 @@ export type AgentProtocolClientMessage =
       type: "agent-event";
       requestId: string;
       event: JsonValue;
+    }
+  | {
+      type: "credential-refresh";
+      requestId: string;
+      provider: string;
+      prior: Credential;
+      credential: Credential;
     };
 
 export type AgentProtocolServerMessage =
-  | { type: "authenticated"; ok: true }
+  | {
+      type: "authenticated";
+      ok: true;
+      credential: {
+        provider: string;
+        value: Credential;
+      };
+    }
   | { type: "authenticated"; ok: false; error: AgentProtocolErrorBody }
   | { type: "response"; requestId: string; ok: true; result: JsonValue }
   | { type: "response"; requestId: string; ok: false; error: AgentProtocolErrorBody };
@@ -51,6 +68,12 @@ export interface AgentWorkerProtocol extends AsyncDisposable {
   request(toolName: AgentProtocolToolName, toolCallId: string, payload: JsonValue): Promise<JsonValue>;
   emit(event: AgentEvent): Promise<void>;
   close(): Promise<void>;
+  takeCredential(provider: string): Credential;
+  refreshCredential(
+    provider: string,
+    prior: Credential,
+    credential: Credential,
+  ): Promise<void>;
 }
 
 export class AgentProtocolError extends Error {
@@ -105,6 +128,33 @@ export function parseAgentProtocolClientMessage(value: unknown): AgentProtocolCl
       event: jsonValue(message.event),
     };
   }
+  if (message.type === "credential-refresh") {
+    exactKeys(message, [
+      "type",
+      "requestId",
+      "provider",
+      "prior",
+      "credential",
+    ]);
+    if (
+      typeof message.provider !== "string"
+      || !/^[a-z][a-z0-9_-]{0,63}$/u.test(message.provider)
+      || !validWireCredential(message.prior)
+      || !validWireCredential(message.credential)
+    ) {
+      throw protocolFailure(
+        "malformed-message",
+        "Invalid credential refresh request",
+      );
+    }
+    return {
+      type: "credential-refresh",
+      requestId: wireIdentifier(message.requestId, "request"),
+      provider: message.provider,
+      prior: structuredClone(message.prior),
+      credential: structuredClone(message.credential),
+    };
+  }
   throw protocolFailure("unknown-message", `Unknown agent protocol message ${String(message.type)}`);
 }
 
@@ -112,8 +162,9 @@ export function parseAgentProtocolServerMessage(value: unknown): AgentProtocolSe
   const message = record(value, "agent protocol response");
   if (message.type === "authenticated") {
     if (message.ok === true) {
-      exactKeys(message, ["type", "ok"]);
-      return { type: "authenticated", ok: true };
+      exactKeys(message, ["type", "ok", "credential"]);
+      const credential = credentialSnapshot(message.credential);
+      return { type: "authenticated", ok: true, credential };
     }
     exactKeys(message, ["type", "ok", "error"]);
     return { type: "authenticated", ok: false, error: errorBody(message.error) };
@@ -136,6 +187,8 @@ export class AgentProtocolClient implements AgentWorkerProtocol {
   private buffer = "";
   private closed = false;
   private readonly socket: net.Socket;
+  private credential?: { provider: string; value: Credential };
+  private credentialTaken = false;
 
   private constructor(socket: net.Socket) { this.socket = socket; }
 
@@ -158,7 +211,12 @@ export class AgentProtocolClient implements AgentWorkerProtocol {
         if (message.type !== "authenticated") return;
         client.authenticationListener = undefined;
         client.authenticationReject = undefined;
-        message.ok ? resolve() : reject(new AgentProtocolError(message.error));
+        if (message.ok) {
+          client.credential = message.credential;
+          resolve();
+        } else {
+          reject(new AgentProtocolError(message.error));
+        }
       };
       client.authenticationListener = onMessage;
       client.authenticationReject = reject;
@@ -211,6 +269,39 @@ export class AgentProtocolClient implements AgentWorkerProtocol {
       });
     }
     this.rejectAll(protocolFailure("connection-closed", "Agent protocol connection closed", true));
+  }
+
+  takeCredential(provider: string): Credential {
+    if (this.credentialTaken) {
+      throw protocolFailure(
+        "credential-authority",
+        "Agent credential bootstrap is one-shot",
+      );
+    }
+    this.credentialTaken = true;
+    const credential = this.credential;
+    this.credential = undefined;
+    if (!credential || credential.provider !== provider) {
+      throw protocolFailure(
+        "credential-authority",
+        "Agent credential differs from its pinned provider",
+      );
+    }
+    return structuredClone(credential.value);
+  }
+
+  async refreshCredential(
+    provider: string,
+    prior: Credential,
+    credential: Credential,
+  ): Promise<void> {
+    await this.roundTrip({
+      type: "credential-refresh",
+      requestId: this.nextRequestId(),
+      provider,
+      prior: structuredClone(prior),
+      credential: structuredClone(credential),
+    });
   }
 
   async [Symbol.asyncDispose](): Promise<void> { await this.close(); }
@@ -348,6 +439,97 @@ function errorBody(value: unknown): AgentProtocolErrorBody {
     throw protocolFailure("malformed-message", "Invalid agent protocol error body");
   }
   return { code: body.code, message: body.message, retryable: body.retryable };
+}
+
+function credentialSnapshot(value: unknown): {
+  provider: string;
+  value: Credential;
+} {
+  const result = record(value, "agent protocol credential");
+  exactKeys(result, ["provider", "value"]);
+  if (
+    typeof result.provider !== "string"
+    || !/^[a-z][a-z0-9_-]{0,63}$/u.test(result.provider)
+    || !validWireCredential(result.value)
+  ) {
+    throw protocolFailure(
+      "malformed-message",
+      "Invalid agent protocol credential",
+    );
+  }
+  return {
+    provider: result.provider,
+    value: structuredClone(result.value),
+  };
+}
+
+function validWireCredential(value: unknown): value is Credential {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const credential = value as Record<string, unknown>;
+  if (credential.type === "api_key") {
+    return (
+      Object.keys(credential).every(key =>
+        key === "type" || key === "key" || key === "env")
+      && (typeof credential.key === "string"
+        || validProviderEnvironment(credential.env))
+      &&
+      (credential.key === undefined
+        || (
+          typeof credential.key === "string"
+          && credential.key.length >= 1
+          && credential.key.length <= 16_384
+          && !/[\u0000\r\n]/u.test(credential.key)
+        ))
+      && (
+        credential.env === undefined
+        || (
+          credential.env !== null
+          && typeof credential.env === "object"
+          && !Array.isArray(credential.env)
+        )
+      )
+    );
+  }
+  return Object.keys(credential).every(key =>
+    key === "type"
+    || key === "access"
+    || key === "refresh"
+    || key === "expires"
+    || key === "accountId")
+    && credential.type === "oauth"
+    && typeof credential.access === "string"
+    && credential.access.length >= 1
+    && credential.access.length <= 32_768
+    && typeof credential.refresh === "string"
+    && credential.refresh.length >= 1
+    && credential.refresh.length <= 32_768
+    && !/[\u0000\r\n]/u.test(credential.access)
+    && !/[\u0000\r\n]/u.test(credential.refresh)
+    && Number.isSafeInteger(credential.expires)
+    && (credential.expires as number) > 0
+    && (
+      credential.accountId === undefined
+      || (
+        typeof credential.accountId === "string"
+        && credential.accountId.length >= 1
+        && credential.accountId.length <= 1_024
+        && !/[\u0000\r\n]/u.test(credential.accountId)
+      )
+    );
+}
+
+function validProviderEnvironment(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const entries = Object.entries(value);
+  return entries.length <= 32 && entries.every(([name, entry]) =>
+    /^[A-Z_][A-Z0-9_]{0,127}$/u.test(name)
+    && typeof entry === "string"
+    && entry.length <= 16_384
+    && !/[\u0000\r\n]/u.test(entry));
 }
 
 function boundedError(value: string): string {

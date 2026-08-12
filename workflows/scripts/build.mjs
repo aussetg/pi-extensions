@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -332,6 +333,20 @@ try {
           clientFile: "workflow-btrfs-delete-broker",
           clientSha256: await sha256File(deleteBroker),
           inheritedDescriptors: ["parent"],
+          callerCapabilities: [],
+        },
+        {
+          operation: "replace-workspace",
+          protocol:
+            "replace-v1-sealed-btrfs-worker-exact-open-descriptors",
+          clientSourceSha256: await sha256File(physicalWorkerClientSource),
+          clientFile: "workflow-btrfs-helper-client",
+          clientSha256: await sha256File(privilegedHelperClient),
+          workerSourceSha256: await sha256File(helperSource),
+          workerFile: "workflow-btrfs-helper-worker",
+          workerSha256: await sha256File(helperWorker),
+          commands: ["snapshot", "inspect", "children", "host-rename"],
+          inheritedDescriptors: ["source", "parent"],
           callerCapabilities: [],
         },
         {
@@ -734,6 +749,7 @@ try {
     sourceHash,
     runtimeVersion,
     bundledRuntime,
+    agentResourcePolicy: await agentResourcePolicy(temporary),
     dependencies: await (await import(pathToFileURL(path.join(
       temporary,
       "src",
@@ -759,6 +775,35 @@ try {
 } catch (error) {
   await fs.promises.rm(temporary, { recursive: true, force: true });
   throw error;
+}
+
+async function agentResourcePolicy(releaseRoot) {
+  const module = await import(pathToFileURL(path.join(
+    releaseRoot,
+    "src",
+    "agents",
+    "resource-capsule-policy.js",
+  )).href);
+  const packageManifest = JSON.parse(await fs.promises.readFile(path.join(
+    root,
+    "node_modules",
+    "@earendil-works",
+    "pi-coding-agent",
+    "package.json",
+  ), "utf8"));
+  if (packageManifest.version !== module.agentCapsulePiVersion()) {
+    throw new Error(
+      "Agent capsule policy differs from the pinned Pi package",
+    );
+  }
+  const body = {
+    format: "pi-workflow-agent-resource-policy",
+    formatVersion: 1,
+    piVersion: module.agentCapsulePiVersion(),
+    loaderMode: "virtual-modules-no-native",
+    virtualModulesHash: module.agentCapsuleVirtualModulesHash(),
+  };
+  return { ...body, policyHash: stableHash(body) };
 }
 
 async function bundlePrivilegedRuntime(releaseRoot) {
@@ -811,7 +856,7 @@ async function bundlePrivilegedRuntime(releaseRoot) {
     .sort();
   try {
     for (const [entryName, entryPoint] of Object.entries(entryPoints)) {
-      await esbuild({
+      const bundled = await esbuild({
         entryPoints: { [entryName]: entryPoint },
         outdir: output,
         entryNames: "[dir]/[name]",
@@ -824,6 +869,7 @@ async function bundlePrivilegedRuntime(releaseRoot) {
         treeShaking: true,
         charset: "utf8",
         logLevel: "warning",
+        metafile: entryName === "src/runtime/privileged-launcher-entry",
         define: {
           "globalThis.PI_WORKFLOW_SEALED_PROPOSAL_RUNTIME": "true",
         },
@@ -849,7 +895,11 @@ async function bundlePrivilegedRuntime(releaseRoot) {
           ].join(""),
         },
       });
+      if (entryName === "src/runtime/privileged-launcher-entry") {
+        assertClosedPrivilegedLauncherBundle(bundled.metafile);
+      }
     }
+    await sealedExtensionLoaderProbe(output, entryPoints);
     const photonSource = path.join(
       root,
       "node_modules",
@@ -960,6 +1010,201 @@ async function bundlePrivilegedRuntime(releaseRoot) {
   } finally {
     await fs.promises.rm(output, { recursive: true, force: true });
   }
+}
+
+function assertClosedPrivilegedLauncherBundle(metafile) {
+  if (!metafile || typeof metafile !== "object") {
+    throw new Error("Privileged launcher bundle lacks dependency evidence");
+  }
+  const forbidden = Object.keys(metafile.inputs).filter(input =>
+    /(?:^|[/\\])node_modules[/\\](?:@earendil-works|@mariozechner)[/\\]pi-/u
+      .test(input)
+  );
+  if (forbidden.length > 0) {
+    throw new Error(
+      `Privileged launcher bundle reached Pi runtime packages: ${
+        forbidden.slice(0, 8).join(", ")
+      }`,
+    );
+  }
+}
+
+async function sealedExtensionLoaderProbe(outputRoot, entryPoints) {
+  const worker = path.join(
+    outputRoot,
+    "src",
+    "agents",
+    "agent-worker-entry.js",
+  );
+  const source = await fs.promises.readFile(worker, "utf8");
+  const markers = [
+    "tryNative:!1",
+    "@earendil-works/pi-coding-agent",
+    "@earendil-works/pi-ai",
+    "@earendil-works/pi-tui",
+    "typebox",
+  ];
+  for (const marker of markers) {
+    if (!source.includes(marker)) {
+      throw new Error(
+        `Sealed agent extension loader probe lost ${marker}`,
+      );
+    }
+  }
+  const loaded = await fs.promises.realpath(piExtensionLoader);
+  const expected = await fs.promises.realpath(path.join(
+    root,
+    "node_modules",
+    "@earendil-works",
+    "pi-coding-agent",
+    "dist",
+    "core",
+    "extensions",
+    "loader.js",
+  ));
+  if (
+    loaded !== expected
+    || !entryPoints["src/agents/agent-worker-entry"]
+  ) {
+    throw new Error("Sealed extension loader probe changed realpath authority");
+  }
+  const probeRoot = path.join(
+    os.tmpdir(),
+    `.pi-workflow-sealed-loader-probe-${process.pid}`,
+  );
+  await fs.promises.rm(probeRoot, { recursive: true, force: true });
+  try {
+    const fixture = path.join(probeRoot, "capsule");
+    const dependency = path.join(
+      fixture,
+      "node_modules",
+      "capsule-probe-dependency",
+    );
+    await fs.promises.mkdir(dependency, { recursive: true });
+    await fs.promises.writeFile(
+      path.join(dependency, "package.json"),
+      `${JSON.stringify({
+        name: "capsule-probe-dependency",
+        type: "module",
+        exports: "./index.js",
+      })}\n`,
+    );
+    await fs.promises.writeFile(
+      path.join(dependency, "index.js"),
+      'export const marker = "capsule-only";\n',
+    );
+    const extension = path.join(fixture, "extension.ts");
+    await fs.promises.writeFile(extension, [
+      'import * as PiAgent from "@earendil-works/pi-coding-agent";',
+      'import * as PiAi from "@earendil-works/pi-ai";',
+      'import * as PiTui from "@earendil-works/pi-tui";',
+      'import { Type } from "typebox";',
+      'import { marker } from "capsule-probe-dependency";',
+      "export default function (pi) {",
+      '  if (marker !== "capsule-only"',
+      "      || Object.keys(PiAgent).length === 0",
+      "      || Object.keys(PiAi).length === 0",
+      "      || Object.keys(PiTui).length === 0) throw new Error(\"virtual module probe failed\");",
+      "  pi.registerTool({",
+      '    name: "sealed_probe", label: "Sealed probe",',
+      '    description: "Build-only sealed extension loader probe",',
+      "    parameters: Type.Object({}),",
+      '    async execute() { return { content: [{ type: "text", text: "ok" }] }; },',
+      "  });",
+      "}",
+      "",
+    ].join("\n"));
+    const rejected = path.join(fixture, "ambient.ts");
+    await fs.promises.writeFile(
+      rejected,
+      'import "typescript"; export default function () {}\n',
+    );
+    const probeEntry = path.join(probeRoot, "probe.mjs");
+    await fs.promises.writeFile(probeEntry, [
+      `import { loadExtensions } from ${JSON.stringify(piExtensionLoader)};`,
+      "const [extensionPath, rejectedPath, cwd] = process.argv.slice(2);",
+      "const loaded = await loadExtensions([extensionPath], cwd);",
+      "if (loaded.errors.length !== 0 || loaded.extensions.length !== 1",
+      '    || !loaded.extensions[0].tools.has("sealed_probe")) {',
+      '  throw new Error(`sealed extension fixture failed: ${JSON.stringify(loaded.errors)}`);',
+      "}",
+      "const ambient = await loadExtensions([rejectedPath], cwd);",
+      "if (ambient.errors.length !== 1 || ambient.extensions.length !== 0) {",
+      '  throw new Error("sealed extension loader reached ambient node_modules");',
+      "}",
+      "",
+    ].join("\n"));
+    const probeOutput = path.join(probeRoot, "probe-bundle.mjs");
+    await esbuild({
+      entryPoints: [probeEntry],
+      outfile: probeOutput,
+      bundle: true,
+      format: "esm",
+      platform: "node",
+      target: "node22.19",
+      minify: true,
+      legalComments: "none",
+      treeShaking: true,
+      charset: "utf8",
+      logLevel: "warning",
+      define: {
+        "globalThis.PI_WORKFLOW_SEALED_PROPOSAL_RUNTIME": "true",
+      },
+      plugins: [sealedExtensionVirtualModulesPlugin(true)],
+      banner: {
+        js: [
+          "import { createRequire as __piCreateRequire } from \"node:module\";",
+          "const require = __piCreateRequire(import.meta.url);",
+        ].join(""),
+      },
+    });
+    await runProbe(probeOutput, [extension, rejected, fixture], fixture);
+  } finally {
+    await fs.promises.rm(probeRoot, { recursive: true, force: true });
+  }
+}
+
+async function runProbe(program, args, cwd) {
+  await new Promise((resolve, reject) => {
+    let stderr = "";
+    let settled = false;
+    const child = spawn("/usr/bin/node", [program, ...args], {
+      cwd,
+      stdio: ["ignore", "ignore", "pipe"],
+      env: {
+        HOME: cwd,
+        LANG: "C.UTF-8",
+        LC_ALL: "C.UTF-8",
+        PATH: "/usr/bin",
+        PI_OFFLINE: "1",
+      },
+    });
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", chunk => {
+      stderr += chunk;
+      if (stderr.length > 16 * 1024) stderr = stderr.slice(-16 * 1024);
+    });
+    const timer = setTimeout(() => {
+      if (settled) return;
+      child.kill("SIGKILL");
+      reject(new Error("Sealed extension loader probe timed out"));
+    }, 30_000);
+    child.once("error", error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.once("close", (code, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code === 0) resolve();
+      else reject(new Error(
+        `Sealed extension loader probe failed (${signal ?? code ?? "unknown"}): ${stderr.trim()}`,
+      ));
+    });
+  });
 }
 
 function sealedExtensionVirtualModulesPlugin(required) {

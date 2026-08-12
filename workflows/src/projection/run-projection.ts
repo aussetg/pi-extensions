@@ -45,7 +45,12 @@ export function readWorkflowRunProjection(
     const projectedOperations = operations.map(operation => projectOperation(
       database, operation, scopes, descriptorBySite,
     ));
-    const resources = database.listInvocationResources().map(record => projectResource(record.resource, record.resourceId));
+    const resources = database.listInvocationResources()
+      .filter(record => record.kind === "measurement-profile")
+      .map(record => projectResource(
+        record.resource as WorkflowMeasurementResourceBinding,
+        record.resourceId,
+      ));
     const structures = projectedOperations
       .filter(operation =>
         operation.kind === "parallel" || operation.kind === "map")

@@ -202,7 +202,7 @@ async function readPhysicalApi(
       "CAP_SYS_ADMIN",
     ])
     || !Array.isArray(operations)
-    || operations.length !== 4
+    || operations.length !== 5
   ) {
     throw new Error("Privileged physical API changed authority");
   }
@@ -224,6 +224,30 @@ async function readPhysicalApi(
     || stableJson(operation.callerCapabilities) !== stableJson([])
   ) {
     throw new Error("Privileged physical operation changed authority");
+  }
+  const replacement = record(
+    operations.find(entry =>
+      record(entry, "physical API operation").operation
+        === "replace-workspace"),
+    "physical replacement API operation",
+  );
+  if (
+    replacement.protocol
+      !== "replace-v1-sealed-btrfs-worker-exact-open-descriptors"
+    || replacement.clientFile !== "workflow-btrfs-helper-client"
+    || typeof replacement.clientSha256 !== "string"
+    || !HASH.test(replacement.clientSha256)
+    || replacement.workerFile !== "workflow-btrfs-helper-worker"
+    || typeof replacement.workerSha256 !== "string"
+    || !HASH.test(replacement.workerSha256)
+    || stableJson(replacement.commands)
+      !== stableJson(["snapshot", "inspect", "children", "host-rename"])
+    || stableJson(replacement.inheritedDescriptors)
+      !== stableJson(["source", "parent"])
+    || stableJson(replacement.callerCapabilities) !== stableJson([])
+    || replacement.clientFile !== executionClientFile(operations, "btrfs")
+  ) {
+    throw new Error("Privileged physical replacement changed authority");
   }
   const view = record(
     operations.find(entry =>
@@ -334,6 +358,24 @@ async function readPhysicalApi(
     ),
     clientHash: operation.clientSha256,
   };
+}
+
+function executionClientFile(
+  operations: unknown[],
+  role: string,
+): unknown {
+  const execution = record(
+    operations.find(entry =>
+      record(entry, "physical API operation").operation
+        === "execute-reviewed-physical-worker"),
+    "physical execution API operation",
+  );
+  if (!Array.isArray(execution.clients)) return undefined;
+  const client = execution.clients.find(entry =>
+    record(entry, "physical execution client").role === role);
+  return client
+    ? record(client, "physical execution client").file
+    : undefined;
 }
 
 async function assertReviewedRootBinary(

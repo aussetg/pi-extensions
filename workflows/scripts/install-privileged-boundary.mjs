@@ -13,6 +13,8 @@ const FIXED_WORKER_MOUNT_TARGETS = [
   "/workspace",
   "/evidence",
   "/outputs",
+  "/runtime",
+  "/state",
 ];
 const FIXED_RELEASE_ATTESTATION = path.join(
   FIXED_CONFIG_ROOT,
@@ -203,6 +205,12 @@ await fs.promises.rm(
   { force: true },
 );
 await command("/usr/bin/systemctl", ["daemon-reload"]);
+await command("/usr/bin/systemctl", [
+  "reset-failed",
+  "pi-workflow-physical-broker.service",
+  "pi-workflow-privileged-launch.socket",
+  "pi-workflow-privileged-launch.service",
+], true);
 await command("/usr/bin/systemctl", [
   "enable",
   "--now",

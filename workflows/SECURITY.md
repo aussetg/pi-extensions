@@ -84,18 +84,33 @@ Extensions that register reserved tools are rejected from the worker session.
 
 ## Credentials and resources
 
-Routes and model identities are admitted before launch. The worker creates an
-in-memory credential store for the pinned provider and does not refresh remote
-model catalogs.
+Routes and model identities are admitted before launch. Every profile selects
+an explicit extension set. Launch preparation copies only that source,
+supported assets, and its closed package dependency tree into a deterministic
+content-addressed capsule. Symlinks, hard links, special files, escapes,
+unresolved imports, non-literal module loading, excessive trees, and ambient
+package discovery fail closed. The capsule contains credential-blind model
+metadata and is mounted read-only at `/runtime/capsule`.
+
+The worker uses in-memory Pi settings, a capsule-local `modelsPath`, exact capsule
+entrypoints, and no project, user, package, skill, prompt, theme, or context
+discovery. Extension load errors are fatal.
+
+After protocol authentication, the coordinator sends only the pinned
+provider's credential once. The worker stores it in memory. OAuth refresh uses
+an authenticated provider-scoped compare-and-swap message to the coordinator.
+No `auth.json`, `models.json`, API-key environment variable, or credential
+command is mounted or copied into the worker.
 
 The sealed worker bundle contains a static Pi virtual-module table, including
 TypeBox aliases. Extension loading forces `tryNative: false` in sealed runtime
-mode. The build patches the real extension loader path, including symlinked
-dependency trees, and fails if the patch is not applied.
-
-The current test admission still needs a narrower immutable extension/settings
-capsule before production review. Broad ambient home visibility is not an
-accepted production configuration.
+mode. The build realpath-checks and patches the exact pinned Pi loader, then
+probes the emitted worker for virtual imports and `tryNative: false`. The
+virtual-module and resource-policy hashes are part of the release manifest.
+The agent unit uses `ProtectHome=yes`, a private PID namespace, a reduced
+`/proc`, and fixed `/workspace`, `/evidence`, `/outputs`, `/state`,
+`/runtime/capsule`, and `/run/pi-workflow/agent.sock` paths. It does not mount
+the host Pi directory or release/package roots.
 
 ## Filesystem authority
 

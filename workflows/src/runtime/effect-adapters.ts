@@ -113,7 +113,7 @@ export function workflowStaticEffectResources(input: {
       );
     }
     const required = descriptor.kind === "agent-task"
-      ? ["profileHash", "routeHash"]
+      ? ["capsuleHash", "profileHash", "routeHash"]
       : ["profileHash", "executorHash"];
     assertHashes(binding.authority, required, `Workflow descriptor ${descriptor.identity.sourceSite}`);
   }
@@ -210,7 +210,7 @@ export function assertWorkflowStaticEffectResources(
       throw new TypeError(`Workflow descriptor ${descriptor.identity.sourceSite} has invalid pinned authority`);
     }
     const required = descriptor.kind === "agent-task"
-      ? ["profileHash", "routeHash"]
+      ? ["capsuleHash", "profileHash", "routeHash"]
       : ["profileHash", "executorHash"];
     assertHashes(binding.authority, required, `Workflow descriptor ${descriptor.identity.sourceSite}`);
   }
@@ -302,7 +302,7 @@ export interface WorkflowAgentExecutionResult {
   published?: WorkflowArtifactRecord[];
   usage?: JsonObject;
   resources?: JsonObject;
-  checkpoint?: JsonObject;
+  checkpoint: JsonObject;
 }
 
 export interface WorkflowAgentEffectExecutor {
@@ -374,7 +374,7 @@ interface StoredAgentResult {
   finishReceiptId: string;
   output: JsonObject;
   handoff: string;
-  checkpoint?: JsonObject;
+  checkpoint: JsonObject;
   artifactDigest: string;
   publishedDigests: string[];
 }
@@ -460,14 +460,7 @@ export class WorkflowAgentEffectAdapter implements WorkflowSemanticEffectAdapter
           "agent handoff",
           16_000,
         ),
-        ...(executed.checkpoint
-          ? {
-              checkpoint: canonicalJsonObject(
-                executed.checkpoint,
-                limits(),
-              ),
-            }
-          : {}),
+        checkpoint: canonicalJsonObject(executed.checkpoint, limits()),
         artifactDigest: this.options.products.artifactRecord(product.artifact).digest,
         publishedDigests: published.map(value =>
           this.options.products.artifactRecord(value).digest),
@@ -918,6 +911,9 @@ function storedAgent(value: JsonValue): StoredAgentResult {
     || !Array.isArray(result.publishedDigests)
     || !result.output
     || typeof result.output !== "object"
+    || !result.checkpoint
+    || typeof result.checkpoint !== "object"
+    || Array.isArray(result.checkpoint)
   ) {
     throw new Error("Workflow stored agent result is invalid");
   }

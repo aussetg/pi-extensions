@@ -11,7 +11,12 @@ try {
     && process.argv[2] === "--broker"
     ? await workflowPrivilegedBrokerMain()
     : await workflowPrivilegedLauncherMain(process.argv.slice(2));
-} catch {
+} catch (error) {
+  process.stderr.write(
+    `Privileged launcher startup failed: ${
+      error instanceof Error ? error.message : String(error)
+    }\n`,
+  );
   process.stdout.write("error-v1 launch-failed\n");
   process.exitCode = 1;
 }

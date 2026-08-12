@@ -127,6 +127,54 @@ extends WorkflowProposalBtrfsObjectStore {
     );
   }
 
+  adoptWorkspaceGeneration(input: {
+    binding: ProposalPhysicalObjectBinding;
+    roots: Array<{
+      semanticPath: string;
+      inspection: BtrfsSubvolumeInspection;
+    }>;
+  }): void {
+    const binding = normalizeProposalPhysicalObjectBinding(input.binding);
+    if (binding.role !== "W" || binding.expectedReadOnly) {
+      throw new TypeError("Auxiliary generation is not mutable W");
+    }
+    for (const root of this.auxiliaryRoots) {
+      const generationRoot = input.roots.find(entry =>
+        entry.semanticPath === root.semanticPath);
+      if (!generationRoot || generationRoot.inspection.readOnly) {
+        throw new Error(
+          `Auxiliary root ${root.semanticPath} lost replacement W`,
+        );
+      }
+      const authority = proposalPhysicalAuthority(
+        generationRoot.inspection,
+      );
+      const prior = this.auxiliaryObjects
+        .get(root.semanticPath)
+        ?.get(binding.objectId);
+      if (!prior) {
+        throw new Error(
+          `Auxiliary root ${root.semanticPath} lacks original W binding`,
+        );
+      }
+      const replacement: WorkflowProposalBtrfsObject = {
+        ...prior,
+        authority,
+        authorityHash: proposalPhysicalAuthorityHash(authority),
+        receiptHash: stableHash({
+          format: "pi-workflow-auxiliary-replacement-workspace",
+          semanticPath: root.semanticPath,
+          bindingHash: binding.bindingHash,
+          authority,
+        }),
+        readOnly: false,
+        inspection: structuredClone(generationRoot.inspection),
+        path: root.objects.objectPath(binding.objectId),
+      };
+      this.remember(root, replacement);
+    }
+  }
+
   private async ensureAuxiliaryObject(
     root: WorkflowAuxiliaryProposalRoot,
     binding: ProposalPhysicalObjectBinding,

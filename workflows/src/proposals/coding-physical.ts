@@ -2,9 +2,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
-import type {
-  AgentWorkspaceHandle,
-} from "../agents/executor.js";
 import {
   SandboxedCommandExecutor,
 } from "../commands/executor.js";
@@ -31,11 +28,9 @@ import {
   WorkflowProposalPublisherNativeClient,
 } from "../systemd/proposal-publisher-native.js";
 import { sha256, stableHash } from "../utils/hashes.js";
-import { stableJson } from "../utils/stable-json.js";
 import {
   btrfsPhysicalAuthority,
   BtrfsNativeHelper,
-  type BtrfsSubvolumeInspection,
 } from "../workspaces/btrfs-native.js";
 import {
   WorkflowCompositeProposalObjectStore,
@@ -45,7 +40,10 @@ import {
 } from "../workspaces/project-prefix-view.js";
 import {
   WorkflowProposalBtrfsPhysicalObserver,
+  proposalPhysicalAuthority,
+  proposalPhysicalAuthorityHash,
   type WorkflowProposalBtrfsObject,
+  type WorkflowProposalBtrfsSourceObject,
 } from "../workspaces/btrfs-object-store.js";
 import {
   createBtrfsNoDataSendRequest,
@@ -100,59 +98,14 @@ import {
 import {
   WorkflowPrivilegedPhysicalClient,
 } from "../runtime/privileged-physical-client.js";
-
-interface DirectWorkspaceRuntime {
-  writable: WorkflowProposalBtrfsObject;
-  agentView: Awaited<
-    ReturnType<typeof createWorkflowProjectPrefixView>
-  >;
-}
-
-interface MutableWorkspaceRoot {
-  semanticPath: string;
-  objectParent: string;
-  projectRelative: string;
-  path: string;
-  inspection: BtrfsSubvolumeInspection;
-}
-
-interface BranchWorkspaceRuntime {
-  scopeId: string;
-  objectId: string;
-  roots: MutableWorkspaceRoot[];
-  agentView: Awaited<
-    ReturnType<typeof createWorkflowProjectPrefixView>
-  >;
-  forkCheckpointId: string;
-}
+import {
+  WorkflowWorkspaceGraph,
+  type WorkflowMutableWorkspaceRoot,
+  type WorkflowWorkspaceCheckpoint,
+} from "../workspaces/workspace-graph.js";
 
 interface ProjectionRuntime {
   final: WorkflowProposalBtrfsObject;
-}
-
-export interface ProposalExperimentCheckpointRoot {
-  semanticPath: string;
-  objectParent: string;
-  projectRelative: string;
-  path: string;
-  inspection: WorkflowProposalBtrfsObject["inspection"];
-  authorityHash: string;
-  receiptHash: string;
-}
-
-export interface ProposalExperimentCheckpoint {
-  format: "pi-workflow-proposal-experiment-checkpoint";
-  checkpointId: string;
-  operationId: string;
-  scopeId: string;
-  objectId: string;
-  transitionId: string;
-  stateHash: string;
-  inventoryHash: string;
-  changedPaths: string[];
-  roots: ProposalExperimentCheckpointRoot[];
-  createdAt: string;
-  checkpointHash: string;
 }
 
 /**
@@ -178,32 +131,12 @@ implements ProposalCodingPhysicalBoundary {
       "workflow-systemd-client",
     ),
   });
-  private directRuntime?: DirectWorkspaceRuntime;
-  private readonly branchWorkspaces = new Map<
-    string,
-    BranchWorkspaceRuntime
-  >();
-  private readonly forkCheckpoints = new Map<
-    string,
-    ProposalExperimentCheckpoint
-  >();
+  readonly workspaceGraph: WorkflowWorkspaceGraph;
   private readonly projections = new Map<
     string,
     ProjectionRuntime
   >();
   private treeSequestered = false;
-  private readonly experimentCheckpoints = new Map<
-    string,
-    ProposalExperimentCheckpoint
-  >();
-  private readonly experimentViews = new Map<
-    string,
-    Awaited<ReturnType<typeof createWorkflowProjectPrefixView>>
-  >();
-  private readonly pendingExperimentRoots = new Map<
-    string,
-    ProposalExperimentCheckpointRoot[]
-  >();
 
   constructor(readonly options: {
     runDir: string;
@@ -211,8 +144,11 @@ implements ProposalCodingPhysicalBoundary {
     resources: WorkflowStaticEffectResources;
     safety: SafetyConfiguration;
     project: WorkflowProposalProjectContext;
+    workspaceGraph: WorkflowWorkspaceGraph;
     now?: () => Date;
-  }) {}
+  }) {
+    this.workspaceGraph = options.workspaceGraph;
+  }
 
   async prepareMutation(input: {
     state: ProposalTransitionState;
@@ -240,40 +176,33 @@ implements ProposalCodingPhysicalBoundary {
     writable: WorkflowProposalBtrfsObject;
     signal: AbortSignal;
   }): Promise<ProposalCodingProducerRuntime> {
-    if (
-      this.directRuntime
-      && this.directRuntime.writable.objectId === input.writable.objectId
-    ) {
-      return producerRuntime(this.directRuntime, this.options.project);
-    }
-    this.directRuntime = {
-      writable: input.writable,
-      agentView: await this.createAgentWorkspaceView(
-        input.state,
-        input.writable,
-        input.signal,
-      ),
+    await this.openRootWorkspace(input.writable, input.signal);
+    return {
+      workspace: await this.workspaceGraph.workspaceForScope({
+        scopeId: this.options.runDatabase.readRun().rootScopeId,
+        access: "write",
+        signal: input.signal,
+      }),
     };
-    const rootScopeId = this.options.runDatabase.readRun().rootScopeId;
-    const existingWorkspace = this.options.runDatabase
-      .readScopeWorkspace(rootScopeId);
-    const workspaceCreatedAt = existingWorkspace?.createdAt
-      ?? this.timestamp();
-    this.options.runDatabase.recordScopeWorkspace({
-      scopeId: rootScopeId,
-      objectId: input.writable.objectId,
-      ...(existingWorkspace?.forkCheckpointId
-        ? { forkCheckpointId: existingWorkspace.forkCheckpointId }
-        : {}),
-      ...(existingWorkspace?.currentCheckpointId
-        ? { currentCheckpointId: existingWorkspace.currentCheckpointId }
-        : {}),
-      state: "mutable",
-      authorityHash: input.writable.authorityHash,
-      createdAt: workspaceCreatedAt,
-      updatedAt: existingWorkspace?.updatedAt ?? workspaceCreatedAt,
+  }
+
+  async createWorkspace(input: {
+    state: ProposalTransitionState;
+    source: WorkflowProposalBtrfsSourceObject;
+    signal: AbortSignal;
+  }): Promise<WorkflowProposalBtrfsObject> {
+    return await this.workspaceGraph.createRootWorkspace({
+      create: async () =>
+        await this.options.project.storage.objects.createSnapshot({
+          binding: input.state.reservation.writableObject,
+          source: input.source,
+          createdAt: this.timestamp(),
+          signal: input.signal,
+        }),
+      describe: async writable =>
+        await this.describeRootWorkspace(writable, input.signal),
+      signal: input.signal,
     });
-    return producerRuntime(this.directRuntime, this.options.project);
   }
 
   async workspaceForScope(input: {
@@ -282,18 +211,14 @@ implements ProposalCodingPhysicalBoundary {
     scopeId: string;
     signal: AbortSignal;
   }): Promise<ProposalCodingProducerRuntime> {
-    const rootScopeId = this.options.runDatabase.readRun().rootScopeId;
-    if (input.scopeId === rootScopeId) {
-      return await this.prepareProducer(input);
-    }
-    const branch = this.branchWorkspaces.get(input.scopeId);
-    if (!branch) {
-      throw new Error(
-        `Workflow scope ${input.scopeId} lacks a branch workspace`,
-      );
-    }
-    await this.validateMutableRoots(branch.roots, input.signal);
-    return scopedProducerRuntime(branch, this.options.project);
+    await this.openRootWorkspace(input.writable, input.signal);
+    return {
+      workspace: await this.workspaceGraph.workspaceForScope({
+        scopeId: input.scopeId,
+        access: "write",
+        signal: input.signal,
+      }),
+    };
   }
 
   async forkScopes(input: {
@@ -304,104 +229,13 @@ implements ProposalCodingPhysicalBoundary {
     childScopes: Array<{ scopeId: string; laneKey?: string }>;
     signal: AbortSignal;
   }): Promise<void> {
-    if (input.childScopes.length < 1) return;
-    await this.workspaceForScope({
-      state: input.state,
-      writable: input.writable,
-      scopeId: input.parentScopeId,
+    await this.openRootWorkspace(input.writable, input.signal);
+    await this.workspaceGraph.fork({
+      operationId: input.operationId,
+      parentScopeId: input.parentScopeId,
+      childScopes: input.childScopes,
       signal: input.signal,
     });
-    const checkpoint = await this.checkpointForScope({
-      state: input.state,
-      operationId: `${input.operationId}:fork`,
-      scopeId: input.parentScopeId,
-      signal: input.signal,
-    });
-    const existingFork = this.forkCheckpoints.get(input.operationId);
-    if (
-      existingFork
-      && stableJson(existingFork) !== stableJson(checkpoint)
-    ) {
-      throw new Error("Workflow fork checkpoint changed identity");
-    }
-    this.forkCheckpoints.set(input.operationId, checkpoint);
-    this.options.runDatabase.updateScopeWorkspaceState({
-      scopeId: input.parentScopeId,
-      state: "dormant",
-      at: checkpoint.createdAt,
-    });
-    for (const child of input.childScopes) {
-      const existing = this.branchWorkspaces.get(child.scopeId);
-      if (existing) {
-        if (existing.forkCheckpointId !== checkpoint.checkpointId) {
-          throw new Error(
-            `Workflow branch ${child.scopeId} changed fork checkpoint`,
-          );
-        }
-        await this.validateMutableRoots(existing.roots, input.signal);
-        continue;
-      }
-      const objectId = `obj_${stableHash({
-        format: "pi-workflow-branch-workspace",
-        transitionId: input.state.reservation.transitionId,
-        operationId: input.operationId,
-        scopeId: child.scopeId,
-        laneKey: child.laneKey ?? null,
-        forkCheckpointId: checkpoint.checkpointId,
-      }).slice(7, 39)}`;
-      const roots = await Promise.all(checkpoint.roots.map(async root => ({
-        semanticPath: root.semanticPath,
-        objectParent: root.objectParent,
-        projectRelative: root.projectRelative,
-        path: path.join(root.objectParent, objectId),
-        inspection: await mutableSnapshotOrRecover({
-          helper: this.helper,
-          sourcePath: root.path,
-          parentPath: root.objectParent,
-          name: objectId,
-          expectedSource: root.inspection,
-          signal: input.signal,
-        }),
-      })));
-      const branch: BranchWorkspaceRuntime = {
-        scopeId: child.scopeId,
-        objectId,
-        roots,
-        agentView: await this.createScopedWorkspaceView(
-          objectId,
-          roots,
-          `branch-${child.scopeId.slice(-16)}`,
-          input.signal,
-        ),
-        forkCheckpointId: checkpoint.checkpointId,
-      };
-      this.branchWorkspaces.set(child.scopeId, branch);
-      const branchAuthorityHash = stableHash({
-        format: "pi-workflow-branch-workspace-authority",
-        scopeId: child.scopeId,
-        objectId,
-        roots: roots.map(root => ({
-          semanticPath: root.semanticPath,
-          authority: btrfsPhysicalAuthority(root.inspection),
-        })),
-      });
-      const existingWorkspace = this.options.runDatabase
-        .readScopeWorkspace(child.scopeId);
-      const branchCreatedAt = existingWorkspace?.createdAt
-        ?? this.timestamp();
-      this.options.runDatabase.recordScopeWorkspace({
-        scopeId: child.scopeId,
-        objectId,
-        forkCheckpointId: checkpoint.checkpointId,
-        ...(existingWorkspace?.currentCheckpointId
-          ? { currentCheckpointId: existingWorkspace.currentCheckpointId }
-          : {}),
-        state: "mutable",
-        authorityHash: branchAuthorityHash,
-        createdAt: branchCreatedAt,
-        updatedAt: existingWorkspace?.updatedAt ?? branchCreatedAt,
-      });
-    }
   }
 
   async joinScopes(input: {
@@ -409,79 +243,7 @@ implements ProposalCodingPhysicalBoundary {
     childScopeIds: string[];
     signal: AbortSignal;
   }): Promise<void> {
-    const forkCheckpoint = this.forkCheckpoints.get(input.operationId);
-    if (!forkCheckpoint) {
-      throw new Error(
-        `Workflow join ${input.operationId} lacks its fork checkpoint`,
-      );
-    }
-    for (const scopeId of input.childScopeIds) {
-      const branch = this.branchWorkspaces.get(scopeId);
-      if (!branch) {
-        throw new Error(`Workflow join lost branch ${scopeId}`);
-      }
-      await this.validateMutableRoots(branch.roots, input.signal);
-      const scope = this.options.runDatabase.readScope(scopeId);
-      const terminalOperation = this.options.runDatabase
-        .readTerminalOperation(scopeId);
-      const workspace = this.options.runDatabase.readScopeWorkspace(scopeId);
-      const terminal = workspace?.currentCheckpointId
-        ? this.options.runDatabase.readPhysicalWorkspaceCheckpoint(
-            workspace.currentCheckpointId,
-          )
-        : undefined;
-      const checkpointOperation = terminal
-        ? this.options.runDatabase.readOperation(
-            terminal.ownerOperationId,
-          )
-        : undefined;
-      if (
-        !scope
-        || scope.status !== "completed"
-        || !terminalOperation
-        || terminalOperation.status !== "completed"
-        || !terminal
-        || !checkpointOperation
-        || terminal.scopeId !== scopeId
-        || checkpointOperation.scopeId !== scopeId
-        || checkpointOperation.cursor > terminalOperation.cursor
-      ) {
-        throw new Error(
-          `Workflow join lane ${scopeId} lacks its terminal checkpoint`,
-        );
-      }
-      const operation = this.options.runDatabase.readOperation(
-        input.operationId,
-      );
-      if (!operation) {
-        throw new Error("Workflow join operation disappeared");
-      }
-      this.options.runDatabase.recordWorkspaceEdge({
-        edgeId: `edge_${stableHash({
-          format: "pi-workflow-join-evidence-edge",
-          operationId: input.operationId,
-          parentScopeId: operation.scopeId,
-          childScopeId: scopeId,
-          checkpointId: terminal.checkpointId,
-        }).slice(7, 39)}`,
-        kind: "join-evidence",
-        operationId: input.operationId,
-        parentScopeId: operation.scopeId,
-        childScopeId: scopeId,
-        sourceCheckpointId: terminal.checkpointId,
-        createdAt: terminal.createdAt,
-      });
-    }
-    const operation = this.options.runDatabase.readOperation(
-      input.operationId,
-    );
-    if (!operation) throw new Error("Workflow join operation disappeared");
-    this.options.runDatabase.resumeScopeWorkspaceAtJoin({
-      scopeId: operation.scopeId,
-      operationId: input.operationId,
-      forkCheckpointId: forkCheckpoint.checkpointId,
-      at: this.timestamp(),
-    });
+    await this.workspaceGraph.join(input);
   }
 
   async recoverWorkspaceGraph(input: {
@@ -489,73 +251,8 @@ implements ProposalCodingPhysicalBoundary {
     writable: WorkflowProposalBtrfsObject;
     signal: AbortSignal;
   }): Promise<void> {
-    const run = this.options.runDatabase.readRun();
-    await this.workspaceForScope({
-      ...input,
-      scopeId: run.rootScopeId,
-    });
-    const scopes = this.options.runDatabase.listScopes();
-    const byOwner = new Map<string, typeof scopes>();
-    for (const scope of scopes) {
-      if (!scope.ownerOperationId) continue;
-      const owned = byOwner.get(scope.ownerOperationId) ?? [];
-      owned.push(scope);
-      byOwner.set(scope.ownerOperationId, owned);
-    }
-    const operations = this.options.runDatabase.listOperations();
-    for (const operation of operations) {
-      if (operation.kind !== "parallel" && operation.kind !== "map") {
-        continue;
-      }
-      const children = byOwner.get(operation.operationId) ?? [];
-      if (!children.length) continue;
-      await this.forkScopes({
-        ...input,
-        operationId: operation.operationId,
-        parentScopeId: operation.scopeId,
-        childScopes: children.map(scope => ({
-          scopeId: scope.scopeId,
-          laneKey: scope.laneKey,
-        })),
-      });
-      await this.joinScopes({
-        operationId: operation.operationId,
-        childScopeIds: children.map(scope => scope.scopeId),
-        signal: input.signal,
-      });
-    }
-    for (const operation of operations) {
-      if (
-        !operation.result
-        || typeof operation.result !== "object"
-        || Array.isArray(operation.result)
-        || !("checkpoint" in operation.result)
-      ) {
-        continue;
-      }
-      const checkpoint = (
-        operation.result as Record<string, unknown>
-      ).checkpoint;
-      if (checkpoint) {
-        await this.restoreExperimentCheckpoint(
-          checkpoint,
-          input.state,
-          input.signal,
-        );
-      }
-    }
-    for (const operation of operations) {
-      if (operation.kind !== "parallel" && operation.kind !== "map") {
-        continue;
-      }
-      const children = byOwner.get(operation.operationId) ?? [];
-      if (!children.length) continue;
-      await this.joinScopes({
-        operationId: operation.operationId,
-        childScopeIds: children.map(scope => scope.scopeId),
-        signal: input.signal,
-      });
-    }
+    await this.openRootWorkspace(input.writable, input.signal);
+    await this.workspaceGraph.recover({ signal: input.signal });
   }
 
   async checkpointAgent(input: {
@@ -563,254 +260,62 @@ implements ProposalCodingPhysicalBoundary {
     operationId: string;
     scopeId: string;
     signal: AbortSignal;
-  }): Promise<ProposalExperimentCheckpoint> {
-    return await this.checkpointForScope(input);
+  }): Promise<WorkflowWorkspaceCheckpoint> {
+    return await this.workspaceGraph.checkpoint({
+      operationId: input.operationId,
+      scopeId: input.scopeId,
+      signal: input.signal,
+    });
   }
 
   async checkpointExperiment(input: {
     state: ProposalTransitionState;
     operationId: string;
     signal: AbortSignal;
-  }): Promise<ProposalExperimentCheckpoint> {
-    return await this.checkpointForScope({
-      ...input,
+  }): Promise<WorkflowWorkspaceCheckpoint> {
+    return await this.workspaceGraph.checkpoint({
+      operationId: input.operationId,
       scopeId: this.options.runDatabase.readRun().rootScopeId,
-    });
-  }
-
-  private async checkpointForScope(input: {
-    state: ProposalTransitionState;
-    operationId: string;
-    scopeId: string;
-    signal: AbortSignal;
-  }): Promise<ProposalExperimentCheckpoint> {
-    const existing = [...this.experimentCheckpoints.values()].find(
-      checkpoint => checkpoint.operationId === input.operationId,
-    );
-    if (existing) {
-      return await this.restoreExperimentCheckpoint(
-        existing,
-        input.state,
-        input.signal,
-      );
-    }
-    const objectId = `obj_${stableHash({
-      format: "pi-workflow-proposal-experiment-object",
-      transitionId: input.state.reservation.transitionId,
-      operationId: input.operationId,
-      scopeId: input.scopeId,
-    }).slice(7, 39)}`;
-    const checkpoint = await this.captureExperimentCheckpoint({
-      state: input.state,
-      operationId: input.operationId,
-      objectId,
-      scopeId: input.scopeId,
       signal: input.signal,
     });
-    this.experimentCheckpoints.set(
-      checkpoint.checkpointId,
-      checkpoint,
-    );
-    this.persistWorkspaceCheckpoint(checkpoint);
-    return structuredClone(checkpoint);
   }
 
   async restoreExperimentCheckpoint(
     value: unknown,
-    state: ProposalTransitionState,
+    _state: ProposalTransitionState,
     signal: AbortSignal,
-  ): Promise<ProposalExperimentCheckpoint> {
-    const checkpoint = normalizeExperimentCheckpoint(value);
-    const expectedObjectId = `obj_${stableHash({
-      format: "pi-workflow-proposal-experiment-object",
-      transitionId: checkpoint.transitionId,
-      operationId: checkpoint.operationId,
-      scopeId: checkpoint.scopeId,
-    }).slice(7, 39)}`;
-    const expectedRoots = [
-      {
-        semanticPath: ".",
-        objectParent: this.options.project.storage.treesDir,
-        projectRelative: this.options.project.projectRelative,
-      },
-      ...this.options.project.auxiliaryRoots.map(root => ({
-        semanticPath: root.semanticPath,
-        objectParent: root.objects.treesDir,
-        projectRelative: root.projectRelative,
-      })),
-    ];
-    const transition = this.options.project.database
-      .readProposalTransition(checkpoint.transitionId);
-    const expectedCheckpointId = `checkpoint_${stableHash({
-      format: "pi-workflow-proposal-experiment-checkpoint",
-      transitionId: checkpoint.transitionId,
-      operationId: checkpoint.operationId,
-      objectId: checkpoint.objectId,
-      scopeId: checkpoint.scopeId,
-    }).slice(7, 39)}`;
-    if (
-      !transition
-      || checkpoint.transitionId !== state.reservation.transitionId
-      || stableJson(transition.reservation)
-        !== stableJson(state.reservation)
-      || transition.reservation.source.objectId
-        !== this.options.project.accepted.objectId
-      || checkpoint.objectId !== expectedObjectId
-      || checkpoint.checkpointId !== expectedCheckpointId
-      || checkpoint.roots.length !== expectedRoots.length
-      || checkpoint.roots.some((root, index) => {
-        const expected = expectedRoots[index];
-        const expectedReceiptHash = stableHash({
-          format: "pi-workflow-proposal-experiment-root",
-          transitionId: checkpoint.transitionId,
-          semanticPath: root.semanticPath,
-          objectId: checkpoint.objectId,
-          authorityHash: root.authorityHash,
-        });
-        return !expected
-          || root.semanticPath !== expected.semanticPath
-          || root.objectParent !== expected.objectParent
-          || root.projectRelative !== expected.projectRelative
-          || root.receiptHash !== expectedReceiptHash;
-      })
-    ) {
-      throw new Error(
-        "Proposal experiment checkpoint names caller-controlled storage",
-      );
-    }
-    const existing = this.experimentCheckpoints.get(
-      checkpoint.checkpointId,
-    );
-    if (
-      existing
-      && stableJson(existing) !== stableJson(checkpoint)
-    ) {
-      throw new Error("Proposal experiment checkpoint changed identity");
-    }
-    const rootScopeId = this.options.runDatabase.readRun().rootScopeId;
-    const writableRoots = checkpoint.scopeId === rootScopeId
-      || this.branchWorkspaces.has(checkpoint.scopeId)
-      ? await this.mutableWorkspaceRoots(
-          state,
-          checkpoint.scopeId,
-          signal,
-        )
-      : [];
-    for (const root of checkpoint.roots) {
-      signal.throwIfAborted();
-      const inspected = await this.helper.inspect(root.path, signal);
-      const writable = writableRoots.find(candidate =>
-        candidate.semanticPath === root.semanticPath);
-      if (
-        !inspected.readOnly
-        || stableJson(inspected) !== stableJson(root.inspection)
-        || stableHash(btrfsPhysicalAuthority(inspected))
-          !== root.authorityHash
-        || (
-          writable
-          && inspected.parentUuid
-            !== writable.inspection.subvolumeUuid
-        )
-      ) {
-        throw new Error(
-          `Proposal experiment checkpoint ${checkpoint.checkpointId} changed physical authority`,
-        );
-      }
-    }
-    this.experimentCheckpoints.set(
-      checkpoint.checkpointId,
-      checkpoint,
-    );
-    this.persistWorkspaceCheckpoint(checkpoint);
-    return structuredClone(checkpoint);
-  }
-
-  private persistWorkspaceCheckpoint(
-    checkpoint: ProposalExperimentCheckpoint,
-  ): void {
-    const ownerOperationId = checkpoint.operationId.replace(
-      /:(?:fork|verification)$/u,
-      "",
-    );
-    this.options.runDatabase.recordPhysicalWorkspaceCheckpoint({
-      checkpointId: checkpoint.checkpointId,
-      ownerOperationId,
-      operationId: checkpoint.operationId,
-      scopeId: checkpoint.scopeId,
-      objectId: checkpoint.objectId,
-      transitionId: checkpoint.transitionId,
-      stateHash: checkpoint.stateHash,
-      inventoryHash: checkpoint.inventoryHash,
-      changedPaths: checkpoint.changedPaths,
-      createdAt: checkpoint.createdAt,
-      checkpointHash: checkpoint.checkpointHash,
-      roots: checkpoint.roots.map(root => ({
-        semanticPath: root.semanticPath,
-        objectParent: root.objectParent,
-        projectRelative: root.projectRelative,
-        objectPath: root.path,
-        inspection:
-          structuredClone(root.inspection) as unknown as import("../types.js")
-            .JsonObject,
-        authorityHash: root.authorityHash,
-        receiptHash: root.receiptHash,
-      })),
-    });
+  ): Promise<WorkflowWorkspaceCheckpoint> {
+    return await this.workspaceGraph.restoreCheckpoint(value, signal);
   }
 
   async experimentCheckpointView(
-    checkpointValue: ProposalExperimentCheckpoint,
+    checkpointValue: WorkflowWorkspaceCheckpoint,
     state: ProposalTransitionState,
     signal: AbortSignal,
   ): Promise<{ root: string; cwd: string }> {
-    const checkpoint = await this.restoreExperimentCheckpoint(
+    await this.restoreExperimentCheckpoint(
       checkpointValue,
       state,
       signal,
     );
-    let view = this.experimentViews.get(checkpoint.checkpointId);
-    if (!view) {
-      const [primary, ...auxiliary] = checkpoint.roots;
-      if (!primary || primary.semanticPath !== ".") {
-        throw new Error("Proposal experiment checkpoint lacks primary root");
-      }
-      view = await createWorkflowProjectPrefixView({
-        runId: this.options.runDatabase.readRun().runId,
-        viewSuffix: `experiment-${checkpoint.checkpointId.slice(-16)}`,
-        objectParent: primary.objectParent,
-        objectId: checkpoint.objectId,
-        projectRelative: primary.projectRelative,
-        cwdRelative: this.options.project.cwdRelative,
-        inspection: primary.inspection,
-        helperPath: path.join(
-          this.nativeRoot,
-          "native",
-          "workflow-idmap-mount",
-        ),
-        auxiliaryRoots: auxiliary.map(root => ({
-          semanticPath: root.semanticPath,
-          objectParent: root.objectParent,
-          objectId: checkpoint.objectId,
-          projectRelative: root.projectRelative,
-          inspection: root.inspection,
-        })),
-        signal,
-      });
-      this.experimentViews.set(checkpoint.checkpointId, view);
-    }
-    return { root: view.root, cwd: view.cwd };
+    return await this.workspaceGraph.checkpointView(
+      checkpointValue,
+      signal,
+    );
   }
 
   async restoreExperiment(input: {
     state: ProposalTransitionState;
-    reference: ProposalExperimentCheckpoint;
-    candidate: ProposalExperimentCheckpoint;
+    reference: WorkflowWorkspaceCheckpoint;
+    candidate: WorkflowWorkspaceCheckpoint;
     writePaths: readonly string[];
     operationId: string;
     signal: AbortSignal;
   }): Promise<{ stateHash: string; receiptHash: string }> {
-    const runtime = this.directRuntime;
-    if (!runtime) {
+    if (
+      !this.workspaceGraph.rootObjectId
+      || !this.workspaceGraph.rootGenerationId
+    ) {
       throw new Error("Proposal experiment restore lacks mutable W");
     }
     const reference = await this.restoreExperimentCheckpoint(
@@ -823,317 +328,22 @@ implements ProposalCodingPhysicalBoundary {
       input.state,
       input.signal,
     );
-    const paths = experimentRestorePaths(
-      reference,
-      candidate,
-      normalizeExperimentWritePaths(input.writePaths),
-    );
-    const view = await this.experimentCheckpointView(
-      reference,
-      input.state,
-      input.signal,
-    );
-    const token = stableHash({
-      format: "pi-workflow-proposal-experiment-restore",
-      operationId: input.operationId,
-      checkpointHash: reference.checkpointHash,
-      candidateHash: candidate.checkpointHash,
-      paths,
-    }).slice(7, 39);
-    const archiveParent = path.join(
-      "/var/tmp",
-      `pi-workflow-experiment-${
-        input.state.reservation.transitionId.slice("transition_".length)
-      }`,
-    );
-    if (paths.length > 0) {
-      const archive = path.join(archiveParent, `${token}.tar`);
-      await prepareExperimentArchiveDirectory(archiveParent);
-      try {
-        await createExperimentArchive(
-          view.root,
-          archive,
-          paths,
-          input.signal,
-        );
-        const workspace = producerRuntime(
-          runtime,
-          this.options.project,
-        ).workspace;
-        for (const semanticPath of paths) {
-          await fs.promises.rm(
-            path.join(workspace.root, ...semanticPath.split("/")),
-            { recursive: true, force: true },
-          );
-        }
-        await runCheckedProcess(
-          "/usr/bin/tar",
-          [
-            "--extract",
-            "--file",
-            archive,
-            "--directory",
-            workspace.root,
-            "--no-same-owner",
-            "--xattrs",
-            "--acls",
-          ],
-          input.signal,
-        );
-      } finally {
-        await fs.promises.rm(archiveParent, {
-          recursive: true,
-          force: true,
-        });
-      }
-    }
-
-    const verification = await this.captureExperimentCheckpoint({
-      state: input.state,
-      operationId: `${input.operationId}:verification`,
-      objectId: `obj_${stableHash({
-        format: "pi-workflow-proposal-experiment-restore-verification",
-        operationId: input.operationId,
-      }).slice(7, 39)}`,
-      scopeId: this.options.runDatabase.readRun().rootScopeId,
-      signal: input.signal,
-    });
-    let verificationHash: string;
-    try {
-      if (
-        stableJson(verification.changedPaths)
-          !== stableJson(reference.changedPaths)
-        || verification.stateHash !== reference.stateHash
-      ) {
-        throw new Error(
-          "Host restore verification differs from best experiment state",
-        );
-      }
-      verificationHash = verification.checkpointHash;
-    } finally {
-      await this.retireExperimentCheckpoint(
-        verification,
-        input.signal,
-      );
-    }
+    // writePaths admits the experiment's mutation scope. It never limits
+    // rollback: replacement always derives every accepted checkpoint root.
+    normalizeExperimentWritePaths(input.writePaths);
     const rootScopeId = this.options.runDatabase.readRun().rootScopeId;
-    const restoredAt = this.timestamp();
-    this.options.runDatabase.restoreScopeWorkspaceCheckpoint({
-      scopeId: rootScopeId,
-      operationId: input.operationId,
-      sourceCheckpointId: candidate.checkpointId,
-      targetCheckpointId: reference.checkpointId,
-      at: restoredAt,
-    });
+    const restored = await this.workspaceGraph
+      .replaceScopeWorkspaceFromCheckpoint({
+        scopeId: rootScopeId,
+        operationId: input.operationId,
+        sourceCheckpointId: candidate.checkpointId,
+        targetCheckpointId: reference.checkpointId,
+        signal: input.signal,
+      });
     return {
-      stateHash: reference.stateHash,
-      receiptHash: stableHash({
-        format: "pi-workflow-proposal-experiment-restore-receipt",
-        operationId: input.operationId,
-        referenceHash: reference.checkpointHash,
-        candidateHash: candidate.checkpointHash,
-        verificationHash,
-        paths,
-      }),
+      stateHash: restored.stateHash,
+      receiptHash: restored.receiptHash,
     };
-  }
-
-  private async captureExperimentCheckpoint(input: {
-    state: ProposalTransitionState;
-    operationId: string;
-    objectId: string;
-    scopeId: string;
-    signal: AbortSignal;
-  }): Promise<ProposalExperimentCheckpoint> {
-    assertPrivilegedProposalBoundary();
-    const mutableRoots = await this.mutableWorkspaceRoots(
-      input.state,
-      input.scopeId,
-      input.signal,
-    );
-    const roots: ProposalExperimentCheckpointRoot[] = [];
-    try {
-      for (const mutable of mutableRoots) {
-        const inspection = await snapshotOrRecover({
-          helper: this.helper,
-          sourcePath: mutable.path,
-          parentPath: mutable.objectParent,
-          name: input.objectId,
-          expectedSource: mutable.inspection,
-          signal: input.signal,
-        });
-        roots.push(experimentRoot({
-          semanticPath: mutable.semanticPath,
-          objectParent: mutable.objectParent,
-          projectRelative: mutable.projectRelative,
-          objectId: input.objectId,
-          inspection,
-          transitionId: input.state.reservation.transitionId,
-        }));
-      }
-      this.pendingExperimentRoots.set(input.objectId, roots);
-    } catch (error) {
-      if (roots.length) {
-        this.pendingExperimentRoots.set(input.objectId, roots);
-        await this.retireExperimentRoots(
-          input.objectId,
-          roots,
-        ).catch(() => undefined);
-      }
-      throw error;
-    }
-    try {
-      const manifest = await readManifest(
-        path.join(this.nativeRoot, "native", "proposal-inventory.json"),
-      );
-      const directory = await storageDirectory(path.join(
-        this.options.project.evidenceRoot,
-        "experiment-inventory",
-        input.state.reservation.transitionId,
-        input.objectId,
-      ));
-      const collected = [];
-      for (const root of roots) {
-        const source = root.semanticPath === "."
-          ? {
-              objectId: input.state.reservation.source.objectId,
-              path: this.options.project.accepted.physicalPath,
-              authority: physicalAuthority(
-                this.options.project.accepted.authority,
-                true,
-              ),
-              receiptHash: input.state.reservation.source.receiptHash,
-            }
-          : (() => {
-              const auxiliary = this.options.project.auxiliaryRoots.find(
-                candidate =>
-                  candidate.semanticPath === root.semanticPath,
-              );
-              if (!auxiliary) {
-                throw new Error(
-                  `Unknown experiment auxiliary root ${root.semanticPath}`,
-                );
-              }
-              return {
-                objectId: auxiliary.source.objectId,
-                path: auxiliary.source.path,
-                authority: btrfsPhysicalAuthority(
-                  auxiliary.source.inspection,
-                ),
-                receiptHash: auxiliary.source.receiptHash,
-              };
-            })();
-        collected.push(await this.collectInventoryRoot({
-          state: input.state,
-          source,
-          proposal: {
-            objectId: input.objectId,
-            path: root.path,
-            inspection: root.inspection,
-            receiptHash: root.receiptHash,
-          },
-          projectRelative: root.projectRelative,
-          semanticPrefix: root.semanticPath,
-          directory,
-          manifest,
-          signal: input.signal,
-        }));
-      }
-      const createdAt = this.timestamp();
-      const observed = mergeRootInventories(
-        input.state.reservation.transitionId,
-        input.state.reservation.source.objectId,
-        input.objectId,
-        collected,
-        createdAt,
-      );
-      const body = {
-        format:
-          "pi-workflow-proposal-experiment-checkpoint" as const,
-        checkpointId: `checkpoint_${stableHash({
-          format: "pi-workflow-proposal-experiment-checkpoint",
-          transitionId: input.state.reservation.transitionId,
-          operationId: input.operationId,
-          objectId: input.objectId,
-          scopeId: input.scopeId,
-        }).slice(7, 39)}`,
-        operationId: input.operationId,
-        scopeId: input.scopeId,
-        objectId: input.objectId,
-        transitionId: input.state.reservation.transitionId,
-        stateHash: stableHash(observed.inventory.entries),
-        inventoryHash: observed.inventory.inventoryHash,
-        changedPaths: normalizeExperimentChangedPaths(
-          observed.inventory.entries.map(entry => entry.path),
-        ),
-        roots,
-        createdAt,
-      };
-      return normalizeExperimentCheckpoint({
-        ...body,
-        checkpointHash: stableHash(body),
-      });
-    } catch (error) {
-      await this.retireExperimentRoots(
-        input.objectId,
-        roots,
-      ).catch(() => undefined);
-      throw error;
-    }
-  }
-
-  private async retireExperimentCheckpoint(
-    checkpoint: ProposalExperimentCheckpoint,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    const view = this.experimentViews.get(checkpoint.checkpointId);
-    if (view) {
-      await view.close();
-      this.experimentViews.delete(checkpoint.checkpointId);
-    }
-    await this.retireExperimentRoots(
-      checkpoint.objectId,
-      checkpoint.roots,
-      signal,
-    );
-    this.experimentCheckpoints.delete(checkpoint.checkpointId);
-  }
-
-  private async retireExperimentRoots(
-    objectId: string,
-    roots: readonly ProposalExperimentCheckpointRoot[],
-    signal?: AbortSignal,
-  ): Promise<void> {
-    const physical = await (
-      this.physicalClient ??= WorkflowPrivilegedPhysicalClient.open(
-        this.nativeRoot,
-      )
-    );
-    for (const root of roots) {
-      const target = path.join(root.objectParent, objectId);
-      try {
-        await fs.promises.lstat(target);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-        throw error;
-      }
-      const inspection = await this.helper.inspect(target, signal);
-      if (
-        !inspection.readOnly
-        || stableJson(inspection) !== stableJson(root.inspection)
-      ) {
-        throw new Error(
-          `Proposal experiment retirement changed ${root.semanticPath} authority`,
-        );
-      }
-      await physical.retireSubvolume({
-        parent: root.objectParent,
-        objectId,
-        inspection,
-        ...(signal ? { signal } : {}),
-      });
-    }
-    this.pendingExperimentRoots.delete(objectId);
   }
 
   async capture(input: {
@@ -1141,21 +351,17 @@ implements ProposalCodingPhysicalBoundary {
     writable: WorkflowProposalBtrfsObject;
     signal: AbortSignal;
   }) {
-    const direct = this.directRuntime;
-    if (
-      !direct
-      || direct.writable.objectId !== input.writable.objectId
-    ) {
+    if (!this.workspaceGraph.rootObjectId) {
       throw new Error(
         "Proposal capture lacks the prepared exact workspace",
       );
     }
-    await direct.agentView.close();
-    this.directRuntime = undefined;
+    await this.workspaceGraph.releaseRootView();
+    const writable = await this.currentProposalWorkspace(input);
     const proposal = await this.options.project.storage.objects
       .createSnapshot({
         binding: input.state.reservation.proposalObject,
-        source: input.writable,
+        source: writable,
         createdAt: this.timestamp(),
         signal: input.signal,
       });
@@ -1598,6 +804,22 @@ implements ProposalCodingPhysicalBoundary {
     if (!projection) {
       throw new Error("Settlement restart lost projection result");
     }
+    const activeWorkspace = await this.currentProposalWorkspace({
+      state: input.state,
+      writable: await this.proposalWritableFromState(
+        input.state,
+        input.signal,
+      ),
+      signal: input.signal,
+    });
+    const originalWritable = input.state.objectReceipts.find(receipt =>
+      receipt.objectId === input.state.reservation.writableObject.objectId);
+    const replacementGeneration = this.options.runDatabase
+      .readWorkspaceGeneration(
+        this.options.runDatabase.readScopeWorkspace(
+          this.options.runDatabase.readRun().rootScopeId,
+        )!.generationId,
+      );
     await new WorkflowProposalSettlementService(
       this.options.project.database,
       new WorkflowProposalBtrfsPhysicalObserver(
@@ -1606,6 +828,19 @@ implements ProposalCodingPhysicalBoundary {
         this.options.now,
       ),
       this.options.now,
+      {
+        objectId: activeWorkspace.objectId,
+        inspection: activeWorkspace.inspection,
+        ...(originalWritable && replacementGeneration?.sourceCheckpointId
+          ? {
+              originalReceiptHash: originalWritable.receiptHash,
+              generationId: replacementGeneration.generationId,
+              authorityHash: replacementGeneration.authorityHash,
+              sourceCheckpointId:
+                replacementGeneration.sourceCheckpointId,
+            }
+          : {}),
+      },
     ).settle({
       transitionId: input.state.reservation.transitionId,
       signal: input.signal,
@@ -1621,19 +856,15 @@ implements ProposalCodingPhysicalBoundary {
     ) {
       throw new Error("Settled proposal live application remains pending");
     }
-    const direct = this.directRuntime;
-    this.directRuntime = undefined;
-    await direct?.agentView.close();
     await this.retireMutableObjects(this.state(
       input.state.reservation.transitionId,
     ), input.signal);
-    this.options.runDatabase.updateScopeWorkspaceState({
-      scopeId: this.options.runDatabase.readRun().rootScopeId,
-      state: "retired",
-      at: this.timestamp(),
+    await this.workspaceGraph.retire({
+      root: true,
+      branches: true,
+      signal: input.signal,
     });
     await this.releaseTreeParent();
-    await this.close();
     return {
       status: application.status,
       changedPaths: application.changedPaths,
@@ -1642,84 +873,33 @@ implements ProposalCodingPhysicalBoundary {
     };
   }
 
-  async close(): Promise<void> {
-    const direct = this.directRuntime;
-    this.directRuntime = undefined;
-    await direct?.agentView.close();
-    for (const checkpoint of [...this.experimentCheckpoints.values()]) {
-      await this.retireExperimentCheckpoint(checkpoint);
-    }
-    for (const [objectId, roots] of this.pendingExperimentRoots) {
-      await this.retireExperimentRoots(objectId, roots);
-    }
-    for (const [scopeId, branch] of this.branchWorkspaces) {
-      await this.validateMutableRoots(
-        branch.roots,
-        new AbortController().signal,
-      );
-      await branch.agentView.close();
-      await this.retireExperimentRoots(
-        branch.objectId,
-        branch.roots.map(root => ({
-          semanticPath: root.semanticPath,
-          objectParent: root.objectParent,
-          projectRelative: root.projectRelative,
-          path: root.path,
-          inspection: root.inspection,
-          authorityHash: stableHash(
-            btrfsPhysicalAuthority(root.inspection),
-          ),
-          receiptHash: stableHash({
-            format: "pi-workflow-branch-root",
-            scopeId,
-            objectId: branch.objectId,
-            semanticPath: root.semanticPath,
-          }),
-        })),
-      );
-      this.options.runDatabase.updateScopeWorkspaceState({
-        scopeId,
-        state: "retired",
-        at: this.timestamp(),
-      });
-      this.branchWorkspaces.delete(scopeId);
-    }
+  async openRootWorkspace(
+    writableObject: WorkflowProposalBtrfsObject,
+    signal: AbortSignal,
+  ): Promise<void> {
+    await this.workspaceGraph.openRootWorkspace({
+      ...await this.describeRootWorkspace(writableObject, signal),
+      signal,
+    });
   }
 
-  private async mutableWorkspaceRoots(
-    state: ProposalTransitionState,
-    scopeId: string,
+  private async describeRootWorkspace(
+    writableObject: WorkflowProposalBtrfsObject,
     signal: AbortSignal,
-  ): Promise<MutableWorkspaceRoot[]> {
-    const rootScopeId = this.options.runDatabase.readRun().rootScopeId;
-    if (scopeId !== rootScopeId) {
-      const branch = this.branchWorkspaces.get(scopeId);
-      if (!branch) {
-        throw new Error(`Workflow scope ${scopeId} lacks mutable roots`);
-      }
-      return await this.validateMutableRoots(branch.roots, signal);
-    }
-    const runtime = this.directRuntime;
-    if (
-      !runtime
-      || runtime.writable.objectId
-        !== state.reservation.writableObject.objectId
-    ) {
-      throw new Error("Workflow root scope lacks exact W");
-    }
+  ) {
     const objects = this.options.project.storage.objects;
-    const roots: MutableWorkspaceRoot[] = [{
+    const roots: WorkflowMutableWorkspaceRoot[] = [{
       semanticPath: ".",
       objectParent: this.options.project.storage.treesDir,
       projectRelative: this.options.project.projectRelative,
-      path: runtime.writable.path,
-      inspection: runtime.writable.inspection,
+      path: writableObject.path,
+      inspection: writableObject.inspection,
     }];
     if (objects instanceof WorkflowCompositeProposalObjectStore) {
       for (const root of objects.auxiliaryRoots) {
         const writable = objects.auxiliaryObject(
           root,
-          runtime.writable.objectId,
+          writableObject.objectId,
         );
         if (!writable || writable.role !== "W" || writable.readOnly) {
           throw new Error(
@@ -1735,113 +915,129 @@ implements ProposalCodingPhysicalBoundary {
         });
       }
     }
-    return await this.validateMutableRoots(roots, signal);
-  }
-
-  private async validateMutableRoots(
-    roots: MutableWorkspaceRoot[],
-    signal: AbortSignal,
-  ): Promise<MutableWorkspaceRoot[]> {
     for (const root of roots) {
-      const inspection = await this.helper.inspect(root.path, signal);
-      if (
-        inspection.readOnly
-        || stableHash(btrfsPhysicalAuthority(inspection))
-          !== stableHash(btrfsPhysicalAuthority(root.inspection))
-      ) {
-        throw new Error(
-          `Mutable workspace root ${root.semanticPath} changed authority`,
-        );
-      }
-      root.inspection = inspection;
+      root.inspection = await this.helper.inspect(root.path, signal);
     }
-    return roots;
-  }
-
-  private async createScopedWorkspaceView(
-    objectId: string,
-    roots: MutableWorkspaceRoot[],
-    suffix: string,
-    signal: AbortSignal,
-  ) {
-    const [primary, ...auxiliary] = roots;
-    if (!primary || primary.semanticPath !== ".") {
-      throw new Error("Scoped workspace lacks its primary root");
-    }
-    return await createWorkflowProjectPrefixView({
-      runId: this.options.runDatabase.readRun().runId,
-      viewSuffix: suffix,
-      objectParent: primary.objectParent,
-      objectId,
-      projectRelative: primary.projectRelative,
-      cwdRelative: this.options.project.cwdRelative,
-      inspection: primary.inspection,
-      access: "read-write",
-      helperPath: path.join(
-        this.nativeRoot,
-        "native",
-        "workflow-idmap-mount",
-      ),
-      auxiliaryRoots: auxiliary.map(root => ({
-        semanticPath: root.semanticPath,
-        objectParent: root.objectParent,
-        objectId,
-        projectRelative: root.projectRelative,
-        inspection: root.inspection,
-      })),
-      signal,
-    });
-  }
-
-  private async createAgentWorkspaceView(
-    state: ProposalTransitionState,
-    writableObject: WorkflowProposalBtrfsObject,
-    signal: AbortSignal,
-  ) {
-    const objects = this.options.project.storage.objects;
-    return await createWorkflowProjectPrefixView({
-      runId: this.options.runDatabase.readRun().runId,
-      viewSuffix: `workspace-${
-        state.reservation.transitionId.slice(
-          "transition_".length,
-          "transition_".length + 16,
-        )
-      }`,
-      objectParent: this.options.project.storage.treesDir,
+    const lineage = this.options.project.database.readAcceptedLineage(
+      this.options.project.projectId,
+    );
+    if (!lineage) throw new Error("Root workspace lost accepted lineage");
+    return {
       objectId: writableObject.objectId,
-      projectRelative: this.options.project.projectRelative,
-      cwdRelative: this.options.project.cwdRelative,
-      inspection: writableObject.inspection,
-      access: "read-write",
-      helperPath: path.join(
-        this.nativeRoot,
-        "native",
-        "workflow-idmap-mount",
-      ),
-      ...(objects instanceof WorkflowCompositeProposalObjectStore
-        ? {
-            auxiliaryRoots: objects.auxiliaryRoots.map(root => {
-              const writable = objects.auxiliaryObject(
-                root,
-                writableObject.objectId,
-              );
-              if (!writable || writable.role !== "W" || writable.readOnly) {
-                throw new Error(
-                  `Auxiliary root ${root.semanticPath} lacks exact W`,
-                );
-              }
-              return {
-                semanticPath: root.semanticPath,
-                objectParent: root.objects.treesDir,
-                objectId: writable.objectId,
-                projectRelative: root.projectRelative,
-                inspection: writable.inspection,
-              };
-            }),
-          }
-        : {}),
+      roots,
+      lineageHash: lineage.lineageHash,
+      mutationHead: writableObject.binding.bindingHash,
+    };
+  }
+
+  private async currentProposalWorkspace(input: {
+    state: ProposalTransitionState;
+    writable: WorkflowProposalBtrfsObject;
+    signal: AbortSignal;
+  }): Promise<WorkflowProposalBtrfsObject> {
+    const rootScopeId = this.options.runDatabase.readRun().rootScopeId;
+    const workspace = this.options.runDatabase.readScopeWorkspace(rootScopeId);
+    const generation = workspace
+      ? this.options.runDatabase.readWorkspaceGeneration(
+          workspace.generationId,
+        )
+      : undefined;
+    if (
+      workspace?.generationId === this.workspaceGraph.rootGenerationId
+      && generation?.sourceCheckpointId === undefined
+    ) {
+      return input.writable;
+    }
+    if (
+      !workspace
+      || !generation
+      || workspace.objectId !== input.state.reservation.writableObject.objectId
+      || generation.objectId !== workspace.objectId
+      || generation.storageName !== workspace.objectId
+      || generation.state !== "active"
+    ) {
+      throw new Error("Proposal capture lost active workspace generation");
+    }
+    const primary = generation.roots[0];
+    if (!primary || primary.semanticPath !== ".") {
+      throw new Error("Proposal capture lacks its primary workspace root");
+    }
+    const inspection = await this.helper.inspect(
+      path.join(primary.objectParent, generation.storageName),
+      input.signal,
+    );
+    const authority = proposalPhysicalAuthority(inspection);
+    const objects = this.options.project.storage.objects;
+    if (objects instanceof WorkflowCompositeProposalObjectStore) {
+      objects.adoptWorkspaceGeneration({
+        binding: input.state.reservation.writableObject,
+        roots: generation.roots.map(root => ({
+          semanticPath: root.semanticPath,
+          inspection: structuredClone(
+            root.inspection,
+          ) as unknown as WorkflowMutableWorkspaceRoot["inspection"],
+        })),
+      });
+    }
+    return {
+      objectId: workspace.objectId,
+      role: "W",
+      authority,
+      authorityHash: proposalPhysicalAuthorityHash(authority),
+      receiptHash: stableHash({
+        format: "pi-workflow-replacement-proposal-source",
+        transitionId: input.state.reservation.transitionId,
+        generationId: generation.generationId,
+        authority,
+      }),
+      readOnly: false,
+      binding: input.state.reservation.writableObject,
+      receipt: input.writable.receipt,
+      inspection,
+      snapshotIoctlErrno: 17,
+      path: path.join(primary.objectParent, generation.storageName),
+    };
+  }
+
+  private async proposalWritableFromState(
+    state: ProposalTransitionState,
+    signal: AbortSignal,
+  ): Promise<WorkflowProposalBtrfsObject> {
+    const binding = state.reservation.writableObject;
+    const receipt = state.objectReceipts.find(entry =>
+      entry.objectId === binding.objectId);
+    if (!receipt) {
+      throw new Error("Proposal W lost its original durable receipt");
+    }
+    const generation = this.options.runDatabase.readScopeWorkspace(
+      this.options.runDatabase.readRun().rootScopeId,
+    );
+    if (!generation) throw new Error("Proposal W lost its workspace scope");
+    if (
+      generation.generationId
+        === this.workspaceGraph.rootGenerationId
+      && generation.authorityHash !== this.options.runDatabase
+        .readWorkspaceGeneration(generation.generationId)?.authorityHash
+    ) {
+      throw new Error("Proposal W changed workspace authority");
+    }
+    const inspection = await this.helper.inspect(
+      this.options.project.storage.objects.objectPath(binding.objectId),
       signal,
-    });
+    );
+    return {
+      objectId: binding.objectId,
+      role: "W",
+      authority: receipt.authority,
+      authorityHash: receipt.authorityHash,
+      receiptHash: receipt.receiptHash,
+      readOnly: false,
+      binding,
+      receipt,
+      inspection,
+      snapshotIoctlErrno: 17,
+      path: this.options.project.storage.objects.objectPath(binding.objectId),
+    };
   }
 
   private verificationProfile(): VerificationProfileSnapshot {
@@ -1944,7 +1140,6 @@ implements ProposalCodingPhysicalBoundary {
     const selection = state.selectionObjects;
     const objectIds = [
       selection?.candidateObject.objectId,
-      state.reservation.writableObject.objectId,
     ].filter((value): value is string => Boolean(value));
     for (const objectId of objectIds) {
       const objects = this.options.project.storage.objects;
@@ -2033,98 +1228,6 @@ class WorkflowAuxiliaryProposalPublisher implements ProposalPublisher {
       auxiliaryRoots,
     });
   }
-}
-
-function producerRuntime(
-  runtime: DirectWorkspaceRuntime,
-  project: WorkflowProposalProjectContext,
-): ProposalCodingProducerRuntime {
-  const lineage = project.database.readAcceptedLineage(project.projectId);
-  if (!lineage) throw new Error("Producer runtime lost accepted lineage");
-  const workspace: Extract<AgentWorkspaceHandle, { mode: "read-write" }> = {
-    mode: "read-write",
-    root: "/workspace",
-    cwd: workerWorkspaceCwd(
-      runtime.agentView.root,
-      runtime.agentView.cwd,
-    ),
-    hostRoot: runtime.agentView.root,
-    hostCwd: runtime.agentView.cwd,
-    authorityHash: runtime.writable.authorityHash,
-    workspace: {
-      kind: "workspace",
-      workspaceId: `workspace_${stableHash({
-        transitionId: runtime.writable.binding.transitionId,
-        objectId: runtime.writable.objectId,
-      }).slice(7, 39)}`,
-      objectId: runtime.writable.objectId,
-      authorityHash: runtime.writable.authorityHash,
-      mutationHead: runtime.writable.binding.bindingHash,
-      lineageHash: lineage.lineageHash,
-      writeScopeHash: stableHash({
-        format: "pi-workflow-proposal-write-scope",
-        transitionId: runtime.writable.binding.transitionId,
-        scope: "complete-W",
-      }),
-    },
-  };
-  return { workspace };
-}
-
-function scopedProducerRuntime(
-  runtime: BranchWorkspaceRuntime,
-  project: WorkflowProposalProjectContext,
-): ProposalCodingProducerRuntime {
-  const lineage = project.database.readAcceptedLineage(project.projectId);
-  if (!lineage) throw new Error("Branch runtime lost accepted lineage");
-  const authorityHash = stableHash(runtime.roots.map(root => ({
-    semanticPath: root.semanticPath,
-    authority: btrfsPhysicalAuthority(root.inspection),
-  })));
-  return {
-    workspace: {
-      mode: "read-write",
-      root: "/workspace",
-      cwd: workerWorkspaceCwd(
-        runtime.agentView.root,
-        runtime.agentView.cwd,
-      ),
-      hostRoot: runtime.agentView.root,
-      hostCwd: runtime.agentView.cwd,
-      authorityHash,
-      workspace: {
-        kind: "workspace",
-        workspaceId: `workspace_${stableHash({
-          scopeId: runtime.scopeId,
-          objectId: runtime.objectId,
-          forkCheckpointId: runtime.forkCheckpointId,
-        }).slice(7, 39)}`,
-        objectId: runtime.objectId,
-        authorityHash,
-        mutationHead: runtime.forkCheckpointId,
-        lineageHash: lineage.lineageHash,
-        writeScopeHash: stableHash({
-          format: "pi-workflow-branch-write-scope",
-          scopeId: runtime.scopeId,
-          objectId: runtime.objectId,
-        }),
-      },
-    },
-  };
-}
-
-function workerWorkspaceCwd(root: string, cwd: string): string {
-  const relative = path.relative(root, cwd);
-  if (
-    relative === ".."
-    || relative.startsWith(`..${path.sep}`)
-    || path.isAbsolute(relative)
-  ) {
-    throw new Error("Proposal workspace cwd escapes its view");
-  }
-  return relative && relative !== "."
-    ? path.posix.join("/workspace", ...relative.split(path.sep))
-    : "/workspace";
 }
 
 function mergeRootInventories(
@@ -2224,240 +1327,6 @@ function objectFromPhysical(
   };
 }
 
-function experimentRoot(input: {
-  semanticPath: string;
-  objectParent: string;
-  projectRelative: string;
-  objectId: string;
-  inspection: WorkflowProposalBtrfsObject["inspection"];
-  transitionId: string;
-}): ProposalExperimentCheckpointRoot {
-  const inspection = {
-    format: input.inspection.format,
-    filesystemUuid: input.inspection.filesystemUuid,
-    metadataUuid: input.inspection.metadataUuid,
-    subvolumeUuid: input.inspection.subvolumeUuid,
-    parentUuid: input.inspection.parentUuid,
-    receivedUuid: input.inspection.receivedUuid,
-    readOnly: input.inspection.readOnly,
-    subvolumeId: input.inspection.subvolumeId,
-    generation: input.inspection.generation,
-    changeTransaction: input.inspection.changeTransaction,
-    creationTransaction: input.inspection.creationTransaction,
-    rootItemFlags: input.inspection.rootItemFlags,
-  };
-  const authorityHash = stableHash(
-    btrfsPhysicalAuthority(inspection),
-  );
-  return {
-    semanticPath: input.semanticPath,
-    objectParent: input.objectParent,
-    projectRelative: input.projectRelative,
-    path: path.join(input.objectParent, input.objectId),
-    inspection,
-    authorityHash,
-    receiptHash: stableHash({
-      format: "pi-workflow-proposal-experiment-root",
-      transitionId: input.transitionId,
-      semanticPath: input.semanticPath,
-      objectId: input.objectId,
-      authorityHash,
-    }),
-  };
-}
-
-async function snapshotOrRecover(input: {
-  helper: BtrfsNativeHelper;
-  sourcePath: string;
-  parentPath: string;
-  name: string;
-  expectedSource: BtrfsSubvolumeInspection;
-  signal: AbortSignal;
-}): Promise<BtrfsSubvolumeInspection> {
-  const target = path.join(input.parentPath, input.name);
-  if (await exists(target)) {
-    const inspection = await input.helper.inspect(target, input.signal);
-    if (
-      !inspection.readOnly
-      || inspection.filesystemUuid
-        !== input.expectedSource.filesystemUuid
-      || inspection.metadataUuid
-        !== input.expectedSource.metadataUuid
-      || inspection.parentUuid
-        !== input.expectedSource.subvolumeUuid
-    ) {
-      throw new Error(
-        `Recovered experiment object ${input.name} changed lineage`,
-      );
-    }
-    return inspection;
-  }
-  return await input.helper.snapshot({
-    sourcePath: input.sourcePath,
-    parentPath: input.parentPath,
-    name: input.name,
-    readOnly: true,
-    expectedSource: input.expectedSource,
-    signal: input.signal,
-  });
-}
-
-async function mutableSnapshotOrRecover(input: {
-  helper: BtrfsNativeHelper;
-  sourcePath: string;
-  parentPath: string;
-  name: string;
-  expectedSource: BtrfsSubvolumeInspection;
-  signal: AbortSignal;
-}): Promise<BtrfsSubvolumeInspection> {
-  const target = path.join(input.parentPath, input.name);
-  if (await exists(target)) {
-    const inspection = await input.helper.inspect(target, input.signal);
-    if (
-      inspection.readOnly
-      || inspection.filesystemUuid
-        !== input.expectedSource.filesystemUuid
-      || inspection.metadataUuid
-        !== input.expectedSource.metadataUuid
-      || inspection.parentUuid
-        !== input.expectedSource.subvolumeUuid
-    ) {
-      throw new Error(
-        `Recovered branch workspace ${input.name} changed lineage`,
-      );
-    }
-    return inspection;
-  }
-  return await input.helper.snapshot({
-    sourcePath: input.sourcePath,
-    parentPath: input.parentPath,
-    name: input.name,
-    readOnly: false,
-    expectedSource: input.expectedSource,
-    signal: input.signal,
-  });
-}
-
-export function normalizeExperimentCheckpoint(
-  input: unknown,
-): ProposalExperimentCheckpoint {
-  const value = record(input);
-  const keys = [
-    "changedPaths",
-    "checkpointHash",
-    "checkpointId",
-    "createdAt",
-    "format",
-    "inventoryHash",
-    "objectId",
-    "operationId",
-    "roots",
-    "scopeId",
-    "stateHash",
-    "transitionId",
-  ];
-  if (
-    Object.keys(value).sort().join("\0") !== keys.sort().join("\0")
-    || value.format
-      !== "pi-workflow-proposal-experiment-checkpoint"
-    || typeof value.checkpointId !== "string"
-    || !/^checkpoint_[a-f0-9]{32}$/u.test(value.checkpointId)
-    || typeof value.objectId !== "string"
-    || !/^obj_[a-f0-9]{32}$/u.test(value.objectId)
-    || typeof value.operationId !== "string"
-    || !/^operation_[a-f0-9]{32}(?::(?:fork|verification))?$/u
-      .test(value.operationId)
-    || typeof value.scopeId !== "string"
-    || !/^scope_[a-f0-9]{32}$/u.test(value.scopeId)
-    || typeof value.transitionId !== "string"
-    || !/^transition_[a-f0-9]{32}$/u.test(value.transitionId)
-    || typeof value.stateHash !== "string"
-    || !/^sha256:[a-f0-9]{64}$/u.test(value.stateHash)
-    || typeof value.inventoryHash !== "string"
-    || !/^sha256:[a-f0-9]{64}$/u.test(value.inventoryHash)
-    || typeof value.checkpointHash !== "string"
-    || !/^sha256:[a-f0-9]{64}$/u.test(value.checkpointHash)
-    || typeof value.createdAt !== "string"
-    || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/u
-      .test(value.createdAt)
-    || !Array.isArray(value.changedPaths)
-    || !Array.isArray(value.roots)
-  ) {
-    throw new TypeError("Proposal experiment checkpoint is invalid");
-  }
-  const changedPaths = normalizeExperimentChangedPaths(
-    value.changedPaths,
-  );
-  const objectId = String(value.objectId);
-  const roots = value.roots.map((entry, index) => {
-    const root = record(entry);
-    const rootKeys = [
-      "authorityHash",
-      "inspection",
-      "objectParent",
-      "path",
-      "projectRelative",
-      "receiptHash",
-      "semanticPath",
-    ];
-    if (
-      Object.keys(root).sort().join("\0")
-        !== rootKeys.sort().join("\0")
-      || typeof root.semanticPath !== "string"
-      || typeof root.objectParent !== "string"
-      || path.resolve(root.objectParent) !== root.objectParent
-      || typeof root.path !== "string"
-      || root.path !== path.join(root.objectParent, objectId)
-      || typeof root.projectRelative !== "string"
-      || typeof root.authorityHash !== "string"
-      || !/^sha256:[a-f0-9]{64}$/u.test(root.authorityHash)
-      || typeof root.receiptHash !== "string"
-      || !/^sha256:[a-f0-9]{64}$/u.test(root.receiptHash)
-      || !root.inspection
-      || typeof root.inspection !== "object"
-      || index === 0 && root.semanticPath !== "."
-    ) {
-      throw new TypeError(
-        "Proposal experiment checkpoint root is invalid",
-      );
-    }
-    return structuredClone(root) as unknown as
-      ProposalExperimentCheckpointRoot;
-  });
-  if (
-    roots.length < 1
-    || roots.length > 33
-    || new Set(roots.map(root => root.semanticPath)).size
-      !== roots.length
-  ) {
-    throw new TypeError(
-      "Proposal experiment checkpoint roots are invalid",
-    );
-  }
-  const body = {
-    format: value.format,
-    checkpointId: value.checkpointId,
-    operationId: value.operationId,
-    scopeId: value.scopeId,
-    objectId: value.objectId,
-    transitionId: value.transitionId,
-    stateHash: value.stateHash,
-    inventoryHash: value.inventoryHash,
-    changedPaths,
-    roots,
-    createdAt: value.createdAt,
-  };
-  if (stableHash(body) !== value.checkpointHash) {
-    throw new TypeError(
-      "Proposal experiment checkpoint hash is invalid",
-    );
-  }
-  return structuredClone({
-    ...body,
-    checkpointHash: value.checkpointHash,
-  }) as ProposalExperimentCheckpoint;
-}
-
 export function normalizeExperimentWritePaths(input: unknown): string[] {
   if (
     !Array.isArray(input)
@@ -2467,21 +1336,6 @@ export function normalizeExperimentWritePaths(input: unknown): string[] {
   ) {
     throw new TypeError(
       "Proposal experiment write paths are invalid",
-    );
-  }
-  return collapseNestedExperimentPaths(
-    sortedExperimentPaths(input as string[]),
-  );
-}
-
-function normalizeExperimentChangedPaths(input: unknown): string[] {
-  if (
-    !Array.isArray(input)
-    || input.length > 100_000
-    || input.some(value => !isExperimentPath(value))
-  ) {
-    throw new TypeError(
-      "Proposal experiment changed paths are invalid",
     );
   }
   return collapseNestedExperimentPaths(
@@ -2511,138 +1365,6 @@ function collapseNestedExperimentPaths(paths: readonly string[]): string[] {
   return paths.filter((value, index) =>
     !paths.slice(0, index).some(parent =>
       value.startsWith(`${parent}/`)));
-}
-
-function experimentRestorePaths(
-  reference: ProposalExperimentCheckpoint,
-  candidate: ProposalExperimentCheckpoint,
-  writePaths: readonly string[],
-): string[] {
-  const paths = collapseNestedExperimentPaths(sortedExperimentPaths([
-    ...reference.changedPaths,
-    ...candidate.changedPaths,
-  ].filter(changed => writePaths.some(allowed =>
-    changed === allowed || changed.startsWith(`${allowed}/`)))));
-  if (
-    paths.length > 4_096
-    || paths.reduce(
-      (bytes, value) => bytes + Buffer.byteLength(value),
-      0,
-    ) > 1024 * 1024
-  ) {
-    throw new Error("Proposal experiment restore exceeds bounded paths");
-  }
-  return paths;
-}
-
-async function prepareExperimentArchiveDirectory(
-  target: string,
-): Promise<void> {
-  try {
-    const [status, real] = await Promise.all([
-      fs.promises.lstat(target),
-      fs.promises.realpath(target),
-    ]);
-    if (
-      !status.isDirectory()
-      || status.isSymbolicLink()
-      || status.uid !== 1_000
-      || status.gid !== 1_000
-      || real !== target
-    ) {
-      throw new Error("Unsafe proposal experiment archive directory");
-    }
-    await fs.promises.rm(target, { recursive: true });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-  await fs.promises.mkdir(target, { mode: 0o700 });
-  const status = await fs.promises.lstat(target);
-  if (
-    !status.isDirectory()
-    || status.isSymbolicLink()
-    || status.uid !== 1_000
-    || status.gid !== 1_000
-    || (status.mode & 0o7777) !== 0o700
-    || await fs.promises.realpath(target) !== target
-  ) {
-    throw new Error("Unsafe proposal experiment archive directory");
-  }
-}
-
-async function createExperimentArchive(
-  root: string,
-  target: string,
-  paths: readonly string[],
-  signal: AbortSignal,
-): Promise<void> {
-  const present: string[] = [];
-  for (const entry of paths) {
-    if (await exists(path.join(root, ...entry.split("/")))) {
-      present.push(entry);
-    }
-  }
-  await runCheckedProcess(
-    "/usr/bin/tar",
-    present.length
-      ? [
-          "--create",
-          "--file",
-          target,
-          "--format=posix",
-          "--xattrs",
-          "--acls",
-          "--directory",
-          root,
-          "--",
-          ...present,
-        ]
-      : [
-          "--create",
-          "--file",
-          target,
-          "--files-from=/dev/null",
-        ],
-    signal,
-  );
-}
-
-async function runCheckedProcess(
-  executable: string,
-  argv: readonly string[],
-  signal?: AbortSignal,
-): Promise<void> {
-  const child = spawn(executable, [...argv], {
-    cwd: "/",
-    stdio: ["ignore", "ignore", "pipe"],
-    env: {
-      PATH: "/usr/bin",
-      LANG: "C.UTF-8",
-      LC_ALL: "C.UTF-8",
-    },
-    ...(signal ? { signal } : {}),
-  });
-  let stderr = Buffer.alloc(0);
-  child.stderr.on("data", chunk => {
-    const remaining = Math.max(0, 64 * 1024 - stderr.length);
-    stderr = Buffer.concat([
-      stderr,
-      Buffer.from(chunk).subarray(0, remaining),
-    ]);
-  });
-  await new Promise<void>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", code => {
-      if (code === 0) resolve();
-      else {
-        reject(new Error(
-          `${path.basename(executable)} failed: ${
-            stderr.toString("utf8").trim()
-          }`,
-        ));
-      }
-    });
-  });
 }
 
 function physicalAuthority(
@@ -2727,16 +1449,6 @@ async function readJson(target: string): Promise<unknown> {
     throw new Error(`Unsafe proposal evidence ${target}`);
   }
   return JSON.parse(await fs.promises.readFile(target, "utf8"));
-}
-
-async function exists(target: string): Promise<boolean> {
-  try {
-    await fs.promises.lstat(target);
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-    throw error;
-  }
 }
 
 function record(value: unknown): Record<string, unknown> {

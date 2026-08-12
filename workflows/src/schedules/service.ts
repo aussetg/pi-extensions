@@ -6,6 +6,10 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { AgentExecutorDescriptor, AgentThinkingLevel } from "../agents/executor.js";
 import { sdkAgentWorkerDescriptor } from "../agents/sdk-descriptor.js";
+import {
+  snapshotAgentResourceModel,
+  type AgentResourceCapsuleModel,
+} from "../agents/resource-capsule.js";
 import type { HostCommandExecutorDescriptor } from "../commands/executor.js";
 import { sandboxedCommandExecutorDescriptor } from "../commands/executor-descriptor.js";
 import {
@@ -14,6 +18,7 @@ import {
 } from "../measurements/environment.js";
 import {
   projectRoot,
+  getAgentDir,
   workflowScheduleInboxRoot,
 } from "../persistence/paths.js";
 import {
@@ -194,6 +199,10 @@ export interface WorkflowScheduleServiceOptions {
 
 interface ScheduleLaunchChoices {
   availableModels: readonly string[];
+  availableModelSnapshots: Readonly<
+    Record<string, AgentResourceCapsuleModel>
+  >;
+  agentDir: string;
   defaultModel?: string;
   thinking: AgentThinkingLevel;
 }
@@ -407,6 +416,10 @@ export class WorkflowScheduleService {
         choices: {
           ...pending.input.choices,
           availableModels: availableModelIds(ctx),
+          availableModelSnapshots: launchChoices(
+            ctx,
+            pending.input.choices.thinking,
+          ).availableModelSnapshots,
         },
       }, ctx));
       if (Date.parse(rebuilt.challenge.nextElapses[0]!) <= Date.parse(now)) {
@@ -912,13 +925,15 @@ export class WorkflowScheduleService {
       ctx.cwd,
       resolved.definition.project,
     );
-    const availableModels = availableModelIds(ctx);
+    const choices = launchChoices(ctx, this.pi.getThinkingLevel());
     return await this.runner.runManual(resolved.scheduleId, {
       validate: async stored => await validateWorkflowScheduleAuthority({
         stored,
         registry: this.registry,
         registryRefreshOptions: this.registryRefreshOptions,
-        availableModels,
+        availableModels: choices.availableModels,
+        availableModelSnapshots: choices.availableModelSnapshots,
+        agentDir: choices.agentDir,
         agentExecutor: this.agentExecutor,
         commandExecutor: this.commandExecutor,
         measurementEnvironment: this.measurementEnvironment,
@@ -978,11 +993,17 @@ export class WorkflowScheduleService {
     const choices = pending.input.action === "replace"
       ? {
           ...pending.input.build.choices,
-          availableModels: availableModelIds(ctx),
+          ...launchChoices(
+            ctx,
+            pending.input.build.choices.thinking,
+          ),
         }
       : {
           ...pending.input.choices,
-          availableModels: availableModelIds(ctx),
+          ...launchChoices(
+            ctx,
+            pending.input.choices.thinking,
+          ),
         };
     let rebuilt: PreparedWorkflowScheduleReplacement;
     try {
@@ -1131,6 +1152,8 @@ export class WorkflowScheduleService {
         registry: this.registry,
         registryRefreshOptions: this.registryRefreshOptions,
         availableModels: choices.availableModels,
+        availableModelSnapshots: choices.availableModelSnapshots,
+        agentDir: choices.agentDir,
         agentExecutor: this.agentExecutor,
         commandExecutor: this.commandExecutor,
         measurementEnvironment: this.measurementEnvironment,
@@ -1276,7 +1299,7 @@ export class WorkflowScheduleService {
       stored,
       registry: this.registry,
       registryRefreshOptions: this.registryRefreshOptions,
-      availableModels: availableModelIds(ctx),
+      ...launchChoices(ctx, this.pi.getThinkingLevel()),
       agentExecutor: this.agentExecutor,
       commandExecutor: this.commandExecutor,
       measurementEnvironment: this.measurementEnvironment,
@@ -1379,6 +1402,8 @@ export class WorkflowScheduleService {
       registry: this.registry,
       registryRefreshOptions: this.registryRefreshOptions,
       availableModels: input.choices.availableModels,
+      availableModelSnapshots: input.choices.availableModelSnapshots,
+      agentDir: input.choices.agentDir,
       agentExecutor: this.agentExecutor,
       commandExecutor: this.commandExecutor,
       measurementEnvironment: this.measurementEnvironment,
@@ -1771,10 +1796,18 @@ function launchChoices(
   thinking: AgentThinkingLevel,
 ): ScheduleLaunchChoices {
   const availableModels = availableModelIds(ctx);
+  const availableModelSnapshots = Object.fromEntries(
+    ctx.modelRegistry.getAvailable().map(model => [
+      `${model.provider}/${model.id}`,
+      snapshotAgentResourceModel(model),
+    ]),
+  );
   const selected = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
   const defaultModel = selected ?? availableModels[0];
   return Object.freeze({
     availableModels: Object.freeze(availableModels),
+    availableModelSnapshots: Object.freeze(availableModelSnapshots),
+    agentDir: getAgentDir(),
     ...(defaultModel ? { defaultModel } : {}),
     thinking,
   });

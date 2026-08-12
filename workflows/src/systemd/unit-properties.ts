@@ -164,7 +164,14 @@ export function unitPropertyAssignments(
       "PrivateDevices=yes",
       "PrivateTmp=yes",
       "ProtectSystem=strict",
-      "ProtectHome=read-only",
+      ...(kind === "agent"
+        ? [
+            "ProtectHome=yes",
+            "ProtectProc=ptraceable",
+            "ProcSubset=pid",
+            "SystemCallFilter=~@mount @privileged ptrace process_vm_readv process_vm_writev",
+          ]
+        : ["ProtectHome=read-only"]),
       "ProtectControlGroups=yes",
       "ProtectKernelTunables=yes",
       "ProtectKernelModules=yes",
@@ -178,6 +185,12 @@ export function unitPropertyAssignments(
       "KeyringMode=private",
       "RemoveIPC=yes",
       `PrivateNetwork=${options.sandbox.network === "private" ? "yes" : "no"}`,
+      ...(kind === "agent"
+        ? [
+            "TemporaryFileSystem=/runtime:ro,mode=0755",
+            "TemporaryFileSystem=/state:rw,mode=0700,uid=1000,gid=1000",
+          ]
+        : []),
       ...nativePathAssignments(
         "InaccessiblePaths",
         options.sandbox.inaccessiblePaths,

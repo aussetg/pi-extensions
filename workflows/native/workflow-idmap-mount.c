@@ -292,10 +292,15 @@ static int validate_physical(
 	if (actual->subvolume.treeid != subvolume_id)
 		return ESTALE;
 	failure_stage = "authority-read-only";
-	const bool expected_read_only =
+	const bool source_read_only =
 		strcmp(role, "proposal") == 0 ||
 		strcmp(role, "inventory") == 0;
-	if (!!(actual->flags & BTRFS_SUBVOL_RDONLY) != expected_read_only)
+	if (strcmp(role, "workspace-read-only") == 0) {
+		if (!!(actual->flags & BTRFS_SUBVOL_RDONLY))
+			return ESTALE;
+		return 0;
+	}
+	if (!!(actual->flags & BTRFS_SUBVOL_RDONLY) != source_read_only)
 		return ESTALE;
 	return 0;
 }
@@ -453,18 +458,23 @@ static int validate_view(
 	const bool provider = strcmp(role, "provider") == 0;
 	const bool inventory = strcmp(role, "inventory") == 0;
 	const bool workspace = strcmp(role, "workspace") == 0;
+	const bool workspace_read_only =
+		strcmp(role, "workspace-read-only") == 0;
 	const uid_t expected_uid =
 		source_status.stx_uid == 0
 			? source_status.stx_uid
-			: provider || inventory || workspace
+			: provider || inventory || workspace ||
+				  workspace_read_only
 				? STORAGE_UID : WRITER_UID;
 	const gid_t expected_gid =
 		source_status.stx_gid == 0
 			? source_status.stx_gid
-			: provider || inventory || workspace
+			: provider || inventory || workspace ||
+				  workspace_read_only
 				? STORAGE_GID : WRITER_GID;
 	const bool expected_read_only =
-		provider || inventory || strcmp(role, "proposal") == 0;
+		provider || inventory || workspace_read_only ||
+		strcmp(role, "proposal") == 0;
 	if (error == 0) {
 		failure_stage = "view-shape";
 		if (source_status.stx_mnt_id == view_status.stx_mnt_id ||
@@ -563,6 +573,7 @@ static int graft_or_inspect(int argc, char **argv, bool create)
 	const char *operation = create ? "graft-prefix" : "inspect-graft";
 	if (argc != 15 ||
 	    (strcmp(argv[2], "workspace") != 0 &&
+	     strcmp(argv[2], "workspace-read-only") != 0 &&
 	     strcmp(argv[2], "inventory") != 0 &&
 	     strcmp(argv[2], "proposal") != 0 &&
 	     strcmp(argv[2], "candidate") != 0) ||
@@ -666,11 +677,15 @@ static int graft_or_inspect(int argc, char **argv, bool create)
 		const bool provider = strcmp(argv[2], "provider") == 0;
 		const bool inventory = strcmp(argv[2], "inventory") == 0;
 		const bool workspace = strcmp(argv[2], "workspace") == 0;
+		const bool workspace_read_only =
+			strcmp(argv[2], "workspace-read-only") == 0;
 		const uid_t view_uid =
-			provider || inventory || workspace
+			provider || inventory || workspace ||
+				workspace_read_only
 				? STORAGE_UID : WRITER_UID;
 		const gid_t view_gid =
-			provider || inventory || workspace
+			provider || inventory || workspace ||
+				workspace_read_only
 				? STORAGE_GID : WRITER_GID;
 		failure_stage = "graft-user-namespace";
 		const int userns = user_namespace(
@@ -692,6 +707,7 @@ static int graft_or_inspect(int argc, char **argv, bool create)
 			struct mount_attr attributes = {
 				.attr_set = MOUNT_ATTR_IDMAP |
 					((provider || inventory ||
+					  workspace_read_only ||
 					  strcmp(argv[2], "proposal") == 0)
 					 ? MOUNT_ATTR_RDONLY : 0),
 				.userns_fd =
@@ -758,6 +774,7 @@ static int create_or_inspect(
 	const int authority_index = prefixed ? 7 : 6;
 	if (argc != (prefixed ? 13 : 12) ||
 	    (strcmp(argv[2], "workspace") != 0 &&
+	     strcmp(argv[2], "workspace-read-only") != 0 &&
 	     strcmp(argv[2], "inventory") != 0 &&
 	     strcmp(argv[2], "proposal") != 0 &&
 	     strcmp(argv[2], "candidate") != 0) ||
@@ -850,11 +867,15 @@ static int create_or_inspect(
 			strcmp(argv[2], "inventory") == 0;
 		const bool workspace =
 			strcmp(argv[2], "workspace") == 0;
+		const bool workspace_read_only =
+			strcmp(argv[2], "workspace-read-only") == 0;
 		const uid_t view_uid =
-			provider || inventory || workspace
+			provider || inventory || workspace ||
+				workspace_read_only
 				? STORAGE_UID : WRITER_UID;
 		const gid_t view_gid =
-			provider || inventory || workspace
+			provider || inventory || workspace ||
+				workspace_read_only
 				? STORAGE_GID : WRITER_GID;
 		const int userns = user_namespace(
 			view_uid, STORAGE_UID, view_gid, STORAGE_GID,
@@ -878,6 +899,7 @@ static int create_or_inspect(
 				.attr_set = MOUNT_ATTR_IDMAP |
 					((strcmp(argv[2], "provider") == 0 ||
 					  strcmp(argv[2], "inventory") == 0 ||
+					  workspace_read_only ||
 					  strcmp(argv[2], "proposal") == 0)
 					 ? MOUNT_ATTR_RDONLY : 0),
 				.userns_fd = (uint64_t)(unsigned int)userns,
@@ -938,6 +960,7 @@ static int detach_view(int argc, char **argv)
 	uint64_t expected_mount = 0;
 	if (argc != 5 ||
 	    (strcmp(argv[2], "workspace") != 0 &&
+	     strcmp(argv[2], "workspace-read-only") != 0 &&
 	     strcmp(argv[2], "inventory") != 0 &&
 	     strcmp(argv[2], "proposal") != 0 &&
 	     strcmp(argv[2], "candidate") != 0) ||

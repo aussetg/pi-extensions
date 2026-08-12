@@ -29,6 +29,7 @@ export const DEFINITION_LIMITS = {
   profileInstructionsScalars: 20_000,
   profileDescriptionScalars: 2_000,
   profileTools: 32,
+  profileExtensions: 16,
   commandProfileFilesPerNamespace: 128,
   commandProfileBytes: 128 * 1024,
   commandProfileArguments: 64,

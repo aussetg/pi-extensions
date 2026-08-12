@@ -21,6 +21,11 @@ const DEFAULT_BACKOFF_MS = Object.freeze([100, 250, 500, 1_000, 2_000, 5_000]);
 
 export interface AgentWorkerCycleExecutor {
   start(request: AgentExecutionRequest, sink: AgentEventSink): Promise<AgentExecutionHandle>;
+  assertQuiescent(request: {
+    runId: string;
+    executionId: string;
+    signal: AbortSignal;
+  }): Promise<void>;
 }
 
 export interface AgentSupervisionStore {
@@ -309,7 +314,7 @@ async function persistedSessionExists(request: AgentExecutionRequest): Promise<b
 }
 
 function hostSessionPath(request: AgentExecutionRequest): string {
-  const runDir = path.dirname(path.resolve(request.protocol.socketPath));
+  const runDir = path.dirname(path.resolve(request.protocol.hostSocketPath));
   const sessionPath = path.resolve(runDir, request.session.piSessionPath);
   const relative = path.relative(runDir, sessionPath);
   if (relative === "" || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {

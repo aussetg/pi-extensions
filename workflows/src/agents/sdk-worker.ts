@@ -32,10 +32,17 @@ import {
   type AgentEvent,
   type AgentExecutionRequest,
   type AgentExecutionResult,
+  type AgentWorkerExecutionRequest,
 } from "./executor.js";
 import { AgentProtocolClient, type AgentWorkerProtocol } from "./sdk-protocol.js";
 import { createSdkSemanticTools } from "./sdk-semantic-tools.js";
 import { createAgentTerminalTools } from "./sdk-tools.js";
+import {
+  AGENT_RESOURCE_CAPSULE_MOUNT,
+  AGENT_RESOURCE_CAPSULE_MODELS,
+  snapshotAgentResourceModel,
+  verifyAgentResourceCapsule,
+} from "./resource-capsule.js";
 
 const TERMINAL_TOOL_NAMES = ["finish_work", "report_progress", "log_result", "publish_artifact"] as const;
 const BUILTIN_TOOL_NAMES = new Set([
@@ -75,10 +82,8 @@ interface WorkerSession {
 
 export interface SdkAgentWorkerConfig {
   runDir: string;
-  agentDir?: string;
-  credentialMode?: "read-only-snapshot";
   resultPath?: string;
-  request: AgentExecutionRequest;
+  request: AgentWorkerExecutionRequest;
 }
 
 export interface SdkAgentWorkerDependencies {
@@ -86,7 +91,10 @@ export interface SdkAgentWorkerDependencies {
     session: WorkerSession;
     extensionsResult: { extensions: unknown[]; errors: unknown[] };
   }>;
-  resolveModel?: (request: AgentExecutionRequest, agentDir: string) => SdkModel;
+  resolveModel?: (
+    request: AgentExecutionRequest,
+    capsuleRoot: string,
+  ) => SdkModel;
   openSessionManager?: (runDir: string, request: AgentExecutionRequest) => SessionManager;
   protocol?: AgentWorkerProtocol;
   semanticTools?: ToolDefinition[];
@@ -99,48 +107,57 @@ const RESERVED_WORKER_EXTENSION_TOOLS = new Set([
 ]);
 
 /**
- * Load the same trusted project/user extensions as Pi while keeping skills,
- * prompts, themes, context discovery, and the workflow launcher itself out of
- * a child worker. Extension selection will become an explicit profile policy;
- * for now every enabled extension except this one is passed through.
+ * Load exactly the immutable capsule entrypoints. There is no settings,
+ * package, project, or global extension discovery inside the worker.
  */
 export async function createWorkerResourceLoader(input: {
   cwd: string;
-  agentDir: string;
+  capsuleRoot: string;
+  capsuleHash: string;
   systemPrompt: string;
 }): Promise<ResourceLoader> {
   if (!input.systemPrompt.trim()) {
     throw new TypeError("Agent system prompt is empty");
   }
   const cwd = path.resolve(input.cwd);
-  const agentDir = path.resolve(input.agentDir);
-  const workflowExtensionRoot = path.join(
-    agentDir,
-    "extensions",
-    "workflows",
+  const capsuleRoot = path.resolve(input.capsuleRoot);
+  const manifest = await verifyAgentResourceCapsule(
+    capsuleRoot,
+    input.capsuleHash,
   );
-  const discoverySettings = SettingsManager.create(cwd, agentDir);
-  discoverySettings.setProjectTrusted(true);
+  const settings = SettingsManager.inMemory({}, {
+    projectTrusted: false,
+  });
   const loader = new DefaultResourceLoader({
     cwd,
-    agentDir,
-    settingsManager: discoverySettings,
+    agentDir: path.join(capsuleRoot, ".pi"),
+    settingsManager: settings,
+    additionalExtensionPaths: manifest.extensions.map(extension =>
+      path.join(capsuleRoot, extension.entrypoint)),
+    noExtensions: true,
     noSkills: true,
     noPromptTemplates: true,
     noThemes: true,
     noContextFiles: true,
     systemPrompt: input.systemPrompt,
-    extensionsOverride(result) {
-      return {
-        ...result,
-        extensions: result.extensions.filter(extension =>
-          !containedBy(workflowExtensionRoot, extension.resolvedPath)
-          && ![...extension.tools.keys()].some(name =>
-            RESERVED_WORKER_EXTENSION_TOOLS.has(name))),
-      };
-    },
   });
   await loader.reload();
+  const result = loader.getExtensions();
+  if (result.errors.length > 0) {
+    throw new Error(
+      `Agent capsule extension load failed: ${
+        result.errors.slice(0, 8).map(error =>
+          `${error.path}: ${error.error}`).join("; ")
+      }`,
+    );
+  }
+  const expected = manifest.extensions.map(extension =>
+    path.join(capsuleRoot, extension.entrypoint));
+  const actual = result.extensions.map(extension =>
+    path.resolve(extension.resolvedPath));
+  if (stableJson(actual) !== stableJson(expected)) {
+    throw new Error("Agent capsule extension loader changed its exact surface");
+  }
   return loader;
 }
 
@@ -149,8 +166,15 @@ export async function runSdkAgentWorker(
   dependencies: SdkAgentWorkerDependencies = {},
 ): Promise<AgentExecutionResult> {
   const runDir = await validateWorkerRequest(config);
-  const request = config.request;
-  const agentDir = path.resolve(config.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? path.join(process.env.HOME ?? "/", ".pi", "agent"));
+  const request = hydrateWorkerExecutionRequest(config.request);
+  const capsuleRoot = path.resolve(request.resources.root);
+  if (
+    capsuleRoot !== AGENT_RESOURCE_CAPSULE_MOUNT
+    || request.resources.manifestPath
+      !== `${AGENT_RESOURCE_CAPSULE_MOUNT}/manifest.json`
+  ) {
+    throw new Error("Agent resource capsule mount contract changed");
+  }
   const now = dependencies.now ?? (() => new Date());
   const ownProtocol = dependencies.protocol === undefined;
   const protocol = dependencies.protocol ?? await AgentProtocolClient.connect({
@@ -171,10 +195,10 @@ export async function runSdkAgentWorker(
     );
     const resourceLoader = await createWorkerResourceLoader({
       cwd: request.workspace.cwd,
-      agentDir,
+      capsuleRoot,
+      capsuleHash: request.resources.capsuleHash,
       systemPrompt: buildSystemPrompt(request),
     });
-    reportExtensionLoadErrors(resourceLoader);
     const initialToolNames = workerInitialToolNames(request);
     const admittedToolNames = workerAdmittedToolNames(
       request,
@@ -190,25 +214,32 @@ export async function runSdkAgentWorker(
       ? dependencies.openSessionManager(runDir, request)
       : await openPinnedAgentSession(runDir, request);
     if (request.instruction.kind === "resume") rewindRetryableAssistantFailure(sessionManager);
-    const credentials = config.credentialMode === "read-only-snapshot"
-      ? await readOnlyCredentialSnapshot(agentDir, request.route.model)
-      : undefined;
+    const initialCredential = protocol.takeCredential(
+      request.route.provider,
+    );
+    const credentials = new ProtocolCredentialStore(
+      request.route.provider,
+      initialCredential,
+      protocol,
+    );
+    await credentials.modify(
+      request.route.provider,
+      async () => initialCredential,
+    );
     const modelRuntime = await ModelRuntime.create({
-      ...(credentials
-        ? { credentials }
-        : { authPath: path.join(agentDir, "auth.json") }),
-      modelsPath: path.join(agentDir, "models.json"),
+      credentials,
+      modelsPath: path.join(capsuleRoot, AGENT_RESOURCE_CAPSULE_MODELS),
       // Agent routes are admitted before the worker starts. Refreshing remote
       // catalogs here would make an isolated execution depend on ambient I/O.
       allowModelNetwork: false,
     });
     const model = dependencies.resolveModel
-      ? dependencies.resolveModel(request, agentDir)
+      ? dependencies.resolveModel(request, capsuleRoot)
       : resolvePinnedModel(request, modelRuntime);
     const createSession = dependencies.createSession ?? (createAgentSession as SdkAgentWorkerDependencies["createSession"]);
     const created = await createSession!({
       cwd: request.workspace.cwd,
-      agentDir,
+      agentDir: path.join(capsuleRoot, ".pi"),
       model,
       thinkingLevel: request.route.thinking,
       modelRuntime,
@@ -219,6 +250,21 @@ export async function runSdkAgentWorker(
       customTools: [...semanticTools, ...terminal.tools],
     });
     session = created.session;
+    if (created.extensionsResult.errors.length > 0) {
+      throw new Error(
+        "Pi SDK reported an extension load error after session creation",
+      );
+    }
+    const expectedExtensionCount =
+      resourceLoader.getExtensions().extensions.length;
+    if (
+      created.extensionsResult.extensions.length
+        !== expectedExtensionCount
+    ) {
+      throw new Error(
+        "Pi SDK changed the exact capsule extension count",
+      );
+    }
     session.setActiveToolsByName(initialToolNames);
     await session.bindExtensions?.({
       mode: "print",
@@ -316,91 +362,66 @@ export async function runSdkAgentWorker(
   }
 }
 
-async function readOnlyCredentialSnapshot(
-  agentDir: string,
-  model: string,
-): Promise<InMemoryCredentialStore> {
-  const separator = model.indexOf("/");
-  const provider = separator > 0 ? model.slice(0, separator) : "";
-  if (!/^[a-z][a-z0-9_-]{0,63}$/u.test(provider)) {
-    throw new Error("Pinned model lacks a valid credential provider");
-  }
-  const authPath = path.join(agentDir, "auth.json");
-  const handle = await fs.promises.open(
-    authPath,
-    fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
-  );
-  let source: string;
-  try {
-    const stat = await handle.stat();
-    const expectedUid = process.geteuid?.();
-    if (
-      !stat.isFile()
-      || stat.isSymbolicLink()
-      || stat.nlink !== 1
-      || stat.size < 2
-      || stat.size > 64 * 1024
-      || (expectedUid !== undefined && stat.uid !== expectedUid)
-      || (stat.mode & 0o077) !== 0
-    ) {
-      throw new Error("Read-only provider credential file is unsafe");
-    }
-    source = await handle.readFile("utf8");
-  } finally {
-    await handle.close();
-  }
-  const parsed = JSON.parse(source) as unknown;
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("Read-only provider credentials are invalid");
-  }
-  const credential = (parsed as Record<string, unknown>)[provider];
-  if (!validCredential(credential)) {
-    throw new Error(`No pinned read-only credential for ${provider}`);
-  }
-  const store = new InMemoryCredentialStore();
-  await store.modify(
-    provider,
-    async () => structuredClone(credential),
-  );
-  return store;
+function hydrateWorkerExecutionRequest(
+  request: AgentWorkerExecutionRequest,
+): AgentExecutionRequest {
+  return {
+    ...request,
+    workspace: {
+      ...request.workspace,
+      hostRoot: request.workspace.root,
+      hostCwd: request.workspace.cwd,
+    },
+    evidence: {
+      ...request.evidence,
+      hostRoot: request.evidence.root,
+      hostCurrentNotes: request.evidence.currentNotes,
+      workspaceMounts: [],
+    },
+    resources: {
+      ...request.resources,
+      hostRoot: request.resources.root,
+    },
+    protocol: {
+      ...request.protocol,
+      hostSocketPath: request.protocol.socketPath,
+    },
+  } as AgentExecutionRequest;
 }
 
-function validCredential(value: unknown): value is Credential {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return false;
+class ProtocolCredentialStore extends InMemoryCredentialStore {
+  constructor(
+    private readonly provider: string,
+    private readonly initial: Credential,
+    private readonly protocol: AgentWorkerProtocol,
+  ) {
+    super();
   }
-  const credential = value as Record<string, unknown>;
-  if (credential.type === "api_key") {
-    return (
-      (credential.key === undefined
-        || (
-          typeof credential.key === "string"
-          && credential.key.length >= 1
-          && credential.key.length <= 16_384
-          && !/[\u0000\r\n]/u.test(credential.key)
-        ))
-      && (
-        credential.env === undefined
-        || (
-          credential.env !== null
-          && typeof credential.env === "object"
-          && !Array.isArray(credential.env)
-        )
-      )
-    );
+
+  override async modify(
+    providerId: string,
+    fn: (current: Credential | undefined) =>
+      Promise<Credential | undefined>,
+  ): Promise<Credential | undefined> {
+    if (providerId !== this.provider) {
+      throw new Error("Worker credential store rejected another provider");
+    }
+    const before = await this.read(providerId) ?? this.initial;
+    const next = await super.modify(providerId, fn);
+    if (
+      next
+      && before.type === "oauth"
+      && next.type === "oauth"
+      && stableJson(before) !== stableJson(next)
+    ) {
+      await this.protocol.refreshCredential(providerId, before, next);
+    }
+    return next;
   }
-  return credential.type === "oauth"
-    && typeof credential.access === "string"
-    && credential.access.length >= 1
-    && credential.access.length <= 32_768
-    && !/[\u0000\r\n]/u.test(credential.access)
-    && typeof credential.refresh === "string"
-    && credential.refresh.length >= 1
-    && credential.refresh.length <= 32_768
-    && !/[\u0000\r\n]/u.test(credential.refresh)
-    && typeof credential.expires === "number"
-    && Number.isSafeInteger(credential.expires)
-    && credential.expires > 0;
+
+  override async delete(_providerId: string): Promise<void> {
+    throw new Error("Worker credential deletion is not authorized");
+  }
 }
 
 export async function agentWorkerMain(args: readonly string[]): Promise<number> {
@@ -413,7 +434,14 @@ export async function agentWorkerMain(args: readonly string[]): Promise<number> 
   const config = JSON.parse(source) as SdkAgentWorkerConfig;
   const result = await runSdkAgentWorker(config);
   const serialized = `${stableJson(result)}\n`;
-  if (config.resultPath) await writeWorkerResult(config.runDir, config.request, config.resultPath, serialized);
+  if (config.resultPath) {
+    await writeWorkerResult(
+      config.runDir,
+      hydrateWorkerExecutionRequest(config.request),
+      config.resultPath,
+      serialized,
+    );
+  }
   else process.stdout.write(serialized);
   return result.outcome === "failed" ? 1 : 0;
 }
@@ -885,27 +913,42 @@ function workerAdmittedToolNames(
 ): string[] {
   const names = new Set(workerInitialToolNames(request));
   for (const extension of resourceLoader.getExtensions().extensions) {
-    for (const name of extension.tools.keys()) {
+    for (const [name, registered] of extension.tools) {
       if (RESERVED_WORKER_EXTENSION_TOOLS.has(name)) {
         throw new Error(
           `Worker extension ${extension.path} registered reserved tool ${name}`,
         );
       }
+      const descriptor = request.tools.find(tool => tool.name === name);
+      if (descriptor) {
+        if (
+          stableHash(registered.definition.parameters).slice(7)
+            !== descriptor.schemaHash
+        ) {
+          throw new Error(
+            `Worker extension ${extension.path} changed the schema for ${name}`,
+          );
+        }
+      } else {
+        const definition = registered.definition as {
+          name?: unknown;
+          parameters?: unknown;
+          execute?: unknown;
+        };
+        if (
+          definition.name !== name
+          || typeof definition.execute !== "function"
+          || definition.parameters === undefined
+        ) {
+          throw new Error(
+            `Worker extension ${extension.path} registered malformed tool ${name}`,
+          );
+        }
+      }
       names.add(name);
     }
   }
   return [...names];
-}
-
-function reportExtensionLoadErrors(resourceLoader: ResourceLoader): void {
-  for (const error of resourceLoader.getExtensions().errors.slice(0, 32)) {
-    process.stderr.write(
-      `Worker extension load failed: ${bounded(
-        `${error.path}: ${error.error}`,
-        2_000,
-      )}\n`,
-    );
-  }
 }
 
 function reportExtensionRuntimeError(error: {
@@ -993,6 +1036,12 @@ function resolvePinnedModel(request: AgentExecutionRequest, modelRuntime: ModelR
   }
   const model = modelRuntime.getModel(request.route.provider, request.route.model.slice(prefix.length));
   if (!model) throw new Error(`Pinned model ${request.route.model} is unavailable`);
+  if (
+    stableJson(snapshotAgentResourceModel(model))
+      !== stableJson(request.resources.model)
+  ) {
+    throw new Error(`Pinned model ${request.route.model} changed metadata`);
+  }
   return model;
 }
 
@@ -1002,7 +1051,9 @@ function buildSystemPrompt(request: AgentExecutionRequest): string {
     request.profile.instructions,
     request.workspace.mode === "read-write"
         ? "You are working directly in an isolated writable workspace. Never claim to have edited the live project."
-        : "You are inspecting an immutable workspace checkpoint. Project writes will fail.",
+        : request.workspace.workspace.kind === "workspace"
+          ? "You are inspecting the current scope workspace through a read-only mount. Project writes will fail."
+          : "You are inspecting an immutable workspace checkpoint. Project writes will fail.",
     "Use only the active tools, enabled worker extensions, and pinned artifact inputs. No ambient skills, prompts, themes, or context exist.",
     `Your exact instruction remains at ${request.evidence.currentInstruction}. The causal evidence index is ${request.evidence.indexPath}. Save durable notes below ${request.evidence.currentNotes}.`,
     "Incoming handoffs are concise indexes. Inspect incoming filesystems and files lazily instead of asking prompts to repeat them.",
@@ -1010,18 +1061,6 @@ function buildSystemPrompt(request: AgentExecutionRequest): string {
     "Assistant final text is evidence only and never completes this task. Call finish_work with the exact requested schema to complete successfully.",
     context ? `# Pinned project guidance\n${context}` : "",
   ].filter(Boolean).join("\n\n");
-}
-
-function containedBy(root: string, target: string): boolean {
-  const relative = path.relative(root, path.resolve(target));
-  return (
-    relative === ""
-    || (
-      relative !== ".."
-      && !relative.startsWith(`..${path.sep}`)
-      && !path.isAbsolute(relative)
-    )
-  );
 }
 
 async function dispatchInstruction(session: WorkerSession, request: AgentExecutionRequest): Promise<void> {
@@ -1043,8 +1082,13 @@ async function dispatchInstruction(session: WorkerSession, request: AgentExecuti
         })`
       ).join("\n")
     : "- none";
+  const joins = request.evidence.joinWorkspaces.length
+    ? request.evidence.joinWorkspaces.map(entry =>
+        `- ${entry.id}: immutable lane workspace ${entry.workspacePath}`
+      ).join("\n")
+    : "- none";
   const prompt = request.instruction.kind === "initial-task"
-    ? `${request.instruction.task}\n\nMounted incoming evidence:\n${inputs}`
+    ? `${request.instruction.task}\n\nMounted incoming evidence:\n${inputs}\n\nMounted join workspaces:\n${joins}`
     : request.instruction.text;
   await session.prompt(prompt, { expandPromptTemplates: false });
 }
@@ -1054,7 +1098,9 @@ async function validateWorkerRequest(config: SdkAgentWorkerConfig): Promise<stri
   const runDir = path.resolve(config.runDir);
   const [stat, real] = await Promise.all([fs.promises.lstat(runDir), fs.promises.realpath(runDir)]);
   if (!stat.isDirectory() || stat.isSymbolicLink() || real !== runDir) throw new Error("Unsafe SDK worker run directory");
-  if (config.request.runId !== path.basename(runDir)) throw new Error("SDK worker run directory and request identity differ");
+  if (runDir !== "/state") {
+    throw new Error("SDK worker state mount is not canonical");
+  }
   if (config.request.route.profileId !== config.request.profile.id) throw new Error("SDK worker route and profile identities differ");
   if (config.request.workspace.authorityHash
     !== config.request.workspace.workspace.authorityHash) {

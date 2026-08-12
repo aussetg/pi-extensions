@@ -13,7 +13,6 @@
     "postinstall": "npm run build",
     "typecheck": "tsc --noEmit",
     "typecheck:flows": "tsc -p tsconfig.flows.json",
-    "typecheck:conformance": "tsc -p tests/conformance/typecheck/tsconfig.json",
     "test:conformance": "node scripts/run-conformance-tests.mjs",
     "test:commands": "vitest run tests/command-executor.test.ts",
     "test:systemd": "vitest run tests/systemd-substrate.test.ts tests/command-executor.test.ts",
@@ -24,7 +23,7 @@
     "test:source-audit": "npm run build && node scripts/source-audit.mjs",
     "test:unit": "vitest run --no-file-parallelism --passWithNoTests",
     "test": "npm run test:unit && npm run test:conformance",
-    "check": "npm run typecheck && npm run typecheck:flows && npm run typecheck:conformance && npm run test:production && npm run test:schedule-systemd && npm test"
+    "check": "npm run typecheck && npm run typecheck:flows && npm run test:production && npm run test:schedule-systemd && npm test"
   },
   "dependencies": {
     "acorn": "8.16.0",
