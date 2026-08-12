@@ -164,6 +164,7 @@ export async function buildAgentSystemdLaunch(
     "LC_ALL=C.UTF-8",
     "GIT_OPTIONAL_LOCKS=0",
     "GIT_CONFIG_NOSYSTEM=1",
+    "PI_RICH_TOOLS_DISABLE_COLOR_PTY=1",
     `PI_CODING_AGENT_DIR=${agentDir}`,
     "NODE_NO_WARNINGS=1",
     ...(nodeCompileCache
