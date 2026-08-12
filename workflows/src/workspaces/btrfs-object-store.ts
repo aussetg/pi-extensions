@@ -726,12 +726,16 @@ export class WorkflowProposalBtrfsPhysicalObserver {
         const exactReceipt = receipt
           && receipt.readOnly === inspection.readOnly
           && sameProposalPhysicalIdentity(receipt.authority, authority)
-          && receipt.authorityHash
-            === proposalPhysicalAuthorityHash(authority)
-          && receipt.inspectionHash
-            === proposalBtrfsInspectionHash(binding, inspection)
-          && (!receipt.readOnly
-            || stableJson(receipt.authority) === stableJson(authority));
+          && (
+            !receipt.readOnly
+            || (
+              receipt.authorityHash
+                === proposalPhysicalAuthorityHash(authority)
+              && receipt.inspectionHash
+                === proposalBtrfsInspectionHash(binding, inspection)
+              && stableJson(receipt.authority) === stableJson(authority)
+            )
+          );
         observations.push({
           transitionId: state.reservation.transitionId,
           objectId: binding.objectId,

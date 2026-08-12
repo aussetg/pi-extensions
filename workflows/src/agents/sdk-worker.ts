@@ -66,6 +66,7 @@ interface WorkerSession {
   dispose(): void;
   getActiveToolNames(): string[];
   getAllTools(): Array<{ name: string; parameters: unknown }>;
+  setActiveToolsByName(toolNames: string[]): void;
   model?: { provider: string; id: string };
   thinkingLevel: string;
   messages: unknown[];
@@ -174,11 +175,12 @@ export async function runSdkAgentWorker(
       systemPrompt: buildSystemPrompt(request),
     });
     reportExtensionLoadErrors(resourceLoader);
-    const activeToolNames = workerActiveToolNames(
+    const initialToolNames = workerInitialToolNames(request);
+    const admittedToolNames = workerAdmittedToolNames(
       request,
       resourceLoader,
     );
-    if (activeToolNames.includes("workflow")) throw new Error("The workflow tool is never available to an SDK agent worker");
+    if (admittedToolNames.includes("workflow")) throw new Error("The workflow tool is never available to an SDK agent worker");
     const settingsManager = SettingsManager.inMemory({
       compaction: { enabled: true },
       retry: { enabled: true, maxRetries: 2, provider: { maxRetries: 2 } },
@@ -213,19 +215,21 @@ export async function runSdkAgentWorker(
       resourceLoader,
       settingsManager,
       sessionManager,
-      tools: activeToolNames,
+      tools: admittedToolNames,
       customTools: [...semanticTools, ...terminal.tools],
     });
     session = created.session;
+    session.setActiveToolsByName(initialToolNames);
     await session.bindExtensions?.({
       mode: "print",
       onError: reportExtensionRuntimeError,
     });
-    assertExactActiveTools(
+    const activeToolNames = assertAdmittedActiveTools(
       session,
-      workerActiveToolNames(request, resourceLoader),
+      admittedToolNames,
       request,
     );
+    pinExactActiveTools(session, activeToolNames);
     assertExactRoute(session, request);
     unsubscribe = session.subscribe((event) => events.observe(event, terminal.committedFinish()));
     await events.emit({ type: "execution-start", pid: process.pid });
@@ -866,14 +870,20 @@ function exactSemanticTools(request: AgentExecutionRequest, supplied: ToolDefini
   return selected;
 }
 
-function workerActiveToolNames(
+function workerInitialToolNames(
+  request: AgentExecutionRequest,
+): string[] {
+  return [...new Set([
+    ...request.tools.map(tool => tool.name),
+    ...TERMINAL_TOOL_NAMES,
+  ])];
+}
+
+function workerAdmittedToolNames(
   request: AgentExecutionRequest,
   resourceLoader: ResourceLoader,
 ): string[] {
-  const names = new Set([
-    ...request.tools.map(tool => tool.name),
-    ...TERMINAL_TOOL_NAMES,
-  ]);
+  const names = new Set(workerInitialToolNames(request));
   for (const extension of resourceLoader.getExtensions().extensions) {
     for (const name of extension.tools.keys()) {
       if (RESERVED_WORKER_EXTENSION_TOOLS.has(name)) {
@@ -911,10 +921,44 @@ function reportExtensionRuntimeError(error: {
   );
 }
 
-function assertExactActiveTools(session: WorkerSession, expected: string[], request: AgentExecutionRequest): void {
+function pinExactActiveTools(
+  session: WorkerSession,
+  expected: string[],
+): void {
+  if (typeof session.setActiveToolsByName !== "function") {
+    throw new Error("Pi SDK active-tool authority is unavailable");
+  }
+  const wanted = [...new Set(expected)];
+  const wantedHash = stableHash([...wanted].sort());
+  const setActiveTools = session.setActiveToolsByName.bind(session);
+  setActiveTools(wanted);
+  session.setActiveToolsByName = requested => {
+    if (stableHash([...new Set(requested)].sort()) !== wantedHash) {
+      throw new Error(
+        "Worker extensions cannot change admitted active tools",
+      );
+    }
+    setActiveTools(wanted);
+  };
+}
+
+function assertAdmittedActiveTools(
+  session: WorkerSession,
+  admitted: string[],
+  request: AgentExecutionRequest,
+): string[] {
   const active = [...session.getActiveToolNames()].sort();
-  const wanted = [...expected].sort();
-  if (stableHash(active) !== stableHash(wanted)) throw new Error(`Pi SDK activated unexpected tools: ${active.join(", ")}`);
+  const admittedNames = new Set(admitted);
+  const unexpected = active.filter(name => !admittedNames.has(name));
+  const missingTerminal = TERMINAL_TOOL_NAMES.filter(name =>
+    !active.includes(name));
+  if (unexpected.length > 0 || missingTerminal.length > 0) {
+    throw new Error(
+      unexpected.length > 0
+        ? `Pi SDK activated unadmitted tools: ${unexpected.join(", ")}`
+        : `Pi SDK deactivated terminal tools: ${missingTerminal.join(", ")}`,
+    );
+  }
   if (active.some(name => RESERVED_WORKER_EXTENSION_TOOLS.has(name))) {
     throw new Error("Pi SDK exposed forbidden workflow authority");
   }
@@ -928,6 +972,7 @@ function assertExactActiveTools(session: WorkerSession, expected: string[], requ
     const schemaHash = stableHash(tool.parameters).slice(7);
     if (schemaHash !== descriptor.schemaHash) throw new Error(`Pi SDK schema for ${descriptor.name} differs from admitted authority`);
   }
+  return active;
 }
 
 function assertExactRoute(session: WorkerSession, request: AgentExecutionRequest): void {
