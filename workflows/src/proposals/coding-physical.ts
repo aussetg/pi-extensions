@@ -1527,7 +1527,7 @@ implements ProposalCodingPhysicalBoundary {
           objectParent: path.dirname(projection.final.path),
           objectId: projection.final.objectId,
           projectRelative: this.options.project.projectRelative,
-          cwdRelative: ".",
+          cwdRelative: this.options.project.cwdRelative,
           inspection: projection.final.inspection,
           helperPath: path.join(
             this.nativeRoot,
@@ -1566,6 +1566,13 @@ implements ProposalCodingPhysicalBoundary {
             this.options.project.projectRelative,
           ),
           ...(finalView ? { workspacePath: finalView.root } : {}),
+          workspaceCwd: finalView?.cwd ?? semanticObjectPath(
+            semanticObjectPath(
+              projection.final.path,
+              this.options.project.projectRelative,
+            ),
+            this.options.project.cwdRelative,
+          ),
         },
         profile,
         evidenceDirectory: verificationDirectory,

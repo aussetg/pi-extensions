@@ -58,6 +58,7 @@ implements ProposalCleanVerificationExecutor {
     final: {
       objectId: string;
       path: string;
+      cwd: string;
       receiptHash: string;
       readOnly: true;
     };
@@ -84,6 +85,7 @@ implements ProposalCleanVerificationExecutor {
         "verification evidence directory",
       ),
       assertExactFinalDirectory(input.final.path),
+      assertExactFinalDirectory(input.final.cwd),
     ]);
     const startedAt = this.timestamp();
     const checks: ProposalVerificationCheckExecution[] = [];
@@ -112,7 +114,7 @@ implements ProposalCleanVerificationExecutor {
           ),
           runDir: this.runDirectory,
           workspaceRoot: path.resolve(input.final.path),
-          cwd: path.resolve(input.final.path),
+          cwd: path.resolve(input.final.cwd),
           profile: commandProfile,
           arguments: {},
           effect: "temporary",

@@ -95,6 +95,7 @@ export interface ProposalVerificationExecution {
 export interface ProposalVerificationFinalView {
   objectId: string;
   path: string;
+  cwd: string;
   receiptHash: string;
   readOnly: true;
 }

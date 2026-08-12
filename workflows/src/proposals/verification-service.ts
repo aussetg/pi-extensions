@@ -60,6 +60,7 @@ export interface ProposalProcessAbsenceProbe {
       receipt: ProposalPhysicalObjectReceipt;
       path: string;
       workspacePath?: string;
+      workspaceCwd?: string;
     };
     evidenceDirectory: string;
     signal?: AbortSignal;
@@ -99,6 +100,7 @@ export class WorkflowProposalVerificationService {
       receipt: ProposalPhysicalObjectReceipt;
       path: string;
       workspacePath?: string;
+      workspaceCwd?: string;
     };
     profile: VerificationProfileSnapshot;
     evidenceDirectory: string;
@@ -214,6 +216,7 @@ export class WorkflowProposalVerificationService {
       receipt: ProposalPhysicalObjectReceipt;
       path: string;
       workspacePath?: string;
+      workspaceCwd?: string;
     };
     profile: VerificationProfileSnapshot;
     evidenceDirectory: string;
@@ -276,6 +279,9 @@ export class WorkflowProposalVerificationService {
       final: {
         objectId: input.final.binding.objectId,
         path: input.final.workspacePath ?? input.final.path,
+        cwd: input.final.workspaceCwd
+          ?? input.final.workspacePath
+          ?? input.final.path,
         receiptHash: input.final.receipt.receiptHash,
         readOnly: true,
       },
@@ -379,12 +385,14 @@ export class WorkflowProposalVerificationService {
       receipt: ProposalPhysicalObjectReceipt;
       path: string;
       workspacePath?: string;
+      workspaceCwd?: string;
     },
   ): {
     binding: ProposalPhysicalObjectBinding;
     receipt: ProposalPhysicalObjectReceipt;
     path: string;
     workspacePath?: string;
+    workspaceCwd?: string;
   } {
     const binding = normalizeProposalPhysicalObjectBinding(input.binding);
     const receipt = normalizeProposalPhysicalObjectReceipt(
@@ -426,6 +434,9 @@ export class WorkflowProposalVerificationService {
       path: path.resolve(input.path),
       ...(input.workspacePath
         ? { workspacePath: path.resolve(input.workspacePath) }
+        : {}),
+      ...(input.workspaceCwd
+        ? { workspaceCwd: path.resolve(input.workspaceCwd) }
         : {}),
     };
   }
