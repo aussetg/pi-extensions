@@ -118,6 +118,7 @@ export interface WorkflowScheduleRunnerOptions {
   now?: () => Date;
   occurrenceId?: () => WorkflowScheduleOccurrenceId;
   materialize?: typeof materializeWorkflowRun;
+  admitOrdinaryStorage?: (runId: string) => Promise<void>;
   inbox?: false | {
     recordScheduleMutation(
       stored: StoredWorkflowSchedule,
@@ -137,6 +138,9 @@ export class WorkflowScheduleRunner {
   private readonly now: () => Date;
   private readonly occurrenceId: () => WorkflowScheduleOccurrenceId;
   private readonly materialize: typeof materializeWorkflowRun;
+  private readonly admitOrdinaryStorage?: (
+    runId: string,
+  ) => Promise<void>;
   private readonly inbox:
     | {
         recordScheduleMutation(
@@ -165,6 +169,7 @@ export class WorkflowScheduleRunner {
     this.occurrenceId = options.occurrenceId
       ?? newWorkflowScheduleOccurrenceId;
     this.materialize = options.materialize ?? materializeWorkflowRun;
+    this.admitOrdinaryStorage = options.admitOrdinaryStorage;
     this.inbox = options.inbox === false
       ? undefined
       : options.inbox ?? defaultInbox(this.catalog);
@@ -461,6 +466,12 @@ export class WorkflowScheduleRunner {
           safety: stored.definition.safety,
           runId: occurrence.runId,
           createdAt: occurrence.trigger.triggeredAt,
+          ...(this.admitOrdinaryStorage
+            ? {
+                admitOrdinaryStorage:
+                  this.admitOrdinaryStorage,
+              }
+            : {}),
         });
       } catch (error) {
         if (await pathExists(workflowRunPaths(

@@ -54,16 +54,17 @@ const MAXIMUM_TERMINAL_EVIDENCE_BYTES = 64 * 1024 * 1024;
 const ROLE_ORDER = new Map([
   ["Q", 0],
   ["W", 1],
-  ["P", 2],
-  ["C", 3],
-  ["F", 4],
-  ["S", 5],
+  ["R", 2],
+  ["P", 3],
+  ["C", 4],
+  ["F", 5],
+  ["S", 6],
 ]);
 
 export interface WorkflowProposalTerminalObjectEvidence {
   semanticRoot: "." | string;
   objectId: string;
-  role: "Q" | "W" | "P" | "C" | "F" | "S";
+  role: "Q" | "W" | "R" | "P" | "C" | "F" | "S";
   bindingHash: string | null;
   receiptHash: string;
   authority: ProposalPhysicalAuthority;
@@ -95,7 +96,7 @@ export interface WorkflowProposalTerminalSelectedPathEvidence {
 
 export interface WorkflowProposalTerminalEvidence {
   format: "pi-workflow-proposal-terminal-evidence";
-  formatVersion: 3;
+  formatVersion: 4;
   runId: string;
   proposalContextHash: string;
   sourceReceiptHash: string;
@@ -120,11 +121,12 @@ export interface WorkflowProposalTerminalEvidence {
 
 export interface WorkflowProposalTerminalCleanupReceipt {
   format: "pi-workflow-proposal-terminal-cleanup";
-  formatVersion: 1;
+  formatVersion: 2;
   runId: string;
   evidenceHash: string;
   retiredObjectKeys: string[];
   removedStorageRoots: string[];
+  removedQgroupIds: string[];
   completedAt: string;
   cleanupHash: string;
 }
@@ -201,6 +203,11 @@ export async function reconcileWorkflowProposalTerminalCleanup(input: {
       input.database,
       source,
     );
+    const workspaceObjects = workflowTerminalWorkspaceObjectEvidence(
+      input.database,
+      source,
+      new Set(state.objectReceipts.map(receipt => receipt.objectId)),
+    );
     const semantic = terminalSemanticEvidence(
       run,
       context,
@@ -227,6 +234,7 @@ export async function reconcileWorkflowProposalTerminalCleanup(input: {
         state,
         source,
         checkpointObjects,
+        workspaceObjects,
       );
     } else {
       evidence = await createTerminalEvidence({
@@ -234,6 +242,7 @@ export async function reconcileWorkflowProposalTerminalCleanup(input: {
         state,
         source,
         checkpointObjects,
+        workspaceObjects,
         helper,
         bodyRoot: terminalBodyRoot(bindingRoot, run.runId),
         signal: input.signal,
@@ -266,14 +275,24 @@ export async function reconcileWorkflowProposalTerminalCleanup(input: {
       physical,
       signal: input.signal,
     });
+    for (const quota of source.quotas) {
+      await physical.removeRunQuota({
+        root: quota.storeRoot,
+        runId: source.runId,
+        filesystemUuid: quota.filesystemUuid,
+        metadataUuid: quota.metadataUuid,
+        ...(input.signal ? { signal: input.signal } : {}),
+      });
+    }
     await removeTerminalStorage(source);
     const body = {
       format: "pi-workflow-proposal-terminal-cleanup" as const,
-      formatVersion: 1 as const,
+      formatVersion: 2 as const,
       runId: run.runId,
       evidenceHash: evidence.evidenceHash,
       retiredObjectKeys: evidence.objects.map(objectKey),
       removedStorageRoots: terminalStorageRoots(source),
+      removedQgroupIds: source.quotas.map(quota => quota.qgroupId).sort(),
       completedAt: (input.now?.() ?? new Date()).toISOString(),
     };
     const receipt = {
@@ -451,7 +470,7 @@ function terminalSemanticEvidence(
   }
   return {
     format: "pi-workflow-proposal-terminal-evidence",
-    formatVersion: 3,
+    formatVersion: 4,
     runId: run.runId,
     proposalContextHash: context.contextHash,
     sourceReceiptHash: source.receiptHash,
@@ -486,12 +505,14 @@ async function createTerminalEvidence(input: {
   state: ProposalTransitionState;
   source: WorkflowPrivilegedSourceSnapshot;
   checkpointObjects: WorkflowProposalTerminalObjectEvidence[];
+  workspaceObjects: WorkflowProposalTerminalObjectEvidence[];
   helper: BtrfsNativeHelper;
   bodyRoot: string;
   signal?: AbortSignal;
 }): Promise<WorkflowProposalTerminalEvidence> {
   const objects = [
     ...await terminalObjectEvidence(input.state, input.source),
+    ...input.workspaceObjects,
     ...input.checkpointObjects,
   ].sort(compareObjects);
   await assertTerminalObjectsBeforeIntent({
@@ -662,6 +683,79 @@ export function workflowTerminalCheckpointObjectEvidence(
         readOnly: true,
       }));
     }
+  }
+  return result.sort(compareObjects);
+}
+
+export function workflowTerminalWorkspaceObjectEvidence(
+  database: Pick<
+    WorkflowRunDatabase | WorkflowRunDatabaseReader,
+    "listWorkspaceGenerations"
+  >,
+  source: WorkflowPrivilegedSourceSnapshot,
+  proposalObjectIds: ReadonlySet<string> = new Set(),
+): WorkflowProposalTerminalObjectEvidence[] {
+  const parents = new Map<string, string>([
+    [
+      ".",
+      path.join(source.storeRoot, "runs", source.runId, "trees"),
+    ],
+    ...source.auxiliaryRoots.map(root => [
+      root.semanticPath,
+      path.join(root.storageRoot, "trees"),
+    ] as [string, string]),
+  ]);
+  const result: WorkflowProposalTerminalObjectEvidence[] = [];
+  for (const generation of database.listWorkspaceGenerations()) {
+    if (
+      generation.runId !== source.runId
+      || generation.storageName !== generation.objectId
+    ) {
+      throw new Error(
+        `Terminal workspace generation ${generation.generationId} changed authority`,
+      );
+    }
+    for (const root of generation.roots) {
+      const expectedParent = parents.get(root.semanticPath);
+      const inspection =
+        root.inspection as unknown as BtrfsSubvolumeInspection;
+      if (
+        !expectedParent
+        || root.objectParent !== expectedParent
+        || inspection.readOnly
+        || stableHash(btrfsPhysicalAuthority(inspection))
+          !== root.authorityHash
+      ) {
+        throw new Error(
+          `Terminal workspace generation ${generation.generationId} changed authority`,
+        );
+      }
+      if (proposalObjectIds.has(generation.objectId)) continue;
+      const authority = proposalPhysicalAuthority(inspection);
+      result.push(createObjectEvidence({
+        semanticRoot: root.semanticPath,
+        objectId: generation.objectId,
+        role: "R",
+        bindingHash: generation.recordHash,
+        receiptHash: root.rootHash,
+        authority,
+        authorityHash: proposalPhysicalAuthorityHash(authority),
+        inspectionHash: stableHash({
+          format: "pi-workflow-terminal-workspace-inspection",
+          generationId: generation.generationId,
+          inspection,
+        }),
+        readOnly: false,
+      }));
+    }
+  }
+  const keys = new Set<string>();
+  for (const object of result) {
+    const key = objectKey(object);
+    if (keys.has(key)) {
+      throw new Error(`Terminal workspace object ${key} is duplicated`);
+    }
+    keys.add(key);
   }
   return result.sort(compareObjects);
 }
@@ -1003,6 +1097,7 @@ function assertTerminalEvidenceSemantic(
   state: ProposalTransitionState,
   source: WorkflowPrivilegedSourceSnapshot,
   checkpointObjects: WorkflowProposalTerminalObjectEvidence[],
+  workspaceObjects: WorkflowProposalTerminalObjectEvidence[],
 ): void {
   const { objects: _objects, recordedAt: _recordedAt, evidenceHash: _hash, ...body }
     = evidence;
@@ -1017,20 +1112,24 @@ function assertTerminalEvidenceSemantic(
   const actualCheckpoints = evidence.objects.filter(
     object => object.role === "S",
   );
+  const actualWorkspaces = evidence.objects.filter(
+    object => object.role === "R",
+  );
   if (
     evidence.objects.length
       !== roots.length * (state.objectReceipts.length + 1)
-        + checkpointObjects.length
+        + checkpointObjects.length + workspaceObjects.length
     || stableJson(actualCheckpoints) !== stableJson(checkpointObjects)
+    || stableJson(actualWorkspaces) !== stableJson(workspaceObjects)
   ) {
-    throw new Error("Proposal terminal evidence changed checkpoint coverage");
+    throw new Error("Proposal terminal evidence changed workspace coverage");
   }
   for (const root of roots) {
     const rootObjects = evidence.objects.filter(
       object => object.semanticRoot === root,
     );
     const proposalObjects = rootObjects.filter(
-      object => object.role !== "S",
+      object => object.role !== "R" && object.role !== "S",
     );
     const q = proposalObjects.find(object => object.role === "Q");
     const auxiliarySource = root === "."
@@ -1103,7 +1202,7 @@ async function assertTerminalObjectsBeforeIntent(input: {
     input.signal?.throwIfAborted();
     const present = await pathExists(location.target);
     if (!present) {
-      if (!["W", "C"].includes(location.evidence.role)) {
+      if (!["W", "R", "C"].includes(location.evidence.role)) {
         throw new Error(
           `Immutable terminal object ${objectKey(location.evidence)} is absent before cleanup intent`,
         );
@@ -1304,7 +1403,7 @@ async function retireTerminalAuxiliaryReceipts(
       const expected = new Map(
         evidence.objects.filter(object =>
           object.semanticRoot === auxiliary.semanticPath
-          && object.role !== "Q")
+          && ["W", "P", "C", "F"].includes(object.role))
           .map(object => [`${object.objectId}.json`, object]),
       );
       const names = await fs.promises.readdir(receipts);
@@ -1438,6 +1537,8 @@ function assertCleanupReceipt(
       !== stableJson(evidence.objects.map(objectKey))
     || stableJson(receipt.removedStorageRoots)
       !== stableJson(terminalStorageRoots(source))
+    || stableJson(receipt.removedQgroupIds)
+      !== stableJson(source.quotas.map(quota => quota.qgroupId).sort())
   ) {
     throw new Error("Proposal terminal cleanup receipt changed authority");
   }
@@ -1502,7 +1603,7 @@ export function normalizeWorkflowProposalTerminalEvidence(
   const evidence = input as WorkflowProposalTerminalEvidence;
   if (
     evidence.format !== "pi-workflow-proposal-terminal-evidence"
-    || evidence.formatVersion !== 3
+    || evidence.formatVersion !== 4
     || !/^flow_[a-f0-9]{32}$/u.test(evidence.runId)
     || !HASH.test(evidence.proposalContextHash)
     || !HASH.test(evidence.sourceReceiptHash)
@@ -1549,6 +1650,10 @@ export function normalizeWorkflowProposalTerminalEvidence(
       || (
         object.role === "S"
         && (object.bindingHash === null || !object.readOnly)
+      )
+      || (
+        object.role === "R"
+        && (object.bindingHash === null || object.readOnly)
       )
       || !HASH.test(object.receiptHash)
       || !HASH.test(object.authorityHash)
@@ -1661,13 +1766,14 @@ export function normalizeWorkflowProposalTerminalCleanupReceipt(
   const { cleanupHash: _hash, ...body } = receipt;
   if (
     receipt.format !== "pi-workflow-proposal-terminal-cleanup"
-    || receipt.formatVersion !== 1
+    || receipt.formatVersion !== 2
     || !/^flow_[a-f0-9]{32}$/u.test(receipt.runId)
     || !HASH.test(receipt.evidenceHash)
     || !HASH.test(receipt.cleanupHash)
     || receipt.cleanupHash !== stableHash(body)
     || !Array.isArray(receipt.retiredObjectKeys)
     || !Array.isArray(receipt.removedStorageRoots)
+    || !Array.isArray(receipt.removedQgroupIds)
     || !receipt.retiredObjectKeys.every(value =>
       typeof value === "string"
       && value.length <= 4_096
@@ -1676,6 +1782,9 @@ export function normalizeWorkflowProposalTerminalCleanupReceipt(
       typeof value === "string"
       && path.isAbsolute(value)
       && path.resolve(value) === value)
+    || !receipt.removedQgroupIds.every(value =>
+      typeof value === "string"
+      && /^(?:0|[1-9][0-9]*)$/u.test(value))
     || !exactTime(receipt.completedAt)
   ) {
     throw new Error("Proposal terminal cleanup receipt changed shape");

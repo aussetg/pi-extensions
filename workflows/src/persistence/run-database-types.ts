@@ -85,6 +85,7 @@ export interface WorkflowRunRecord {
   routeSnapshotHash: string;
   staticResourcesHash: string;
   contextIdentityHash: string;
+  storagePolicyHash: string;
   launch: {
     authority: WorkflowLaunchAuthority;
     exposure: "human" | "model";
@@ -115,6 +116,38 @@ export interface WorkflowRunEvent {
   scopeId?: string;
   payload: JsonObject;
   at: string;
+}
+
+export interface WorkflowRunStorageQuotaRecord {
+  runId: string;
+  filesystemUuid: string;
+  metadataUuid: string;
+  qgroupId: string;
+  policyHash: string;
+  maximumExclusiveBytes: string;
+  state:
+    | "pending"
+    | "active"
+    | "exceeded"
+    | "cleanup-pending"
+    | "removed";
+  statusFlags?: string;
+  referencedBytes?: string;
+  exclusiveBytes?: string;
+  receiptHash?: string;
+  observedAt?: string;
+  updatedAt: string;
+}
+
+export interface WorkflowRunStorageQuotaMemberRecord {
+  filesystemUuid: string;
+  subvolumeId: string;
+  subvolumeUuid: string;
+  objectPath: string;
+  authorityHash: string;
+  state: "pending" | "assigned" | "retired";
+  assignedAt?: string;
+  retiredAt?: string;
 }
 
 export interface WorkflowPresentationItemRecord {

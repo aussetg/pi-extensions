@@ -1,5 +1,5 @@
 export const WORKFLOW_RUN_DATABASE_BUSY_TIMEOUT_MS = 5_000;
-export const WORKFLOW_RUN_DATABASE_FORMAT_VERSION = 5 as const;
+export const WORKFLOW_RUN_DATABASE_FORMAT_VERSION = 6 as const;
 
 /**
  * Semantic store for host-settled proposal state.
@@ -364,7 +364,7 @@ export const WORKFLOW_RUN_DATABASE_SQL = String.raw`
 CREATE TABLE run_database_metadata (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   format TEXT NOT NULL CHECK (format = 'pi-workflow-run-database'),
-  format_version INTEGER NOT NULL CHECK (format_version = 5),
+  format_version INTEGER NOT NULL CHECK (format_version = 6),
   created_at TEXT NOT NULL
 ) STRICT;
 
@@ -384,6 +384,7 @@ CREATE TABLE runs (
   route_snapshot_hash TEXT NOT NULL,
   static_resources_hash TEXT NOT NULL,
   context_identity_hash TEXT NOT NULL,
+  storage_policy_hash TEXT NOT NULL,
   launch_authority TEXT NOT NULL CHECK (launch_authority IN ('model', 'user', 'rpc', 'schedule')),
   launch_origin_kind TEXT NOT NULL CHECK (launch_origin_kind IN ('interactive', 'schedule')),
   launch_mode TEXT CHECK (launch_mode IS NULL OR launch_mode IN ('await', 'async')),
@@ -449,6 +450,61 @@ CREATE TABLE runs (
   CHECK (result_present = 1 OR result_json IS NULL),
   CHECK ((status IN ('completed', 'failed', 'stopped')) = (ended_at IS NOT NULL))
 ) STRICT;
+
+CREATE TABLE run_storage_quotas (
+  filesystem_uuid TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE
+    DEFERRABLE INITIALLY DEFERRED,
+  metadata_uuid TEXT NOT NULL,
+  qgroup_id TEXT NOT NULL,
+  policy_hash TEXT NOT NULL,
+  maximum_exclusive_bytes TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN (
+    'pending', 'active', 'exceeded', 'cleanup-pending', 'removed'
+  )),
+  status_flags TEXT,
+  referenced_bytes TEXT,
+  exclusive_bytes TEXT,
+  receipt_hash TEXT,
+  observed_at TEXT,
+  updated_at TEXT NOT NULL,
+  UNIQUE (run_id, qgroup_id)
+) STRICT;
+
+CREATE TABLE run_storage_quota_members (
+  filesystem_uuid TEXT NOT NULL REFERENCES run_storage_quotas(filesystem_uuid)
+    ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  subvolume_id TEXT NOT NULL,
+  subvolume_uuid TEXT NOT NULL,
+  object_path TEXT NOT NULL,
+  authority_hash TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('pending', 'assigned', 'retired')),
+  assigned_at TEXT,
+  retired_at TEXT,
+  PRIMARY KEY (filesystem_uuid, subvolume_id),
+  UNIQUE (filesystem_uuid, subvolume_uuid),
+  UNIQUE (filesystem_uuid, object_path)
+) STRICT;
+
+CREATE TABLE run_storage_observations (
+  observation_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE
+    DEFERRABLE INITIALLY DEFERRED,
+  filesystem_uuid TEXT NOT NULL REFERENCES run_storage_quotas(filesystem_uuid)
+    ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  kind TEXT NOT NULL CHECK (kind IN (
+    'admission', 'mutation', 'checkpoint', 'exceeded', 'cleanup'
+  )),
+  capacity_bytes TEXT NOT NULL,
+  available_bytes TEXT NOT NULL,
+  required_reserve_bytes TEXT NOT NULL,
+  referenced_bytes TEXT,
+  exclusive_bytes TEXT,
+  observation_hash TEXT NOT NULL UNIQUE,
+  observed_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX run_storage_observations_time
+  ON run_storage_observations(filesystem_uuid, observed_at, observation_id);
 
 CREATE TABLE run_capabilities (
   run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,

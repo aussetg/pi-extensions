@@ -2,13 +2,13 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { stableHash } from "../utils/hashes.js";
+import { WORKFLOW_STORAGE_POLICY } from "./storage-policy.js";
 import type {
   WorkflowWorkspaceCheckpointInspector,
   WorkflowWorkspaceCheckpointRoot,
 } from "./workspace-graph.js";
 
-const MAX_ENTRIES = 100_000;
-const MAX_PATH_BYTES = 16 * 1024 * 1024;
+const LIMITS = WORKFLOW_STORAGE_POLICY.inventory;
 
 interface WorkspaceInventoryEntry {
   path: string;
@@ -17,6 +17,15 @@ interface WorkspaceInventoryEntry {
   bytes?: number;
   contentHash?: string;
   target?: string;
+  links?: number;
+}
+
+interface InventoryBudget {
+  entries: number;
+  pathBytes: number;
+  logicalBytes: number;
+  startedAt: number;
+  inodes: Map<string, number>;
 }
 
 /**
@@ -43,8 +52,15 @@ export function createWorkflowWorkspaceCheckpointInspector(input: {
   return async snapshot => {
     const entries: WorkspaceInventoryEntry[] = [];
     const changedPaths: string[] = [];
+    const budget: InventoryBudget = {
+      entries: 0,
+      pathBytes: 0,
+      logicalBytes: 0,
+      startedAt: Date.now(),
+      inodes: new Map(),
+    };
     for (const checkpoint of snapshot.roots) {
-      snapshot.signal.throwIfAborted();
+      assertInspectionBudget(snapshot.signal, budget);
       const source = sources.get(checkpoint.semanticPath);
       if (
         !source
@@ -54,8 +70,8 @@ export function createWorkflowWorkspaceCheckpointInspector(input: {
           `Workspace checkpoint root ${checkpoint.semanticPath} changed source authority`,
         );
       }
-      const before = await inventoryRoot(source, snapshot.signal);
-      const after = await inventoryRoot(checkpoint, snapshot.signal);
+      const before = await inventoryRoot(source, snapshot.signal, budget);
+      const after = await inventoryRoot(checkpoint, snapshot.signal, budget);
       const beforeByPath = new Map(before.map(entry => [entry.path, entry]));
       const afterByPath = new Map(after.map(entry => [entry.path, entry]));
       for (const entry of after) {
@@ -70,6 +86,11 @@ export function createWorkflowWorkspaceCheckpointInspector(input: {
             !== stableHash(afterByPath.get(semanticPath) ?? null)
         ) {
           changedPaths.push(semanticPath);
+          if (changedPaths.length > LIMITS.maximumChangedPaths) {
+            throw new Error(
+              "Workspace checkpoint changed paths exceed their bound",
+            );
+          }
         }
       }
     }
@@ -139,30 +160,40 @@ export async function inspectWorkflowWorkspaceCheckpoint(input: {
 async function inventoryRoot(
   root: WorkflowWorkspaceCheckpointRoot,
   signal: AbortSignal,
+  budget: InventoryBudget,
 ): Promise<WorkspaceInventoryEntry[]> {
   const prefix = root.semanticPath === "." ? "" : root.semanticPath;
   const projectRoot = root.projectRelative === "."
     ? root.path
     : path.join(root.path, ...root.projectRelative.split("/"));
   const entries: WorkspaceInventoryEntry[] = [];
-  let pathBytes = 0;
-  const visit = async (directory: string, relative: string): Promise<void> => {
-    signal.throwIfAborted();
-    const children = (await fs.promises.readdir(directory, {
-      withFileTypes: true,
-    })).sort((left, right) =>
-      Buffer.from(left.name).compare(Buffer.from(right.name))
-    );
-    for (const child of children) {
-      signal.throwIfAborted();
+  const visit = async (
+    directory: string,
+    relative: string,
+    depth: number,
+  ): Promise<void> => {
+    assertInspectionBudget(signal, budget);
+    if (depth > LIMITS.maximumDepth) {
+      throw new Error("Workspace checkpoint tree exceeds its depth bound");
+    }
+    const stream = await fs.promises.opendir(directory);
+    try {
+      for await (const child of stream) {
+      assertInspectionBudget(signal, budget);
       const childRelative = relative
         ? `${relative}/${child.name}`
         : child.name;
       const semanticPath = prefix
         ? `${prefix}/${childRelative}`
         : childRelative;
-      pathBytes += Buffer.byteLength(semanticPath);
-      if (entries.length >= MAX_ENTRIES || pathBytes > MAX_PATH_BYTES) {
+      const semanticBytes = Buffer.byteLength(semanticPath);
+      budget.pathBytes += semanticBytes;
+      budget.entries++;
+      if (
+        semanticBytes > LIMITS.maximumPathBytes
+        || budget.entries > LIMITS.maximumEntries
+        || budget.pathBytes > LIMITS.maximumAggregatePathBytes
+      ) {
         throw new Error("Workspace checkpoint inventory exceeds its bounds");
       }
       const target = path.join(directory, child.name);
@@ -170,25 +201,54 @@ async function inventoryRoot(
       const mode = status.mode & 0o7777;
       if (status.isDirectory() && !status.isSymbolicLink()) {
         entries.push({ path: semanticPath, kind: "directory", mode });
-        await visit(target, childRelative);
+        await visit(target, childRelative, depth + 1);
         continue;
       }
       if (status.isFile() && !status.isSymbolicLink()) {
+        if (
+          status.size > LIMITS.maximumFileLogicalBytes
+          || status.nlink > LIMITS.maximumHardlinksPerInode
+        ) {
+          throw new Error(
+            `Workspace checkpoint file exceeds its bound at ${semanticPath}`,
+          );
+        }
+        budget.logicalBytes += status.size;
+        if (budget.logicalBytes > LIMITS.maximumAggregateLogicalBytes) {
+          throw new Error(
+            "Workspace checkpoint logical bytes exceed their bound",
+          );
+        }
+        const inode = `${status.dev}:${status.ino}`;
+        const links = (budget.inodes.get(inode) ?? 0) + 1;
+        budget.inodes.set(inode, links);
+        if (links > LIMITS.maximumHardlinksPerInode) {
+          throw new Error(
+            `Workspace checkpoint hardlinks exceed their bound at ${semanticPath}`,
+          );
+        }
         entries.push({
           path: semanticPath,
           kind: "file",
           mode,
           bytes: status.size,
+          ...(status.nlink > 1 ? { links: status.nlink } : {}),
           contentHash: await hashFile(target, signal),
         });
         continue;
       }
       if (status.isSymbolicLink()) {
+        const link = await fs.promises.readlink(target);
+        if (Buffer.byteLength(link) > LIMITS.maximumSymlinkBytes) {
+          throw new Error(
+            `Workspace checkpoint symlink exceeds its bound at ${semanticPath}`,
+          );
+        }
         entries.push({
           path: semanticPath,
           kind: "symlink",
           mode,
-          target: await fs.promises.readlink(target),
+          target: link,
         });
         continue;
       }
@@ -196,8 +256,11 @@ async function inventoryRoot(
         `Workspace checkpoint contains unsupported state at ${semanticPath}`,
       );
     }
+    } finally {
+      await stream.close().catch(() => undefined);
+    }
   };
-  await visit(projectRoot, "");
+  await visit(projectRoot, "", 0);
   return entries;
 }
 
@@ -211,15 +274,37 @@ async function hashFile(
   );
   const hash = crypto.createHash("sha256");
   try {
+    const status = await handle.stat();
+    if (status.size > LIMITS.maximumFileLogicalBytes) {
+      throw new Error("Workspace checkpoint file exceeds its logical bound");
+    }
     const buffer = Buffer.allocUnsafe(256 * 1024);
+    let total = 0;
     for (;;) {
       signal.throwIfAborted();
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
       if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > LIMITS.maximumFileLogicalBytes) {
+        throw new Error("Workspace checkpoint file grew past its bound");
+      }
       hash.update(buffer.subarray(0, bytesRead));
     }
   } finally {
     await handle.close();
   }
   return `sha256:${hash.digest("hex")}`;
+}
+
+function assertInspectionBudget(
+  signal: AbortSignal,
+  budget: InventoryBudget,
+): void {
+  signal.throwIfAborted();
+  if (
+    Date.now() - budget.startedAt
+      > LIMITS.maximumInspectionMilliseconds
+  ) {
+    throw new Error("Workspace checkpoint inspection exceeded its deadline");
+  }
 }

@@ -31,14 +31,22 @@ The runtime must prevent them from:
 
 ## Privileged request boundary
 
-The external launch request remains exactly:
+The external privileged request is one of:
 
 ```text
 launch-v1 flow_<32 lowercase hex>
+storage-v1 flow_<32 lowercase hex>
 ```
 
-The caller cannot add fields. Root reconstructs all paths and policy from
-sealed release data, durable run authority, and fixed host configuration.
+`launch-v1` starts an admitted proposal-native coordinator. `storage-v1`
+probes existing quota support and creates an ordinary run's immutable launch
+snapshot before its user coordinator starts. When traditional qgroups are
+already enabled, root also creates and binds the run quota. It never enables
+filesystem quotas. For coordinator snapshots, the broker accepts an omitted
+run qgroup only after a read-only kernel check confirms that qgroups are
+disabled on the descriptor-bound filesystem. The caller cannot add fields.
+Root reconstructs all paths and policy from sealed release data, durable run
+authority, and fixed host configuration.
 
 Root performs structural operations only:
 

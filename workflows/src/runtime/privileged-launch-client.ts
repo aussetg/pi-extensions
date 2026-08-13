@@ -3,6 +3,10 @@ import net from "node:net";
 import {
   proposalCoordinatorUnitName,
 } from "./coordinator-identity.js";
+import {
+  encodeWorkflowPrivilegedStorageRequest,
+  parseWorkflowPrivilegedLaunchResponse,
+} from "./privileged-launch-contract.js";
 import type {
   WorkflowPrivilegedCoordinatorInspector,
   WorkflowPrivilegedLaunchTransport,
@@ -34,8 +38,13 @@ implements WorkflowPrivilegedLaunchTransport {
   }
 
   async exchange(request: Uint8Array): Promise<Uint8Array> {
-    if (!(request instanceof Uint8Array) || request.byteLength !== 48) {
-      throw new TypeError("Privileged launch transport requires 48 bytes");
+    if (
+      !(request instanceof Uint8Array)
+      || ![48, 49].includes(request.byteLength)
+    ) {
+      throw new TypeError(
+        "Privileged launch transport requires 48 or 49 bytes",
+      );
     }
     return await new Promise<Uint8Array>((resolve, reject) => {
       const socket = net.createConnection({
@@ -76,6 +85,33 @@ implements WorkflowPrivilegedLaunchTransport {
         else resolve(response ?? Buffer.alloc(0));
       }
     });
+  }
+}
+
+export async function admitWorkflowPrivilegedStorage(
+  runId: string,
+  options: {
+    transport?: WorkflowPrivilegedLaunchTransport;
+  } = {},
+): Promise<void> {
+  const transport = options.transport
+    ?? new UnixWorkflowPrivilegedLaunchTransport();
+  const response = parseWorkflowPrivilegedLaunchResponse(
+    await transport.exchange(
+      encodeWorkflowPrivilegedStorageRequest(runId),
+    ),
+  );
+  if (response.status === "rejected") {
+    throw new Error(
+      `Privileged workflow storage admission rejected ${runId}: ${
+        response.code
+      }`,
+    );
+  }
+  if (response.status !== "storage-admitted") {
+    throw new Error(
+      `Privileged workflow storage admission returned ${response.status}`,
+    );
   }
 }
 

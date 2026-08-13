@@ -21,6 +21,7 @@
     "test:semantic-engine": "vitest run tests/workflow-semantic-engine.test.ts",
     "test:production": "npm run build && node scripts/production-smoke.mjs",
     "test:source-audit": "npm run build && node scripts/source-audit.mjs",
+    "test:disposable-host-quota": "npm run build && node scripts/disposable-host-quota-acceptance.mjs --destroy-filesystem",
     "test:unit": "vitest run --no-file-parallelism --passWithNoTests",
     "test": "npm run test:unit && npm run test:conformance",
     "check": "npm run typecheck && npm run typecheck:flows && npm run test:production && npm run test:schedule-systemd && npm test"

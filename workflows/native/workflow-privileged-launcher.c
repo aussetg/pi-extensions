@@ -23,7 +23,8 @@
 
 #define STORAGE_UID 1000U
 #define STORAGE_GID 1000U
-#define REQUEST_BYTES 48U
+#define MINIMUM_REQUEST_BYTES 48U
+#define MAXIMUM_REQUEST_BYTES 49U
 #define RESPONSE_BYTES 64U
 #define LISTEN_FD 3
 
@@ -204,13 +205,15 @@ static int validate_socket_peer(int fd)
 	return 0;
 }
 
-static int read_request(int fd, char output[REQUEST_BYTES + 1])
+static int read_request(
+	int fd, char output[MAXIMUM_REQUEST_BYTES + 1],
+	size_t *request_length)
 {
 	size_t length = 0;
-	while (length < REQUEST_BYTES) {
+	while (length < MAXIMUM_REQUEST_BYTES) {
 		const ssize_t count = read(
 			fd, output + length,
-			REQUEST_BYTES - length);
+			MAXIMUM_REQUEST_BYTES - length);
 		if (count < 0) {
 			if (errno == EINTR)
 				continue;
@@ -219,8 +222,11 @@ static int read_request(int fd, char output[REQUEST_BYTES + 1])
 		if (count == 0)
 			break;
 		length += (size_t)count;
+		if (output[length - 1] == '\n')
+			break;
 	}
-	if (length != REQUEST_BYTES)
+	if (length < MINIMUM_REQUEST_BYTES ||
+	    length > MAXIMUM_REQUEST_BYTES)
 		return EPROTO;
 	char extra;
 	ssize_t count;
@@ -233,18 +239,31 @@ static int read_request(int fd, char output[REQUEST_BYTES + 1])
 		return EPROTO;
 	if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
 		return errno;
-	output[REQUEST_BYTES] = '\0';
-	static const char prefix[] = "launch-v1 flow_";
-	if (memcmp(output, prefix, sizeof(prefix) - 1) != 0 ||
-	    output[REQUEST_BYTES - 1] != '\n')
+	output[length] = '\0';
+	static const char launch[] = "launch-v1 flow_";
+	static const char storage[] = "storage-v1 flow_";
+	size_t prefix_length;
+	if (length == 48 &&
+	    memcmp(output, launch, sizeof(launch) - 1) == 0) {
+		prefix_length = sizeof(launch) - 1;
+	} else if (
+		length == 49 &&
+		memcmp(output, storage, sizeof(storage) - 1) == 0
+	) {
+		prefix_length = sizeof(storage) - 1;
+	} else {
 		return EPROTO;
-	for (size_t index = sizeof(prefix) - 1;
-	     index < REQUEST_BYTES - 1; index++) {
+	}
+	if (output[length - 1] != '\n')
+		return EPROTO;
+	for (size_t index = prefix_length;
+	     index < length - 1; index++) {
 		const char byte = output[index];
 		if (!((byte >= '0' && byte <= '9') ||
 		      (byte >= 'a' && byte <= 'f')))
 			return EPROTO;
 	}
+	*request_length = length;
 	return 0;
 }
 
@@ -481,13 +500,15 @@ static int serve_client(int client, int request_fd, int response_fd)
 		    &timeout, sizeof(timeout)) < 0)
 		return reject_fd(client, "invalid-request");
 	const int peer_error = validate_socket_peer(client);
-	char request[REQUEST_BYTES + 1];
-	const int request_error = read_request(client, request);
+	char request[MAXIMUM_REQUEST_BYTES + 1];
+	size_t request_length = 0;
+	const int request_error = read_request(
+		client, request, &request_length);
 	if (peer_error != 0)
 		return reject_fd(client, "peer-not-authorized");
 	if (request_error != 0)
 		return reject_fd(client, "invalid-request");
-	if (write_all(request_fd, request, REQUEST_BYTES) != 0)
+	if (write_all(request_fd, request, request_length) != 0)
 		return -1;
 	char response[RESPONSE_BYTES];
 	size_t response_length;

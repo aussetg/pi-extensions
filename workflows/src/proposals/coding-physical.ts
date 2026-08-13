@@ -39,6 +39,9 @@ import {
   createWorkflowProjectPrefixView,
 } from "../workspaces/project-prefix-view.js";
 import {
+  assertWorkflowStorageReserve,
+} from "../workspaces/storage-policy.js";
+import {
   WorkflowProposalBtrfsPhysicalObserver,
   proposalPhysicalAuthority,
   proposalPhysicalAuthorityHash,
@@ -115,13 +118,7 @@ interface ProjectionRuntime {
 export class WorkflowProposalCodingPhysicalBoundary
 implements ProposalCodingPhysicalBoundary {
   private readonly nativeRoot = nativeRuntimeRoot();
-  private readonly helper = new BtrfsNativeHelper({
-    helperPath: path.join(
-      this.nativeRoot,
-      "native",
-      "workflow-btrfs-helper-client",
-    ),
-  });
+  private readonly helper: BtrfsNativeHelper;
   private physicalClient?: Promise<WorkflowPrivilegedPhysicalClient>;
   private readonly command = new SandboxedCommandExecutor();
   private readonly systemd = new ProposalSystemServiceController({
@@ -147,6 +144,16 @@ implements ProposalCodingPhysicalBoundary {
     workspaceGraph: WorkflowWorkspaceGraph;
     now?: () => Date;
   }) {
+    this.helper = new BtrfsNativeHelper({
+      helperPath: path.join(
+        this.nativeRoot,
+        "native",
+        "workflow-btrfs-helper-client",
+      ),
+      runId: options.runDatabase.readRun().runId,
+      quotaFilesystemUuids: options.runDatabase.listRunStorageQuotas()
+        .map(quota => quota.filesystemUuid),
+    });
     this.workspaceGraph = options.workspaceGraph;
   }
 
@@ -156,6 +163,16 @@ implements ProposalCodingPhysicalBoundary {
   }): Promise<void> {
     input.signal.throwIfAborted();
     assertPrivilegedProposalBoundary();
+    const composite = this.options.project.storage.objects
+      instanceof WorkflowCompositeProposalObjectStore
+      ? this.options.project.storage.objects
+      : undefined;
+    await Promise.all([
+      this.options.project.storage.treesDir,
+      ...(composite?.auxiliaryRoots.map(
+        auxiliary => auxiliary.objects.treesDir,
+      ) ?? []),
+    ].map(root => assertWorkflowStorageReserve(root, "mutation")));
     if (this.treeSequestered) return;
     const target = this.options.project.storage.treesDir;
     const before = await fs.promises.lstat(target);
@@ -191,7 +208,7 @@ implements ProposalCodingPhysicalBoundary {
     source: WorkflowProposalBtrfsSourceObject;
     signal: AbortSignal;
   }): Promise<WorkflowProposalBtrfsObject> {
-    return await this.workspaceGraph.createRootWorkspace({
+    const workspace = await this.workspaceGraph.createRootWorkspace({
       create: async () =>
         await this.options.project.storage.objects.createSnapshot({
           binding: input.state.reservation.writableObject,
@@ -203,6 +220,8 @@ implements ProposalCodingPhysicalBoundary {
         await this.describeRootWorkspace(writable, input.signal),
       signal: input.signal,
     });
+    await this.chargeObject(workspace, input.signal);
+    return workspace;
   }
 
   async workspaceForScope(input: {
@@ -365,6 +384,7 @@ implements ProposalCodingPhysicalBoundary {
         createdAt: this.timestamp(),
         signal: input.signal,
       });
+    await this.chargeObject(proposal, input.signal);
     return { proposal };
   }
 
@@ -826,6 +846,7 @@ implements ProposalCodingPhysicalBoundary {
         this.options.project.storageRoot,
         this.helper,
         this.options.now,
+        this.options.project.projectRelative,
       ),
       this.options.now,
       {
@@ -1110,6 +1131,92 @@ implements ProposalCodingPhysicalBoundary {
 
   private timestamp(): string {
     return (this.options.now ?? (() => new Date()))().toISOString();
+  }
+
+  private async chargeObject(
+    object: WorkflowProposalBtrfsObject,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const run = this.options.runDatabase.readRun();
+    const roots = [{
+      parent: this.options.project.storage.treesDir,
+      object,
+    }];
+    const store = this.options.project.storage.objects;
+    if (store instanceof WorkflowCompositeProposalObjectStore) {
+      for (const auxiliary of store.auxiliaryRoots) {
+        let child = store.auxiliaryObject(
+          auxiliary,
+          object.objectId,
+        );
+        if (!child) {
+          child = await store.requireAuxiliaryObject(
+            auxiliary,
+            object.binding,
+            object.receipt.createdAt,
+            signal,
+          );
+        }
+        if (child) roots.push({
+          parent: auxiliary.objects.treesDir,
+          object: child,
+        });
+      }
+    }
+    for (const root of roots) {
+      const quota = this.options.runDatabase.listRunStorageQuotas().find(
+        candidate =>
+          candidate.filesystemUuid
+            === root.object.inspection.filesystemUuid,
+      );
+      if (!quota) continue;
+      if (
+        quota.metadataUuid !== root.object.inspection.metadataUuid
+        || quota.state !== "active"
+      ) {
+        throw new Error("Proposal object lacks active quota authority");
+      }
+      const physical = await (
+        this.physicalClient ??= WorkflowPrivilegedPhysicalClient.open(
+          this.nativeRoot,
+        )
+      );
+      const observation = await physical.inspectRunQuotaMember({
+        root: root.parent,
+        runId: run.runId,
+        filesystemUuid: quota.filesystemUuid,
+        metadataUuid: quota.metadataUuid,
+        subvolumeId: root.object.inspection.subvolumeId,
+        signal,
+      });
+      const observedAt = this.timestamp();
+      this.options.runDatabase.recordRunStorageQuota({
+        filesystemUuid: quota.filesystemUuid,
+        metadataUuid: quota.metadataUuid,
+        qgroupId: observation.qgroupId,
+        statusFlags: observation.statusFlags,
+        referencedBytes: observation.referencedBytes,
+        exclusiveBytes: observation.exclusiveBytes,
+        maximumExclusiveBytes: observation.maximumExclusiveBytes,
+        receiptHash: stableHash({
+          format: "pi-workflow-run-quota-observation",
+          runId: run.runId,
+          ...observation,
+          observedAt,
+        }),
+        observedAt,
+      });
+      this.options.runDatabase.recordRunStorageQuotaMember({
+        filesystemUuid: quota.filesystemUuid,
+        subvolumeId: root.object.inspection.subvolumeId,
+        subvolumeUuid: root.object.inspection.subvolumeUuid,
+        objectPath: root.object.path,
+        authorityHash: stableHash(
+          btrfsPhysicalAuthority(root.object.inspection),
+        ),
+        assignedAt: observedAt,
+      });
+    }
   }
 
   private async releaseTreeParent(): Promise<void> {

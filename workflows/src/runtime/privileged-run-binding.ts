@@ -25,6 +25,9 @@ import {
   verifyWorkflowRelease,
   type VerifiedWorkflowRelease,
 } from "./release-manifest.js";
+import {
+  WORKFLOW_STORAGE_POLICY_HASH,
+} from "../workspaces/storage-policy.js";
 
 const HASH = /^sha256:[a-f0-9]{64}$/u;
 const ADMISSIONS = new Set(["guest", "disposable-host"]);
@@ -62,6 +65,14 @@ export interface WorkflowPrivilegedRunBinding {
   releaseHash: string;
   boundAt: string;
   bindingHash: string;
+}
+
+export interface PreparedWorkflowPrivilegedStorageRun {
+  policy: WorkflowPrivilegedLaunchPolicy;
+  release: VerifiedWorkflowRelease;
+  run: WorkflowRunRecord;
+  runDirectory: string;
+  projectBinding: WorkflowProjectBindingRecord;
 }
 
 export interface PreparedWorkflowPrivilegedRun {
@@ -137,6 +148,187 @@ export function workflowPrivilegedLaunchPolicyFromEnvironment(
     storageUid: STORAGE_UID,
     storageGid: STORAGE_GID,
   });
+}
+
+export async function prepareWorkflowPrivilegedStorageRun(
+  runId: string,
+  policyInput: WorkflowPrivilegedLaunchPolicy,
+  options: {
+    requireRoot?: boolean;
+    requireRootOwnership?: boolean;
+    preverifiedRelease?: VerifiedWorkflowRelease;
+  } = {},
+): Promise<PreparedWorkflowPrivilegedStorageRun> {
+  assertExactWorkflowRunId(runId);
+  const requireRoot = options.requireRoot ?? true;
+  const requireRootOwnership = options.requireRootOwnership ?? true;
+  if (requireRoot && (process.geteuid?.() ?? -1) !== 0) {
+    throw new WorkflowPrivilegedRunBindingError(
+      "peer-not-authorized",
+      "Privileged storage admission requires root",
+    );
+  }
+  const policy = normalizePolicy(policyInput);
+  const release = options.preverifiedRelease
+    ? exactPreverifiedRelease(options.preverifiedRelease, policy)
+    : await (
+      requireRootOwnership
+        ? verifyInstalledWorkflowRelease(
+            policy.releaseRoot,
+            policy.releaseHash,
+            policy.releaseAttestationPath,
+            { requireRootOwnership: true },
+          )
+        : verifyWorkflowRelease(
+            policy.releaseRoot,
+            policy.releaseHash,
+          )
+    ).catch(error => {
+      throw new WorkflowPrivilegedRunBindingError(
+        "runtime-unavailable",
+        "Installed workflow release failed validation",
+        { cause: error },
+      );
+    });
+  if (release.manifest.productionAdmission !== false) {
+    throw new WorkflowPrivilegedRunBindingError(
+      "runtime-unavailable",
+      "Test boundary received a production-admitted release",
+    );
+  }
+  await validatePolicyDirectories(policy, requireRootOwnership);
+  const runDirectory = path.join(policy.runRoot, runId);
+  try {
+    const [runRootStatus, runStatus, realRun, databaseStatus] =
+      await Promise.all([
+        fs.promises.lstat(policy.runRoot),
+        fs.promises.lstat(runDirectory),
+        fs.promises.realpath(runDirectory),
+        fs.promises.lstat(path.join(runDirectory, "run.sqlite")),
+      ]);
+    if (
+      !runRootStatus.isDirectory()
+      || runRootStatus.isSymbolicLink()
+      || !runStatus.isDirectory()
+      || runStatus.isSymbolicLink()
+      || realRun !== runDirectory
+      || !ownedByStorageOrRoot(runStatus, policy)
+      || (runStatus.mode & 0o007) !== 0
+      || !databaseStatus.isFile()
+      || databaseStatus.isSymbolicLink()
+      || databaseStatus.nlink !== 1
+      || !ownedByStorageOrRoot(databaseStatus, policy)
+      || (databaseStatus.mode & 0o027) !== 0
+    ) {
+      throw new Error("Unsafe privileged workflow storage path");
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new WorkflowPrivilegedRunBindingError(
+        "run-not-found",
+        `Privileged workflow run ${runId} does not exist`,
+        { cause: error },
+      );
+    }
+    if (error instanceof WorkflowPrivilegedRunBindingError) throw error;
+    throw new WorkflowPrivilegedRunBindingError(
+      "run-invalid",
+      `Privileged workflow run ${runId} has unsafe storage`,
+      { cause: error },
+    );
+  }
+  const databasePath = path.join(runDirectory, "run.sqlite");
+  const validationDatabasePath = requireRootOwnership
+    ? await snapshotRunDatabaseForValidation(
+        databasePath,
+        policy.bindingRoot,
+        runId,
+      )
+    : databasePath;
+  let reader: WorkflowRunDatabaseReader | undefined;
+  try {
+    reader = WorkflowRunDatabaseReader.open(validationDatabasePath);
+    reader.validateIntegrity();
+    const run = reader.readRun();
+    const projectBinding = reader.readProjectBinding();
+    const quotas = reader.listRunStorageQuotas();
+    const members = reader.listRunStorageQuotaMembers();
+    if (!projectBinding || !workflowOrdinaryStorageAuthorityIsAdmitted({
+      run,
+      projectBinding,
+      quotaCount: quotas.length,
+      quotas,
+      memberCount: members.length,
+      members,
+    })) {
+      throw new Error(
+        "Run database is not awaiting ordinary storage admission",
+      );
+    }
+    return {
+      policy,
+      release,
+      run,
+      runDirectory,
+      projectBinding,
+    };
+  } catch (error) {
+    if (error instanceof WorkflowPrivilegedRunBindingError) throw error;
+    throw new WorkflowPrivilegedRunBindingError(
+      "run-invalid",
+      `Privileged workflow storage run ${runId} failed validation`,
+      { cause: error },
+    );
+  } finally {
+    reader?.close();
+    if (validationDatabasePath !== databasePath) {
+      await removeValidationDatabase(validationDatabasePath);
+    }
+  }
+}
+
+export function workflowOrdinaryStorageAuthorityIsAdmitted(input: {
+  run: Pick<
+    WorkflowRunRecord,
+    "runId" | "status" | "projectBindingHash" | "storagePolicyHash"
+  > & { workflow: Pick<WorkflowRunRecord["workflow"], "id"> };
+  projectBinding: WorkflowProjectBindingRecord;
+  quotaCount: number;
+  quotas: Array<Pick<
+    import("../persistence/run-database-types.js")
+      .WorkflowRunStorageQuotaRecord,
+    "runId" | "filesystemUuid" | "metadataUuid"
+  >>;
+  memberCount: number;
+  members: Array<Pick<
+    import("../persistence/run-database-types.js")
+      .WorkflowRunStorageQuotaMemberRecord,
+    "filesystemUuid"
+  >>;
+}): boolean {
+  return input.run.runId === input.projectBinding.runId
+    && !isProposalNativeWorkflow(input.run.workflow.id)
+    && input.projectBinding.bootstrapFormat
+      === "pi-workflow-btrfs-project"
+    && input.projectBinding.bindingHash
+      === input.run.projectBindingHash
+    && input.run.status === "queued"
+    && input.run.storagePolicyHash
+      === WORKFLOW_STORAGE_POLICY_HASH
+    && input.quotaCount <= 1
+    && input.quotas.length === input.quotaCount
+    && input.quotas.every(quota =>
+      quota.runId === input.run.runId
+      && quota.filesystemUuid
+        === input.projectBinding.storageFilesystemUuid
+      && quota.metadataUuid
+        === input.projectBinding.storageMetadataUuid)
+    && input.memberCount <= 1
+    && input.members.length === input.memberCount
+    && input.members.every(member =>
+      member.filesystemUuid
+        === input.projectBinding.storageFilesystemUuid)
+    && (input.memberCount === 0 || input.quotaCount === 1);
 }
 
 export async function prepareWorkflowPrivilegedRun(
@@ -270,6 +462,7 @@ export async function prepareWorkflowPrivilegedRun(
         !== "pi-workflow-ancestor-source"
       || storedProjectBinding.bindingHash !== run.projectBindingHash
       || !["queued", "running", "waiting", "paused"].includes(run.status)
+      || run.storagePolicyHash !== WORKFLOW_STORAGE_POLICY_HASH
     ) {
       throw new Error("Run database is not an admitted proposal workflow");
     }

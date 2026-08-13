@@ -210,14 +210,45 @@ export class BtrfsNativeHelperError extends Error {
 
 export interface BtrfsNativeHelperOptions {
   helperPath?: string;
+  runId?: string;
+  quotaFilesystemUuids?: readonly string[];
 }
 
 /** Narrow fd-only wrapper around the reviewed Btrfs UAPI helper. */
 export class BtrfsNativeHelper {
   readonly helperPath: string;
+  readonly runId?: string;
+  readonly quotaFilesystemUuids?: ReadonlySet<string>;
 
   constructor(options: BtrfsNativeHelperOptions = {}) {
     this.helperPath = path.resolve(options.helperPath ?? defaultHelperPath());
+    if (
+      options.runId !== undefined
+      && !/^flow_[a-f0-9]{32}$/u.test(options.runId)
+    ) {
+      throw new TypeError("Btrfs helper run ID is invalid");
+    }
+    this.runId = options.runId;
+    if (
+      options.quotaFilesystemUuids !== undefined
+      && options.runId === undefined
+    ) {
+      throw new TypeError(
+        "Btrfs helper quota filesystems require a run ID",
+      );
+    }
+    if (options.quotaFilesystemUuids !== undefined) {
+      const filesystems = new Set(options.quotaFilesystemUuids);
+      if (
+        filesystems.size !== options.quotaFilesystemUuids.length
+        || [...filesystems].some(filesystem => !UUID.test(filesystem))
+      ) {
+        throw new TypeError(
+          "Btrfs helper quota filesystems are invalid",
+        );
+      }
+      this.quotaFilesystemUuids = filesystems;
+    }
   }
 
   async inspect(
@@ -334,6 +365,7 @@ export class BtrfsNativeHelper {
     name: string;
     readOnly: boolean;
     expectedSource: BtrfsSubvolumeInspection;
+    runId?: string;
     signal?: AbortSignal;
   }): Promise<BtrfsSnapshotResult> {
     if (!OBJECT_NAME.test(options.name)) {
@@ -351,6 +383,16 @@ export class BtrfsNativeHelper {
       openRealDirectory(options.parentPath, "snapshot parent"),
     ]);
     try {
+      const inheritedRunId = this.runId
+        && (
+          this.quotaFilesystemUuids === undefined
+          || this.quotaFilesystemUuids.has(
+            options.expectedSource.filesystemUuid,
+          )
+        )
+        ? this.runId
+        : undefined;
+      const runId = options.runId ?? inheritedRunId;
       const value = await this.run([
         "snapshot",
         options.name,
@@ -359,6 +401,7 @@ export class BtrfsNativeHelper {
         options.expectedSource.subvolumeUuid,
         options.expectedSource.readOnly ? "1" : "0",
         options.readOnly ? "1" : "0",
+        ...(runId ? [runId] : []),
       ], [source.fd, parent.fd], options.signal);
       const inspected = parseInspection(value, "snapshot", true);
       if (

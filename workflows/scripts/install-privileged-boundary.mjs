@@ -99,6 +99,7 @@ installedBoundaryFiles.push(
 );
 for (const worker of [
   "workflow-btrfs-helper-worker",
+  "workflow-btrfs-quota-client",
   "workflow-systemd-manager-worker",
   "workflow-proposal-inventory-runner-worker",
   "workflow-proposal-publisher-runner-worker",

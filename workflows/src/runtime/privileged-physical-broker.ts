@@ -25,10 +25,23 @@ import {
 import type {
   WorkflowProjectBindingRecord,
 } from "../persistence/run-database-types.js";
+import type {
+  WorkflowRunDatabase,
+} from "../persistence/run-database.js";
+import {
+  assertWorkflowStorageReserve,
+  WORKFLOW_STORAGE_POLICY,
+  WORKFLOW_STORAGE_POLICY_HASH,
+} from "../workspaces/storage-policy.js";
+import {
+  WorkflowPrivilegedPhysicalClient,
+  type WorkflowBtrfsQuotaObservation,
+} from "./privileged-physical-client.js";
 
 const OBJECT_ID = /^obj_[a-f0-9]{32}$/u;
 const HASH = /^sha256:[a-f0-9]{64}$/u;
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/u;
+const UNSIGNED = /^(?:0|[1-9][0-9]*)$/u;
 const SOURCE_RECEIPT_SUFFIX = ".source-snapshot.json";
 
 export interface WorkflowPrivilegedProjectStore {
@@ -64,7 +77,7 @@ export interface WorkflowPrivilegedAuxiliarySourceSnapshot {
 
 export interface WorkflowPrivilegedSourceSnapshot {
   format: "pi-workflow-privileged-source-snapshot";
-  formatVersion: 2;
+  formatVersion: 3;
   runId: string;
   proposalContextHash: string;
   objectId: string;
@@ -80,8 +93,29 @@ export interface WorkflowPrivilegedSourceSnapshot {
   snapshot: BtrfsSubvolumeInspection;
   snapshotIoctlErrno: number;
   auxiliaryRoots: WorkflowPrivilegedAuxiliarySourceSnapshot[];
+  storagePolicyHash: string;
+  quotas: WorkflowPrivilegedQuotaReceipt[];
   createdAt: string;
   receiptHash: string;
+}
+
+export interface WorkflowPrivilegedQuotaReceipt
+extends WorkflowBtrfsQuotaObservation {
+  filesystemUuid: string;
+  metadataUuid: string;
+  storeRoot: string;
+  reserve: {
+    capacityBytes: string;
+    availableBytes: string;
+    requiredBytes: string;
+  };
+  receiptHash: string;
+}
+
+export interface WorkflowPrivilegedStorageAdmission {
+  quota?: WorkflowPrivilegedQuotaReceipt;
+  objectPath: string;
+  object: BtrfsSubvolumeInspection;
 }
 
 /**
@@ -90,14 +124,17 @@ export interface WorkflowPrivilegedSourceSnapshot {
  */
 export class WorkflowPrivilegedPhysicalBroker {
   private readonly helper: BtrfsNativeHelper;
+  private readonly releaseRoot: string;
+  private physical?: Promise<WorkflowPrivilegedPhysicalClient>;
   private readonly stores = new Map<string, BtrfsWorkflowStoreResult>();
 
   constructor(releaseRoot: string) {
+    this.releaseRoot = path.resolve(releaseRoot);
     this.helper = new BtrfsNativeHelper({
       helperPath: path.join(
         path.resolve(releaseRoot),
         "native",
-        "workflow-btrfs-helper",
+        "workflow-btrfs-helper-client",
       ),
     });
   }
@@ -233,9 +270,24 @@ export class WorkflowPrivilegedPhysicalBroker {
     const existing = await readOptionalSourceSnapshot(receiptPath);
     if (existing) {
       await this.validateSourceSnapshot(existing, input, input.projectStores);
+      await this.validateRunQuotas(
+        input.runId,
+        existing.quotas,
+        input.signal,
+      );
+      await this.validateRunQuotaMembers(
+        input.runId,
+        existing,
+        input.signal,
+      );
       input.onStage?.("source-receipt");
       return existing;
     }
+    const admittedQuotas = await this.ensureRunQuotas(
+      input.runId,
+      input.projectStores,
+      input.signal,
+    );
 
     const runsRoot = path.join(prepared.store.root, "runs");
     const storageRoot = path.join(runsRoot, input.runId);
@@ -251,6 +303,10 @@ export class WorkflowPrivilegedPhysicalBroker {
       name: objectId,
       readOnly: true,
       expectedSource: prepared.ancestor.inspection,
+      ...(quotaForFilesystem(
+        admittedQuotas,
+        prepared.ancestor.inspection.filesystemUuid,
+      ) ? { runId: input.runId } : {}),
       ...(input.signal ? { signal: input.signal } : {}),
     });
     const {
@@ -268,7 +324,11 @@ export class WorkflowPrivilegedPhysicalBroker {
     );
     const createdAuxiliaryRoots = await Promise.all(
       input.projectStores.auxiliary.map(auxiliary =>
-        this.snapshotAuxiliarySource(input, auxiliary)),
+        this.snapshotAuxiliarySource(
+          input,
+          auxiliary,
+          admittedQuotas,
+        )),
     );
     const settledSnapshots = await this.settleSourceSnapshots([
       {
@@ -294,6 +354,18 @@ export class WorkflowPrivilegedPhysicalBroker {
         rootHash: stableHash(body),
       };
     });
+    const quotas = await this.bindRunQuotaMembers(
+      input.runId,
+      admittedQuotas,
+      [
+        { path: objectRoot, inspection: snapshot },
+        ...auxiliaryRoots.map(root => ({
+          path: root.objectRoot,
+          inspection: root.snapshot,
+        })),
+      ],
+      input.signal,
+    );
     input.onStage?.("source-q");
     await Promise.all([
       assertExactDirectory(projectRoot, "snapshotted project root"),
@@ -302,7 +374,7 @@ export class WorkflowPrivilegedPhysicalBroker {
     input.onStage?.("source-paths");
     const body = {
       format: "pi-workflow-privileged-source-snapshot" as const,
-      formatVersion: 2 as const,
+      formatVersion: 3 as const,
       runId: input.runId,
       proposalContextHash: input.context.contextHash,
       objectId,
@@ -322,6 +394,8 @@ export class WorkflowPrivilegedPhysicalBroker {
       snapshot,
       snapshotIoctlErrno,
       auxiliaryRoots,
+      storagePolicyHash: WORKFLOW_STORAGE_POLICY_HASH,
+      quotas,
       createdAt: (input.now?.() ?? new Date()).toISOString(),
     };
     const receipt = normalizeWorkflowPrivilegedSourceSnapshot({
@@ -331,6 +405,366 @@ export class WorkflowPrivilegedPhysicalBroker {
     await writeCanonicalNew(receiptPath, receipt);
     input.onStage?.("source-receipt");
     return receipt;
+  }
+
+  async admitOrdinaryRunStorage(input: {
+    runId: string;
+    runDirectory: string;
+    projectBinding: WorkflowProjectBindingRecord;
+    database: WorkflowRunDatabase;
+    now?: () => Date;
+    signal?: AbortSignal;
+  }): Promise<WorkflowPrivilegedStorageAdmission> {
+    assertExactWorkflowRunId(input.runId);
+    input.signal?.throwIfAborted();
+    const currentRun = input.database.readRun();
+    const currentBinding = input.database.readProjectBinding();
+    if (
+      input.projectBinding.runId !== input.runId
+      || input.projectBinding.bootstrapFormat
+        !== "pi-workflow-btrfs-project"
+      || currentRun.runId !== input.runId
+      || currentRun.status !== "queued"
+      || currentRun.projectBindingHash
+        !== input.projectBinding.bindingHash
+      || currentRun.storagePolicyHash
+        !== WORKFLOW_STORAGE_POLICY_HASH
+      || !currentBinding
+      || stableJson(currentBinding)
+        !== stableJson(input.projectBinding)
+      || input.database.listRunStorageQuotas().length > 1
+      || input.database.listRunStorageQuotaMembers().length > 1
+    ) {
+      throw new Error(
+        "Ordinary workflow storage admission changed durable authority",
+      );
+    }
+    const inspectionHelper = new BtrfsNativeHelper({
+      helperPath: path.join(
+        this.releaseRoot,
+        "native",
+        "workflow-btrfs-helper-client",
+      ),
+    });
+    const source = await inspectionHelper.inspect(
+      input.projectBinding.canonicalRoot,
+      input.signal,
+    );
+    if (
+      stableJson(btrfsPhysicalAuthority(source))
+        !== stableJson(input.projectBinding.liveAuthority)
+      || source.filesystemUuid
+        !== input.projectBinding.storageFilesystemUuid
+      || source.metadataUuid
+        !== input.projectBinding.storageMetadataUuid
+    ) {
+      throw new Error(
+        "Ordinary workflow project changed before storage admission",
+      );
+    }
+    const trees = path.join(input.runDirectory, "trees");
+    const reserve = await assertWorkflowStorageReserve(
+      trees,
+      "admission",
+    );
+    const physical = await (
+      this.physical ??= WorkflowPrivilegedPhysicalClient.open(
+        this.releaseRoot,
+      )
+    );
+    const initial = await physical.ensureRunQuota({
+      root: trees,
+      runId: input.runId,
+      filesystemUuid: source.filesystemUuid,
+      metadataUuid: source.metadataUuid,
+      ...(input.signal ? { signal: input.signal } : {}),
+    });
+    const observedAt = (input.now?.() ?? new Date()).toISOString();
+    if (initial) {
+      const pendingBody = {
+        ...initial,
+        filesystemUuid: source.filesystemUuid,
+        metadataUuid: source.metadataUuid,
+        storeRoot: trees,
+        reserve,
+      };
+      input.database.recordRunStorageQuota({
+        filesystemUuid: source.filesystemUuid,
+        metadataUuid: source.metadataUuid,
+        qgroupId: initial.qgroupId,
+        statusFlags: initial.statusFlags,
+        referencedBytes: initial.referencedBytes,
+        exclusiveBytes: initial.exclusiveBytes,
+        maximumExclusiveBytes: initial.maximumExclusiveBytes,
+        receiptHash: stableHash({
+          format: "pi-workflow-run-quota-receipt",
+          policyHash: WORKFLOW_STORAGE_POLICY_HASH,
+          ...pendingBody,
+        }),
+        observedAt,
+      });
+    }
+    input.database.checkpointForHandoff();
+    const helper = new BtrfsNativeHelper({
+      helperPath: inspectionHelper.helperPath,
+      ...(initial
+        ? {
+            runId: input.runId,
+            quotaFilesystemUuids: [source.filesystemUuid],
+          }
+        : {}),
+    });
+    const projectStorage = new (await import(
+      "../workspaces/btrfs-project-storage.js"
+    )).WorkflowBtrfsProjectStorage(
+      input.runDirectory,
+      input.runId,
+      input.database,
+      helper,
+      input.now,
+    );
+    const launch = await projectStorage.publishLaunch({
+      projectRoot: input.projectBinding.canonicalRoot,
+      projectCwd: path.join(
+        input.projectBinding.canonicalRoot,
+        input.projectBinding.cwdRelative === "."
+          ? ""
+          : input.projectBinding.cwdRelative,
+      ),
+      actionId: input.projectBinding.launchActionId,
+      objectId: input.projectBinding.launchObjectId,
+      ...(input.signal ? { signal: input.signal } : {}),
+    });
+    let quota: WorkflowPrivilegedQuotaReceipt | undefined;
+    if (initial) {
+      const observation = await physical.inspectRunQuotaMember({
+        root: trees,
+        runId: input.runId,
+        filesystemUuid: launch.launch.authority.filesystemUuid,
+        metadataUuid: launch.launch.authority.metadataUuid,
+        subvolumeId: launch.launch.inspection.subvolumeId,
+        ...(input.signal ? { signal: input.signal } : {}),
+      });
+      if (
+        observation.qgroupId !== initial.qgroupId
+        || observation.maximumExclusiveBytes
+          !== initial.maximumExclusiveBytes
+      ) {
+        throw new Error(
+          "Ordinary workflow launch changed quota authority",
+        );
+      }
+      const quotaBody = {
+        ...observation,
+        filesystemUuid: source.filesystemUuid,
+        metadataUuid: source.metadataUuid,
+        storeRoot: trees,
+        reserve,
+      };
+      quota = {
+        ...quotaBody,
+        receiptHash: stableHash({
+          format: "pi-workflow-run-quota-receipt",
+          policyHash: WORKFLOW_STORAGE_POLICY_HASH,
+          ...quotaBody,
+        }),
+      };
+      input.database.recordRunStorageQuota({
+        filesystemUuid: quota.filesystemUuid,
+        metadataUuid: quota.metadataUuid,
+        qgroupId: quota.qgroupId,
+        statusFlags: quota.statusFlags,
+        referencedBytes: quota.referencedBytes,
+        exclusiveBytes: quota.exclusiveBytes,
+        maximumExclusiveBytes: quota.maximumExclusiveBytes,
+        receiptHash: quota.receiptHash,
+        observedAt,
+      });
+      input.database.recordRunStorageObservation({
+        filesystemUuid: quota.filesystemUuid,
+        kind: "admission",
+        capacityBytes: reserve.capacityBytes,
+        availableBytes: reserve.availableBytes,
+        requiredReserveBytes: reserve.requiredBytes,
+        referencedBytes: quota.referencedBytes,
+        exclusiveBytes: quota.exclusiveBytes,
+        observedAt,
+      });
+    }
+    const objectPath = projectStorage.objects.objectPath(launch.launch);
+    if (quota) {
+      input.database.recordRunStorageQuotaMember({
+        filesystemUuid: quota.filesystemUuid,
+        subvolumeId: launch.launch.inspection.subvolumeId,
+        subvolumeUuid: launch.launch.authority.subvolumeUuid,
+        objectPath,
+        authorityHash: stableHash(
+          btrfsPhysicalAuthority(launch.launch.inspection),
+        ),
+        assignedAt: observedAt,
+      });
+    }
+    if (
+      stableJson(input.database.readProjectBinding())
+        !== stableJson(input.projectBinding)
+      || input.database.readRun().projectBindingHash
+        !== input.projectBinding.bindingHash
+    ) {
+      throw new Error(
+        "Ordinary workflow binding changed during storage admission",
+      );
+    }
+    return {
+      ...(quota ? { quota } : {}),
+      objectPath,
+      object: launch.launch.inspection,
+    };
+  }
+
+  private async validateRunQuotas(
+    runId: string,
+    receipts: WorkflowPrivilegedQuotaReceipt[],
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const physical = await (
+      this.physical ??= WorkflowPrivilegedPhysicalClient.open(
+        this.releaseRoot,
+      )
+    );
+    for (const receipt of receipts) {
+      const current = await physical.inspectRunQuota({
+        root: receipt.storeRoot,
+        runId,
+        filesystemUuid: receipt.filesystemUuid,
+        metadataUuid: receipt.metadataUuid,
+        ...(signal ? { signal } : {}),
+      });
+      if (
+        current.qgroupId !== receipt.qgroupId
+        || current.statusFlags !== receipt.statusFlags
+        || current.maximumExclusiveBytes !== receipt.maximumExclusiveBytes
+        || BigInt(current.exclusiveBytes)
+          > BigInt(current.maximumExclusiveBytes)
+      ) {
+        throw new Error("Privileged run quota changed physical authority");
+      }
+      await assertWorkflowStorageReserve(receipt.storeRoot, "mutation");
+    }
+  }
+
+  private async validateRunQuotaMembers(
+    runId: string,
+    receipt: WorkflowPrivilegedSourceSnapshot,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const physical = await (
+      this.physical ??= WorkflowPrivilegedPhysicalClient.open(
+        this.releaseRoot,
+      )
+    );
+    for (const member of [
+      receipt.snapshot,
+      ...receipt.auxiliaryRoots.map(root => root.snapshot),
+    ]) {
+      const quota = receipt.quotas.find(candidate =>
+        candidate.filesystemUuid === member.filesystemUuid);
+      if (!quota) continue;
+      if (quota.metadataUuid !== member.metadataUuid) {
+        throw new Error("Privileged source lost quota authority");
+      }
+      await physical.inspectRunQuotaMember({
+        root: quota.storeRoot,
+        runId,
+        filesystemUuid: quota.filesystemUuid,
+        metadataUuid: quota.metadataUuid,
+        subvolumeId: member.subvolumeId,
+        ...(signal ? { signal } : {}),
+      });
+    }
+  }
+
+  async reconcileRunQuotaMembers(input: {
+    runId: string;
+    receipts: WorkflowPrivilegedQuotaReceipt[];
+    members: Array<{
+      path: string;
+      inspection: BtrfsSubvolumeInspection;
+    }>;
+    signal?: AbortSignal;
+  }): Promise<WorkflowPrivilegedQuotaReceipt[]> {
+    assertExactWorkflowRunId(input.runId);
+    return await this.bindRunQuotaMembers(
+      input.runId,
+      input.receipts,
+      input.members,
+      input.signal,
+    );
+  }
+
+  private async bindRunQuotaMembers(
+    runId: string,
+    receipts: WorkflowPrivilegedQuotaReceipt[],
+    members: Array<{
+      path: string;
+      inspection: BtrfsSubvolumeInspection;
+    }>,
+    signal?: AbortSignal,
+  ): Promise<WorkflowPrivilegedQuotaReceipt[]> {
+    const physical = await (
+      this.physical ??= WorkflowPrivilegedPhysicalClient.open(
+        this.releaseRoot,
+      )
+    );
+    for (const member of members) {
+      const receipt = receipts.find(candidate =>
+        candidate.filesystemUuid === member.inspection.filesystemUuid);
+      if (!receipt) continue;
+      if (receipt.metadataUuid !== member.inspection.metadataUuid) {
+        throw new Error("Source snapshot lacks run quota authority");
+      }
+      await physical.inspectRunQuotaMember({
+        root: receipt.storeRoot,
+        runId,
+        filesystemUuid: receipt.filesystemUuid,
+        metadataUuid: receipt.metadataUuid,
+        subvolumeId: member.inspection.subvolumeId,
+        ...(signal ? { signal } : {}),
+      });
+    }
+    const result: WorkflowPrivilegedQuotaReceipt[] = [];
+    for (const prior of receipts) {
+      const observation = await physical.inspectRunQuota({
+        root: prior.storeRoot,
+        runId,
+        filesystemUuid: prior.filesystemUuid,
+        metadataUuid: prior.metadataUuid,
+        ...(signal ? { signal } : {}),
+      });
+      await assertWorkflowStorageReserve(
+        prior.storeRoot,
+        "mutation",
+      );
+      const body = {
+        ...observation,
+        filesystemUuid: prior.filesystemUuid,
+        metadataUuid: prior.metadataUuid,
+        storeRoot: prior.storeRoot,
+        // Keep the admission observation in the durable source receipt.
+        // The mutation check above is current launch authority, not a
+        // replacement for the earlier 5 GiB admission evidence.
+        reserve: prior.reserve,
+      };
+      result.push({
+        ...body,
+        receiptHash: stableHash({
+          format: "pi-workflow-run-quota-receipt",
+          policyHash: WORKFLOW_STORAGE_POLICY_HASH,
+          ...body,
+        }),
+      });
+    }
+    return result.sort((left, right) =>
+      left.filesystemUuid.localeCompare(right.filesystemUuid));
   }
 
   private async settleSourceSnapshots(
@@ -464,6 +898,7 @@ export class WorkflowPrivilegedPhysicalBroker {
       signal?: AbortSignal;
     },
     prepared: WorkflowPrivilegedAuxiliaryProjectStore,
+    quotas: WorkflowPrivilegedQuotaReceipt[],
   ): Promise<WorkflowPrivilegedAuxiliarySourceSnapshot> {
     const storageRoot = auxiliaryStorageRoot(
       prepared.store.root,
@@ -491,6 +926,10 @@ export class WorkflowPrivilegedPhysicalBroker {
       name: objectId,
       readOnly: true,
       expectedSource: prepared.ancestor.inspection,
+      ...(quotaForFilesystem(
+        quotas,
+        prepared.ancestor.inspection.filesystemUuid,
+      ) ? { runId: input.runId } : {}),
       ...(input.signal ? { signal: input.signal } : {}),
     });
     const { snapshotIoctlErrno, ...snapshot } = result;
@@ -523,6 +962,55 @@ export class WorkflowPrivilegedPhysicalBroker {
       ...body,
       rootHash: stableHash(body),
     };
+  }
+
+  private async ensureRunQuotas(
+    runId: string,
+    stores: WorkflowPrivilegedProjectStores,
+    signal?: AbortSignal,
+  ): Promise<WorkflowPrivilegedQuotaReceipt[]> {
+    const physical = await (
+      this.physical ??= WorkflowPrivilegedPhysicalClient.open(
+        this.releaseRoot,
+      )
+    );
+    const unique = new Map<string, WorkflowPrivilegedProjectStore>();
+    for (const store of [stores.primary, ...stores.auxiliary]) {
+      unique.set(store.ancestor.inspection.filesystemUuid, store);
+    }
+    const receipts: WorkflowPrivilegedQuotaReceipt[] = [];
+    for (const store of unique.values()) {
+      const authority = store.ancestor.inspection;
+      const reserve = await assertWorkflowStorageReserve(
+        store.store.root,
+        "admission",
+      );
+      const quota = await physical.ensureRunQuota({
+        root: store.store.root,
+        runId,
+        filesystemUuid: authority.filesystemUuid,
+        metadataUuid: authority.metadataUuid,
+        ...(signal ? { signal } : {}),
+      });
+      if (!quota) continue;
+      const body = {
+        ...quota,
+        filesystemUuid: authority.filesystemUuid,
+        metadataUuid: authority.metadataUuid,
+        storeRoot: store.store.root,
+        reserve,
+      };
+      receipts.push({
+        ...body,
+        receiptHash: stableHash({
+          format: "pi-workflow-run-quota-receipt",
+          policyHash: WORKFLOW_STORAGE_POLICY_HASH,
+          ...body,
+        }),
+      });
+    }
+    return receipts.sort((left, right) =>
+      left.filesystemUuid.localeCompare(right.filesystemUuid));
   }
 
   private async validateAuxiliarySourceSnapshot(
@@ -615,17 +1103,19 @@ export function normalizeWorkflowPrivilegedSourceSnapshot(
     "projectRelative",
     "projectRoot",
     "proposalContextHash",
+    "quotas",
     "receiptHash",
     "runId",
     "snapshot",
     "snapshotIoctlErrno",
+    "storagePolicyHash",
     "storeAuthority",
     "storeRoot",
   ];
   if (
     Object.keys(value).sort().join(",") !== keys.sort().join(",")
     || value.format !== "pi-workflow-privileged-source-snapshot"
-    || value.formatVersion !== 2
+    || value.formatVersion !== 3
     || typeof value.runId !== "string"
     || typeof value.proposalContextHash !== "string"
     || !HASH.test(value.proposalContextHash)
@@ -636,6 +1126,7 @@ export function normalizeWorkflowPrivilegedSourceSnapshot(
     || value.snapshotIoctlErrno < 0
     || typeof value.receiptHash !== "string"
     || !HASH.test(value.receiptHash)
+    || value.storagePolicyHash !== WORKFLOW_STORAGE_POLICY_HASH
   ) {
     throw new TypeError("Privileged source snapshot changed shape");
   }
@@ -664,6 +1155,8 @@ export function normalizeWorkflowPrivilegedSourceSnapshot(
     snapshot: inspection(value.snapshot),
     snapshotIoctlErrno: value.snapshotIoctlErrno,
     auxiliaryRoots: normalizeAuxiliarySourceRoots(value.auxiliaryRoots),
+    storagePolicyHash: value.storagePolicyHash,
+    quotas: normalizeQuotaReceipts(value.quotas),
     createdAt: exactTime(value.createdAt),
   };
   if (stableHash(body) !== value.receiptHash) {
@@ -673,6 +1166,131 @@ export function normalizeWorkflowPrivilegedSourceSnapshot(
     ...body,
     receiptHash: value.receiptHash,
   }) as WorkflowPrivilegedSourceSnapshot;
+}
+
+function normalizeQuotaReceipts(
+  input: unknown,
+): WorkflowPrivilegedQuotaReceipt[] {
+  if (!Array.isArray(input) || input.length > 17) {
+    throw new TypeError("Privileged quota receipts are invalid");
+  }
+  let previous: string | undefined;
+  return input.map(entry => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new TypeError("Privileged quota receipt is invalid");
+    }
+    const value = entry as Record<string, unknown>;
+    const keys = [
+      "exclusiveBytes",
+      "filesystemUuid",
+      "maximumExclusiveBytes",
+      "metadataUuid",
+      "qgroupId",
+      "receiptHash",
+      "referencedBytes",
+      "relation",
+      "reserve",
+      "statusFlags",
+      "storeRoot",
+      "synced",
+    ];
+    if (
+      Object.keys(value).sort().join(",") !== keys.sort().join(",")
+      || ![
+        value.filesystemUuid,
+        value.metadataUuid,
+      ].every(item => typeof item === "string" && UUID.test(item))
+      || ![
+        value.qgroupId,
+        value.statusFlags,
+        value.referencedBytes,
+        value.exclusiveBytes,
+        value.maximumExclusiveBytes,
+      ].every(item =>
+        typeof item === "string" && UNSIGNED.test(item))
+      || value.maximumExclusiveBytes !== String(
+        WORKFLOW_STORAGE_POLICY.qgroup
+          .maximumExclusiveBytesPerRunAndFilesystem,
+      )
+      || typeof value.relation !== "boolean"
+      || value.synced !== true
+      || typeof value.receiptHash !== "string"
+      || !HASH.test(value.receiptHash)
+    ) {
+      throw new TypeError("Privileged quota receipt changed shape");
+    }
+    const filesystemUuid = value.filesystemUuid as string;
+    if (
+      previous !== undefined
+      && previous.localeCompare(filesystemUuid) >= 0
+    ) {
+      throw new TypeError("Privileged quota receipts are not canonical");
+    }
+    previous = filesystemUuid;
+    const body = {
+      qgroupId: value.qgroupId as string,
+      statusFlags: value.statusFlags as string,
+      referencedBytes: value.referencedBytes as string,
+      exclusiveBytes: value.exclusiveBytes as string,
+      maximumExclusiveBytes: value.maximumExclusiveBytes as string,
+      relation: value.relation,
+      synced: true as const,
+      filesystemUuid,
+      metadataUuid: value.metadataUuid as string,
+      storeRoot: exactAbsolute(value.storeRoot, "quota store root"),
+      reserve: quotaReserve(value.reserve),
+    };
+    if (stableHash({
+      format: "pi-workflow-run-quota-receipt",
+      policyHash: WORKFLOW_STORAGE_POLICY_HASH,
+      ...body,
+    }) !== value.receiptHash) {
+      throw new TypeError("Privileged quota receipt hash changed");
+    }
+    return {
+      ...body,
+      receiptHash: value.receiptHash,
+    } as WorkflowPrivilegedQuotaReceipt;
+  });
+}
+
+function quotaForFilesystem(
+  quotas: readonly WorkflowPrivilegedQuotaReceipt[],
+  filesystemUuid: string,
+): WorkflowPrivilegedQuotaReceipt | undefined {
+  return quotas.find(quota => quota.filesystemUuid === filesystemUuid);
+}
+
+function quotaReserve(input: unknown): {
+  capacityBytes: string;
+  availableBytes: string;
+  requiredBytes: string;
+} {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new TypeError("Privileged quota reserve is invalid");
+  }
+  const value = input as Record<string, unknown>;
+  if (
+    Object.keys(value).sort().join(",")
+      !== "availableBytes,capacityBytes,requiredBytes"
+    || ![
+      value.capacityBytes,
+      value.availableBytes,
+      value.requiredBytes,
+    ].every(item => typeof item === "string" && UNSIGNED.test(item))
+    || BigInt(value.availableBytes as string)
+      > BigInt(value.capacityBytes as string)
+    || value.requiredBytes !== String(
+      WORKFLOW_STORAGE_POLICY.filesystem.admissionReserveBytes,
+    )
+  ) {
+    throw new TypeError("Privileged quota reserve changed authority");
+  }
+  return value as {
+    capacityBytes: string;
+    availableBytes: string;
+    requiredBytes: string;
+  };
 }
 
 function normalizeAuxiliarySourceRoots(

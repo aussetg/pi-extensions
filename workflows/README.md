@@ -47,11 +47,30 @@ The runtime fails closed unless the required host facilities are available:
 - enough local space for snapshots, proposal evidence, sessions, and
   artifacts.
 
-Proposal-native execution additionally requires the reviewed root-side
-installation, storage UID/GID 1000, writer UID/GID 2000, Btrfs snapshot and
-idmapped-mount support, systemd system services, and fs-verity. The checked-in
-policy has `productionAdmission: false`; privileged proposal mutation is
-available only in the reviewed guest or disposable-host validation modes.
+All execution requires the reviewed root-side installation, storage UID/GID
+1000, the fixed physical broker, and fs-verity. Proposal-native execution
+additionally requires helper UID/GID 2000, idmapped-mount support, and the
+proposal system services. UID/GID 2000 is used only by transient collector and
+publisher helpers. The checked-in policy has `productionAdmission: false`;
+execution is available only in the reviewed guest or disposable-host
+validation modes.
+
+Every run is bound to the release storage policy. The runtime never enables
+Btrfs quotas. When traditional qgroups are already enabled on a participating
+filesystem, the privileged physical broker creates a deterministic level-1
+qgroup with a 4 GiB exclusive limit, and every run snapshot inherits it. When
+quotas are disabled, the run proceeds on that filesystem without a per-run
+space limit. Simple-mode, rescanning, inconsistent, changed, or exceeded
+qgroup authority still fails closed when quota support is present.
+
+Quota availability does not change the filesystem reserve and inspection
+bounds. Launch retains a 5 GiB admission reserve, mutation retains a 1 GiB
+emergency reserve, and `EDQUOT` or `ENOSPC` never advances semantic state.
+
+Checkpoint inspection is independently bounded to 512 MiB per file, 4 GiB
+aggregate logical bytes, 100,000 entries, 10,000 changed paths, depth 128,
+bounded paths, symlinks, hardlinks, and supported inode types. Oversized
+sparse files are rejected from metadata before their contents are read.
 
 Workflow command and verification profiles use absolute executable paths.
 Those paths must exist when a selected profile requires them.

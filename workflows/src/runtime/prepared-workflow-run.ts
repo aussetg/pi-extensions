@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   SdkAgentWorkerExecutor,
   SystemdSdkCycleExecutor,
@@ -19,6 +20,7 @@ import {
   readAdmittedWorkflowInvocationSnapshot,
   reviewedWorkflowFromInvocationSnapshot,
 } from "../persistence/admitted-workflow-invocation.js";
+import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
 import { WorkflowBtrfsProjectStorage } from "../workspaces/btrfs-project-storage.js";
 import { WorkflowCausalReplay } from "./causal-replay.js";
@@ -70,6 +72,12 @@ import {
 import {
   verifyAgentResourceCapsule,
 } from "../agents/resource-capsule.js";
+import {
+  WORKFLOW_STORAGE_POLICY_HASH,
+} from "../workspaces/storage-policy.js";
+import {
+  WorkflowPrivilegedPhysicalClient,
+} from "./privileged-physical-client.js";
 
 const SEALED_PROPOSAL_RUNTIME =
   (globalThis as {
@@ -129,6 +137,7 @@ export async function executePreparedWorkflowRun(
     || run.staticResourcesHash !== resources.hash
     || run.projectBindingHash !== projectBinding.bindingHash
     || run.workflow.definitionHash !== snapshot.definitionHash
+    || run.storagePolicyHash !== WORKFLOW_STORAGE_POLICY_HASH
   ) {
     throw new Error("Prepared workflow authority differs from its run database");
   }
@@ -138,12 +147,165 @@ export async function executePreparedWorkflowRun(
         run.runId,
       )
     : undefined;
+  if (
+    proposalSource
+    && proposalSource.storagePolicyHash !== run.storagePolicyHash
+  ) {
+    throw new Error("Prepared workflow quota policy changed authority");
+  }
+  if (!proposalSource) {
+    const quotas = database.listRunStorageQuotas();
+    const members = database.listRunStorageQuotaMembers();
+    if (
+      !(
+        (quotas.length === 0 && members.length === 0)
+        || (
+          quotas.length === 1
+          && quotas[0]!.filesystemUuid
+            === projectBinding.storageFilesystemUuid
+          && quotas[0]!.metadataUuid
+            === projectBinding.storageMetadataUuid
+          && quotas[0]!.state === "active"
+          && members.length === 1
+          && members[0]!.filesystemUuid
+            === quotas[0]!.filesystemUuid
+        )
+      )
+    ) {
+      throw new Error(
+        "Prepared ordinary workflow has invalid optional quota authority",
+      );
+    }
+  }
+  if (proposalSource) {
+    const quotaPhysical = proposalSource.quotas.length
+      ? await WorkflowPrivilegedPhysicalClient.open(exactReleaseRoot())
+      : undefined;
+    const persistedQuotas = database.listRunStorageQuotas();
+    const persistedMembers = database.listRunStorageQuotaMembers();
+    if (
+      persistedQuotas.length > 0
+      && (
+        persistedQuotas.length !== proposalSource.quotas.length
+        || persistedQuotas.some(quota => {
+          const sourceQuota = proposalSource.quotas.find(candidate =>
+            candidate.filesystemUuid === quota.filesystemUuid);
+          return !sourceQuota
+            || sourceQuota.metadataUuid !== quota.metadataUuid
+            || sourceQuota.qgroupId !== quota.qgroupId
+            || sourceQuota.maximumExclusiveBytes
+              !== quota.maximumExclusiveBytes;
+        })
+      )
+    ) {
+      throw new Error("Prepared workflow quota changed durable authority");
+    }
+    for (const quota of proposalSource.quotas) {
+      const current = await quotaPhysical!.inspectRunQuota({
+        root: quota.storeRoot,
+        runId: run.runId,
+        filesystemUuid: quota.filesystemUuid,
+        metadataUuid: quota.metadataUuid,
+        ...(signal ? { signal } : {}),
+      });
+      if (
+        current.qgroupId !== quota.qgroupId
+        || current.statusFlags !== quota.statusFlags
+        || current.maximumExclusiveBytes !== quota.maximumExclusiveBytes
+      ) {
+        throw new Error("Prepared workflow quota changed physical authority");
+      }
+      database.recordRunStorageQuota({
+        filesystemUuid: quota.filesystemUuid,
+        metadataUuid: quota.metadataUuid,
+        qgroupId: quota.qgroupId,
+        statusFlags: quota.statusFlags,
+        referencedBytes: quota.referencedBytes,
+        exclusiveBytes: quota.exclusiveBytes,
+        maximumExclusiveBytes: quota.maximumExclusiveBytes,
+        receiptHash: quota.receiptHash,
+        observedAt: proposalSource.createdAt,
+      });
+      database.recordRunStorageObservation({
+        filesystemUuid: quota.filesystemUuid,
+        kind: "admission",
+        capacityBytes: quota.reserve.capacityBytes,
+        availableBytes: quota.reserve.availableBytes,
+        requiredReserveBytes: quota.reserve.requiredBytes,
+        referencedBytes: quota.referencedBytes,
+        exclusiveBytes: quota.exclusiveBytes,
+        observedAt: proposalSource.createdAt,
+      });
+    }
+    for (const root of [
+      {
+        path: proposalSource.objectRoot,
+        inspection: proposalSource.snapshot,
+        authorityHash: proposalSource.receiptHash,
+      },
+      ...proposalSource.auxiliaryRoots.map(root => ({
+        path: root.objectRoot,
+        inspection: root.snapshot,
+        authorityHash: root.rootHash,
+      })),
+    ]) {
+      const quota = proposalSource.quotas.find(candidate =>
+        candidate.filesystemUuid === root.inspection.filesystemUuid);
+      if (!quota) continue;
+      const durableMember = persistedMembers.find(member =>
+        member.filesystemUuid === root.inspection.filesystemUuid
+        && member.subvolumeId === root.inspection.subvolumeId);
+      if (
+        durableMember
+        && (
+          durableMember.subvolumeUuid !== root.inspection.subvolumeUuid
+          || durableMember.objectPath !== root.path
+          || durableMember.authorityHash !== root.authorityHash
+          || durableMember.state !== "assigned"
+        )
+      ) {
+        throw new Error(
+          "Prepared workflow quota membership changed durable authority",
+        );
+      }
+      await quotaPhysical!.inspectRunQuotaMember({
+        root: quota.storeRoot,
+        runId: run.runId,
+        filesystemUuid: quota.filesystemUuid,
+        metadataUuid: quota.metadataUuid,
+        subvolumeId: root.inspection.subvolumeId,
+        ...(signal ? { signal } : {}),
+      });
+      database.recordRunStorageQuotaMember({
+        filesystemUuid: root.inspection.filesystemUuid,
+        subvolumeId: root.inspection.subvolumeId,
+        subvolumeUuid: root.inspection.subvolumeUuid,
+        objectPath: root.path,
+        authorityHash: root.authorityHash,
+        assignedAt: proposalSource.createdAt,
+      });
+    }
+  }
   const projectStorage = proposalSource
     ? undefined
     : new WorkflowBtrfsProjectStorage(
         runDir,
         run.runId,
         database,
+        new BtrfsNativeHelper({
+          helperPath: path.join(
+            ordinaryPhysicalReleaseRoot(),
+            "native",
+            "workflow-btrfs-helper-client",
+          ),
+          ...(database.listRunStorageQuotas().length
+            ? {
+                runId: run.runId,
+                quotaFilesystemUuids: database.listRunStorageQuotas()
+                  .map(quota => quota.filesystemUuid),
+              }
+            : {}),
+        }),
       );
   const launch = projectStorage
     ? await projectStorage.reconcile(signal)
@@ -158,12 +320,85 @@ export async function executePreparedWorkflowRun(
   ) {
     throw new Error("Prepared workflow project source changed authority");
   }
+  if (!proposalSource) {
+    const reserve = await import(
+      "../workspaces/storage-policy.js"
+    ).then(({ assertWorkflowStorageReserve }) =>
+      assertWorkflowStorageReserve(
+        projectStorage!.objects.treesDir,
+        "mutation",
+      ));
+    const quota = database.listRunStorageQuotas()[0];
+    const member = database.listRunStorageQuotaMembers()[0];
+    if (quota && member) {
+      const physical = await WorkflowPrivilegedPhysicalClient.open(
+        ordinaryPhysicalReleaseRoot(),
+        ordinaryPhysicalClientOptions(),
+      );
+      const current = await physical.inspectRunQuotaMember({
+        root: projectStorage!.objects.treesDir,
+        runId: run.runId,
+        filesystemUuid: launch!.launch.inspection.filesystemUuid,
+        metadataUuid: launch!.launch.inspection.metadataUuid,
+        subvolumeId: launch!.launch.inspection.subvolumeId,
+        ...(signal ? { signal } : {}),
+      });
+      const observedAt = new Date().toISOString();
+      database.recordRunStorageQuota({
+        filesystemUuid: quota.filesystemUuid,
+        metadataUuid: quota.metadataUuid,
+        qgroupId: current.qgroupId,
+        statusFlags: current.statusFlags,
+        referencedBytes: current.referencedBytes,
+        exclusiveBytes: current.exclusiveBytes,
+        maximumExclusiveBytes: current.maximumExclusiveBytes,
+        receiptHash: stableHash({
+          format: "pi-workflow-run-quota-observation",
+          runId: run.runId,
+          ...current,
+          observedAt,
+        }),
+        observedAt,
+      });
+      database.recordRunStorageObservation({
+        filesystemUuid: quota.filesystemUuid,
+        kind: "mutation",
+        capacityBytes: reserve.capacityBytes,
+        availableBytes: reserve.availableBytes,
+        requiredReserveBytes: reserve.requiredBytes,
+        referencedBytes: current.referencedBytes,
+        exclusiveBytes: current.exclusiveBytes,
+        observedAt,
+      });
+      if (
+        quota.qgroupId !== current.qgroupId
+        || quota.statusFlags !== current.statusFlags
+        || quota.maximumExclusiveBytes
+          !== current.maximumExclusiveBytes
+        || member.subvolumeId
+          !== launch!.launch.inspection.subvolumeId
+        || member.subvolumeUuid
+          !== launch!.launch.inspection.subvolumeUuid
+        || member.objectPath
+          !== projectStorage!.objects.objectPath(launch!.launch)
+        || member.state !== "assigned"
+      ) {
+        throw new Error(
+          "Prepared ordinary workflow quota changed physical authority",
+        );
+      }
+    }
+  }
   const sourceHelper = proposalSource
     ? new BtrfsNativeHelper({
         helperPath: path.join(
           exactReleaseRoot(),
           "native",
           "workflow-btrfs-helper-client",
+        ),
+        runId: run.runId,
+        quotaFilesystemUuids: proposalSource.quotas.map(
+          quota => quota.filesystemUuid,
         ),
       })
     : undefined;
@@ -290,7 +525,7 @@ export async function executePreparedWorkflowRun(
     workspaceGraph = new WorkflowWorkspaceGraph({
       database,
       helper: projectStorage.helper,
-      nativeRoot: path.dirname(path.dirname(projectStorage.helper.helperPath)),
+      nativeRoot: ordinaryPhysicalReleaseRoot(),
       cwdRelative: launch.binding.cwdRelative,
       inspect: createWorkflowWorkspaceCheckpointInspector({
         sourceRoots: [{
@@ -644,4 +879,29 @@ function exactReleaseRoot(): string {
     throw new Error("Prepared proposal runtime lacks its release root");
   }
   return value;
+}
+
+function ordinaryPhysicalReleaseRoot(): string {
+  const value = process.env.PI_WORKFLOW_RELEASE_ROOT;
+  if (
+    value
+    && path.isAbsolute(value)
+    && path.resolve(value) === value
+  ) {
+    return value;
+  }
+  return path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "../..",
+  );
+}
+
+function ordinaryPhysicalClientOptions(): {
+  requireRootOwnership: boolean;
+} {
+  return {
+    requireRootOwnership: Boolean(
+      process.env.PI_WORKFLOW_RELEASE_ROOT,
+    ),
+  };
 }

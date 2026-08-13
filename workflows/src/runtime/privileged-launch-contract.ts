@@ -3,8 +3,10 @@ import type {
 } from "../systemd/launcher.js";
 
 const RUN_ID = /^flow_[a-f0-9]{32}$/u;
-const REQUEST = /^launch-v1 (flow_[a-f0-9]{32})\n$/u;
-const SUCCESS_RESPONSE = /^ok-v1 (started|already-active)\n$/u;
+const REQUEST =
+  /^(launch-v1|storage-v1) (flow_[a-f0-9]{32})\n$/u;
+const SUCCESS_RESPONSE =
+  /^ok-v1 (started|already-active|storage-admitted)\n$/u;
 const ERROR_RESPONSE = /^error-v1 ([a-z][a-z-]{0,47})\n$/u;
 const MAXIMUM_RESPONSE_BYTES = 64;
 
@@ -22,11 +24,17 @@ export type WorkflowPrivilegedLaunchErrorCode =
   typeof WORKFLOW_PRIVILEGED_LAUNCH_ERROR_CODES[number];
 
 export interface WorkflowPrivilegedLaunchRequest {
+  operation: "launch" | "storage";
   runId: string;
 }
 
 export type WorkflowPrivilegedLaunchResponse =
-  | { status: "started" | "already-active" }
+  | {
+      status:
+        | "started"
+        | "already-active"
+        | "storage-admitted";
+    }
   | {
       status: "rejected";
       code: WorkflowPrivilegedLaunchErrorCode;
@@ -60,22 +68,41 @@ export function encodeWorkflowPrivilegedLaunchRequest(
   return Buffer.from(`launch-v1 ${runId}\n`, "ascii");
 }
 
+export function encodeWorkflowPrivilegedStorageRequest(
+  runId: string,
+): Uint8Array {
+  assertExactWorkflowRunId(runId);
+  return Buffer.from(`storage-v1 ${runId}\n`, "ascii");
+}
+
 export function parseWorkflowPrivilegedLaunchRequest(
   bytes: Uint8Array,
 ): WorkflowPrivilegedLaunchRequest {
-  const source = exactAscii(bytes, 48, "Privileged launch request");
+  const source = exactAscii(
+    bytes,
+    bytes.byteLength,
+    "Privileged launch request",
+  );
   const match = REQUEST.exec(source);
-  if (!match?.[1]) {
+  if (
+    !match?.[1]
+    || !match[2]
+    || ![48, 49].includes(bytes.byteLength)
+  ) {
     throw new TypeError("Invalid privileged launch request");
   }
-  return Object.freeze({ runId: match[1] });
+  return Object.freeze({
+    operation: match[1] === "launch-v1" ? "launch" : "storage",
+    runId: match[2],
+  });
 }
 
 export function encodeWorkflowPrivilegedLaunchResponse(
   response: WorkflowPrivilegedLaunchResponse,
 ): Uint8Array {
   if (response.status === "started"
-    || response.status === "already-active") {
+    || response.status === "already-active"
+    || response.status === "storage-admitted") {
     return Buffer.from(`ok-v1 ${response.status}\n`, "ascii");
   }
   if (response.status !== "rejected"
@@ -95,7 +122,8 @@ export function parseWorkflowPrivilegedLaunchResponse(
   );
   const success = SUCCESS_RESPONSE.exec(source);
   if (success?.[1] === "started"
-    || success?.[1] === "already-active") {
+    || success?.[1] === "already-active"
+    || success?.[1] === "storage-admitted") {
     return Object.freeze({ status: success[1] });
   }
   const rejected = ERROR_RESPONSE.exec(source);

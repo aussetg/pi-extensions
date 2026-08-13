@@ -57,6 +57,24 @@ try {
     { recursive: true },
   );
   const bundledRuntime = await bundlePrivilegedRuntime(temporary);
+  const storagePolicyModule = await import(pathToFileURL(path.join(
+    temporary,
+    "src",
+    "workspaces",
+    "storage-policy.js",
+  )).href);
+  const storagePolicyHash =
+    storagePolicyModule.WORKFLOW_STORAGE_POLICY_HASH;
+  const maximumRunExclusiveBytes =
+    storagePolicyModule.WORKFLOW_STORAGE_POLICY.qgroup
+      .maximumExclusiveBytesPerRunAndFilesystem;
+  if (
+    !/^sha256:[a-f0-9]{64}$/u.test(storagePolicyHash)
+    || !Number.isSafeInteger(maximumRunExclusiveBytes)
+    || maximumRunExclusiveBytes < 1
+  ) {
+    throw new Error("Workflow storage policy is invalid");
+  }
   const helperSource = path.join(
     root,
     "native",
@@ -67,7 +85,18 @@ try {
     "native",
     "workflow-btrfs-helper",
   );
-  await compileNativeProgram(helperSource, helper);
+  const nativeStoragePolicyArguments = [
+    `-DWORKFLOW_STORAGE_POLICY_HASH="${storagePolicyHash}"`,
+    `-DWORKFLOW_RUN_QUOTA_MAXIMUM_EXCLUSIVE=${
+      maximumRunExclusiveBytes
+    }ULL`,
+    "-lcrypto",
+  ];
+  await compileNativeProgram(
+    helperSource,
+    helper,
+    nativeStoragePolicyArguments,
+  );
   const physicalWorkerClientSource = path.join(
     root,
     "native",
@@ -147,6 +176,11 @@ try {
     "native",
     "workflow-btrfs-delete-broker",
   );
+  const quotaClient = path.join(
+    temporary,
+    "native",
+    "workflow-btrfs-quota-client",
+  );
   const physicalBrokerSource = path.join(
     root,
     "native",
@@ -202,6 +236,10 @@ try {
     deleteBroker,
   );
   await compileNativeProgram(
+    path.join(root, "native", "workflow-btrfs-quota-client.c"),
+    quotaClient,
+  );
+  await compileNativeProgram(
     systemdManagerSource,
     systemdManagerWorker,
     ["-lsystemd"],
@@ -211,7 +249,11 @@ try {
     systemdUserManager,
     ["-DWORKFLOW_USER_MANAGER=1", "-lsystemd"],
   );
-  await compileNativeProgram(physicalBrokerSource, physicalBroker);
+  await compileNativeProgram(
+    physicalBrokerSource,
+    physicalBroker,
+    nativeStoragePolicyArguments,
+  );
   await compileNativeProgram(idmapClientSource, idmapHelper);
   await compileNativeProgram(idmapWorkerSource, idmapWorker);
   const inventoryRunnerSource = path.join(
@@ -294,8 +336,10 @@ try {
           {
             uid: 1000,
             gid: 1000,
-            cgroup:
+            cgroup: [
               "system.slice/pi-workflow-proposal-coordinator-<run>.service",
+              "user.slice/.../pi-workflow-coordinator-<run>.service",
+            ],
           },
         ],
         maximumRequestBytes: 64 * 1024,
@@ -306,6 +350,11 @@ try {
           root,
           "native",
           "workflow-btrfs-broker-common.h",
+        )),
+        storagePolicySourceSha256: await sha256File(path.join(
+          root,
+          "native",
+          "workflow-storage-policy.h",
         )),
         file: "workflow-physical-broker",
         sha256: await sha256File(physicalBroker),
@@ -323,6 +372,31 @@ try {
       },
       operations: [
         {
+          operation: "manage-run-quota",
+          protocol:
+            "quota-v2-peer-bound-run-and-broker-derived-policy",
+          clientSourceSha256: await sha256File(path.join(
+            root,
+            "native",
+            "workflow-btrfs-quota-client.c",
+          )),
+          clientFile: "workflow-btrfs-quota-client",
+          clientSha256: await sha256File(quotaClient),
+          policyHash: storagePolicyHash,
+          availability: "existing-traditional-qgroups-only",
+          qgroupAuthority:
+            "sha256-run-filesystem-policy-level-1",
+          maximumExclusiveBytes: String(maximumRunExclusiveBytes),
+          commands: [
+            "ensure",
+            "inspect",
+            "inspect-member",
+            "remove",
+          ],
+          inheritedDescriptors: ["root"],
+          callerCapabilities: [],
+        },
+        {
           operation: "retire-subvolume",
           protocol: "retire-v1-exact-parent-fd-and-btrfs-identity",
           clientSourceSha256: await sha256File(path.join(
@@ -338,7 +412,9 @@ try {
         {
           operation: "replace-workspace",
           protocol:
-            "replace-v1-sealed-btrfs-worker-exact-open-descriptors",
+            "replace-v2-sealed-btrfs-worker-optional-existing-qgroups",
+          snapshotQuota:
+            "peer-run-required-when-qgroups-enabled",
           clientSourceSha256: await sha256File(physicalWorkerClientSource),
           clientFile: "workflow-btrfs-helper-client",
           clientSha256: await sha256File(privilegedHelperClient),
@@ -642,7 +718,7 @@ try {
       format: "pi-workflow-privileged-launch-native",
       formatVersion: 1,
       productionAdmission: false,
-      protocol: "launch-v1-run-id-only",
+      protocol: "launch-v1-or-storage-v1-run-id-only",
       peer: { uid: 1000, gid: 1000 },
       coordinator: {
         uid: 1000,
@@ -1342,6 +1418,7 @@ async function sha256File(file) {
   hash.update(await fs.promises.readFile(file));
   return `sha256:${hash.digest("hex")}`;
 }
+
 
 async function releaseSourceHash() {
   const inputs = [

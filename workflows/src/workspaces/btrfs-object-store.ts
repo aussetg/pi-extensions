@@ -45,6 +45,11 @@ import {
 } from "../proposals/settlement.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
+import {
+  assertWorkflowStorageReserve,
+  normalizeStorageError,
+  WORKFLOW_STORAGE_POLICY,
+} from "./storage-policy.js";
 
 const OBJECT_ID = /^obj_[a-f0-9]{32}$/u;
 const ACTION_ID = /^subvol_action_[a-f0-9]{32}$/u;
@@ -430,14 +435,20 @@ export class WorkflowBtrfsObjectStore {
       );
     }
     signal?.throwIfAborted();
-    const result = await this.helper.snapshot({
-      sourcePath,
-      parentPath: this.treesDir,
-      name: action.targetName,
-      readOnly: action.requestedReadOnly,
-      expectedSource: inspectedSource,
-      ...(signal ? { signal } : {}),
-    });
+    await assertWorkflowStorageReserve(this.treesDir, "mutation");
+    let result;
+    try {
+      result = await this.helper.snapshot({
+        sourcePath,
+        parentPath: this.treesDir,
+        name: action.targetName,
+        readOnly: action.requestedReadOnly,
+        expectedSource: inspectedSource,
+        ...(signal ? { signal } : {}),
+      });
+    } catch (error) {
+      throw normalizeStorageError(error, "Btrfs object snapshot");
+    }
 
     // Do not consult the AbortSignal between the filesystem commit and this
     // bounded SQLite receipt. If the helper was killed before evidence
@@ -515,14 +526,20 @@ export class WorkflowProposalBtrfsObjectStore {
       input.source,
       input.signal,
     );
-    const result = await this.helper.snapshot({
-      sourcePath: this.objectPath(input.source.objectId),
-      parentPath: this.treesDir,
-      name: binding.storageName,
-      readOnly: binding.expectedReadOnly,
-      expectedSource: sourceInspection,
-      ...(input.signal ? { signal: input.signal } : {}),
-    });
+    await assertWorkflowStorageReserve(this.treesDir, "mutation");
+    let result;
+    try {
+      result = await this.helper.snapshot({
+        sourcePath: this.objectPath(input.source.objectId),
+        parentPath: this.treesDir,
+        name: binding.storageName,
+        readOnly: binding.expectedReadOnly,
+        expectedSource: sourceInspection,
+        ...(input.signal ? { signal: input.signal } : {}),
+      });
+    } catch (error) {
+      throw normalizeStorageError(error, "Proposal Btrfs snapshot");
+    }
     const children = await this.helper.children(
       this.objectPath(binding.objectId),
       input.signal,
@@ -645,9 +662,20 @@ export class WorkflowProposalBtrfsPhysicalObserver {
     root: string,
     readonly helper: BtrfsNativeHelper = new BtrfsNativeHelper(),
     private readonly now: () => Date = () => new Date(),
+    readonly projectRelative: string = ".",
   ) {
     this.root = path.resolve(root);
     this.treesDir = path.join(this.root, "trees");
+    if (
+      path.isAbsolute(projectRelative)
+      || path.normalize(projectRelative) !== projectRelative
+      || projectRelative === ".."
+      || projectRelative.startsWith(`..${path.sep}`)
+    ) {
+      throw new TypeError(
+        "Proposal accounting project prefix is invalid",
+      );
+    }
     this.objects = new WorkflowProposalBtrfsObjectStore(
       this.root,
       this.helper,
@@ -709,8 +737,9 @@ export class WorkflowProposalBtrfsPhysicalObserver {
           });
           continue;
         }
+        const objectPath = this.objects.objectPath(binding.objectId);
         const inspection = await this.helper.inspect(
-          this.objects.objectPath(binding.objectId),
+          objectPath,
           input.signal,
         );
         const children = await this.helper.children(
@@ -770,7 +799,10 @@ export class WorkflowProposalBtrfsPhysicalObserver {
             ? receipt.receiptHash
             : observedObjectHash(binding.objectId, authority, inspection.readOnly),
         });
-        const measured = unmeasuredProposalObject();
+        const measured = await measureBoundedLogicalTree(
+          this.accountingRoot(objectPath),
+          input.signal,
+        );
         accounting.push(createWorkflowProposalPhysicalAccounting({
           objectId: binding.objectId,
           createdAt:
@@ -815,7 +847,10 @@ export class WorkflowProposalBtrfsPhysicalObserver {
           inspection.readOnly,
         ),
       });
-      const measured = unmeasuredProposalObject();
+      const measured = await measureBoundedLogicalTree(
+        this.accountingRoot(objectPath),
+        input.signal,
+      );
       accounting.push(createWorkflowProposalPhysicalAccounting({
         objectId,
         createdAt: objectCreationTime(status, measuredAt),
@@ -864,7 +899,10 @@ export class WorkflowProposalBtrfsPhysicalObserver {
         authorityHash,
       });
       if (!accountedIds.has(lineage.acceptedObjectId)) {
-        const measured = unmeasuredProposalObject();
+        const measured = await measureBoundedLogicalTree(
+          this.accountingRoot(objectPath),
+          input.signal,
+        );
         accounting.push(createWorkflowProposalPhysicalAccounting({
           objectId: lineage.acceptedObjectId,
           createdAt: lineage.acceptedAt,
@@ -889,6 +927,12 @@ export class WorkflowProposalBtrfsPhysicalObserver {
         observedAt: measuredAt,
       }),
     };
+  }
+
+  private accountingRoot(objectPath: string): string {
+    return this.projectRelative === "."
+      ? objectPath
+      : path.join(objectPath, this.projectRelative);
   }
 }
 
@@ -984,17 +1028,65 @@ async function readObjectNames(directory: string): Promise<string[]> {
     Buffer.compare(Buffer.from(left), Buffer.from(right)));
 }
 
-function unmeasuredProposalObject(): {
-  logicalBytes: "0";
-  complete: false;
-} {
-  /*
-   * Q/W/P/C/F are Btrfs snapshots of an ancestor subvolume. Walking them here
-   * would make settlement scale with every unrelated file in that ancestor.
-   * Retention treats incomplete accounting conservatively; physical identity
-   * and changed-path evidence provide the settlement authority.
-   */
-  return { logicalBytes: "0", complete: false };
+async function measureBoundedLogicalTree(
+  root: string,
+  signal?: AbortSignal,
+): Promise<{ logicalBytes: string; complete: true }> {
+  const limits = WORKFLOW_STORAGE_POLICY.inventory;
+  let entries = 0;
+  let logicalBytes = 0;
+  const visit = async (directory: string, depth: number): Promise<void> => {
+    signal?.throwIfAborted();
+    if (depth > limits.maximumDepth) {
+      throw new WorkflowBtrfsObjectAuthorityError(
+        "Proposal object accounting exceeds its depth bound",
+      );
+    }
+    const stream = await fs.promises.opendir(directory);
+    try {
+      for await (const entry of stream) {
+        signal?.throwIfAborted();
+        entries++;
+        if (entries > limits.maximumEntries) {
+          throw new WorkflowBtrfsObjectAuthorityError(
+            "Proposal object accounting exceeds its entry bound",
+          );
+        }
+        const target = path.join(directory, entry.name);
+        const status = await fs.promises.lstat(target);
+        if (status.isDirectory() && !status.isSymbolicLink()) {
+          await visit(target, depth + 1);
+        } else if (status.isFile() && !status.isSymbolicLink()) {
+          if (status.size > limits.maximumFileLogicalBytes) {
+            throw new WorkflowBtrfsObjectAuthorityError(
+              "Proposal object accounting exceeds its file bound",
+            );
+          }
+          logicalBytes += status.size;
+          if (logicalBytes > limits.maximumAggregateLogicalBytes) {
+            throw new WorkflowBtrfsObjectAuthorityError(
+              "Proposal object accounting exceeds its logical byte bound",
+            );
+          }
+        } else if (status.isSymbolicLink()) {
+          const link = await fs.promises.readlink(target);
+          if (Buffer.byteLength(link) > limits.maximumSymlinkBytes) {
+            throw new WorkflowBtrfsObjectAuthorityError(
+              "Proposal object accounting exceeds its symlink bound",
+            );
+          }
+        } else {
+          throw new WorkflowBtrfsObjectAuthorityError(
+            "Proposal object accounting found unsupported state",
+          );
+        }
+      }
+    } finally {
+      await stream.close().catch(() => undefined);
+    }
+  };
+  await visit(root, 0);
+  return { logicalBytes: String(logicalBytes), complete: true };
 }
 
 function observedObjectHash(

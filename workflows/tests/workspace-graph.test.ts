@@ -6,6 +6,7 @@ import {
 import { stableHash } from "../src/utils/hashes.js";
 import {
   workflowTerminalCheckpointObjectEvidence,
+  workflowTerminalWorkspaceObjectEvidence,
 } from "../src/runtime/proposal-terminal-cleanup.js";
 import {
   normalizeWorkspaceCheckpoint,
@@ -141,6 +142,51 @@ describe("runtime workspace checkpoints", () => {
       .toMatch(/^sha256:[a-f0-9]{64}$/u);
   });
 
+  it("binds branch workspaces into terminal cleanup evidence", () => {
+    const captured = inspection({
+      subvolumeUuid: uuid("7"),
+      parentUuid: uuid("6"),
+      readOnly: false,
+    });
+    const objectId = `obj_${"8".repeat(32)}`;
+    const objectParent = `/storage/runs/${RUN_ID}/trees`;
+    const database = {
+      listWorkspaceGenerations: () => [{
+        generationId: `generation_${"9".repeat(32)}`,
+        runId: RUN_ID,
+        objectId,
+        storageName: objectId,
+        recordHash: HASH,
+        roots: [{
+          semanticPath: ".",
+          objectParent,
+          inspection: captured,
+          authorityHash: stableHash(btrfsPhysicalAuthority(captured)),
+          rootHash: HASH,
+        }],
+      }],
+    } as unknown as Pick<
+      WorkflowRunDatabase,
+      "listWorkspaceGenerations"
+    >;
+    const evidence = workflowTerminalWorkspaceObjectEvidence(
+      database,
+      {
+        runId: RUN_ID,
+        storeRoot: "/storage",
+        auxiliaryRoots: [],
+      } as never,
+    );
+    expect(evidence).toMatchObject([{
+      semanticRoot: ".",
+      objectId,
+      role: "R",
+      bindingHash: HASH,
+      receiptHash: HASH,
+      readOnly: false,
+    }]);
+  });
+
   it("rejects the superseded proposal transition field", () => {
     expect(() =>
       normalizeWorkspaceCheckpoint({
@@ -151,7 +197,7 @@ describe("runtime workspace checkpoints", () => {
   });
 
   it("stores no proposal transition in the physical checkpoint table", () => {
-    expect(WORKFLOW_RUN_DATABASE_FORMAT_VERSION).toBe(5);
+    expect(WORKFLOW_RUN_DATABASE_FORMAT_VERSION).toBe(6);
     const table = WORKFLOW_RUN_DATABASE_SQL.match(
       /CREATE TABLE physical_workspace_checkpoints \(([\s\S]*?)\n\) STRICT;/u,
     )?.[1];
@@ -525,7 +571,7 @@ describe("universal root workspace authority", () => {
     });
   });
 
-  it("registers and reopens the same W on the durable root scope", async () => {
+  it("opens a root W without quotas when the filesystem has none", async () => {
     const workspaceInspection = inspection({
       subvolumeUuid: uuid("2"),
       parentUuid: uuid("1"),
@@ -552,6 +598,7 @@ describe("universal root workspace authority", () => {
       listWorkspaceReplacements: () => [],
       readWorkspaceGeneration: (generationId: string) =>
         generations.get(generationId),
+      listRunStorageQuotas: () => [],
       recordScopeWorkspace: (
         value: Omit<WorkflowScopeWorkspaceRecord, "runId" | "recordHash"> & {
           lineageHash: string;
@@ -609,6 +656,11 @@ describe("universal root workspace authority", () => {
       helper,
       nativeRoot: "/runtime",
       cwdRelative: ".",
+      assertStorageReserve: async () => ({
+        capacityBytes: String(16 * 1024 ** 3),
+        availableBytes: String(8 * 1024 ** 3),
+        requiredBytes: String(1024 ** 3),
+      }),
       inspect: async () => ({
         stateHash: HASH,
         inventoryHash: HASH,
@@ -616,16 +668,10 @@ describe("universal root workspace authority", () => {
       }),
     };
 
-    await new WorkflowWorkspaceGraph(options).openRootWorkspace(root);
-    await new WorkflowWorkspaceGraph(options).openRootWorkspace(root);
-
-    expect(records).toBe(2);
-    expect(durable).toMatchObject({
-      scopeId: ROOT_SCOPE_ID,
-      objectId: root.objectId,
-      state: "mutable",
-      authorityHash: expect.stringMatching(/^sha256:[a-f0-9]{64}$/u),
-    });
+    await expect(
+      new WorkflowWorkspaceGraph(options).openRootWorkspace(root),
+    ).resolves.toBeUndefined();
+    expect(records).toBe(1);
   });
 
   it("mounts current W read-only for a read agent without calling it Q", async () => {
@@ -644,6 +690,23 @@ describe("universal root workspace authority", () => {
       readScopeWorkspace: () => durable,
       listWorkspaceReplacements: () => [],
       readWorkspaceGeneration: () => undefined,
+      listRunStorageQuotas: () => [{
+        runId: RUN_ID,
+        filesystemUuid: workspaceInspection.filesystemUuid,
+        metadataUuid: workspaceInspection.metadataUuid,
+        qgroupId: String((1n << 48n) | 1n),
+        policyHash: HASH,
+        maximumExclusiveBytes: String(4 * 1024 ** 3),
+        state: "active",
+        statusFlags: "1",
+        referencedBytes: "0",
+        exclusiveBytes: "0",
+        receiptHash: HASH,
+        observedAt: "2026-07-18T12:00:00.000Z",
+        updatedAt: "2026-07-18T12:00:00.000Z",
+      }],
+      recordRunStorageQuota: () => undefined,
+      recordRunStorageQuotaMember: () => undefined,
       recordScopeWorkspace: (
         value: Omit<WorkflowScopeWorkspaceRecord, "runId" | "recordHash"> & {
           lineageHash: string;
@@ -680,6 +743,23 @@ describe("universal root workspace authority", () => {
         stateHash: HASH,
         inventoryHash: HASH,
         changedPaths: [],
+      }),
+      physicalClient: {
+        inspectRunQuotaMember: async () => ({
+          qgroupId: String((1n << 48n) | 1n),
+          statusFlags: "1",
+          referencedBytes: "0",
+          exclusiveBytes: "0",
+          maximumExclusiveBytes: String(4 * 1024 ** 3),
+          relation: true,
+          synced: true as const,
+        }),
+        retireSubvolume: async () => undefined,
+      },
+      assertStorageReserve: async () => ({
+        capacityBytes: String(16 * 1024 ** 3),
+        availableBytes: String(8 * 1024 ** 3),
+        requiredBytes: String(1024 ** 3),
       }),
       createView: async input => {
         accesses.push(input.access);

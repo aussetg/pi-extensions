@@ -17,6 +17,10 @@ import {
   type BtrfsSubvolumeInspection,
 } from "./btrfs-native.js";
 import {
+  assertWorkflowStorageReserve,
+  normalizeStorageError,
+} from "./storage-policy.js";
+import {
   createWorkflowProjectPrefixView,
   type WorkflowProjectPrefixView,
 } from "./project-prefix-view.js";
@@ -136,8 +140,19 @@ export class WorkflowWorkspaceGraph {
     cwdRelative: string;
     inspect: WorkflowWorkspaceCheckpointInspector;
     createView?: typeof createWorkflowProjectPrefixView;
+    assertStorageReserve?: typeof assertWorkflowStorageReserve;
+    physicalClient?: Pick<
+      WorkflowPrivilegedPhysicalClient,
+      "inspectRunQuotaMember" | "retireSubvolume"
+    >;
     now?: () => Date;
-  }) {}
+  }) {
+    if (options.physicalClient) {
+      this.physicalClient = Promise.resolve(
+        options.physicalClient as WorkflowPrivilegedPhysicalClient,
+      );
+    }
+  }
 
   get rootObjectId(): string | undefined {
     return this.root?.objectId;
@@ -252,6 +267,7 @@ export class WorkflowWorkspaceGraph {
       cloneMutableRoots(input.roots),
       input.signal,
     );
+    await this.ensureQuotaMembership(roots, input.signal);
     assertWorkspaceRoots(input.objectId, roots);
     const authorityHash = workspaceAuthorityHash(roots);
     const generationId = initialGenerationId;
@@ -1157,6 +1173,7 @@ export class WorkflowWorkspaceGraph {
           inspection,
         }));
       }
+      await this.ensureQuotaMembership(roots, input.signal);
     } catch (error) {
       if (roots.length) {
         await this.retireRoots(
@@ -1636,6 +1653,84 @@ export class WorkflowWorkspaceGraph {
     return roots;
   }
 
+  private async ensureQuotaMembership(
+    roots: readonly (
+      WorkflowMutableWorkspaceRoot | WorkflowWorkspaceCheckpointRoot
+    )[],
+    signal: AbortSignal,
+  ): Promise<void> {
+    const run = this.options.database.readRun();
+    const quotas = new Map(
+      this.options.database.listRunStorageQuotas().map(quota =>
+        [quota.filesystemUuid, quota]),
+    );
+    for (const root of roots) {
+      await (
+        this.options.assertStorageReserve
+          ?? assertWorkflowStorageReserve
+      )(root.objectParent, "mutation");
+      const quota = quotas.get(root.inspection.filesystemUuid);
+      if (!quota) continue;
+      if (
+        quota.metadataUuid !== root.inspection.metadataUuid
+        || quota.state !== "active"
+      ) {
+        throw new Error(
+          `Workspace root ${root.semanticPath} lacks active quota authority`,
+        );
+      }
+      const physical = await (
+        this.physicalClient ??= WorkflowPrivilegedPhysicalClient.open(
+          this.options.nativeRoot,
+          this.physicalClientOptions(),
+        )
+      );
+      const observation = await physical.inspectRunQuotaMember({
+        root: root.objectParent,
+        runId: run.runId,
+        filesystemUuid: root.inspection.filesystemUuid,
+        metadataUuid: root.inspection.metadataUuid,
+        subvolumeId: root.inspection.subvolumeId,
+        signal,
+      });
+      const observedAt = this.timestamp();
+      this.options.database.recordRunStorageQuota({
+        filesystemUuid: root.inspection.filesystemUuid,
+        metadataUuid: root.inspection.metadataUuid,
+        qgroupId: observation.qgroupId,
+        statusFlags: observation.statusFlags,
+        referencedBytes: observation.referencedBytes,
+        exclusiveBytes: observation.exclusiveBytes,
+        maximumExclusiveBytes: observation.maximumExclusiveBytes,
+        receiptHash: stableHash({
+          format: "pi-workflow-run-quota-observation",
+          runId: run.runId,
+          ...observation,
+          observedAt,
+        }),
+        observedAt,
+      });
+      this.options.database.recordRunStorageQuotaMember({
+        filesystemUuid: root.inspection.filesystemUuid,
+        subvolumeId: root.inspection.subvolumeId,
+        subvolumeUuid: root.inspection.subvolumeUuid,
+        objectPath: root.path,
+        authorityHash: stableHash(btrfsPhysicalAuthority(root.inspection)),
+        assignedAt: observedAt,
+      });
+    }
+  }
+
+  private physicalClientOptions(): {
+    requireRootOwnership: boolean;
+  } {
+    return {
+      requireRootOwnership: Boolean(
+        process.env.PI_WORKFLOW_RELEASE_ROOT,
+      ),
+    };
+  }
+
   private async createWorkspaceView(
     runtime: ScopeWorkspaceRuntime,
     access: "read" | "write",
@@ -1716,6 +1811,7 @@ export class WorkflowWorkspaceGraph {
     const physical = await (
       this.physicalClient ??= WorkflowPrivilegedPhysicalClient.open(
         this.options.nativeRoot,
+        this.physicalClientOptions(),
       )
     );
     for (const root of roots) {
@@ -1819,14 +1915,20 @@ async function snapshotOrRecover(input: {
     }
     return inspection;
   }
-  const result = await input.helper.snapshot({
-    sourcePath: input.sourcePath,
-    parentPath: input.parentPath,
-    name: input.name,
-    readOnly: true,
-    expectedSource: input.expectedSource,
-    signal: input.signal,
-  });
+  await assertWorkflowStorageReserve(input.parentPath, "mutation");
+  let result;
+  try {
+    result = await input.helper.snapshot({
+      sourcePath: input.sourcePath,
+      parentPath: input.parentPath,
+      name: input.name,
+      readOnly: true,
+      expectedSource: input.expectedSource,
+      signal: input.signal,
+    });
+  } catch (error) {
+    throw normalizeStorageError(error, "Workspace checkpoint snapshot");
+  }
   return btrfsSnapshotInspection(result);
 }
 
@@ -1853,14 +1955,20 @@ async function mutableSnapshotOrRecover(input: {
     }
     return inspection;
   }
-  const result = await input.helper.snapshot({
-    sourcePath: input.sourcePath,
-    parentPath: input.parentPath,
-    name: input.name,
-    readOnly: false,
-    expectedSource: input.expectedSource,
-    signal: input.signal,
-  });
+  await assertWorkflowStorageReserve(input.parentPath, "mutation");
+  let result;
+  try {
+    result = await input.helper.snapshot({
+      sourcePath: input.sourcePath,
+      parentPath: input.parentPath,
+      name: input.name,
+      readOnly: false,
+      expectedSource: input.expectedSource,
+      signal: input.signal,
+    });
+  } catch (error) {
+    throw normalizeStorageError(error, "Branch workspace snapshot");
+  }
   return btrfsSnapshotInspection(result);
 }
 

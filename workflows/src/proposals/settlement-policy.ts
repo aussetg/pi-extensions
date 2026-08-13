@@ -8,6 +8,7 @@ import {
 import { PROPOSAL_SELECTION_POLICY_HASH } from "./selection-policy.js";
 import { PROPOSAL_PROJECTION_POLICY_HASH } from "./projection-policy.js";
 import { PROPOSAL_VERIFICATION_POLICY_HASH } from "./verification-policy.js";
+import { WORKFLOW_STORAGE_POLICY } from "../workspaces/storage-policy.js";
 
 export const PROPOSAL_SETTLEMENT_LIMITS = deepFreezeJson({
   maximumObjectsPerStore: 4_096,
@@ -15,7 +16,8 @@ export const PROPOSAL_SETTLEMENT_LIMITS = deepFreezeJson({
     PROPOSAL_HANDOFF_LIMITS.path.maximumCandidatePaths,
   maximumAccountingLogicalBytesPerObject:
     PROPOSAL_HANDOFF_LIMITS.retention.maximumRetainedBytesPerProject,
-  minimumFreeBytesForSettlement: 16 * 1024 * 1024,
+  minimumFreeBytesForSettlement:
+    WORKFLOW_STORAGE_POLICY.filesystem.emergencyReserveBytes,
   maximumRetentionRows: 1_024,
 } as unknown as JsonValue) as unknown as {
   readonly maximumObjectsPerStore: 4_096;

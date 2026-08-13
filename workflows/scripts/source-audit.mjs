@@ -156,12 +156,12 @@ const runSchemaSource = await fs.readFile(
 );
 if (
   !runSchemaSource.includes(
-    "WORKFLOW_RUN_DATABASE_FORMAT_VERSION = 5 as const",
+    "WORKFLOW_RUN_DATABASE_FORMAT_VERSION = 6 as const",
   )
-  || !runSchemaSource.includes("CHECK (format_version = 5)")
+  || !runSchemaSource.includes("CHECK (format_version = 6)")
 ) {
   throw new Error(
-    "Workflow run database capsule format is not consistently version 5",
+    "Workflow run database capsule format is not consistently version 6",
   );
 }
 
@@ -255,6 +255,7 @@ for (const relative of [
   "dist/native/proposal-inventory.json",
   "dist/native/proposal-projection.json",
   "dist/native/workflow-btrfs-helper",
+  "dist/native/workflow-btrfs-quota-client",
   "dist/native/workflow-idmap-mount",
   "dist/native/workflow-proposal-collector",
   "dist/native/workflow-proposal-inventory-runner",

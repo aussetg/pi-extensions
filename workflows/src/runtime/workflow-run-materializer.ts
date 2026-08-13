@@ -11,7 +11,6 @@ import {
   WorkflowProposalDatabase,
   WorkflowRunDatabase,
   WorkflowRunDatabaseReader,
-  workflowProjectBindingHash,
 } from "../persistence/run-database.js";
 import type { WorkflowRunRecord } from "../persistence/run-database-types.js";
 import {
@@ -27,7 +26,6 @@ import type { SafetyConfiguration } from "./durable-types.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
 import {
-  WorkflowBtrfsProjectStorage,
   createWorkflowProjectBindingInput,
   inspectWorkflowBtrfsProject,
 } from "../workspaces/btrfs-project-storage.js";
@@ -48,6 +46,9 @@ import {
 import {
   readWorkflowAuxiliaryRoots,
 } from "../workspaces/auxiliary-roots.js";
+import {
+  admitWorkflowPrivilegedStorage,
+} from "./privileged-launch-client.js";
 import {
   agentResourceCapsuleId,
   assertAgentResourceCapsuleBinding,
@@ -76,6 +77,7 @@ export interface MaterializeWorkflowRunOptions {
   signal?: AbortSignal;
   /** Test/standalone callers may bind the machine-local proposal authority. */
   proposalAgentDir?: string;
+  admitOrdinaryStorage?: (runId: string) => Promise<void>;
   /** Monotonic completion marks for startup measurement. */
   onStage?: (stage: WorkflowRunMaterializationStage) => void;
 }
@@ -311,21 +313,6 @@ export async function materializeWorkflowRun(
         ? { bootstrapFormat: "pi-workflow-ancestor-source" as const }
         : {}),
     });
-    const projectBindingHash = workflowProjectBindingHash({
-      runId: projectBinding.runId,
-      projectId: projectBinding.projectId,
-      canonicalRoot: projectBinding.canonicalRoot,
-      cwdRelative: projectBinding.cwdRelative,
-      liveAuthorityHash: stableHash(projectBinding.liveAuthority),
-      ...(projectBinding.gitPointer
-        ? { gitPointer: projectBinding.gitPointer }
-        : {}),
-      storageFilesystemUuid: projectBinding.storageFilesystemUuid,
-      storageMetadataUuid: projectBinding.storageMetadataUuid,
-      bootstrapFormat: projectBinding.bootstrapFormat,
-      launchActionId: projectBinding.launchActionId,
-      launchObjectId: projectBinding.launchObjectId,
-    });
     await Promise.all([
       writeCanonical(
         temporaryPaths.staticResources,
@@ -383,23 +370,9 @@ export async function materializeWorkflowRun(
       proposalDatabase.close();
       proposalDatabase = undefined;
     } else {
-      const launch = await new WorkflowBtrfsProjectStorage(
-        temporary,
-        runId,
-        database,
-      ).publishLaunch({
-        projectRoot: sourceRoot,
-        projectCwd: sourceCwd,
-        actionId: projectBinding.launchActionId,
-        objectId: projectBinding.launchObjectId,
-      });
-      nativeObjectPresent = true;
-      if (launch.binding.bindingHash !== projectBindingHash
-        || launch.launch.objectId !== projectBinding.launchObjectId) {
-        throw new Error(
-          "Workflow launch publication changed project authority",
-        );
-      }
+      // Root probes existing qgroup support before creating Q. The published
+      // run path lets the broker reconstruct all authority from sealed
+      // release policy and this durable database.
     }
     options.onStage?.("workspace-source");
     if (!proposalNative) database.validateIntegrity();
@@ -410,16 +383,55 @@ export async function materializeWorkflowRun(
     if (proposalNative) {
       await new BtrfsNativeHelper().sync(temporary, options.signal);
     } else {
-      await Promise.all([
-        syncDirectory(temporaryPaths.context),
-        syncDirectory(temporary),
-      ]);
+      await syncDirectory(temporaryPaths.context);
+      await syncDirectory(temporary);
     }
     options.onStage?.("durability-barrier");
     await fs.promises.rename(temporary, paths.root);
     await syncDirectory(options.catalog.root);
     published = true;
     options.onStage?.("catalog-publication");
+    if (!proposalNative) {
+      // A failed or interrupted broker call may already have created native
+      // state. Retain the published run for exact retry/reconciliation.
+      nativeObjectPresent = true;
+      if (!options.admitOrdinaryStorage) {
+        await admitWorkflowPrivilegedStorage(runId);
+      } else {
+        await options.admitOrdinaryStorage(runId);
+      }
+      await syncDirectory(paths.root);
+      const admitted = WorkflowRunDatabaseReader.open(paths.database);
+      try {
+        const launch = admitted.readSubvolumeObject(
+          projectBinding.launchObjectId,
+        );
+        const quotas = admitted.listRunStorageQuotas();
+        const members = admitted.listRunStorageQuotaMembers();
+        if (
+          !launch
+          || launch.objectId !== projectBinding.launchObjectId
+          || launch.runId !== runId
+          || launch.role !== "launch"
+          || launch.lifecycle !== "retained"
+          || !(
+            (quotas.length === 0 && members.length === 0)
+            || (
+              quotas.length === 1
+              && members.length === 1
+              && members[0]!.filesystemUuid
+                === quotas[0]!.filesystemUuid
+            )
+          )
+        ) {
+          throw new Error(
+            "Workflow launch storage admission changed authority",
+          );
+        }
+      } finally {
+        admitted.close();
+      }
+    }
 
     const reader = WorkflowRunDatabaseReader.open(paths.database);
     try {

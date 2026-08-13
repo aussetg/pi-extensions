@@ -15,6 +15,7 @@ import {
   privilegedSystemCommand,
 } from "./privileged-launch-client.js";
 import {
+  prepareWorkflowPrivilegedStorageRun,
   prepareWorkflowPrivilegedRun,
   WorkflowPrivilegedRunBindingError,
   workflowPrivilegedLaunchPolicyFromEnvironment,
@@ -31,6 +32,9 @@ import {
 import {
   reconcileWorkflowProposalTerminalCleanupCatalog,
 } from "./proposal-terminal-cleanup.js";
+import {
+  WorkflowRunDatabase,
+} from "../persistence/run-database.js";
 
 type PrivilegedLaunchStage =
   | "runtime-custody"
@@ -158,6 +162,95 @@ export async function launchWorkflowPrivilegedProposalCoordinator(
   return { status: "started" };
 }
 
+async function admitWorkflowOrdinaryStorage(
+  runId: string,
+  options: {
+    policy?: WorkflowPrivilegedLaunchPolicy;
+    release?: VerifiedWorkflowRelease;
+    physical?: WorkflowPrivilegedPhysicalBroker;
+  } = {},
+): Promise<void> {
+  const policy = options.policy
+    ?? workflowPrivilegedLaunchPolicyFromEnvironment();
+  const prepared = await prepareWorkflowPrivilegedStorageRun(
+    runId,
+    policy,
+    {
+      ...(options.release
+        ? { preverifiedRelease: options.release }
+        : {}),
+    },
+  );
+  const physical = options.physical
+    ?? new WorkflowPrivilegedPhysicalBroker(prepared.release.root);
+  await fs.promises.chown(prepared.runDirectory, 0, 0);
+  await fs.promises.chown(
+    path.join(prepared.runDirectory, "run.sqlite"),
+    0,
+    0,
+  );
+  const databasePath = path.join(
+    prepared.runDirectory,
+    ".storage-admission.sqlite",
+  );
+  try {
+    await fs.promises.rm(databasePath, { force: true });
+    await fs.promises.copyFile(
+      path.join(prepared.runDirectory, "run.sqlite"),
+      databasePath,
+      fs.constants.COPYFILE_EXCL,
+    );
+    await fs.promises.chmod(databasePath, 0o600);
+    const database = WorkflowRunDatabase.open(databasePath);
+    try {
+      await physical.admitOrdinaryRunStorage({
+        runId,
+        runDirectory: prepared.runDirectory,
+        projectBinding: prepared.projectBinding,
+        database,
+      });
+      database.validateIntegrity();
+      database.checkpointForHandoff();
+    } finally {
+      database.close();
+    }
+    await fs.promises.rename(
+      databasePath,
+      path.join(prepared.runDirectory, "run.sqlite"),
+    );
+    await fs.promises.chown(
+      path.join(prepared.runDirectory, "run.sqlite"),
+      prepared.policy.storageUid,
+      prepared.policy.storageGid,
+    );
+    await fs.promises.chmod(
+      path.join(prepared.runDirectory, "run.sqlite"),
+      0o600,
+    );
+    const directory = await fs.promises.open(
+      prepared.runDirectory,
+      "r",
+    );
+    try {
+      await directory.sync();
+    } finally {
+      await directory.close();
+    }
+  } finally {
+    await fs.promises.rm(databasePath, { force: true });
+    await fs.promises.chown(
+      path.join(prepared.runDirectory, "run.sqlite"),
+      prepared.policy.storageUid,
+      prepared.policy.storageGid,
+    ).catch(() => undefined);
+    await fs.promises.chown(
+      prepared.runDirectory,
+      prepared.policy.storageUid,
+      prepared.policy.storageGid,
+    ).catch(() => undefined);
+  }
+}
+
 function monitorTerminalCleanup(input: {
   runId: string;
   policy: WorkflowPrivilegedLaunchPolicy;
@@ -246,10 +339,15 @@ export async function workflowPrivilegedBrokerMain(): Promise<number> {
       const request = parseWorkflowPrivilegedLaunchRequest(
         Buffer.from(`${line}\n`, "ascii"),
       );
-      response = await launchWorkflowPrivilegedProposalCoordinator(
-        request.runId,
-        { policy, release, physical },
-      );
+      response = request.operation === "launch"
+        ? await launchWorkflowPrivilegedProposalCoordinator(
+            request.runId,
+            { policy, release, physical },
+          )
+        : await admitWorkflowOrdinaryStorage(
+            request.runId,
+            { policy, release, physical },
+          ).then(() => ({ status: "storage-admitted" as const }));
     } catch (error) {
       process.stderr.write(
         `Privileged workflow launch rejected: ${

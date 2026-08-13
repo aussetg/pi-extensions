@@ -20,6 +20,8 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include "workflow-storage-policy.h"
+
 #define SOURCE_FD 3
 #define PARENT_FD 4
 #define MAX_STATE_FILE_BYTES (UINT64_C(512) * 1024 * 1024)
@@ -2679,7 +2681,9 @@ static int command_path_identity(void)
 
 static int command_snapshot(int argc, char **argv)
 {
-	if (argc != 8 || !valid_object_name(argv[2])) {
+	uint64_t qgroup_id = 0;
+	if ((argc != 8 && argc != 9) || !valid_object_name(argv[2]) ||
+	    (argc == 9 && !workflow_valid_run_id(argv[8]))) {
 		print_error("snapshot", EINVAL);
 		return 1;
 	}
@@ -2694,6 +2698,14 @@ static int command_snapshot(int argc, char **argv)
 	    (strcmp(argv[7], "0") != 0 && strcmp(argv[7], "1") != 0)) {
 		print_error("snapshot", EINVAL);
 		return 1;
+	}
+	if (argc == 9) {
+		const int qgroup_error = workflow_run_qgroup_id(
+			argv[8], argv[3], &qgroup_id);
+		if (qgroup_error) {
+			print_error("snapshot", qgroup_error);
+			return 1;
+		}
 	}
 	const bool expected_source_read_only = strcmp(argv[6], "1") == 0;
 	const bool target_read_only = strcmp(argv[7], "1") == 0;
@@ -2735,6 +2747,18 @@ static int command_snapshot(int argc, char **argv)
 	struct btrfs_ioctl_vol_args_v2 arguments = {0};
 	arguments.fd = SOURCE_FD;
 	arguments.flags = target_read_only ? BTRFS_SUBVOL_RDONLY : 0;
+	uint8_t inheritance_bytes[
+		sizeof(struct btrfs_qgroup_inherit) + sizeof(uint64_t)
+	] = {0};
+	struct btrfs_qgroup_inherit *inheritance =
+		(struct btrfs_qgroup_inherit *)inheritance_bytes;
+	if (qgroup_id != 0) {
+		inheritance->num_qgroups = 1;
+		inheritance->qgroups[0] = qgroup_id;
+		arguments.flags |= BTRFS_SUBVOL_QGROUP_INHERIT;
+		arguments.size = sizeof(inheritance_bytes);
+		arguments.qgroup_inherit = inheritance;
+	}
 	memcpy(arguments.name, argv[2], strlen(argv[2]) + 1);
 
 	int snapshot_ioctl_errno = 0;

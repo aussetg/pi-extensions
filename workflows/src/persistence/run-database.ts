@@ -30,6 +30,10 @@ import { sha256, stableHash } from "../utils/hashes.js";
 import { isAgentToolCallId } from "../agents/tool-call-id.js";
 import { stableJson } from "../utils/stable-json.js";
 import {
+  WORKFLOW_STORAGE_POLICY,
+  WORKFLOW_STORAGE_POLICY_HASH,
+} from "../workspaces/storage-policy.js";
+import {
   assertWorkflowPresentationState,
   registerWorkflowPresentationGroup,
   settleWorkflowPresentationGroup,
@@ -181,6 +185,8 @@ import type {
   WorkflowWorkspaceGenerationRecord,
   WorkflowWorkspaceGenerationRootRecord,
   WorkflowWorkspaceReplacementRecord,
+  WorkflowRunStorageQuotaMemberRecord,
+  WorkflowRunStorageQuotaRecord,
 } from "./run-database-types.js";
 import type {
   WorkflowAcceptedLineageRecord,
@@ -641,6 +647,7 @@ export class WorkflowRunDatabaseReader implements Disposable {
       routeSnapshotHash: requiredString(row, "route_snapshot_hash"),
       staticResourcesHash: requiredString(row, "static_resources_hash"),
       contextIdentityHash: requiredString(row, "context_identity_hash"),
+      storagePolicyHash: requiredString(row, "storage_policy_hash"),
       launch: {
         authority: requiredString(row, "launch_authority") as WorkflowRunRecord["launch"]["authority"],
         exposure: requiredString(row, "exposure") as WorkflowRunRecord["launch"]["exposure"],
@@ -1020,6 +1027,22 @@ export class WorkflowRunDatabaseReader implements Disposable {
       throw corrupt("Workflow database has too many subvolume objects");
     }
     return rows.map(subvolumeObjectFromRow);
+  }
+
+  listRunStorageQuotas(): WorkflowRunStorageQuotaRecord[] {
+    this.assertOpen();
+    return (this.database.prepare(`
+      SELECT * FROM run_storage_quotas
+      ORDER BY filesystem_uuid
+    `).all() as SqlRow[]).map(runStorageQuotaFromRow);
+  }
+
+  listRunStorageQuotaMembers(): WorkflowRunStorageQuotaMemberRecord[] {
+    this.assertOpen();
+    return (this.database.prepare(`
+      SELECT * FROM run_storage_quota_members
+      ORDER BY filesystem_uuid, subvolume_id
+    `).all() as SqlRow[]).map(runStorageQuotaMemberFromRow);
   }
 
   readAttempt(attemptId: string): WorkflowAttemptRecord | undefined {
@@ -2195,6 +2218,232 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       throw normalizeConstraint(error);
     }
     return record;
+  }
+
+  recordRunStorageQuota(input: {
+    filesystemUuid: string;
+    metadataUuid: string;
+    qgroupId: string;
+    statusFlags: string;
+    referencedBytes: string;
+    exclusiveBytes: string;
+    maximumExclusiveBytes: string;
+    receiptHash: string;
+    observedAt: string;
+  }): WorkflowRunStorageQuotaRecord {
+    this.assertOpen();
+    const run = this.readRun();
+    for (const value of [
+      input.qgroupId,
+      input.statusFlags,
+      input.referencedBytes,
+      input.exclusiveBytes,
+      input.maximumExclusiveBytes,
+    ]) {
+      if (!BTRFS_UNSIGNED.test(value)) {
+        throw new TypeError("Workflow storage quota has invalid accounting");
+      }
+    }
+    if (
+      !BTRFS_UUID.test(input.filesystemUuid)
+      || !BTRFS_UUID.test(input.metadataUuid)
+      || input.maximumExclusiveBytes !== String(
+        WORKFLOW_STORAGE_POLICY.qgroup
+          .maximumExclusiveBytesPerRunAndFilesystem,
+      )
+    ) {
+      throw new TypeError("Workflow storage quota changed host policy");
+    }
+    assertHash(input.receiptHash, "workflow quota receipt hash");
+    assertIsoDate(input.observedAt, "workflow quota observation time");
+    const existing = this.database.prepare(`
+      SELECT * FROM run_storage_quotas WHERE filesystem_uuid = ?
+    `).get(input.filesystemUuid) as SqlRow | undefined;
+    if (existing) {
+      const current = runStorageQuotaFromRow(existing);
+      if (
+        current.runId !== run.runId
+        || current.metadataUuid !== input.metadataUuid
+        || current.qgroupId !== input.qgroupId
+        || current.policyHash !== run.storagePolicyHash
+        || current.maximumExclusiveBytes !== input.maximumExclusiveBytes
+      ) {
+        throw state("Workflow quota changed durable identity");
+      }
+      this.database.prepare(`
+        UPDATE run_storage_quotas
+        SET state = ?, status_flags = ?, referenced_bytes = ?,
+            exclusive_bytes = ?, receipt_hash = ?, observed_at = ?,
+            updated_at = ?
+        WHERE filesystem_uuid = ?
+      `).run(
+        BigInt(input.exclusiveBytes) > BigInt(input.maximumExclusiveBytes)
+          ? "exceeded"
+          : "active",
+        input.statusFlags,
+        input.referencedBytes,
+        input.exclusiveBytes,
+        input.receiptHash,
+        input.observedAt,
+        input.observedAt,
+        input.filesystemUuid,
+      );
+    } else {
+      this.database.prepare(`
+        INSERT INTO run_storage_quotas(
+          filesystem_uuid, run_id, metadata_uuid, qgroup_id, policy_hash,
+          maximum_exclusive_bytes, state, status_flags, referenced_bytes,
+          exclusive_bytes, receipt_hash, observed_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)
+      `).run(
+        input.filesystemUuid,
+        run.runId,
+        input.metadataUuid,
+        input.qgroupId,
+        run.storagePolicyHash,
+        input.maximumExclusiveBytes,
+        input.statusFlags,
+        input.referencedBytes,
+        input.exclusiveBytes,
+        input.receiptHash,
+        input.observedAt,
+        input.observedAt,
+      );
+    }
+    return runStorageQuotaFromRow(this.database.prepare(`
+      SELECT * FROM run_storage_quotas WHERE filesystem_uuid = ?
+    `).get(input.filesystemUuid) as SqlRow);
+  }
+
+  recordRunStorageQuotaMember(input: {
+    filesystemUuid: string;
+    subvolumeId: string;
+    subvolumeUuid: string;
+    objectPath: string;
+    authorityHash: string;
+    assignedAt: string;
+  }): WorkflowRunStorageQuotaMemberRecord {
+    this.assertOpen();
+    if (
+      !BTRFS_UUID.test(input.filesystemUuid)
+      || !BTRFS_UUID.test(input.subvolumeUuid)
+      || !BTRFS_UNSIGNED.test(input.subvolumeId)
+      || !path.isAbsolute(input.objectPath)
+    ) {
+      throw new TypeError("Workflow quota membership is invalid");
+    }
+    assertHash(input.authorityHash, "workflow quota member authority hash");
+    assertIsoDate(input.assignedAt, "workflow quota assignment time");
+    if (!this.listRunStorageQuotas().some(
+      quota =>
+        quota.filesystemUuid === input.filesystemUuid
+        && quota.state === "active",
+    )) {
+      throw state("Workflow quota member lacks active quota authority");
+    }
+    this.database.prepare(`
+      INSERT INTO run_storage_quota_members(
+        filesystem_uuid, subvolume_id, subvolume_uuid, object_path,
+        authority_hash, state, assigned_at
+      ) VALUES (?, ?, ?, ?, ?, 'assigned', ?)
+      ON CONFLICT(filesystem_uuid, subvolume_id) DO NOTHING
+    `).run(
+      input.filesystemUuid,
+      input.subvolumeId,
+      input.subvolumeUuid,
+      input.objectPath,
+      input.authorityHash,
+      input.assignedAt,
+    );
+    const row = this.database.prepare(`
+      SELECT * FROM run_storage_quota_members
+      WHERE filesystem_uuid = ? AND subvolume_id = ?
+    `).get(input.filesystemUuid, input.subvolumeId) as SqlRow;
+    const record = runStorageQuotaMemberFromRow(row);
+    if (
+      record.subvolumeUuid !== input.subvolumeUuid
+      || record.objectPath !== input.objectPath
+      || record.authorityHash !== input.authorityHash
+    ) {
+      throw state("Workflow quota member changed durable identity");
+    }
+    return record;
+  }
+
+  recordRunStorageObservation(input: {
+    filesystemUuid: string;
+    kind:
+      | "admission"
+      | "mutation"
+      | "checkpoint"
+      | "exceeded"
+      | "cleanup";
+    capacityBytes: string;
+    availableBytes: string;
+    requiredReserveBytes: string;
+    referencedBytes?: string;
+    exclusiveBytes?: string;
+    observedAt: string;
+  }): void {
+    this.assertOpen();
+    const run = this.readRun();
+    if (
+      !BTRFS_UUID.test(input.filesystemUuid)
+      || ![
+        input.capacityBytes,
+        input.availableBytes,
+        input.requiredReserveBytes,
+        input.referencedBytes,
+        input.exclusiveBytes,
+      ].filter((value): value is string => value !== undefined)
+        .every(value => BTRFS_UNSIGNED.test(value))
+      || BigInt(input.availableBytes) > BigInt(input.capacityBytes)
+    ) {
+      throw new TypeError("Workflow storage observation is invalid");
+    }
+    assertIsoDate(input.observedAt, "workflow storage observation time");
+    const body = {
+      runId: run.runId,
+      filesystemUuid: input.filesystemUuid,
+      kind: input.kind,
+      capacityBytes: input.capacityBytes,
+      availableBytes: input.availableBytes,
+      requiredReserveBytes: input.requiredReserveBytes,
+      ...(input.referencedBytes
+        ? { referencedBytes: input.referencedBytes }
+        : {}),
+      ...(input.exclusiveBytes
+        ? { exclusiveBytes: input.exclusiveBytes }
+        : {}),
+      observedAt: input.observedAt,
+    };
+    const observationHash = stableHash({
+      format: "pi-workflow-run-storage-observation",
+      ...body,
+    });
+    const observationId = `storage_observation_${
+      observationHash.slice(7, 39)
+    }`;
+    this.database.prepare(`
+      INSERT INTO run_storage_observations(
+        observation_id, run_id, filesystem_uuid, kind, capacity_bytes,
+        available_bytes, required_reserve_bytes, referenced_bytes,
+        exclusive_bytes, observation_hash, observed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(observation_id) DO NOTHING
+    `).run(
+      observationId,
+      body.runId,
+      body.filesystemUuid,
+      body.kind,
+      body.capacityBytes,
+      body.availableBytes,
+      body.requiredReserveBytes,
+      body.referencedBytes ?? null,
+      body.exclusiveBytes ?? null,
+      observationHash,
+      body.observedAt,
+    );
   }
 
   recordScopeWorkspace(input: Omit<
@@ -9567,6 +9816,7 @@ function insertInitialRun(
       singleton, run_id, revision, workflow_id, workflow_name, workflow_source_hash,
       workflow_definition_hash, invocation_snapshot_hash, runtime_api_hash, invocation_hash,
       resources_hash, project_binding_hash, route_snapshot_hash, static_resources_hash, context_identity_hash,
+      storage_policy_hash,
       launch_authority, launch_origin_kind, launch_mode, launch_session_id, launch_project_root,
       launch_schedule_id, launch_schedule_definition_hash, launch_occurrence_id,
       launch_triggered_at, launch_nominal_trigger_at,
@@ -9575,7 +9825,7 @@ function insertInitialRun(
       safety_cpu_quota_percent, safety_cpu_weight, safety_output_bytes, safety_command_timeout_ms,
       root_scope_id, result_present, created_at, updated_at
     ) VALUES (
-      1, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+      1, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
       ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?
     )
@@ -9607,6 +9857,7 @@ function insertInitialRun(
     options.routeSnapshotHash,
     options.staticResourcesHash,
     options.contextIdentityHash,
+    WORKFLOW_STORAGE_POLICY_HASH,
     snapshot.launch.authority,
     origin.kind,
     origin.kind === "interactive" ? origin.mode : null,
@@ -10604,10 +10855,14 @@ function assertRunRecord(run: WorkflowRunRecord): void {
     ["route snapshot", run.routeSnapshotHash],
     ["static resources", run.staticResourcesHash],
     ["context identity", run.contextIdentityHash],
+    ["storage policy", run.storagePolicyHash],
     ["policy", run.launch.policyHash],
   ] as const) assertHash(value, `workflow ${label} hash`);
   if (run.workflow.runtimeApiHash !== WORKFLOW_RUNTIME_API_HASH) {
     throw corrupt("Workflow run uses another runtime API hash");
+  }
+  if (run.storagePolicyHash !== WORKFLOW_STORAGE_POLICY_HASH) {
+    throw corrupt("Workflow run uses another storage policy");
   }
   try {
     assertWorkflowLaunchOrigin(run.origin);
@@ -11809,6 +12064,80 @@ function safetyFromRow(row: SqlRow): SafetyConfiguration {
     outputBytes: requiredNumber(row, "safety_output_bytes"),
     commandTimeoutMs: requiredNumber(row, "safety_command_timeout_ms"),
   };
+}
+
+function runStorageQuotaFromRow(
+  row: SqlRow,
+): WorkflowRunStorageQuotaRecord {
+  const record: WorkflowRunStorageQuotaRecord = {
+    runId: requiredString(row, "run_id"),
+    filesystemUuid: requiredString(row, "filesystem_uuid"),
+    metadataUuid: requiredString(row, "metadata_uuid"),
+    qgroupId: requiredString(row, "qgroup_id"),
+    policyHash: requiredString(row, "policy_hash"),
+    maximumExclusiveBytes: requiredString(
+      row,
+      "maximum_exclusive_bytes",
+    ),
+    state: requiredString(row, "state") as
+      WorkflowRunStorageQuotaRecord["state"],
+    ...(optionalString(row, "status_flags")
+      ? { statusFlags: optionalString(row, "status_flags")! }
+      : {}),
+    ...(optionalString(row, "referenced_bytes")
+      ? { referencedBytes: optionalString(row, "referenced_bytes")! }
+      : {}),
+    ...(optionalString(row, "exclusive_bytes")
+      ? { exclusiveBytes: optionalString(row, "exclusive_bytes")! }
+      : {}),
+    ...(optionalString(row, "receipt_hash")
+      ? { receiptHash: optionalString(row, "receipt_hash")! }
+      : {}),
+    ...(optionalString(row, "observed_at")
+      ? { observedAt: optionalString(row, "observed_at")! }
+      : {}),
+    updatedAt: requiredString(row, "updated_at"),
+  };
+  if (
+    !BTRFS_UUID.test(record.filesystemUuid)
+    || !BTRFS_UUID.test(record.metadataUuid)
+    || !BTRFS_UNSIGNED.test(record.qgroupId)
+    || !BTRFS_UNSIGNED.test(record.maximumExclusiveBytes)
+    || record.policyHash !== WORKFLOW_STORAGE_POLICY_HASH
+  ) {
+    throw corrupt("Workflow run storage quota changed authority");
+  }
+  return record;
+}
+
+function runStorageQuotaMemberFromRow(
+  row: SqlRow,
+): WorkflowRunStorageQuotaMemberRecord {
+  const record: WorkflowRunStorageQuotaMemberRecord = {
+    filesystemUuid: requiredString(row, "filesystem_uuid"),
+    subvolumeId: requiredString(row, "subvolume_id"),
+    subvolumeUuid: requiredString(row, "subvolume_uuid"),
+    objectPath: requiredString(row, "object_path"),
+    authorityHash: requiredString(row, "authority_hash"),
+    state: requiredString(row, "state") as
+      WorkflowRunStorageQuotaMemberRecord["state"],
+    ...(optionalString(row, "assigned_at")
+      ? { assignedAt: optionalString(row, "assigned_at")! }
+      : {}),
+    ...(optionalString(row, "retired_at")
+      ? { retiredAt: optionalString(row, "retired_at")! }
+      : {}),
+  };
+  if (
+    !BTRFS_UUID.test(record.filesystemUuid)
+    || !BTRFS_UUID.test(record.subvolumeUuid)
+    || !BTRFS_UNSIGNED.test(record.subvolumeId)
+    || !path.isAbsolute(record.objectPath)
+  ) {
+    throw corrupt("Workflow run quota member changed authority");
+  }
+  assertHash(record.authorityHash, "quota member authority hash");
+  return record;
 }
 
 function json(value: JsonValue): string {
