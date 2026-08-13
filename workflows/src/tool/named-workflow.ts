@@ -1,4 +1,4 @@
-import { Type, type Static } from "typebox";
+import { Type } from "typebox";
 import { DEFINITION_LIMITS } from "../definition/limits.js";
 import {
   WORKFLOW_RESOURCE_KEY,
@@ -72,8 +72,6 @@ export function workflowNamedToolParameters(options: {
   }
   return Type.Unsafe<WorkflowNamedToolArguments>(schema);
 }
-
-export type WorkflowNamedToolParameterType = Static<ReturnType<typeof workflowNamedToolParameters>>;
 
 export function registerWorkflowNamedTool(
   pi: ExtensionAPI,
@@ -166,14 +164,6 @@ function isFailedWorkflowResult(details: unknown): boolean {
     && !Array.isArray(projection)
     && (projection as { status?: unknown }).status === "failed",
   );
-}
-
-/** Replace protected authoring markers with the exact trust-filtered launch presentation. */
-export function presentWorkflowInvocationSchema(
-  schema: JsonSchema,
-  measurementProfiles: readonly MeasurementProfileSnapshot[],
-): JsonSchema {
-  return presentInvocationSchema(schema, [...new Set(measurementProfiles.map(profile => profile.id))].sort());
 }
 
 function presentInvocationSchema(schema: JsonSchema, profileIds: readonly string[]): JsonSchema {

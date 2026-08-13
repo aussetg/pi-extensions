@@ -1,4 +1,8 @@
 import os from "node:os";
+import {
+  normalizeCommandProfile,
+  type CommandProfileSnapshot,
+} from "../commands/profiles.js";
 import { canonicalJsonObject, deepFreezeJson } from "../definition/canonical-json.js";
 import { DEFINITION_LIMITS } from "../definition/limits.js";
 import type { JsonObject } from "../types.js";
@@ -51,42 +55,26 @@ export class HostMeasurementEnvironmentProvider implements MeasurementEnvironmen
   }
 }
 
-export class StaticMeasurementEnvironmentProvider implements MeasurementEnvironmentProvider {
-  private readonly descriptor: MeasurementEnvironmentDescriptor;
-  private fingerprint: MeasurementEnvironmentFingerprint;
-
-  constructor(data: JsonObject, options: { id?: string } = {}) {
-    this.descriptor = { id: options.id ?? "static-environment" };
-    assertMeasurementEnvironmentDescriptor(this.descriptor);
-    this.fingerprint = normalizeMeasurementEnvironmentFingerprint({ data, hash: stableHash(data) });
-  }
-
-  describe(): MeasurementEnvironmentDescriptor {
-    return structuredClone(this.descriptor);
-  }
-
-  set(data: JsonObject): void {
-    this.fingerprint = normalizeMeasurementEnvironmentFingerprint({ data, hash: stableHash(data) });
-  }
-
-  async capture(): Promise<MeasurementEnvironmentFingerprint> {
-    return structuredClone(this.fingerprint);
-  }
-}
-
-export function assertMeasurementEnvironmentDescriptor(value: MeasurementEnvironmentDescriptor): void {
-  if (
-    !value || typeof value !== "object" || !/^[a-z][a-z0-9_-]{0,63}$/.test(value.id) ||
-    Object.keys(value).sort().join(",") !== "id"
-  ) throw new Error("Measurement environment provider descriptor is invalid");
-}
-
-export function normalizeMeasurementEnvironmentFingerprint(value: MeasurementEnvironmentFingerprint): MeasurementEnvironmentFingerprint {
-  if (!value || typeof value !== "object") throw new Error("Measurement environment fingerprint is missing");
-  const data = deepFreezeJson(canonicalJsonObject(value.data, environmentLimits()));
-  const hash = stableHash(data);
-  if (value.hash !== hash) throw new Error("Measurement environment fingerprint hash is invalid");
-  return Object.freeze({ data, hash });
+/** The command profile actually executed for one pinned measurement profile. */
+export function measurementCommandProfile(
+  profile: MeasurementProfileSnapshot,
+): CommandProfileSnapshot {
+  const definition = normalizeCommandProfile({
+    name: `measure-${profile.name}`.slice(0, 64),
+    description: `Pinned evaluator ${profile.id}`,
+    argv: profile.argv,
+    ...(profile.env ? { env: profile.env } : {}),
+    timeoutMs: profile.timeoutMs,
+    outputLimitBytes: 8 * 1024 * 1024,
+    effects: ["read-only"],
+  });
+  return {
+    ...definition,
+    id: `builtin:${definition.name}`,
+    namespace: "builtin",
+    path: `<builtin:measurement:${profile.id}>`,
+    hash: stableHash({ namespace: "builtin", definition }),
+  };
 }
 
 function environmentLimits() {

@@ -11,6 +11,7 @@ import type {
 } from "../agents/executor.js";
 import {
   createProposalCommandAttempt,
+  createProposalFailure,
   createProposalTransitionCommand,
   createProposalTransitionReservation,
   newProposalTransitionId,
@@ -272,6 +273,50 @@ export class WorkflowProposalCodingLifecycle {
       state: this.state(),
       signal,
     });
+  }
+
+  /** Close a read-only run's private W without projecting it into the project. */
+  async discardAutomatically(signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    const state = this.state();
+    if (state.status === "rejected") return;
+    if (state.status === "accepted") {
+      throw new Error("Read-only workflow already accepted a proposal");
+    }
+    const evidenceHash = stableHash({
+      format: "pi-workflow-read-only-discard",
+      runId: this.options.runId,
+      transitionId: state.reservation.transitionId,
+    });
+    const commandHash = stableHash({
+      format: "pi-workflow-proposal-coding-command",
+      transitionId: state.reservation.transitionId,
+      kind: "reject",
+      evidenceHash,
+    });
+    const commandId = `command_${commandHash.slice(7, 39)}`;
+    const attemptId = `attempt_${stableHash({
+      format: "pi-workflow-proposal-coding-attempt",
+      commandId,
+      evidenceHash,
+    }).slice(7, 39)}`;
+    const occurredAt = this.timestamp();
+    this.apply(
+      state,
+      "reject",
+      {
+        failure: createProposalFailure({
+          transitionId: state.reservation.transitionId,
+          attemptId,
+          failureClass: "read-only-discard",
+          retryable: false,
+          summary: "Read-only workflow workspace was intentionally discarded",
+          details: { runId: this.options.runId },
+          occurredAt,
+        }),
+      },
+      evidenceHash,
+    );
   }
 
   state(): ProposalTransitionState {

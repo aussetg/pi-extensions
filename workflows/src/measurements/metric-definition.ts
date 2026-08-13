@@ -86,10 +86,6 @@ export function aggregateMetricSamples(samples: readonly number[], aggregate: Me
   return finiteMetricNumber(value, "aggregated metric value");
 }
 
-export function metricRole(definition: NormalizedMetricDefinition): "primary" | "guardrail" | "secondary" {
-  return definition.primary ? "primary" : definition.guardrail ? "guardrail" : "secondary";
-}
-
 export function finiteMetricNumber(value: unknown, label: string): number {
   if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(`${label} must be finite`);
   return Object.is(value, -0) ? 0 : value;

@@ -1,0 +1,5 @@
+{
+  "strategy": "smoke-test",
+  "cost": 0,
+  "correctness": 1
+}

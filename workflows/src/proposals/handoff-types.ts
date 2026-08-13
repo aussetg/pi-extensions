@@ -30,6 +30,7 @@ export const PROPOSAL_FAILURE_CLASSES = Object.freeze([
   "unsupported-selected-state",
   "publisher-failure",
   "final-policy-failure",
+  "read-only-discard",
   "verification-failure",
   "unresolved-physical-work",
   "orphaned-physical-object",
@@ -69,9 +70,6 @@ export const PROPOSAL_SETTLEMENT_CLASSIFICATIONS = Object.freeze([
   "rolled-back",
   "failed",
 ] as const);
-
-export type ProposalSettlementClassification =
-  (typeof PROPOSAL_SETTLEMENT_CLASSIFICATIONS)[number];
 
 export const PROPOSAL_PROCESS_ROLES = Object.freeze([
   "send-broker",

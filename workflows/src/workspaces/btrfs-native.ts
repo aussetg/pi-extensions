@@ -776,12 +776,6 @@ export function validateBtrfsImmutablePathState(
   return parseImmutablePathState(input, "state");
 }
 
-export function validateBtrfsImmutablePathIdentity(
-  input: unknown,
-): BtrfsImmutablePathIdentity {
-  return parseImmutablePathIdentity(input);
-}
-
 function parseInspection(
   input: unknown,
   operation: "inspect" | "snapshot" | "bootstrap",

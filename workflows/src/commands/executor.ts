@@ -170,6 +170,10 @@ export class SandboxedCommandExecutor implements HostCommandExecutor {
     const inlineLimitBytes = Math.min(request.inlineLimitBytes, limits.outputBytes);
     await this.launcher.preflight();
     await assertExecutionDirectories(request.runDir, request.workspaceRoot, request.cwd);
+    const privateSourcePaths = commandPrivateSourcePaths(
+      request.runDir,
+      request.workspaceRoot,
+    );
 
     const relativeCwd = path.relative(
       request.workspaceRoot,
@@ -267,15 +271,13 @@ export class SandboxedCommandExecutor implements HostCommandExecutor {
       resourcePolicy: limits.resourcePolicy,
       sandbox: {
         network: "private",
-        inaccessiblePaths: [
-          commonAncestor(request.runDir, request.workspaceRoot),
-        ],
+        inaccessiblePaths: privateSourcePaths,
         readOnlyPaths: request.effect === "read-only"
           ? [workspace]
           : [],
         readWritePaths: request.effect === "read-only"
-          ? [home, outputRoot]
-          : [scratchRoot, outputRoot],
+          ? [home]
+          : [scratchRoot],
       },
       ...(cpuAffinity ? { cpuAffinity } : {}),
       onSpawn: (spawned) => {
@@ -649,19 +651,29 @@ function relativePath(root: string, target: string): string {
   return relative.split(path.sep).join("/");
 }
 
-function commonAncestor(leftInput: string, rightInput: string): string {
-  let left = path.resolve(leftInput);
-  const right = path.resolve(rightInput);
-  while (left !== path.dirname(left)) {
-    const relative = path.relative(left, right);
-    if (
-      relative !== ".."
-      && !relative.startsWith(`..${path.sep}`)
-      && !path.isAbsolute(relative)
-    ) {
-      return left;
+/** Hide the original inputs without hiding unrelated trees or the disposable copy. */
+export function commandPrivateSourcePaths(
+  runDirInput: string,
+  workspaceRootInput: string,
+): string[] {
+  const candidates = [...new Set([
+    path.resolve(runDirInput),
+    path.resolve(workspaceRootInput),
+  ])].sort();
+  for (const candidate of candidates) {
+    if (candidate === path.parse(candidate).root) {
+      throw new Error("Command source root may not be the filesystem root");
     }
-    left = path.dirname(left);
   }
-  throw new Error("Command run and workspace have no private common ancestor");
+  return candidates.filter(candidate =>
+    !candidates.some(other =>
+      other !== candidate && pathContains(other, candidate)));
+}
+
+function pathContains(parent: string, child: string): boolean {
+  const relative = path.relative(parent, child);
+  return relative !== ""
+    && relative !== ".."
+    && !relative.startsWith(`..${path.sep}`)
+    && !path.isAbsolute(relative);
 }

@@ -91,12 +91,11 @@ export class WorkflowRunCoordinator {
         pid: process.pid,
       };
       try {
-        if (database.startCoordinatorTelemetry({
+        database.startCoordinatorTelemetry({
           ...coordinator,
           at: new Date().toISOString(),
-        })) {
-          observation = coordinator;
-        }
+        });
+        observation = coordinator;
       } catch { /* health evidence never controls workflow execution */ }
       let observedDataVersion = database.dataVersion();
       const initialDrain = await drainUntilStable(

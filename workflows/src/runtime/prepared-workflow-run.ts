@@ -49,6 +49,7 @@ import {
   WorkflowProposalMeasurementEffectAdapter,
 } from "../proposals/experiment-effects.js";
 import {
+  isProposalMutationWorkflow,
   isProposalNativeWorkflow,
 } from "../proposals/workflow-kinds.js";
 import {
@@ -480,9 +481,11 @@ export async function executePreparedWorkflowRun(
               terminalKey: string;
               signal: AbortSignal;
             }) => {
-              await proposalLifecycle.settleAutomatically(
-                completionSignal,
-              );
+              if (isProposalMutationWorkflow(snapshot.workflowId)) {
+                await proposalLifecycle.settleAutomatically(completionSignal);
+              } else {
+                await proposalLifecycle.discardAutomatically(completionSignal);
+              }
             },
           }
         : {}),

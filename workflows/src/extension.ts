@@ -1,10 +1,9 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { registerExecutePlanCommand } from "./commands/execute-plan-command.js";
 import { registerFlowCommand } from "./commands/flow-command.js";
-import { registerGoalCommand } from "./commands/goal-command.js";
 import {
   registerWorkflowScheduleCommand,
 } from "./commands/schedule-command.js";
+import { registerWorkflowAliasCommand } from "./commands/workflow-alias-command.js";
 import { WorkflowDraftService } from "./drafts/service.js";
 import { MeasurementProfileRegistry } from "./measurements/profiles.js";
 import { projectRoot } from "./persistence/paths.js";
@@ -48,8 +47,13 @@ export async function createWorkflowExtension(
 
   registerWorkflowDraftTool(pi, drafts);
   registerFlowCommand(pi, { workflows, drafts });
-  registerGoalCommand(pi, workflows);
-  registerExecutePlanCommand(pi, workflows);
+  registerWorkflowAliasCommand(pi, "goal", "builtin:goal", workflows);
+  registerWorkflowAliasCommand(
+    pi,
+    "execute-plan",
+    "builtin:execute-plan",
+    workflows,
+  );
   registerWorkflowScheduleCommand(pi, schedules);
   registerWorkflowCompletionRenderers(pi);
 

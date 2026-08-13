@@ -11,9 +11,9 @@ import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
 import type { WorkflowArtifactStore } from "../artifacts/store.js";
 import type { HostCommandExecutor } from "../commands/executor.js";
-import { normalizeCommandProfile } from "../commands/profiles.js";
 import {
   HostMeasurementEnvironmentProvider,
+  measurementCommandProfile,
   type MeasurementEnvironmentProvider,
 } from "../measurements/environment.js";
 import { extractMeasurementInvocation } from "../measurements/extractors.js";
@@ -997,27 +997,6 @@ function assertComparableMeasurement(
       "Proposal measurement authority differs from baseline",
     );
   }
-}
-
-function measurementCommandProfile(
-  profile: MeasurementProfileSnapshot,
-) {
-  const definition = normalizeCommandProfile({
-    name: `measure-${profile.name}`.slice(0, 64),
-    description: `Pinned evaluator ${profile.id}`,
-    argv: profile.argv,
-    ...(profile.env ? { env: profile.env } : {}),
-    timeoutMs: profile.timeoutMs,
-    outputLimitBytes: 8 * 1024 * 1024,
-    effects: ["read-only"],
-  });
-  return {
-    ...definition,
-    id: `builtin:${definition.name}` as const,
-    namespace: "builtin" as const,
-    path: `<measurement:${profile.id}>`,
-    hash: stableHash({ namespace: "builtin", definition }),
-  };
 }
 
 function measurementInput(value: unknown): ProposalMeasurementInput {

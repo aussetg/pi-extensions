@@ -358,10 +358,6 @@ export function isWorkflowMeasurementProfileSchema(schema: JsonSchema | undefine
   return schema?.[WORKFLOW_RESOURCE_KEY] === "measurement-profile";
 }
 
-export function isWorkflowSafePathSchema(schema: JsonSchema | undefined): boolean {
-  return schema?.[WORKFLOW_SAFE_PATH_KEY] === true;
-}
-
 function isSchemaCall(node: WorkflowAstNode, schemaBinding: string): boolean {
   return Boolean(
     node?.type === "CallExpression"

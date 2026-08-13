@@ -2594,7 +2594,6 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       || !checkpoint
       || checkpoint.scopeId !== workspace.scopeId
       || checkpoint.runId !== workspace.runId
-      || workspace.currentCheckpointId !== checkpoint.checkpointId
       || (workspace.state !== "dormant" && workspace.state !== "mutable")
     ) {
       throw state("Join workspace resume changed authority");
@@ -2606,6 +2605,9 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       checkpointId: checkpoint.checkpointId,
     }).slice(7, 39)}`;
     if (workspace.state === "mutable") {
+      // A recovered join can run after later parent operations have advanced
+      // the workspace checkpoint. The durable join edge, not the current
+      // checkpoint, is the idempotency authority in that state.
       const existing = this.database.prepare(
         "SELECT * FROM workspace_edges WHERE edge_id = ?",
       ).get(edgeId) as SqlRow | undefined;
@@ -2623,6 +2625,9 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         throw state("Join workspace resume edge changed identity");
       }
       return workspace;
+    }
+    if (workspace.currentCheckpointId !== checkpoint.checkpointId) {
+      throw state("Join workspace resume changed authority");
     }
     const body = {
       scopeId: workspace.scopeId,
@@ -4465,7 +4470,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
    */
   writeAgentTelemetry(
     input: WriteWorkflowAgentTelemetryInput,
-  ): WorkflowAgentTelemetryRecord | undefined {
+  ): WorkflowAgentTelemetryRecord {
     this.assertOpen();
     assertAgentTelemetryRecord(input.state);
     if (input.activity) assertAgentActivityRecord(input.activity);
@@ -4607,12 +4612,12 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       try { this.database.exec("ROLLBACK"); } catch { /* preserve original error */ }
       throw error;
     }
-    return this.readAgentTelemetry(input.state.attemptId);
+    return this.readAgentTelemetry(input.state.attemptId)!;
   }
 
   startCoordinatorTelemetry(
     input: StartWorkflowCoordinatorTelemetryInput,
-  ): WorkflowCoordinatorTelemetryRecord | undefined {
+  ): void {
     this.assertOpen();
     assertText(input.unit, "workflow coordinator unit", 512);
     assertPositiveInteger(input.pid, "workflow coordinator pid");
@@ -4631,12 +4636,11 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         heartbeat_at = excluded.heartbeat_at,
         ended_at = NULL
     `).run(run.runId, input.unit, input.pid, input.at, input.at);
-    return this.readCoordinatorTelemetry();
   }
 
   heartbeatCoordinatorTelemetry(
     input: StartWorkflowCoordinatorTelemetryInput,
-  ): WorkflowCoordinatorTelemetryRecord | undefined {
+  ): void {
     this.assertOpen();
     assertText(input.unit, "workflow coordinator unit", 512);
     assertPositiveInteger(input.pid, "workflow coordinator pid");
@@ -4648,7 +4652,6 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
     if (changed !== 1) {
       throw state("Workflow coordinator heartbeat differs from its active observation");
     }
-    return this.readCoordinatorTelemetry();
   }
 
   finishCoordinatorTelemetry(input: {
@@ -4656,7 +4659,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
     pid: number;
     state: "settled" | "exited";
     at: string;
-  }): WorkflowCoordinatorTelemetryRecord | undefined {
+  }): void {
     this.assertOpen();
     assertText(input.unit, "workflow coordinator unit", 512);
     assertPositiveInteger(input.pid, "workflow coordinator pid");
@@ -4675,7 +4678,6 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
     if (changed !== 1) {
       throw state("Workflow coordinator finish differs from its active observation");
     }
-    return this.readCoordinatorTelemetry();
   }
 
   registerProjectBinding(

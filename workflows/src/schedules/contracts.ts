@@ -56,7 +56,6 @@ const SYSTEMD_INVOCATION_ID = /^[a-f0-9]{32}$/u;
 const TIMEZONE = /^(?:UTC|[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)+)$/u;
 const DECIMAL_IDENTITY = /^[1-9][0-9]{0,39}$/u;
 const REASON_CODE = /^[a-z][a-z0-9-]{0,127}$/u;
-const UNIT = /^pi-workflow-schedule@([a-f0-9]{32})\.(service|timer)$/u;
 const SCHEDULE_DEFINITION_LIMITS: CanonicalJsonLimits = Object.freeze({
   maxBytes: WORKFLOW_SCHEDULE_LIMITS.definitionBytes,
   maxDepth: WORKFLOW_SCHEDULE_LIMITS.definitionDepth,
@@ -315,11 +314,6 @@ export const WORKFLOW_SCHEDULE_RUNTIME_API_HASH =
 
 export type WorkflowScheduleUnitKind = "service" | "timer";
 
-export interface WorkflowScheduleUnitIdentity {
-  kind: WorkflowScheduleUnitKind;
-  scheduleId: WorkflowScheduleId;
-}
-
 export function newWorkflowScheduleId(): WorkflowScheduleId {
   return `schedule_${crypto.randomBytes(16).toString("hex")}`;
 }
@@ -351,19 +345,6 @@ export function workflowScheduleUnitName(
     throw new TypeError("Invalid workflow schedule unit kind");
   }
   return `pi-workflow-schedule@${scheduleId.slice("schedule_".length)}.${kind}`;
-}
-
-export function parseWorkflowScheduleUnitName(unit: string): WorkflowScheduleUnitIdentity {
-  const match = UNIT.exec(unit);
-  if (!match) throw new TypeError("Unit is not a workflow schedule unit");
-  return Object.freeze({
-    kind: match[2] as WorkflowScheduleUnitKind,
-    scheduleId: `schedule_${match[1]}` as WorkflowScheduleId,
-  });
-}
-
-export function isWorkflowScheduleUnitName(unit: string): boolean {
-  return UNIT.test(unit);
 }
 
 export function createWorkflowScheduleDefinition(

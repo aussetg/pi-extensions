@@ -32,7 +32,7 @@ import {
 import type {
   WorkflowRootWorkspaceInput,
 } from "../src/workspaces/workspace-graph.js";
-import type {
+import {
   WorkflowRunDatabase,
 } from "../src/persistence/run-database.js";
 import type {
@@ -157,6 +157,73 @@ describe("runtime workspace checkpoints", () => {
     )?.[1];
     expect(table).toBeDefined();
     expect(table).not.toContain("transition_id");
+  });
+
+  it("replays a durable join after the parent advances its checkpoint", () => {
+    const runId = `flow_${"1".repeat(32)}`;
+    const scopeId = `scope_${"2".repeat(32)}`;
+    const operationId = `operation_${"3".repeat(32)}`;
+    const forkCheckpointId = `checkpoint_${"4".repeat(32)}`;
+    const currentCheckpointId = `checkpoint_${"5".repeat(32)}`;
+    const edgeId = `edge_${stableHash({
+      format: "pi-workflow-join-resume-edge",
+      operationId,
+      parentScopeId: scopeId,
+      checkpointId: forkCheckpointId,
+    }).slice(7, 39)}`;
+    const workspace = {
+      scopeId,
+      runId,
+      generationId: `generation_${"6".repeat(32)}`,
+      objectId: `obj_${"7".repeat(32)}`,
+      currentCheckpointId,
+      state: "mutable" as const,
+      authorityHash: HASH,
+      createdAt: "2026-07-18T12:00:00.000Z",
+      updatedAt: "2026-07-18T12:01:00.000Z",
+      recordHash: HASH,
+    };
+    const database = Object.create(
+      WorkflowRunDatabase.prototype,
+    ) as WorkflowRunDatabase;
+    Object.defineProperties(database, {
+      database: {
+        value: {
+          prepare: () => ({
+            get: () => ({
+              edge_id: edgeId,
+              run_id: runId,
+              kind: "join",
+              operation_id: operationId,
+              parent_scope_id: scopeId,
+              child_scope_id: null,
+              source_checkpoint_id: forkCheckpointId,
+              target_checkpoint_id: null,
+              created_at: "2026-07-18T12:00:30.000Z",
+              edge_hash: HASH,
+            }),
+          }),
+        },
+      },
+      readScopeWorkspace: { value: () => workspace },
+      readOperation: {
+        value: () => ({ operationId, scopeId }),
+      },
+      readPhysicalWorkspaceCheckpoint: {
+        value: () => ({
+          checkpointId: forkCheckpointId,
+          runId,
+          scopeId,
+        }),
+      },
+    });
+
+    expect(database.resumeScopeWorkspaceAtJoin({
+      scopeId,
+      operationId,
+      forkCheckpointId,
+      at: "2026-07-18T12:02:00.000Z",
+    })).toBe(workspace);
   });
 
   it("journals mutable checkpoint replacement without archive state", () => {

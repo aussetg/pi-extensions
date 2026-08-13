@@ -134,11 +134,8 @@ export class WorkflowAgentTelemetrySink implements AgentEventSink {
       activity,
       limits: this.limits,
     });
-    // Legacy readers may deliberately omit the observability tables. Keep
-    // reducing/coalescing in memory rather than turning advisory telemetry
-    // into an authoritative workflow failure.
-    this.states.set(event.attemptId, stored ?? reduced);
-    this.persistedAt.set(event.attemptId, stored?.updatedAt ?? recordedEvent.at);
+    this.states.set(event.attemptId, stored);
+    this.persistedAt.set(event.attemptId, stored.updatedAt);
   }
 }
 

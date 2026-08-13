@@ -28,12 +28,6 @@ export function workflowScheduleInboxRoot(agentDir = getAgentDir()): string {
   return path.join(path.resolve(agentDir), "workflow-inbox");
 }
 
-export function workflowScheduleInboxDatabasePath(
-  agentDir = getAgentDir(),
-): string {
-  return path.join(workflowScheduleInboxRoot(agentDir), "inbox.sqlite");
-}
-
 /** Kernel-backed locks serializing live-project mutation across coordinators. */
 export function workflowApplyLockRoot(agentDir = getAgentDir()): string {
   return path.join(path.resolve(agentDir), "workflow-locks");

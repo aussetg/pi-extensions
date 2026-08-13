@@ -22,65 +22,6 @@ export interface UnitResourcePolicy {
 
 const GIB = 1024 ** 3;
 
-export const PROPOSAL_PUBLISHER_SYSTEMD_POLICY = Object.freeze({
-  user: 2_000,
-  group: 2_000,
-  memoryMaxBytes: 512 * 1024 * 1024,
-  tasksMax: 4,
-  runtimeMaxMs: 120_000,
-  timeoutStopMs: 5_000,
-  rootFilesystem: "empty-private-root-with-static-publisher",
-  proposalDestination: "/proposal",
-  candidateDestination: "/candidate",
-});
-
-/** Closed publisher property set mirrored by the reviewed system-manager runner. */
-export function proposalPublisherUnitPropertyAssignments():
-readonly string[] {
-  const policy = PROPOSAL_PUBLISHER_SYSTEMD_POLICY;
-  return Object.freeze([
-    "Type=exec",
-    "CollectMode=inactive-or-failed",
-    `User=${policy.user}`,
-    `Group=${policy.group}`,
-    "SupplementaryGroups=",
-    "Delegate=no",
-    "KillMode=control-group",
-    `TimeoutStopSec=${policy.timeoutStopMs}ms`,
-    `RuntimeMaxSec=${policy.runtimeMaxMs}ms`,
-    `MemoryMax=${policy.memoryMaxBytes}`,
-    "MemorySwapMax=0",
-    "MemoryZSwapMax=0",
-    `TasksMax=${policy.tasksMax}`,
-    "UMask=0077",
-    "NoNewPrivileges=yes",
-    "CapabilityBoundingSet=",
-    "AmbientCapabilities=",
-    "PrivatePIDs=yes",
-    "PrivateNetwork=yes",
-    "PrivateIPC=yes",
-    "PrivateDevices=yes",
-    "PrivateTmp=yes",
-    "ProtectSystem=strict",
-    "InaccessiblePaths=/usr",
-    "ProtectHome=yes",
-    "ProtectControlGroups=yes",
-    "ProtectKernelTunables=yes",
-    "ProtectKernelModules=yes",
-    "ProtectKernelLogs=yes",
-    "ProtectClock=yes",
-    "ProtectHostname=yes",
-    "ProtectProc=invisible",
-    "ProcSubset=pid",
-    "RestrictNamespaces=yes",
-    "RestrictRealtime=yes",
-    "LockPersonality=yes",
-    "MemoryDenyWriteExecute=yes",
-    "KeyringMode=private",
-    "RemoveIPC=yes",
-  ]);
-}
-
 /**
  * Machine policy for every transient workflow service. These are host policy,
  * not workflow semantics or replay identity.

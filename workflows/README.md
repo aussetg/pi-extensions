@@ -47,7 +47,7 @@ The runtime fails closed unless the required host facilities are available:
 - enough local space for snapshots, proposal evidence, sessions, and
   artifacts.
 
-Proposal-native mutation additionally requires the reviewed root-side
+Proposal-native execution additionally requires the reviewed root-side
 installation, storage UID/GID 1000, writer UID/GID 2000, Btrfs snapshot and
 idmapped-mount support, systemd system services, and fs-verity. The checked-in
 policy has `productionAdmission: false`; privileged proposal mutation is
@@ -285,8 +285,9 @@ timer, and user-manager behavior.
 | `builtin:execute-plan` | `objective` | Creates a stable plan, executes it in one workspace, and settles the resulting proposal. |
 | `builtin:optimize` | Objective, write paths, evaluator, metrics; optional sampling and iteration limit | Performs bounded optimization and retains the accepted best proposal. |
 
-Use `/flow explain ID` for the exact schema. The four proposal-native
-built-ins require a discoverable `builtin:coding` verification profile.
+Use `/flow explain ID` for the exact schema. The four mutation built-ins
+require a discoverable `builtin:coding` verification profile. The two
+read-only built-ins discard their private workspaces without verification.
 There are no bundled measurement profiles; `builtin:optimize` requires an
 exact trusted profile supplied in its input.
 

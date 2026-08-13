@@ -4,7 +4,6 @@ import type { WorkflowRunProjection } from "../projection/types.js";
 import { boundedWorkflowProjectionText } from "../projection/run-projection.js";
 import {
   sanitizeRenderedLine,
-  truncateToWidth,
 } from "../utils/truncate.js";
 import {
   compileLineBackground,
@@ -77,20 +76,6 @@ export function renderNamedWorkflowResult(
     : new WorkflowFallbackComponent();
   component.update(text, theme, toolShellState(context, options));
   return component;
-}
-
-export function renderWorkflowToolText(
-  projection: WorkflowRunProjection,
-  options: FlowToolRenderOptions = {},
-  width = 100,
-  theme?: WorkflowPresentationTheme,
-  now = Date.now(),
-): readonly string[] {
-  const model = workflowToolDisplayModel(projection, options, now);
-  return styleWorkflowToolModel(model, theme).map(line => truncateToWidth(
-    line,
-    Math.max(1, width),
-  ));
 }
 
 function workflowToolDisplayModel(
