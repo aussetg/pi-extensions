@@ -185,40 +185,59 @@ test("Bash timing status appears only for explicit timeouts", () => {
   assert.doesNotMatch(settledResultRows, /300s|Took/);
 
   const explicitId = "bash-explicit-timeout-render";
-  const explicitArgs = { command: "sleep 1", timeout: 45 };
+  const explicitArgs = {
+    command: `printf '%s' ${"x".repeat(45)}`,
+    timeout: 45,
+  };
   const explicitContext = callContext({
     args: explicitArgs,
     toolCallId: explicitId,
   });
   rememberToolExecutionStart("bash", explicitId, explicitArgs);
-  renderBashCall(explicitArgs, theme, explicitContext);
-  let explicitResult = renderBashResult(
+  let explicitCall = renderBashCall(explicitArgs, theme, explicitContext);
+  const runningCallRows = explicitCall.render(80);
+  const runningStatusIndex = runningCallRows.findIndex((line) => line.includes("/ 45s"));
+  const runningStatusLine = plainAnsi(
+    runningCallRows[runningStatusIndex] ?? "",
+  );
+  assert.ok(runningCallRows.length > 1);
+  assert.equal(runningStatusIndex, runningCallRows.findIndex((line) => line.includes("Running")));
+  assert.match(runningStatusLine, /x {2,}\(0\.0s \/ 45s\)/);
+  assert.equal(runningStatusLine.lastIndexOf(")"), 78);
+
+  const explicitResult = renderBashResult(
     { content: [] },
     { expanded: false, isPartial: true },
     theme,
     explicitContext,
   );
-  const runningResultRows = explicitResult.render(80);
-  assert.match(runningResultRows.join("\n"), /\(0\.0s \/ 45s\)/);
-  const runningStatusLine = plainAnsi(
-    runningResultRows.find((line) => line.includes("/ 45s")) ?? "",
-  );
-  assert.equal(runningStatusLine.lastIndexOf(")"), 78);
+  assert.deepEqual(explicitResult.render(80), []);
 
   rememberToolExecutionEnd("bash", explicitId, false);
-  explicitResult = renderBashResult(
+  explicitCall = renderBashCall(
+    explicitArgs,
+    theme,
+    { ...explicitContext, isPartial: false, lastComponent: explicitCall },
+  );
+  const settledCallRows = explicitCall.render(80);
+  const settledStatusIndex = settledCallRows.findIndex((line) => line.includes("Took"));
+  const settledStatusLine = plainAnsi(
+    settledCallRows[settledStatusIndex] ?? "",
+  );
+  assert.match(settledCallRows.join("\n"), /Ran/);
+  assert.equal(settledStatusIndex, settledCallRows.findIndex((line) => line.includes("Ran")));
+  assert.match(settledStatusLine, /x {2,}\(Took \d+\.\ds\)/);
+  assert.equal(settledStatusLine.lastIndexOf(")"), 78);
+
+  const settledExplicitResult = renderBashResult(
     { content: [{ type: "text", text: "explicit done" }] },
     { expanded: false, isPartial: false },
     theme,
     { ...explicitContext, isPartial: false, lastComponent: explicitResult },
   );
-  const explicitResultRows = explicitResult.render(80);
-  const outputIndex = explicitResultRows.findIndex((line) => line.includes("explicit done"));
-  const statusIndex = explicitResultRows.findIndex((line) => line.includes("Took"));
-  assert.ok(outputIndex >= 0);
-  assert.equal(statusIndex, outputIndex);
-  assert.match(explicitResultRows[statusIndex], /\(Took \d+\.\ds\)/);
-  assert.equal(plainAnsi(explicitResultRows[statusIndex] ?? "").lastIndexOf(")"), 78);
+  const explicitResultText = settledExplicitResult.render(80).join("\n");
+  assert.match(explicitResultText, /explicit done/);
+  assert.doesNotMatch(explicitResultText, /Took|45s/);
 });
 
 test("coalesced exploratory Bash calls omit timeout and running-time metadata", () => {
@@ -309,14 +328,14 @@ test("explicit Bash durations survive session restore and old calls omit stale t
     restoredContext,
   ).render(80).join("\n");
   assert.match(restoredCall, /Ran sleep 1/);
-  assert.doesNotMatch(restoredCall, /Took/);
+  assert.match(restoredCall, /\(Took 1\.2s\)/);
   const restoredResult = renderBashResult(
     { content: [] },
     { expanded: false, isPartial: false },
     theme,
     restoredContext,
-  ).render(80).join("\n");
-  assert.match(restoredResult, /\(Took 1\.2s\)/);
+  );
+  assert.deepEqual(restoredResult.render(80), []);
 
   const oldContext = callContext({
     args: { command: "sleep 2" },

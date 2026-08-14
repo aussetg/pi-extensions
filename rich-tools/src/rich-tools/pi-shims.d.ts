@@ -46,6 +46,7 @@ declare module "@earendil-works/pi-tui" {
     dimensions?: { widthPx: number; heightPx: number },
     filename?: string,
   ): string;
+  export function sliceByColumn(line: string, startColumn: number, length: number, strict?: boolean): string;
   export function truncateToWidth(text: string, width: number, suffix?: string): string;
   export function visibleWidth(text: string): number;
   export function wrapTextWithAnsi(text: string, width: number): string[];

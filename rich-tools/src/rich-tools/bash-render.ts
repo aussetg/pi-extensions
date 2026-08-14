@@ -1,6 +1,13 @@
 import path from "node:path";
 import { DEFAULT_MAX_BYTES, formatSize, keyHint } from "@earendil-works/pi-coding-agent";
-import { Text, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
+import {
+  sliceByColumn,
+  Text,
+  truncateToWidth,
+  visibleWidth,
+  wrapTextWithAnsi,
+  type Component,
+} from "@earendil-works/pi-tui";
 import {
   querySharedSyntaxCaptures,
   treeSitterColumnToStringIndex,
@@ -40,6 +47,8 @@ type PlainCommandCallLine = {
   command: string;
   active: boolean;
   documentId?: string;
+  timeout?: number;
+  timing?: BashTiming;
 };
 type TimerHandle = ReturnType<typeof setInterval> & { unref?: () => void };
 type SyntaxCategory =
@@ -59,6 +68,8 @@ const BASH_INPUT_PREVIEW_LINES = 12;
 const BASH_INPUT_PREVIEW_SOURCE_LINES = 12;
 const BASH_INPUT_PREVIEW_CHARS = 3000;
 const BASH_OUTPUT_SKIPPED_COUNT_MAX_CHARS = 256 * 1024;
+const BASH_STATUS_GAP = 2;
+const BASH_STATUS_MIN_COMMAND_WIDTH = 12;
 const MAX_REMEMBERED_ANSI_OUTPUTS = 200;
 const MAX_REMEMBERED_BASH_CALLS = 500;
 const rememberedAnsiOutputByToolCallId = new Map<string, string>();
@@ -334,16 +345,7 @@ export function renderBashResult(
   const component = context?.lastComponent instanceof BashResultComponent
     ? context.lastComponent
     : new BashResultComponent();
-  const timeout = explicitBashTimeoutSeconds(context?.args);
-  const timing = timeout === undefined ? undefined : bashTimingForContext(context);
-  component.update(
-    result,
-    options,
-    theme,
-    context,
-    bashStatusText(options.isPartial, timing, timeout, theme),
-    timing?.active === true,
-  );
+  component.update(result, options, theme, context);
   return component;
 }
 
@@ -352,10 +354,6 @@ class BashResultComponent implements Component {
   private options: RenderOptions = { expanded: false, isPartial: false };
   private theme: ThemeLike | undefined;
   private context: ShellContextLike | undefined;
-  private statusText = "";
-  private timingActive = false;
-  private timer: TimerHandle | undefined;
-  private invalidateRow: (() => void) | undefined;
   private cachedWidth: number | undefined;
   private cachedLines: string[] | undefined;
 
@@ -364,17 +362,11 @@ class BashResultComponent implements Component {
     options: RenderOptions,
     theme: ThemeLike,
     context: ShellContextLike | undefined,
-    statusText: string,
-    timingActive: boolean,
   ): void {
     this.result = result;
     this.options = options;
     this.theme = theme;
     this.context = context;
-    this.statusText = statusText;
-    this.timingActive = timingActive;
-    this.invalidateRow = context?.invalidate;
-    this.syncTimer();
     this.clearRenderCache();
   }
 
@@ -388,7 +380,7 @@ class BashResultComponent implements Component {
     );
     const output = stripPiBashTruncationFooterForDisplay(rawOutput, this.result.details).trim();
     const warning = bashTruncationNotice(this.result.details, this.theme);
-    if (!output && !warning && !this.statusText) return this.rememberRender(safeWidth, []);
+    if (!output && !warning) return this.rememberRender(safeWidth, []);
 
     const contentWidth = Math.max(1, safeWidth - 2);
     const color = isToolError(this.result, this.context) ? "error" : "toolOutput";
@@ -400,8 +392,6 @@ class BashResultComponent implements Component {
       if (bodyLines.length > 0) bodyLines.push("");
       bodyLines.push(warning);
     }
-
-    if (this.statusText) appendBashStatus(bodyLines, this.statusText, contentWidth);
 
     if (bodyLines.length === 0) return this.rememberRender(safeWidth, []);
 
@@ -426,27 +416,14 @@ class BashResultComponent implements Component {
     this.cachedWidth = undefined;
     this.cachedLines = undefined;
   }
-
-  private syncTimer(): void {
-    if (!this.timingActive) {
-      if (this.timer) clearInterval(this.timer);
-      this.timer = undefined;
-      return;
-    }
-    if (this.timer) return;
-
-    this.timer = setInterval(() => {
-      this.clearRenderCache();
-      this.invalidateRow?.();
-    }, 1000) as TimerHandle;
-    this.timer.unref?.();
-  }
 }
 
 class BashCallComponent implements Component {
   private lines: BashCallLine[] = [];
   private theme: ThemeLike | undefined;
   private context: ShellContextLike | undefined;
+  private timer: TimerHandle | undefined;
+  private invalidateRow: (() => void) | undefined;
   private cachedWidth: number | undefined;
   private cachedLines: string[] | undefined;
 
@@ -454,6 +431,8 @@ class BashCallComponent implements Component {
     this.lines = lines;
     this.theme = theme;
     this.context = context;
+    this.invalidateRow = context?.invalidate;
+    this.syncTimer();
     this.clearRenderCache();
   }
 
@@ -490,6 +469,26 @@ class BashCallComponent implements Component {
   private clearRenderCache(): void {
     this.cachedWidth = undefined;
     this.cachedLines = undefined;
+  }
+
+  private syncTimer(): void {
+    const active = this.lines.some((line) =>
+      typeof line !== "string"
+      && line.type === "plain_command"
+      && line.timing?.active === true
+    );
+    if (!active) {
+      if (this.timer) clearInterval(this.timer);
+      this.timer = undefined;
+      return;
+    }
+    if (this.timer) return;
+
+    this.timer = setInterval(() => {
+      this.clearRenderCache();
+      this.invalidateRow?.();
+    }, 1000) as TimerHandle;
+    this.timer.unref?.();
   }
 }
 
@@ -529,6 +528,7 @@ function bashCallRenderState(
   }
 
   const summary = record ?? summarizeBashArgs(args, context?.toolCallId);
+  const timeout = explicitBashTimeoutSeconds(record?.args ?? args);
   const active = context?.isPartial === true;
   const exploratoryError = record?.isError === true || context?.isError === true;
   const lines = summary.exploratory
@@ -538,7 +538,13 @@ function bashCallRenderState(
       theme,
       context,
     )
-    : renderPlainCommandCallLines(summary.command, active, context?.toolCallId);
+    : renderPlainCommandCallLines(
+      summary.command,
+      active,
+      timeout,
+      timeout === undefined ? undefined : bashTimingForContext(context),
+      context?.toolCallId,
+    );
   return {
     hidden: false,
     lines,
@@ -728,22 +734,31 @@ function wrapPlainCommandCallLine(
   const prefix = `${theme.fg("muted", "•")} ${theme.fg("toolTitle", theme.bold(status))} `;
   const preview = shellInputPreview(line.command, context?.expanded === true);
   const highlightedLines = highlightBashCommand(preview.text, theme, line.documentId).split("\n");
+  const statusText = bashStatusText(line.active, line.timing, line.timeout, theme);
   const visualLines = highlightedLines.flatMap((commandLine, index) =>
-    wrapStyledLine(`${index === 0 ? prefix : ""}${commandLine}`, width)
+    index === 0
+      ? wrapBashCommandWithTopStatus(`${prefix}${commandLine}`, statusText, width)
+      : wrapStyledLine(commandLine, width)
   );
   const wrapLines = (items: string[]): WrappedBashCallLine[] => items.map((text) => ({ text }));
 
-  if (context?.expanded === true && !preview.collapsed) return wrapLines(visualLines);
-
   let visibleLines = visualLines;
-  let skippedVisualLines = 0;
-  if (visibleLines.length > BASH_INPUT_PREVIEW_LINES) {
-    skippedVisualLines = visibleLines.length - BASH_INPUT_PREVIEW_LINES;
-    visibleLines = visibleLines.slice(0, BASH_INPUT_PREVIEW_LINES);
+  if (context?.expanded !== true || preview.collapsed) {
+    let skippedVisualLines = 0;
+    if (visibleLines.length > BASH_INPUT_PREVIEW_LINES) {
+      skippedVisualLines = visibleLines.length - BASH_INPUT_PREVIEW_LINES;
+      visibleLines = visibleLines.slice(0, BASH_INPUT_PREVIEW_LINES);
+    }
+
+    if (preview.collapsed || skippedVisualLines > 0) {
+      visibleLines = [
+        ...visibleLines,
+        truncateToWidth(inputCollapseHint(preview, skippedVisualLines, theme), width, "..."),
+      ];
+    }
   }
 
-  if (!preview.collapsed && skippedVisualLines === 0) return wrapLines(visibleLines);
-  return wrapLines([...visibleLines, truncateToWidth(inputCollapseHint(preview, skippedVisualLines, theme), width, "...")]);
+  return wrapLines(visibleLines);
 }
 
 function rightAlignedBashStatusLine(status: string, width: number): string {
@@ -754,22 +769,28 @@ function rightAlignedBashStatusLine(status: string, width: number): string {
   return `${" ".repeat(leftPadding)}${fittedStatus}`;
 }
 
-function appendBashStatus(lines: string[], status: string, width: number): void {
+function wrapBashCommandWithTopStatus(line: string, status: string, width: number): string[] {
+  if (!status) return wrapStyledLine(line, width);
+
   const fittedStatus = safeVisibleWidth(status) <= width
     ? status
     : truncateToWidth(status, width, "...");
-  const lastIndex = lines.length - 1;
-  const lastLine = lines[lastIndex];
-  const gap = lastLine === undefined
-    ? 0
-    : width - safeVisibleWidth(lastLine) - safeVisibleWidth(fittedStatus);
-
-  if (lastLine !== undefined && gap > 0) {
-    lines[lastIndex] = `${lastLine}${" ".repeat(gap)}${fittedStatus}`;
-    return;
+  const commandWidth = width - safeVisibleWidth(fittedStatus) - BASH_STATUS_GAP;
+  if (commandWidth < BASH_STATUS_MIN_COMMAND_WIDTH) {
+    return [rightAlignedBashStatusLine(fittedStatus, width), ...wrapStyledLine(line, width)];
   }
 
-  lines.push(rightAlignedBashStatusLine(fittedStatus, width));
+  const lineWidth = safeVisibleWidth(line);
+  const firstLine = lineWidth <= commandWidth
+    ? line
+    : sliceByColumn(line, 0, commandWidth);
+  const firstLineWidth = safeVisibleWidth(firstLine);
+  const gap = width - firstLineWidth - safeVisibleWidth(fittedStatus);
+  const topLine = `${firstLine}${" ".repeat(Math.max(BASH_STATUS_GAP, gap))}${fittedStatus}`;
+  if (lineWidth <= firstLineWidth) return [topLine];
+
+  const remainder = sliceByColumn(line, firstLineWidth, lineWidth - firstLineWidth);
+  return [topLine, ...wrapStyledLine(remainder, width)];
 }
 
 function shellInputPreview(command: string, expanded: boolean): { text: string; collapsed: boolean; omittedLines: number; omittedChars: number } {
@@ -1186,9 +1207,11 @@ function renderExploringCallLines(
 function renderPlainCommandCallLines(
   command: string,
   active: boolean,
+  timeout?: number,
+  timing?: BashTiming,
   documentId?: string,
 ): BashCallLine[] {
-  return [{ type: "plain_command", command, active, documentId }];
+  return [{ type: "plain_command", command, active, timeout, timing, documentId }];
 }
 
 function bulletLine(label: string, theme: ThemeLike): string {
