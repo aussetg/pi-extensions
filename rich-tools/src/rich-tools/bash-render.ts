@@ -15,6 +15,7 @@ import {
   visualizeShellControlChars,
 } from "./bash-model-output.ts";
 import { ansiEscapePattern, stripAnsiEscapes } from "./shell-ansi.ts";
+import { effectiveBashTimeoutSeconds } from "./bash-timeout.ts";
 import {
   isRecord,
   isToolError,
@@ -39,7 +40,10 @@ type PlainCommandCallLine = {
   command: string;
   active: boolean;
   documentId?: string;
+  timeout?: number;
+  timing?: BashTiming;
 };
+type TimerHandle = ReturnType<typeof setInterval> & { unref?: () => void };
 type SyntaxCategory =
   | "constant"
   | "comment"
@@ -82,6 +86,8 @@ type BashCallRecord = {
   generation: number;
   done: boolean;
   isError: boolean;
+  startedAt?: number;
+  endedAt?: number;
 };
 
 type BashCallGroup = {
@@ -96,6 +102,11 @@ type BashSummary = {
   command: string;
   parsed: ParsedShellCommand[];
   exploratory: boolean;
+};
+
+type BashTiming = {
+  active: boolean;
+  durationMs: number;
 };
 
 type ExploringAction = {
@@ -217,6 +228,7 @@ export function rememberToolExecutionStart(toolName: string, toolCallId: string,
     return;
   }
 
+  const startedAt = Date.now();
   const summary = summarizeBashArgs(args, toolCallId);
   if (summary.command.trim() === "") return;
 
@@ -227,6 +239,8 @@ export function rememberToolExecutionStart(toolName: string, toolCallId: string,
     existing.parsed = summary.parsed;
     existing.exploratory = summary.exploratory;
     existing.done = false;
+    existing.startedAt = startedAt;
+    existing.endedAt = undefined;
     if (!summary.exploratory) {
       if (existing.groupId) removeBashRecordFromGroup(existing.toolCallId, bashCallGroupById.get(existing.groupId));
       existing.groupId = undefined;
@@ -239,7 +253,9 @@ export function rememberToolExecutionStart(toolName: string, toolCallId: string,
   }
 
   if (!summary.exploratory) {
-    upsertBashCallRecord(toolCallId, args, summary, undefined, bashCoalescingGeneration);
+    const record = upsertBashCallRecord(toolCallId, args, summary, undefined, bashCoalescingGeneration);
+    record.startedAt = startedAt;
+    record.endedAt = undefined;
     closeActiveBashGroup();
     return;
   }
@@ -248,7 +264,9 @@ export function rememberToolExecutionStart(toolName: string, toolCallId: string,
   const targetGroup = group ?? createBashCallGroup(toolCallId, bashCoalescingGeneration);
   activeBashGroupId = targetGroup.id;
 
-  upsertBashCallRecord(toolCallId, args, summary, targetGroup.id, bashCoalescingGeneration);
+  const record = upsertBashCallRecord(toolCallId, args, summary, targetGroup.id, bashCoalescingGeneration);
+  record.startedAt = startedAt;
+  record.endedAt = undefined;
   if (!targetGroup.ids.includes(toolCallId)) targetGroup.ids.push(toolCallId);
   targetGroup.invalidate?.();
   trimBashCoalescingState();
@@ -260,6 +278,7 @@ export function rememberToolExecutionEnd(toolName: string, toolCallId: string, i
   if (!record) return;
   record.done = true;
   record.isError ||= isError;
+  record.endedAt = Date.now();
   const group = record.groupId ? bashCallGroupById.get(record.groupId) : undefined;
   group?.invalidate?.();
 }
@@ -368,6 +387,8 @@ class BashCallComponent implements Component {
   private lines: BashCallLine[] = [];
   private theme: ThemeLike | undefined;
   private context: ShellContextLike | undefined;
+  private timer: TimerHandle | undefined;
+  private invalidateRow: (() => void) | undefined;
   private cachedWidth: number | undefined;
   private cachedLines: string[] | undefined;
 
@@ -375,6 +396,8 @@ class BashCallComponent implements Component {
     this.lines = lines;
     this.theme = theme;
     this.context = context;
+    this.invalidateRow = context?.invalidate;
+    this.syncTimer();
     this.clearRenderCache();
   }
 
@@ -412,6 +435,26 @@ class BashCallComponent implements Component {
     this.cachedWidth = undefined;
     this.cachedLines = undefined;
   }
+
+  private syncTimer(): void {
+    const active = this.lines.some((line) =>
+      typeof line !== "string"
+      && line.type === "plain_command"
+      && line.timing?.active === true
+    );
+    if (!active) {
+      if (this.timer) clearInterval(this.timer);
+      this.timer = undefined;
+      return;
+    }
+    if (this.timer) return;
+
+    this.timer = setInterval(() => {
+      this.clearRenderCache();
+      this.invalidateRow?.();
+    }, 1000) as TimerHandle;
+    this.timer.unref?.();
+  }
 }
 
 function bashCallRenderState(
@@ -439,17 +482,34 @@ function bashCallRenderState(
     const allFailed = records.length > 0 && records.every((item) => item.done && item.isError);
     return {
       hidden: false,
-      lines: renderExploringCallLines(actions, active, theme, context),
+      lines: renderExploringCallLines(
+        actions,
+        active,
+        theme,
+        context,
+      ),
       context: { ...context, isPartial: active, isError: allFailed },
     };
   }
 
   const summary = record ?? summarizeBashArgs(args, context?.toolCallId);
+  const timeout = effectiveBashTimeoutSeconds(record?.args ?? args);
   const active = context?.isPartial === true;
   const exploratoryError = record?.isError === true || context?.isError === true;
   const lines = summary.exploratory
-    ? renderExploringCallLines(exploringActions(summary.parsed, exploratoryError), active, theme, context)
-    : renderPlainCommandCallLines(summary.command, active, context?.toolCallId);
+    ? renderExploringCallLines(
+      exploringActions(summary.parsed, exploratoryError),
+      active,
+      theme,
+      context,
+    )
+    : renderPlainCommandCallLines(
+      summary.command,
+      active,
+      timeout,
+      bashTimingForContext(context),
+      context?.toolCallId,
+    );
   return {
     hidden: false,
     lines,
@@ -639,8 +699,13 @@ function wrapPlainCommandCallLine(
   const prefix = `${theme.fg("muted", "•")} ${theme.fg("toolTitle", theme.bold(status))} `;
   const preview = shellInputPreview(line.command, context?.expanded === true);
   const highlightedLines = highlightBashCommand(preview.text, theme, line.documentId).split("\n");
-  const visualLines = highlightedLines.flatMap((commandLine, index) =>
-    wrapStyledLine(index === 0 ? `${prefix}${commandLine}` : commandLine, width)
+  const statusText = bashStatusText(line.timing, line.timeout, theme);
+  const visualLines = rightAlignBashStatus(
+    highlightedLines.flatMap((commandLine, index) =>
+      wrapStyledLine(`${index === 0 ? prefix : ""}${commandLine}`, width)
+    ),
+    statusText,
+    width,
   );
   const wrapLines = (items: string[]): WrappedBashCallLine[] => items.map((text) => ({ text }));
 
@@ -655,6 +720,22 @@ function wrapPlainCommandCallLine(
 
   if (!preview.collapsed && skippedVisualLines === 0) return wrapLines(visibleLines);
   return wrapLines([...visibleLines, truncateToWidth(inputCollapseHint(preview, skippedVisualLines, theme), width, "...")]);
+}
+
+function rightAlignBashStatus(lines: string[], status: string, width: number): string[] {
+  if (!status || lines.length === 0) return lines;
+
+  const fittedStatus = safeVisibleWidth(status) <= width
+    ? status
+    : truncateToWidth(status, width, "...");
+  const first = lines[0]!;
+  const gap = width - safeVisibleWidth(first) - safeVisibleWidth(fittedStatus);
+  if (gap > 0) {
+    return [`${first}${" ".repeat(gap)}${fittedStatus}`, ...lines.slice(1)];
+  }
+
+  const leftPadding = Math.max(0, width - safeVisibleWidth(fittedStatus));
+  return [first, `${" ".repeat(leftPadding)}${fittedStatus}`, ...lines.slice(1)];
 }
 
 function shellInputPreview(command: string, expanded: boolean): { text: string; collapsed: boolean; omittedLines: number; omittedChars: number } {
@@ -821,7 +902,11 @@ function closeActiveBashGroup(): void {
 function summarizeBashArgs(args: unknown, toolCallId?: string): BashSummary {
   const command = bashCommandArg(args);
   const parsed = parsedBashCommand(command, toolCallId);
-  return { command, parsed, exploratory: isExploring(parsed) };
+  return {
+    command,
+    parsed,
+    exploratory: isExploring(parsed),
+  };
 }
 
 function parsedBashCommand(command: string, toolCallId?: string): ParsedShellCommand[] {
@@ -861,6 +946,8 @@ function upsertBashCallRecord(
     generation,
     done: done ?? previous?.done ?? false,
     isError: isError ?? previous?.isError ?? false,
+    startedAt: previous?.startedAt,
+    endedAt: previous?.endedAt,
   };
   bashCallRecordById.set(toolCallId, record);
   return record;
@@ -892,7 +979,13 @@ function updateBashCallRecordFromRender(args: unknown, context?: ShellContextLik
   record.command = summary.command;
   record.parsed = summary.parsed;
   record.exploratory = summary.exploratory;
-  if (context.isPartial === false) record.done = true;
+  if (context.executionStarted === true && !record.done && record.startedAt === undefined) {
+    record.startedAt = Date.now();
+  }
+  if (context.isPartial === false) {
+    if (record.startedAt !== undefined && record.endedAt === undefined) record.endedAt = Date.now();
+    record.done = true;
+  }
   if (context.isError === true) record.isError = true;
 
   if (!hadRecord && summary.exploratory && bashCoalescingActive && record.generation === bashCoalescingGeneration) {
@@ -1055,8 +1148,14 @@ function renderExploringCallLines(
   return lines;
 }
 
-function renderPlainCommandCallLines(command: string, active: boolean, documentId?: string): BashCallLine[] {
-  return [{ type: "plain_command", command, active, documentId }];
+function renderPlainCommandCallLines(
+  command: string,
+  active: boolean,
+  timeout?: number,
+  timing?: BashTiming,
+  documentId?: string,
+): BashCallLine[] {
+  return [{ type: "plain_command", command, active, timeout, timing, documentId }];
 }
 
 function bulletLine(label: string, theme: ThemeLike): string {
@@ -1131,6 +1230,40 @@ function isExploring(parsed: ParsedShellCommand[]): boolean {
 function shouldSuppressExplorationOutput(context?: ShellContextLike): boolean {
   const parsed = parsedBashCommand(bashCommandArg(context?.args), context?.toolCallId);
   return isExploring(parsed);
+}
+
+function bashTimingForContext(context?: ShellContextLike): BashTiming | undefined {
+  const record = context?.toolCallId
+    ? bashCallRecordById.get(context.toolCallId)
+    : undefined;
+  if (!record) return undefined;
+
+  if (record.startedAt === undefined) return undefined;
+  const end = Math.max(record.startedAt, record.endedAt ?? Date.now());
+
+  return {
+    active: record.endedAt === undefined && !record.done,
+    durationMs: end - record.startedAt,
+  };
+}
+
+function bashStatusText(
+  timing: BashTiming | undefined,
+  timeout: number | undefined,
+  theme: ThemeLike,
+): string {
+  if (!timing) {
+    return timeout === undefined ? "" : theme.fg("muted", `(timeout ${timeout}s)`);
+  }
+
+  const duration = formatBashDuration(timing.durationMs);
+  if (!timing.active) return theme.fg("muted", `(Took ${duration})`);
+  const status = timeout === undefined ? duration : `${duration} / ${timeout}s`;
+  return theme.fg("muted", `(${status})`);
+}
+
+function formatBashDuration(durationMs: number): string {
+  return `${(durationMs / 1000).toFixed(1)}s`;
 }
 
 function shouldDelayBashCallRendering(args: unknown, context?: ShellContextLike): boolean {

@@ -34,6 +34,7 @@ import {
   withInferredSuccessfulBashExitCode,
 } from "./bash-model-output.ts";
 import { hasAnsiEscapes } from "./shell-ansi.ts";
+import { DEFAULT_BASH_TIMEOUT_SECONDS } from "./bash-timeout.ts";
 import {
   cleanShellFullOutputFile,
   contextShellText,
@@ -53,8 +54,8 @@ export function registerRichToolRenderers(pi: ExtensionAPI): void {
 function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
   const cwd = process.cwd();
 
-  // Spread Pi's own definitions first. We intentionally replace only the
-  // rendering slots below; execute(), prepareArguments(), prompt metadata, and
+  // Spread Pi's own definitions first. Bash execution only fills an omitted
+  // timeout before delegating; prepareArguments, prompt metadata, and
   // executionMode stay exactly as Pi defines them.
 
   const bash = createBashTool(cwd, {
@@ -67,8 +68,20 @@ function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
       };
     },
   }) as DelegatingToolDefinition;
+  const executeBash = bash.execute;
   pi.registerTool({
     ...bash,
+    description:
+      `${bash.description} Commands time out after ${DEFAULT_BASH_TIMEOUT_SECONDS} seconds when timeout is omitted.`,
+    parameters: bashParametersWithDefaultTimeout(bash.parameters),
+    execute(toolCallId: unknown, params: unknown, ...rest: unknown[]) {
+      return executeBash.call(
+        bash,
+        toolCallId,
+        withDefaultBashTimeout(params),
+        ...rest,
+      );
+    },
     renderShell: "self",
     renderCall(args: unknown, theme: ThemeLike, context?: ShellContextLike) {
       return renderBashCall(args, theme, context);
@@ -232,6 +245,7 @@ type DelegatingToolDefinition = {
   label: string;
   description: string;
   parameters: unknown;
+  execute: (...args: unknown[]) => unknown;
   renderShell?: "default" | "self";
   renderCall?: ToolRendererRegistration["renderCall"];
   renderResult?: ToolRendererRegistration["renderResult"];
@@ -243,6 +257,29 @@ type BashSpawnContextLike = {
   cwd: string;
   env: Record<string, string | undefined>;
 };
+
+function withDefaultBashTimeout(params: unknown): unknown {
+  if (!isRecord(params) || params.timeout !== undefined) return params;
+  return { ...params, timeout: DEFAULT_BASH_TIMEOUT_SECONDS };
+}
+
+function bashParametersWithDefaultTimeout(parameters: unknown): unknown {
+  if (!isRecord(parameters) || !isRecord(parameters.properties)) return parameters;
+  const timeout = parameters.properties.timeout;
+  if (!isRecord(timeout)) return parameters;
+
+  return {
+    ...parameters,
+    properties: {
+      ...parameters.properties,
+      timeout: {
+        ...timeout,
+        description:
+          `Timeout in seconds (optional, defaults to ${DEFAULT_BASH_TIMEOUT_SECONDS})`,
+      },
+    },
+  };
+}
 
 function colorPtyCommand(command: string): string {
   const forcedBashCommand = bashShellCommand(command);

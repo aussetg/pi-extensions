@@ -77,6 +77,10 @@ function hasBackground(lines, color) {
   return lines.some((line) => line.includes(`\x1b[${backgroundCodes[color]}m`));
 }
 
+function plainAnsi(text) {
+  return text.replace(/\x1b\[[0-9;]*m/g, "");
+}
+
 function renderedSyntaxSpans(command) {
   clearBashCoalescingState();
   const component = renderBashCall(
@@ -135,6 +139,87 @@ test("Bash call and result components reuse rendered rows until their state chan
   );
   assert.strictEqual(updatedResult, result);
   assert.notStrictEqual(updatedResult.render(80), firstResultRows);
+});
+
+test("normal Bash calls replace the timeout with live/final running time", () => {
+  clearBashCoalescingState();
+
+  const toolCallId = "bash-timeout-and-duration";
+  const args = { command: "sleep 1" };
+  const context = callContext({ args, toolCallId });
+  rememberToolExecutionStart("bash", toolCallId, args);
+
+  let call = renderBashCall(args, theme, context);
+  const runningRows = call.render(80);
+  assert.match(runningRows.join("\n"), /Running sleep 1\s+\(0\.0s \/ 300s\)/);
+  const runningLine = plainAnsi(runningRows.find((line) => line.includes("Running")) ?? "");
+  assert.equal(runningLine.lastIndexOf(")"), 78);
+
+  const result = renderBashResult(
+    { content: [] },
+    { expanded: false, isPartial: true },
+    theme,
+    context,
+  );
+  assert.deepEqual(result.render(80), []);
+
+  rememberToolExecutionEnd("bash", toolCallId, false);
+  call = renderBashCall(
+    args,
+    theme,
+    { ...context, isPartial: false, lastComponent: call },
+  );
+  const settled = call.render(80).join("\n");
+  assert.match(settled, /Ran sleep 1\s+\(Took \d+\.\ds\)/);
+  assert.doesNotMatch(settled, /300s|timeout|\//);
+
+  const explicit = renderBashCall(
+    { command: "sleep 1", timeout: 45 },
+    theme,
+    callContext({ toolCallId: "bash-explicit-timeout-render" }),
+  );
+  assert.match(explicit.render(80).join("\n"), /Running sleep 1\s+\(0\.0s \/ 45s\)/);
+});
+
+test("coalesced exploratory Bash calls omit timeout and running-time metadata", () => {
+  clearBashCoalescingState();
+  startBashCoalescingRun();
+
+  const firstId = "bash-timed-exploration-first";
+  const secondId = "bash-timed-exploration-second";
+  const firstArgs = { command: "cat first.txt" };
+  const secondArgs = { command: "rg needle ." };
+  rememberToolExecutionStart("bash", firstId, firstArgs);
+  rememberToolExecutionStart("bash", secondId, secondArgs);
+
+  const firstContext = callContext({ args: firstArgs, toolCallId: firstId });
+  const secondContext = callContext({ args: secondArgs, toolCallId: secondId });
+  const leader = renderBashCall(firstArgs, theme, firstContext);
+  renderBashCall(secondArgs, theme, secondContext);
+  const leaderText = leader.render(80).join("\n");
+  assert.match(leaderText, /Exploring/);
+  assert.doesNotMatch(leaderText, /timeout|Took|\d+\.\ds/);
+
+  const leaderResult = renderBashResult(
+    { content: [{ type: "text", text: "first" }] },
+    { expanded: false, isPartial: true },
+    theme,
+    firstContext,
+  );
+  assert.deepEqual(leaderResult.render(80), []);
+
+  const continuationResult = renderBashResult(
+    { content: [{ type: "text", text: "second" }] },
+    { expanded: false, isPartial: true },
+    theme,
+    secondContext,
+  );
+  assert.deepEqual(continuationResult.render(80), []);
+
+  rememberToolExecutionEnd("bash", firstId, false);
+  rememberToolExecutionEnd("bash", secondId, false);
+  endBashCoalescingRun();
+  clearBashCoalescingState();
 });
 
 test("streamed Bash calls reuse one incremental syntax document", () => {

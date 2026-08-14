@@ -21,11 +21,12 @@ One Pi extension for rich model-facing tools and richer built-in tool rendering:
 - `bash`: squashes binary-looking output lines and visualizes terminal control characters instead of letting them leak into the TUI/model context.
 - `bash`: appends the structured `exitCode` to model-visible output, while keeping the TUI view compact.
 - `bash`: runs tool commands through `/bin/bash -c`, regardless of the user's login shell.
+- `bash`: defaults commands to a 300-second timeout while preserving explicit timeouts; normal Bash rows show a compact live `runtime / timeout` status that becomes `Took …` when done.
 - `bash`: uses PTY/color capture only for recognized read/list/search commands; unknown commands run in plain non-interactive mode to avoid unbounded TTY spinner/control output.
 
 - Collapsed views follow Pi's built-in 10-line preview behavior; `read` counts rendered terminal lines, and expanding the tool row shows the full rendered content.
 
-Pi currently customizes built-in tool rendering by re-registering the tool name. This extension does that with delegating overrides: it starts from Pi's own `createBashTool`, `createReadToolDefinition`, `createWriteToolDefinition`, and `createEditToolDefinition`, preserves their execution/argument/prompt metadata, and only replaces rendering plus a small bash spawn hook for PTY color capture.
+Pi currently customizes built-in tool rendering by re-registering the tool name. This extension does that with delegating overrides: it starts from Pi's own `createBashTool`, `createReadToolDefinition`, `createWriteToolDefinition`, and `createEditToolDefinition`, preserves their argument/prompt metadata, and replaces rendering. Bash execution first applies the documented default timeout when needed, then delegates to Pi through a small spawn hook for PTY color capture.
 
 For replay compatibility, historical `patchText` and `operations[]` arguments are converted to the
 current patch-envelope shape before provider serialization. Pi 0.82.1 also preserves historical

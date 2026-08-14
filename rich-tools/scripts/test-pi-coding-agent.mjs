@@ -29,7 +29,24 @@ function builtInToolDefinition(name, options = {}) {
 }
 
 export function createBashTool(_cwd, options = {}) {
-  return builtInToolDefinition("bash", options);
+  return {
+    ...builtInToolDefinition("bash", options),
+    description: "Execute a bash command. Optionally provide a timeout in seconds.",
+    parameters: {
+      type: "object",
+      properties: {
+        command: { type: "string", description: "Bash command to execute" },
+        timeout: {
+          type: "number",
+          description: "Timeout in seconds (optional, no default timeout)",
+        },
+      },
+      required: ["command"],
+    },
+    async execute(...args) {
+      return { content: [], details: { executeArgs: args } };
+    },
+  };
 }
 
 export function createReadToolDefinition() {

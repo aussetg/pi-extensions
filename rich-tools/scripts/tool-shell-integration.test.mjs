@@ -62,6 +62,47 @@ test("the public self-shell contract suppresses hidden Bash continuation rows", 
   assert.deepEqual(row.render(80), []);
 });
 
+test("Bash defaults to a 300-second timeout without overriding explicit timeouts", async () => {
+  const tools = new Map();
+  registerRichToolRenderers({
+    registerTool(definition) {
+      tools.set(definition.name, definition);
+    },
+    on() {},
+  });
+
+  const bash = tools.get("bash");
+  assert.ok(bash, "Bash renderer was not registered");
+  assert.match(bash.description, /time out after 300 seconds when timeout is omitted/);
+  assert.equal(
+    bash.parameters.properties.timeout.description,
+    "Timeout in seconds (optional, defaults to 300)",
+  );
+
+  const params = { command: "sleep 1" };
+  const signal = new AbortController().signal;
+  const onUpdate = () => {};
+  const context = { cwd: process.cwd() };
+  const defaulted = await bash.execute("bash-default-timeout", params, signal, onUpdate, context);
+  assert.deepEqual(defaulted.details.executeArgs, [
+    "bash-default-timeout",
+    { command: "sleep 1", timeout: 300 },
+    signal,
+    onUpdate,
+    context,
+  ]);
+  assert.deepEqual(params, { command: "sleep 1" });
+
+  const explicit = await bash.execute(
+    "bash-explicit-timeout",
+    { command: "sleep 1", timeout: 45 },
+  );
+  assert.deepEqual(explicit.details.executeArgs.slice(0, 2), [
+    "bash-explicit-timeout",
+    { command: "sleep 1", timeout: 45 },
+  ]);
+});
+
 test("view_image renders its image inside the self-painted tool shell", (t) => {
   actualCodingAgent.initTheme("dark");
 
