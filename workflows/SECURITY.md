@@ -36,6 +36,7 @@ The external privileged request is one of:
 ```text
 launch-v1 flow_<32 lowercase hex>
 storage-v1 flow_<32 lowercase hex>
+delete-v1 flow_<32 lowercase hex>
 ```
 
 `launch-v1` starts an admitted proposal-native coordinator. `storage-v1`
@@ -44,9 +45,20 @@ snapshot before its user coordinator starts. When traditional qgroups are
 already enabled, root also creates and binds the run quota. It never enables
 filesystem quotas. For coordinator snapshots, the broker accepts an omitted
 run qgroup only after a read-only kernel check confirms that qgroups are
-disabled on the descriptor-bound filesystem. The caller cannot add fields.
+disabled on the descriptor-bound filesystem. `delete-v1` accepts only an
+inactive terminal proposal run with durable terminal-cleanup evidence.
+Successful runs retain S until deletion. Failed and stopped runs instead
+record a root-owned cleanup intent, retire their complete discovered object
+closure, and remove run qgroups before deletion. The user-side deletion
+challenge and replay-reference check still apply. The caller cannot add
+fields.
 Root reconstructs all paths and policy from sealed release data, durable run
 authority, and fixed host configuration.
+
+SQLite records quota observations at admission, mutation, checkpoint,
+exhaustion, and cleanup. Exhaustion is monotonic. Physical retirement records
+member retirement before a qgroup can reach `removed`; interrupted removal
+resumes from `cleanup-pending`.
 
 Root performs structural operations only:
 
@@ -77,8 +89,9 @@ Agent services:
 `MemoryDenyWriteExecute=yes` remains appropriate for narrow non-JIT inventory
 and publisher helpers. It is intentionally absent from coding agent services.
 
-There is no UID-2000 writer service, writer launcher, writer command protocol,
-or writer supervisor.
+UID/GID 2000 belongs only to short-lived collector and publisher helpers.
+There is no writer service, writer launcher, writer command protocol, or
+writer supervisor.
 
 ## Tools
 
@@ -181,3 +194,11 @@ At minimum, a production review must separately approve:
 - extension loading without installed release `node_modules`;
 - conflict, rollback, replay, and cleanup integrations; and
 - warm, cold, interrupted, and hostile disposable-host tests.
+
+Disposable-host release-boundary acceptance has proved the current test
+admission path: exact fs-verity measurement and attestation, capsule-only
+virtual modules and package loading, owner-controlled one-provider credential
+delivery and OAuth compare-and-swap refresh, restart recovery, exact stale-file
+projection, hostile installer rejection, and fs-verity startup rejection. This
+evidence does not change `productionAdmission: false` or replace the separate
+security review above.

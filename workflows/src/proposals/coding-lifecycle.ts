@@ -55,7 +55,7 @@ export interface ProposalCodingApplicationResult {
   }>;
 }
 
-export interface ProposalCodingProducerRuntime {
+export interface ProposalCodingWorkspaceRuntime {
   workspace: Extract<AgentWorkspaceHandle, { mode: "read-write" }>;
 }
 
@@ -68,11 +68,11 @@ export interface ProposalCodingPhysicalBoundary {
     state: ProposalTransitionState;
     signal: AbortSignal;
   }): Promise<void>;
-  prepareProducer(input: {
+  prepareWorkspace(input: {
     state: ProposalTransitionState;
     writable: WorkflowProposalBtrfsObject;
     signal: AbortSignal;
-  }): Promise<ProposalCodingProducerRuntime>;
+  }): Promise<ProposalCodingWorkspaceRuntime>;
   createWorkspace(input: {
     state: ProposalTransitionState;
     source: WorkflowProposalBtrfsSourceObject;
@@ -123,7 +123,7 @@ export class WorkflowProposalCodingLifecycle {
   private transitionId?: string;
   private writable?: WorkflowProposalBtrfsObject;
   private proposal?: WorkflowProposalBtrfsObject;
-  private producerRuntime?: ProposalCodingProducerRuntime;
+  private workspaceRuntime?: ProposalCodingWorkspaceRuntime;
 
   constructor(readonly options: WorkflowProposalCodingLifecycleOptions) {
     if (!/^flow_[a-f0-9]{32}$/u.test(options.runId)) {
@@ -207,24 +207,24 @@ export class WorkflowProposalCodingLifecycle {
     return state;
   }
 
-  async prepareProducer(
+  async prepareWorkspace(
     signal: AbortSignal,
-  ): Promise<ProposalCodingProducerRuntime> {
+  ): Promise<ProposalCodingWorkspaceRuntime> {
     const state = await this.initialize(signal);
-    if (!this.producerRuntime) {
-      this.producerRuntime = await this.options.physical.prepareProducer({
+    if (!this.workspaceRuntime) {
+      this.workspaceRuntime = await this.options.physical.prepareWorkspace({
         state,
         writable: this.writable!,
         signal,
       });
       if (
-        this.producerRuntime.workspace.workspace.objectId
+        this.workspaceRuntime.workspace.workspace.objectId
           !== state.reservation.writableObject.objectId
       ) {
-        throw new Error("Prepared producer changed writable authority");
+        throw new Error("Prepared workspace changed writable authority");
       }
     }
-    return this.producerRuntime;
+    return this.workspaceRuntime;
   }
 
   async writableObject(
@@ -341,7 +341,7 @@ export class WorkflowProposalCodingLifecycle {
     });
     // A checkpoint replacement invalidates every cached W view and physical
     // receipt. Capture resolves current W through the workspace graph.
-    this.producerRuntime = undefined;
+    this.workspaceRuntime = undefined;
     const proposalReceipt = state.objectReceipts.find(entry =>
       entry.objectId === state.reservation.proposalObject.objectId);
     if (!proposalReceipt) {
@@ -355,7 +355,7 @@ export class WorkflowProposalCodingLifecycle {
           !== state.reservation.proposalObject.bindingHash
         || !captured.proposal.readOnly
       ) {
-        throw new Error("Producer capture returned another immutable P");
+        throw new Error("Proposal capture returned another immutable P");
       }
       this.proposal = captured.proposal;
       state = this.apply(
@@ -400,7 +400,7 @@ export class WorkflowProposalCodingLifecycle {
     }
     const inventory = state.inventory;
     if (!inventory) {
-      throw new Error("Producer capture lost host inventory");
+      throw new Error("Proposal capture lost host inventory");
     }
     return state;
   }

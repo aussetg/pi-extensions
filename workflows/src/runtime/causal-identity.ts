@@ -67,7 +67,7 @@ export function workflowFreshCallKey(input: {
     outcome: input.outcome,
     completionAuthority: input.completionAuthority,
     replayPolicy: input.replayPolicy,
-    resultHash: stableHash(input.result),
+    resultHash: workflowCausalResultHash(input.result),
   });
 }
 
@@ -104,8 +104,28 @@ export function workflowStructuralJoinKey(input: {
       terminalKey: lane.terminalKey,
       outcome: lane.outcome,
     })),
-    resultHash: stableHash(terminal),
+    resultHash: workflowCausalResultHash(terminal!),
   });
+}
+
+/**
+ * Physical checkpoint IDs are target-run receipts, not semantic output.
+ * Cross-run replay remints that receipt while preserving the exact logical
+ * result and therefore the source call key.
+ */
+export function workflowCausalResultHash(
+  result: JsonValue | JsonObject,
+): string {
+  if (
+    result
+    && typeof result === "object"
+    && !Array.isArray(result)
+    && "checkpoint" in result
+  ) {
+    const { checkpoint: _checkpoint, ...semantic } = result;
+    return stableHash(semantic);
+  }
+  return stableHash(result);
 }
 
 export function workflowOperationIdentity(

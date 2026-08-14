@@ -26,8 +26,19 @@ import {
   WorkflowCoordinatorService,
   type WorkflowCoordinatorRuntime,
 } from "./coordinator-service.js";
-import type { WorkflowNamedClient, WorkflowNamedResult, WorkflowRunSummary } from "./named-workflow-types.js";
+import type {
+  WorkflowNamedClient,
+  WorkflowNamedReplayInput,
+  WorkflowNamedResult,
+  WorkflowRunSummary,
+} from "./named-workflow-types.js";
 import { WorkflowControlClient } from "./workflow-control-client.js";
+import {
+  resolveWorkflowReplayBoundary,
+} from "./replay-boundary.js";
+import type {
+  WorkflowReplayBinding,
+} from "./workflow-run-materializer.js";
 
 const SETTLED = new Set(["waiting", "paused", "completed", "failed", "stopped"]);
 const TERMINAL = new Set(["completed", "failed", "stopped"]);
@@ -113,7 +124,7 @@ export class WorkflowNamedService implements WorkflowNamedClient {
   }
 
   async replay(
-    input: { sourceRunRef: string; args?: JsonObject; mode: "await" | "async"; fresh: boolean },
+    input: WorkflowNamedReplayInput,
     authority: "model" | "user" | "rpc",
     ctx: ExtensionContext,
   ): Promise<WorkflowNamedResult> {
@@ -121,8 +132,41 @@ export class WorkflowNamedService implements WorkflowNamedClient {
     validateMode(input.mode, ctx.mode);
     const source = await this.catalog.resolve(input.sourceRunRef);
     if (!source.run) throw new Error(source.error ?? "Replay source is unavailable");
+    if (!input.fresh && source.run.status !== "completed") {
+      throw new Error(
+        "Checkpoint replay requires a completed source run",
+      );
+    }
     const sourceSnapshot = await readWorkflowInvocationSnapshot(source.paths.root);
     await assertReplayProject(source.paths.database, ctx.cwd);
+    const replay: WorkflowReplayBinding = input.fresh
+      ? {
+          sourceRunId: source.runId,
+          sourceRunDir: source.paths.root,
+          fresh: true,
+        }
+      : (() => {
+          const reader = WorkflowRunDatabaseReader.open(source.paths.database);
+          try {
+            const boundary = reader.readSnapshot(snapshotReader => {
+              snapshotReader.validateIntegrity();
+              return resolveWorkflowReplayBoundary(
+                snapshotReader,
+                input.checkpointId,
+              );
+            });
+            return {
+              sourceRunId: source.runId,
+              sourceRunDir: source.paths.root,
+              fresh: false,
+              checkpointId: input.checkpointId,
+              checkpointHash: boundary.checkpointHash,
+              boundaryHash: boundary.boundaryHash,
+            };
+          } finally {
+            reader.close();
+          }
+        })();
     await this.refreshDefinitions(ctx);
     const ref = this.registry.resolve(sourceSnapshot.workflowId);
     const launched = await this.launch(
@@ -131,7 +175,7 @@ export class WorkflowNamedService implements WorkflowNamedClient {
       authority,
       input.mode,
       ctx,
-      { sourceRunId: source.runId, sourceRunDir: source.paths.root, fresh: input.fresh },
+      replay,
     );
     if (input.mode === "async") { this.watch(launched, launched.binding); return await this.result(launched); }
     const settled = await this.awaitSettled(launched, ctx.signal);
@@ -207,7 +251,7 @@ export class WorkflowNamedService implements WorkflowNamedClient {
     authority: "model" | "user" | "rpc",
     mode: "await" | "async",
     ctx: ExtensionContext,
-    replay?: { sourceRunId: string; sourceRunDir: string; fresh: boolean },
+    replay?: WorkflowReplayBinding,
     onStarted?: (summary: WorkflowRunSummary) => void | Promise<void>,
   ): Promise<{
     entry: WorkflowRunCatalogEntry;

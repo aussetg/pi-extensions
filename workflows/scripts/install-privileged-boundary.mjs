@@ -9,6 +9,42 @@ const FIXED_LAUNCHER_ROOT = "/usr/lib/pi-workflows/launcher";
 const FIXED_BINDING_ROOT = "/var/lib/pi-workflows/bindings";
 const FIXED_CONFIG_ROOT = "/etc/pi-workflows";
 const FIXED_SYSTEMD_ROOT = "/etc/systemd/system";
+const FIXED_LAUNCHER_FILES = Object.freeze([
+  "workflow-btrfs-helper-worker",
+  "workflow-btrfs-quota-client",
+  "workflow-btrfs-send-broker-worker",
+  "workflow-idmap-mount-worker",
+  "workflow-physical-broker",
+  "workflow-privileged-launcher",
+  "workflow-proposal-inventory-runner-worker",
+  "workflow-proposal-publisher-runner-worker",
+  "workflow-systemd-manager-worker",
+]);
+const RETIRED_LAUNCHER_FILES = Object.freeze([
+  "workflow-writer-launcher",
+  "workflow-writer-launcher-worker",
+]);
+const RETIRED_RELEASE_PATHS = Object.freeze([
+  "native/proposal-writer.json",
+  "native/workflow-writer-launcher",
+  "native/workflow-writer-launcher-worker",
+  "src/agents/proposal-curation-tools.js",
+  "src/agents/writer-supervisor-entry.js",
+  "src/proposals/curation-contract.js",
+  "src/proposals/curation.js",
+  "src/systemd/proposal-writer-lifecycle.js",
+  "src/systemd/proposal-writer-native.js",
+  "src/systemd/proposal-writer.js",
+]);
+const FIXED_SYSTEMD_FILES = Object.freeze([
+  "pi-workflow-physical-broker.socket",
+  "pi-workflow-physical-broker.service",
+  "pi-workflow-privileged-launch.socket",
+  "pi-workflow-privileged-launch.service",
+]);
+const RETIRED_SYSTEMD_FILES = Object.freeze([
+  "pi-workflow-privileged-launch@.service",
+]);
 const FIXED_WORKER_MOUNT_TARGETS = [
   "/workspace",
   "/evidence",
@@ -20,6 +56,7 @@ const FIXED_RELEASE_ATTESTATION = path.join(
   FIXED_CONFIG_ROOT,
   "release-attestation.json",
 );
+const MAXIMUM_RELEASES_RETAINED = 16;
 
 if ((process.geteuid?.() ?? -1) !== 0) {
   throw new Error("Privileged boundary installation requires guest or host root");
@@ -56,6 +93,27 @@ await Promise.all([
     controlledDirectory(target, 0o755)
   ),
 ]);
+assertReleaseOmitsRetiredArchitecture(verifiedSource.manifest);
+await removeStaleReleaseInstallTrees();
+await removeStaleRegularInstallFiles(
+  FIXED_CONFIG_ROOT,
+  ["launch.env", "release-attestation.json"],
+  "configuration",
+);
+await prepareExactFileProjection({
+  root: FIXED_LAUNCHER_ROOT,
+  expected: FIXED_LAUNCHER_FILES,
+  retired: RETIRED_LAUNCHER_FILES,
+  managed: name => name.startsWith("workflow-"),
+  label: "launcher",
+});
+await prepareExactFileProjection({
+  root: FIXED_SYSTEMD_ROOT,
+  expected: FIXED_SYSTEMD_FILES,
+  retired: RETIRED_SYSTEMD_FILES,
+  managed: name => name.startsWith("pi-workflow-"),
+  label: "systemd",
+});
 await installRelease(source, installedRelease, verifiedSource.manifest);
 const nodeCompileCache = await installNodeCompileCache(
   installedRelease,
@@ -84,84 +142,17 @@ await installReleaseAttestation(
   ),
 );
 await sealRegular(fsverity, FIXED_RELEASE_ATTESTATION);
+await ensureHelperIdentity();
 const installedBoundaryFiles = [];
-await installRegular(
-  path.join(
-    installedRelease,
-    "native",
-    "workflow-privileged-launcher",
-  ),
-  path.join(FIXED_LAUNCHER_ROOT, "workflow-privileged-launcher"),
-  0o755,
-);
-installedBoundaryFiles.push(
-  path.join(FIXED_LAUNCHER_ROOT, "workflow-privileged-launcher"),
-);
-for (const worker of [
-  "workflow-btrfs-helper-worker",
-  "workflow-btrfs-quota-client",
-  "workflow-systemd-manager-worker",
-  "workflow-proposal-inventory-runner-worker",
-  "workflow-proposal-publisher-runner-worker",
-]) {
+for (const name of FIXED_LAUNCHER_FILES) {
   await installRegular(
-    path.join(installedRelease, "native", worker),
-    path.join(FIXED_LAUNCHER_ROOT, worker),
+    path.join(installedRelease, "native", name),
+    path.join(FIXED_LAUNCHER_ROOT, name),
     0o755,
   );
-  installedBoundaryFiles.push(path.join(FIXED_LAUNCHER_ROOT, worker));
+  installedBoundaryFiles.push(path.join(FIXED_LAUNCHER_ROOT, name));
 }
-await installRegular(
-  path.join(
-    installedRelease,
-    "native",
-    "workflow-btrfs-send-broker-worker",
-  ),
-  path.join(
-    FIXED_LAUNCHER_ROOT,
-    "workflow-btrfs-send-broker-worker",
-  ),
-  0o755,
-);
-installedBoundaryFiles.push(
-  path.join(
-    FIXED_LAUNCHER_ROOT,
-    "workflow-btrfs-send-broker-worker",
-  ),
-);
-await installRegular(
-  path.join(
-    installedRelease,
-    "native",
-    "workflow-idmap-mount-worker",
-  ),
-  path.join(
-    FIXED_LAUNCHER_ROOT,
-    "workflow-idmap-mount-worker",
-  ),
-  0o755,
-);
-installedBoundaryFiles.push(
-  path.join(FIXED_LAUNCHER_ROOT, "workflow-idmap-mount-worker"),
-);
-await installRegular(
-  path.join(
-    installedRelease,
-    "native",
-    "workflow-physical-broker",
-  ),
-  path.join(FIXED_LAUNCHER_ROOT, "workflow-physical-broker"),
-  0o755,
-);
-installedBoundaryFiles.push(
-  path.join(FIXED_LAUNCHER_ROOT, "workflow-physical-broker"),
-);
-for (const name of [
-  "pi-workflow-physical-broker.socket",
-  "pi-workflow-physical-broker.service",
-  "pi-workflow-privileged-launch.socket",
-  "pi-workflow-privileged-launch.service",
-]) {
+for (const name of FIXED_SYSTEMD_FILES) {
   await installRegular(
     path.join(installedRelease, "systemd", name),
     path.join(FIXED_SYSTEMD_ROOT, name),
@@ -169,6 +160,20 @@ for (const name of [
   );
   installedBoundaryFiles.push(path.join(FIXED_SYSTEMD_ROOT, name));
 }
+await assertExactFileProjection({
+  root: FIXED_LAUNCHER_ROOT,
+  expected: FIXED_LAUNCHER_FILES,
+  mode: 0o755,
+  managed: name => name.startsWith("workflow-"),
+  label: "launcher",
+});
+await assertExactFileProjection({
+  root: FIXED_SYSTEMD_ROOT,
+  expected: FIXED_SYSTEMD_FILES,
+  mode: 0o644,
+  managed: name => name.startsWith("pi-workflow-"),
+  label: "systemd",
+});
 await prepareRunRoot(runRoot);
 const environmentPath = await installEnvironment({
   HOME: options.userHome,
@@ -219,6 +224,7 @@ await command("/usr/bin/systemctl", [
   "pi-workflow-privileged-launch.socket",
   "pi-workflow-privileged-launch.service",
 ]);
+await retireObsoleteReleases(installedRelease);
 
 process.stdout.write(`${JSON.stringify({
   format: "pi-workflow-privileged-boundary-install",
@@ -282,6 +288,87 @@ async function installNodeCompileCache(releaseRoot, releaseName, userHome) {
     throw new Error("Node compile cache changed its bounded shape");
   }
   return target;
+}
+
+async function ensureHelperIdentity() {
+  const expectedName = "pi-workflow-helper";
+  const allowedNames = new Set([expectedName, "pi-workflow-writer"]);
+  const group = await command("/usr/bin/getent", ["group", "2000"], true);
+  if (group.code === 0) {
+    const fields = group.stdout.trim().split(":");
+    if (
+      !allowedNames.has(fields[0])
+      || fields[2] !== "2000"
+      || (fields[3] ?? "") !== ""
+    ) {
+      throw new Error("Dedicated collector/publisher group 2000 is invalid");
+    }
+    if (fields[0] !== expectedName) {
+      await command("/usr/bin/groupmod", [
+        "--new-name",
+        expectedName,
+        fields[0],
+      ]);
+    }
+  } else {
+    await command("/usr/bin/groupadd", [
+      "--system",
+      "--gid",
+      "2000",
+      expectedName,
+    ]);
+  }
+  const passwd = await command("/usr/bin/getent", ["passwd", "2000"], true);
+  if (passwd.code === 0) {
+    const fields = passwd.stdout.trim().split(":");
+    if (
+      !allowedNames.has(fields[0])
+      || fields[2] !== "2000"
+      || fields[3] !== "2000"
+      || fields[5] !== "/nonexistent"
+      || fields[6] !== "/usr/bin/nologin"
+    ) {
+      throw new Error("Dedicated collector/publisher user 2000 is invalid");
+    }
+    if (fields[0] !== expectedName) {
+      await command("/usr/bin/usermod", [
+        "--login",
+        expectedName,
+        fields[0],
+      ]);
+    }
+  } else {
+    await command("/usr/bin/useradd", [
+      "--system",
+      "--uid",
+      "2000",
+      "--gid",
+      "2000",
+      "--home-dir",
+      "/nonexistent",
+      "--shell",
+      "/usr/bin/nologin",
+      expectedName,
+    ]);
+  }
+  const [verifiedPasswd, verifiedGroup] = await Promise.all([
+    command("/usr/bin/getent", ["passwd", "2000"]),
+    command("/usr/bin/getent", ["group", "2000"]),
+  ]);
+  const verifiedPasswdFields = verifiedPasswd.stdout.trim().split(":");
+  const verifiedGroupFields = verifiedGroup.stdout.trim().split(":");
+  if (
+    verifiedPasswdFields[0] !== expectedName
+    || verifiedPasswdFields[2] !== "2000"
+    || verifiedPasswdFields[3] !== "2000"
+    || verifiedPasswdFields[5] !== "/nonexistent"
+    || verifiedPasswdFields[6] !== "/usr/bin/nologin"
+    || verifiedGroupFields[0] !== expectedName
+    || verifiedGroupFields[2] !== "2000"
+    || (verifiedGroupFields[3] ?? "") !== ""
+  ) {
+    throw new Error("Dedicated collector/publisher identity changed");
+  }
 }
 
 async function rootOwnReadOnlyTree(root) {
@@ -415,6 +502,259 @@ async function installRelease(source, target, manifest) {
   }
 }
 
+function assertReleaseOmitsRetiredArchitecture(manifest) {
+  if (!Array.isArray(manifest?.files)) {
+    throw new Error("Release manifest lacks its exact file inventory");
+  }
+  const retired = new Set(RETIRED_RELEASE_PATHS);
+  for (const entry of manifest.files) {
+    if (
+      typeof entry?.path !== "string"
+      || entry.path.split("/").includes("node_modules")
+      || retired.has(entry.path)
+      || /(?:^|[/_.-])(?:writer|receiver|curation)(?:$|[/_.-])/u.test(
+        entry.path,
+      )
+    ) {
+      throw new Error(
+        `Release contains a retired or packaged path: ${String(entry?.path)}`,
+      );
+    }
+  }
+}
+
+async function removeStaleReleaseInstallTrees() {
+  for (const entry of await fs.promises.readdir(FIXED_RELEASE_ROOT, {
+    withFileTypes: true,
+  })) {
+    if (!/^[a-f0-9]{64}\.install-[0-9]+$/u.test(entry.name)) continue;
+    const target = path.join(FIXED_RELEASE_ROOT, entry.name);
+    const status = await fs.promises.lstat(target);
+    if (
+      !status.isDirectory()
+      || status.isSymbolicLink()
+      || status.uid !== 0
+      || status.gid !== 0
+    ) {
+      throw new Error(`Release installation staging is unsafe: ${target}`);
+    }
+    await fs.promises.rm(target, { recursive: true });
+  }
+}
+
+async function retireObsoleteReleases(current) {
+  const active = new Set([path.basename(current)]);
+  for (const entry of await fs.promises.readdir(FIXED_BINDING_ROOT)) {
+    if (!/^flow_[a-f0-9]{32}\.json$/u.test(entry)) continue;
+    const target = path.join(FIXED_BINDING_ROOT, entry);
+    const status = await fs.promises.lstat(target);
+    if (
+      !status.isFile()
+      || status.isSymbolicLink()
+      || status.uid !== 0
+      || status.gid !== 0
+      || status.nlink !== 1
+      || status.size < 2
+      || status.size > 64 * 1024
+    ) {
+      throw new Error(`Privileged run binding is unsafe: ${target}`);
+    }
+    const binding = JSON.parse(await fs.promises.readFile(target, "utf8"));
+    if (
+      binding?.format !== "pi-workflow-privileged-run-binding"
+      || binding.formatVersion !== 1
+      || binding.productionAdmission !== false
+      || (binding.testAdmission !== "guest"
+        && binding.testAdmission !== "disposable-host")
+      || !/^flow_[a-f0-9]{32}$/u.test(binding.runId)
+      || binding.runId !== entry.slice(0, -".json".length)
+      || typeof binding.workflowId !== "string"
+      || ![
+        "builtin:coding",
+        "builtin:execute-plan",
+        "builtin:goal",
+        "builtin:optimize",
+        "builtin:package-audit",
+        "builtin:research",
+      ].includes(binding.workflowId)
+      || !path.isAbsolute(binding.runDirectory)
+      || path.resolve(binding.runDirectory) !== binding.runDirectory
+      || path.basename(binding.runDirectory) !== binding.runId
+      || !/^(?:0|[1-9][0-9]*)$/u.test(binding.databaseDevice)
+      || !/^[1-9][0-9]*$/u.test(binding.databaseInode)
+      || ![
+        binding.invocationSnapshotHash,
+        binding.projectBindingHash,
+        binding.proposalContextHash,
+      ].every(value =>
+        typeof value === "string"
+        && /^sha256:[a-f0-9]{64}$/u.test(value))
+      || typeof binding.releaseHash !== "string"
+      || !/^sha256:[a-f0-9]{64}$/u.test(binding.releaseHash)
+      || typeof binding.boundAt !== "string"
+      || new Date(binding.boundAt).toISOString() !== binding.boundAt
+      || typeof binding.bindingHash !== "string"
+      || binding.bindingHash !== `sha256:${
+        crypto.createHash("sha256")
+          .update(stableJson({
+            format: binding.format,
+            formatVersion: binding.formatVersion,
+            productionAdmission: binding.productionAdmission,
+            testAdmission: binding.testAdmission,
+            runId: binding.runId,
+            workflowId: binding.workflowId,
+            runDirectory: binding.runDirectory,
+            databaseDevice: binding.databaseDevice,
+            databaseInode: binding.databaseInode,
+            invocationSnapshotHash: binding.invocationSnapshotHash,
+            projectBindingHash: binding.projectBindingHash,
+            proposalContextHash: binding.proposalContextHash,
+            releaseHash: binding.releaseHash,
+            boundAt: binding.boundAt,
+          }))
+          .digest("hex")
+      }`
+    ) {
+      throw new Error(`Privileged run binding is invalid: ${target}`);
+    }
+    active.add(binding.releaseHash.slice("sha256:".length));
+  }
+  const processTable = await command("/usr/bin/ps", [
+    "-eo",
+    "args=",
+  ]);
+  for (const match of processTable.stdout.matchAll(
+    /\/usr\/lib\/pi-workflows\/releases\/([a-f0-9]{64})(?:\/|\s|$)/gu,
+  )) {
+    active.add(match[1]);
+  }
+  const releases = [];
+  for (const entry of await fs.promises.readdir(FIXED_RELEASE_ROOT, {
+    withFileTypes: true,
+  })) {
+    if (!/^[a-f0-9]{64}$/u.test(entry.name)) continue;
+    const target = path.join(FIXED_RELEASE_ROOT, entry.name);
+    const status = await fs.promises.lstat(target);
+    if (
+      !status.isDirectory()
+      || status.isSymbolicLink()
+      || status.uid !== 0
+      || status.gid !== 0
+    ) {
+      throw new Error(`Installed release is unsafe: ${target}`);
+    }
+    releases.push({ name: entry.name, target, modified: status.mtimeMs });
+  }
+  releases.sort((left, right) =>
+    right.modified - left.modified || left.name.localeCompare(right.name)
+  );
+  for (const release of releases) {
+    if (
+      active.has(release.name)
+      || releases.indexOf(release) < MAXIMUM_RELEASES_RETAINED
+    ) {
+      continue;
+    }
+    await fs.promises.rm(release.target, { recursive: true });
+    await fs.promises.rm(
+      path.join("/var/cache/pi-workflows/node", release.name),
+      { recursive: true, force: true },
+    );
+  }
+}
+
+async function removeStaleRegularInstallFiles(root, names, label) {
+  const admitted = new Set(names);
+  for (const entry of await fs.promises.readdir(root, {
+    withFileTypes: true,
+  })) {
+    const staging = /^(.*)\.install-[0-9]+$/u.exec(entry.name);
+    if (!staging || !admitted.has(staging[1])) continue;
+    const target = path.join(root, entry.name);
+    const status = await fs.promises.lstat(target);
+    if (
+      !status.isFile()
+      || status.isSymbolicLink()
+      || status.uid !== 0
+      || status.gid !== 0
+      || status.nlink !== 1
+    ) {
+      throw new Error(`Stale ${label} staging is unsafe: ${target}`);
+    }
+    await fs.promises.rm(target);
+  }
+}
+
+async function prepareExactFileProjection(input) {
+  const expected = new Set(input.expected);
+  const retired = new Set(input.retired);
+  for (const entry of await fs.promises.readdir(input.root, {
+    withFileTypes: true,
+  })) {
+    if (!input.managed(entry.name)) continue;
+    const target = path.join(input.root, entry.name);
+    const status = await fs.promises.lstat(target);
+    if (
+      !status.isFile()
+      || status.isSymbolicLink()
+      || status.uid !== 0
+      || status.gid !== 0
+      || status.nlink !== 1
+    ) {
+      throw new Error(
+        `Managed ${input.label} entry is unsafe: ${target}`,
+      );
+    }
+    const staging = /^(.*)\.install-[0-9]+$/u.exec(entry.name);
+    if (
+      retired.has(entry.name)
+      || (
+        staging
+        && (expected.has(staging[1]) || retired.has(staging[1]))
+      )
+    ) {
+      await fs.promises.rm(target);
+      continue;
+    }
+    if (!expected.has(entry.name)) {
+      throw new Error(
+        `Unexpected managed ${input.label} entry: ${target}`,
+      );
+    }
+  }
+}
+
+async function assertExactFileProjection(input) {
+  const expected = [...input.expected].sort();
+  const observed = (await fs.promises.readdir(input.root))
+    .filter(input.managed)
+    .sort();
+  if (
+    observed.length !== expected.length
+    || observed.some((name, index) => name !== expected[index])
+  ) {
+    throw new Error(
+      `Installed ${input.label} files differ from the exact release projection`,
+    );
+  }
+  for (const name of observed) {
+    const target = path.join(input.root, name);
+    const status = await fs.promises.lstat(target);
+    if (
+      !status.isFile()
+      || status.isSymbolicLink()
+      || status.uid !== 0
+      || status.gid !== 0
+      || status.nlink !== 1
+      || (status.mode & 0o7777) !== input.mode
+    ) {
+      throw new Error(
+        `Installed ${input.label} file changed exact custody: ${target}`,
+      );
+    }
+  }
+}
+
 async function chownDirectories(root) {
   const directories = [root];
   for (let index = 0; index < directories.length; index++) {
@@ -436,10 +776,14 @@ async function chownDirectories(root) {
 async function installRegular(source, target, mode) {
   const temporary = `${target}.install-${process.pid}`;
   await fs.promises.rm(temporary, { force: true });
-  await fs.promises.copyFile(source, temporary);
-  await fs.promises.chown(temporary, 0, 0);
-  await fs.promises.chmod(temporary, mode);
-  await fs.promises.rename(temporary, target);
+  try {
+    await fs.promises.copyFile(source, temporary);
+    await fs.promises.chown(temporary, 0, 0);
+    await fs.promises.chmod(temporary, mode);
+    await fs.promises.rename(temporary, target);
+  } finally {
+    await fs.promises.rm(temporary, { force: true });
+  }
 }
 
 async function installEnvironment(values) {
@@ -457,6 +801,7 @@ async function installEnvironment(values) {
     })
     .join("\n")}\n`;
   const temporary = `${target}.install-${process.pid}`;
+  await fs.promises.rm(temporary, { force: true });
   await fs.promises.writeFile(temporary, body, {
     encoding: "utf8",
     mode: 0o600,

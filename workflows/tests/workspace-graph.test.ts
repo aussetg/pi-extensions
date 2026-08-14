@@ -6,6 +6,10 @@ import {
 import { stableHash } from "../src/utils/hashes.js";
 import {
   workflowTerminalCheckpointObjectEvidence,
+  normalizeWorkflowProposalFailedCleanupIntent,
+  normalizeWorkflowProposalFailedCleanupReceipt,
+  failedRunReasonHash,
+  workflowTerminalObjectRetiresAtSettlement,
   workflowTerminalWorkspaceObjectEvidence,
 } from "../src/runtime/proposal-terminal-cleanup.js";
 import {
@@ -17,6 +21,12 @@ import {
   openWorkflowOrdinaryRootWorkspace,
   workflowHasAgentOperations,
 } from "../src/workspaces/root-workspace.js";
+import {
+  workflowCausalResultHash,
+} from "../src/runtime/causal-identity.js";
+import {
+  workflowAgentReplayPolicy,
+} from "../src/runtime/effect-adapters.js";
 import type {
   WorkflowBtrfsLaunchAuthority,
   WorkflowBtrfsProjectStorage,
@@ -142,6 +152,95 @@ describe("runtime workspace checkpoints", () => {
       .toMatch(/^sha256:[a-f0-9]{64}$/u);
   });
 
+  it("retains immutable checkpoints through terminal settlement", () => {
+    expect(workflowTerminalObjectRetiresAtSettlement("S")).toBe(false);
+    for (const role of ["Q", "W", "R", "P", "C", "F"] as const) {
+      expect(workflowTerminalObjectRetiresAtSettlement(role)).toBe(true);
+    }
+  });
+
+  it("hashes failed-run cleanup intent and exact physical closure", () => {
+    const objects = workflowTerminalCheckpointObjectEvidence(
+      {
+        listPhysicalWorkspaceCheckpoints: () => [{
+          checkpointId: `checkpoint_${"1".repeat(32)}`,
+          runId: RUN_ID,
+          checkpointHash: HASH,
+          objectId: `obj_${"2".repeat(32)}`,
+          roots: [{
+            semanticPath: ".",
+            objectParent: `/storage/runs/${RUN_ID}/trees`,
+            objectPath:
+              `/storage/runs/${RUN_ID}/trees/obj_${"2".repeat(32)}`,
+            inspection: inspection({
+              subvolumeUuid: uuid("6"),
+              parentUuid: uuid("5"),
+              readOnly: true,
+            }),
+            authorityHash: stableHash(btrfsPhysicalAuthority(inspection({
+              subvolumeUuid: uuid("6"),
+              parentUuid: uuid("5"),
+              readOnly: true,
+            }))),
+            receiptHash: HASH,
+          }],
+        }],
+      } as never,
+      {
+        runId: RUN_ID,
+        storeRoot: "/storage",
+        auxiliaryRoots: [],
+      } as never,
+    );
+    const intentBody = {
+      format: "pi-workflow-proposal-failed-cleanup-intent" as const,
+      formatVersion: 1 as const,
+      runId: RUN_ID,
+      status: "failed" as const,
+      proposalContextHash: HASH,
+      sourceReceiptHash: HASH,
+      reasonHash: failedRunReasonHash({
+        status: "failed",
+        reason: { summary: "worker failed" },
+      }),
+      objects,
+      createdAt: "2026-07-18T12:00:00.000Z",
+    };
+    const intent = normalizeWorkflowProposalFailedCleanupIntent({
+      ...intentBody,
+      intentHash: stableHash(intentBody),
+    });
+    const cleanupBody = {
+      format: "pi-workflow-proposal-failed-cleanup" as const,
+      formatVersion: 1 as const,
+      runId: RUN_ID,
+      intentHash: intent.intentHash,
+      retiredObjectKeys: [
+        `.\u0000obj_${"2".repeat(32)}`,
+      ],
+      removedStorageRoots: [`/storage/runs/${RUN_ID}`],
+      removedQgroupIds: ["281474976710657"],
+      completedAt: "2026-07-18T12:00:01.000Z",
+    };
+    expect(normalizeWorkflowProposalFailedCleanupReceipt({
+      ...cleanupBody,
+      cleanupHash: stableHash(cleanupBody),
+    })).toMatchObject(cleanupBody);
+    expect(() =>
+      normalizeWorkflowProposalFailedCleanupIntent({
+        ...intent,
+        reasonHash: `sha256:${"b".repeat(64)}`,
+      })
+    ).toThrow("changed hash");
+    expect(failedRunReasonHash({
+      status: "failed",
+      reason: { summary: "worker failed" },
+    })).not.toBe(failedRunReasonHash({
+      status: "stopped",
+      reason: { summary: "worker failed" },
+    }));
+  });
+
   it("binds branch workspaces into terminal cleanup evidence", () => {
     const captured = inspection({
       subvolumeUuid: uuid("7"),
@@ -197,12 +296,303 @@ describe("runtime workspace checkpoints", () => {
   });
 
   it("stores no proposal transition in the physical checkpoint table", () => {
-    expect(WORKFLOW_RUN_DATABASE_FORMAT_VERSION).toBe(6);
+    expect(WORKFLOW_RUN_DATABASE_FORMAT_VERSION).toBe(7);
     const table = WORKFLOW_RUN_DATABASE_SQL.match(
       /CREATE TABLE physical_workspace_checkpoints \(([\s\S]*?)\n\) STRICT;/u,
     )?.[1];
     expect(table).toBeDefined();
     expect(table).not.toContain("transition_id");
+  });
+
+  it("stores cross-run source authority outside target checkpoint identity", () => {
+    const imports = WORKFLOW_RUN_DATABASE_SQL.match(
+      /CREATE TABLE workspace_checkpoint_imports \(([\s\S]*?)\n\) STRICT;/u,
+    )?.[1];
+    expect(imports).toContain(
+      "checkpoint_id TEXT PRIMARY KEY",
+    );
+    expect(imports).toContain("source_run_id TEXT NOT NULL");
+    expect(imports).toContain("source_checkpoint_hash TEXT NOT NULL");
+    expect(imports).toContain("source_roots_json TEXT NOT NULL");
+    expect(imports).toContain("CHECK (run_id <> source_run_id)");
+  });
+
+  it("remints primary and auxiliary replay roots into target storage", async () => {
+    const temporary = await fs.promises.mkdtemp(
+      path.join(os.tmpdir(), "workflow-replay-import-"),
+    );
+    try {
+      const targetRunId = `flow_${"a".repeat(32)}`;
+      const sourceRunId = `flow_${"b".repeat(32)}`;
+      const targetScopeId = `scope_${"c".repeat(32)}`;
+      const targetOperationId = `operation_${"d".repeat(32)}`;
+      const targetObjectId = `obj_${"e".repeat(32)}`;
+      const targetParents = [
+        path.join(temporary, "primary"),
+        path.join(temporary, "auxiliary"),
+      ];
+      await Promise.all(targetParents.map(parent =>
+        fs.promises.mkdir(parent)));
+      const mutable = targetParents.map((parent, ordinal) => ({
+        semanticPath: ordinal === 0 ? "." : "vendor",
+        objectParent: parent,
+        projectRelative: ".",
+        path: path.join(parent, targetObjectId),
+        inspection: inspection({
+          subvolumeUuid: uuid(String(ordinal + 1)),
+          parentUuid: uuid("0"),
+          readOnly: false,
+        }),
+      }));
+      const generationId = `generation_${"f".repeat(32)}`;
+      const workspaceBody = {
+        scopeId: targetScopeId,
+        runId: targetRunId,
+        generationId,
+        objectId: targetObjectId,
+        state: "mutable" as const,
+        authorityHash: stableHash({
+          format: "pi-workflow-workspace-authority",
+          roots: mutable.map(root => ({
+            semanticPath: root.semanticPath,
+            authority: btrfsPhysicalAuthority(root.inspection),
+          })),
+        }),
+        createdAt: "2026-08-02T12:00:00.000Z",
+        updatedAt: "2026-08-02T12:00:00.000Z",
+      };
+      const workspace = {
+        ...workspaceBody,
+        recordHash: stableHash({
+          format: "pi-workflow-scope-workspace",
+          ...workspaceBody,
+        }),
+      };
+      const generation = {
+        generationId,
+        runId: targetRunId,
+        scopeId: targetScopeId,
+        objectId: targetObjectId,
+        storageName: targetObjectId,
+        state: "active" as const,
+        authorityHash: workspace.authorityHash,
+        lineageHash: HASH,
+        mutationHead: HASH,
+        createdAt: workspace.createdAt,
+        updatedAt: workspace.updatedAt,
+        recordHash: HASH,
+        roots: mutable.map((root, ordinal) => ({
+          generationId,
+          ordinal,
+          semanticPath: root.semanticPath,
+          objectParent: root.objectParent,
+          projectRelative: root.projectRelative,
+          inspection: root.inspection,
+          authorityHash: stableHash(
+            btrfsPhysicalAuthority(root.inspection),
+          ),
+          rootHash: HASH,
+        })),
+      };
+      const checkpoints = new Map<string, Record<string, unknown>>();
+      const imports = new Map<string, Record<string, unknown>>();
+      let persisted: Record<string, unknown> | undefined;
+      const database = {
+        readRun: () => ({
+          runId: targetRunId,
+          rootScopeId: targetScopeId,
+        }),
+        readScope: (scopeId: string) =>
+          scopeId === targetScopeId
+            ? { scopeId, runId: targetRunId }
+            : undefined,
+        readOperation: (operationId: string) =>
+          operationId === targetOperationId
+            ? {
+                operationId,
+                runId: targetRunId,
+                scopeId: targetScopeId,
+              }
+            : undefined,
+        readScopeWorkspace: () => workspace,
+        listWorkspaceReplacements: () => [],
+        readWorkspaceGeneration: () => generation,
+        recordScopeWorkspace: () => workspace,
+        listPhysicalWorkspaceCheckpoints: () =>
+          [...checkpoints.values()],
+        readPhysicalWorkspaceCheckpoint: (checkpointId: string) =>
+          checkpoints.get(checkpointId),
+        readPhysicalWorkspaceCheckpointImport: (checkpointId: string) =>
+          imports.get(checkpointId),
+        listRunStorageQuotas: () => [],
+        recordPhysicalWorkspaceCheckpoint: (
+          value: Record<string, unknown>,
+        ) => {
+          const existing = checkpoints.get(value.checkpointId as string);
+          if (existing) return existing;
+          persisted = value;
+          const roots = (value.roots as Array<Record<string, unknown>>)
+            .map((root, ordinal) => ({
+              ...root,
+              checkpointId: value.checkpointId,
+              ordinal,
+              rootHash: HASH,
+            }));
+          const checkpointRecord = {
+            ...value,
+            runId: targetRunId,
+            roots,
+          };
+          checkpoints.set(value.checkpointId as string, checkpointRecord);
+          const replay = value.replaySource as Record<string, unknown>;
+          imports.set(value.checkpointId as string, {
+            checkpointId: value.checkpointId,
+            runId: targetRunId,
+            ...replay,
+          });
+          return checkpointRecord;
+        },
+      } as unknown as WorkflowRunDatabase;
+      const importedInspections = new Map<string, ReturnType<
+        typeof inspection
+      >>();
+      const helper = {
+        inspect: async (target: string) =>
+          mutable.find(root => root.path === target)?.inspection
+          ?? importedInspections.get(target)!,
+        snapshot: async (value: {
+          parentPath: string;
+          name: string;
+          expectedSource: ReturnType<typeof inspection>;
+          readOnly: boolean;
+        }) => {
+          const captured = inspection({
+            subvolumeUuid: value.parentPath === targetParents[0]
+              ? uuid("7")
+              : uuid("8"),
+            parentUuid: value.expectedSource.subvolumeUuid,
+            readOnly: value.readOnly,
+          });
+          importedInspections.set(
+            path.join(value.parentPath, value.name),
+            captured,
+          );
+          return { ...captured, snapshotIoctlErrno: 0 };
+        },
+      } as unknown as BtrfsNativeHelper;
+      const graph = new WorkflowWorkspaceGraph({
+        database,
+        helper,
+        nativeRoot: "/runtime",
+        cwdRelative: ".",
+        inspect: async () => ({
+          stateHash: HASH,
+          inventoryHash: HASH,
+          changedPaths: [],
+        }),
+      });
+      await graph.openRootWorkspace({
+        objectId: targetObjectId,
+        roots: mutable,
+        lineageHash: HASH,
+        mutationHead: HASH,
+        signal: new AbortController().signal,
+      });
+      const sourceRoots = [".", "vendor"].map((semanticPath, ordinal) => {
+        const sourceInspection = inspection({
+          subvolumeUuid: uuid(String(ordinal + 4)),
+          parentUuid: uuid("3"),
+          readOnly: true,
+        });
+        return {
+          checkpointId: `checkpoint_${"1".repeat(32)}`,
+          ordinal,
+          semanticPath,
+          objectParent: path.join(temporary, `source-${ordinal}`),
+          projectRelative: ".",
+          objectPath: path.join(
+            temporary,
+            `source-${ordinal}`,
+            `obj_${"2".repeat(32)}`,
+          ),
+          inspection: sourceInspection,
+          authorityHash: stableHash(
+            btrfsPhysicalAuthority(sourceInspection),
+          ),
+          receiptHash: HASH,
+          rootHash: HASH,
+        };
+      });
+      const imported = await graph.importReplayCheckpoint({
+        sourceRunId,
+        sourceScopePath: "run",
+        sourceCheckpoint: {
+          checkpointId: `checkpoint_${"1".repeat(32)}`,
+          runId: sourceRunId,
+          ownerOperationId: `operation_${"3".repeat(32)}`,
+          operationId: `operation_${"3".repeat(32)}`,
+          scopeId: `scope_${"4".repeat(32)}`,
+          generationId: `generation_${"5".repeat(32)}`,
+          objectId: `obj_${"2".repeat(32)}`,
+          stateHash: `sha256:${"6".repeat(64)}`,
+          inventoryHash: `sha256:${"7".repeat(64)}`,
+          changedPaths: ["vendor/file.txt"],
+          createdAt: "2026-08-01T12:00:00.000Z",
+          checkpointHash: `sha256:${"8".repeat(64)}`,
+          roots: sourceRoots,
+        },
+        targetOperationId,
+        targetScopeId,
+        signal: new AbortController().signal,
+      });
+
+      expect(imported.objectId).not.toBe(`obj_${"2".repeat(32)}`);
+      expect(imported.roots.map(root => root.objectParent))
+        .toEqual(targetParents);
+      expect(imported.roots.map(root => root.semanticPath))
+        .toEqual([".", "vendor"]);
+      expect(persisted).toMatchObject({
+        ownerOperationId: targetOperationId,
+        scopeId: targetScopeId,
+        advanceWorkspace: false,
+        replaySource: {
+          sourceRunId,
+          sourceCheckpointId: `checkpoint_${"1".repeat(32)}`,
+          sourceScopePath: "run",
+        },
+      });
+    } finally {
+      await fs.promises.rm(temporary, { recursive: true, force: true });
+    }
+  });
+
+  it("remints physical checkpoint receipts without changing call identity", () => {
+    const logical = {
+      authorityId: "agent-operation",
+      output: { ok: true },
+      handoff: "done",
+      checkpoint: checkpoint(),
+    };
+    const reminted = {
+      ...logical,
+      checkpoint: {
+        ...checkpoint(),
+        checkpointId: `checkpoint_${"9".repeat(32)}`,
+      },
+    };
+    expect(workflowCausalResultHash(reminted))
+      .toBe(workflowCausalResultHash(logical));
+    expect(workflowCausalResultHash({
+      ...logical,
+      output: { ok: false },
+    })).not.toBe(workflowCausalResultHash(logical));
+  });
+
+  it("admits exact write-agent calls for checkpoint replay", () => {
+    expect(workflowAgentReplayPolicy(
+      { access: "write" } as never,
+      {} as never,
+    )).toBe("immutable");
   });
 
   it("replays a durable join after the parent advances its checkpoint", () => {
@@ -674,6 +1064,109 @@ describe("universal root workspace authority", () => {
     expect(records).toBe(1);
   });
 
+  it.each([
+    { errno: 122, kind: "quota", exceeded: 1 },
+    { errno: 28, kind: "filesystem-full", exceeded: 0 },
+  ])(
+    "records $kind without persisting a checkpoint",
+    async failure => {
+    const objectParent = os.tmpdir();
+    const workspaceInspection = inspection({
+      subvolumeUuid: uuid("2"),
+      parentUuid: uuid("1"),
+      readOnly: false,
+    });
+    const kinds: string[] = [];
+    let exceeded = 0;
+    let persisted = 0;
+    const quota = {
+      runId: RUN_ID,
+      filesystemUuid: workspaceInspection.filesystemUuid,
+      metadataUuid: workspaceInspection.metadataUuid,
+      qgroupId: String((1n << 48n) | 1n),
+      policyHash: HASH,
+      maximumExclusiveBytes: String(4 * 1024 ** 3),
+      state: "active" as const,
+      statusFlags: "1",
+      referencedBytes: "0",
+      exclusiveBytes: "0",
+      receiptHash: HASH,
+      observedAt: "2026-07-18T12:00:00.000Z",
+      updatedAt: "2026-07-18T12:00:00.000Z",
+    };
+    const database = {
+      readRun: () => ({
+        runId: RUN_ID,
+        rootScopeId: ROOT_SCOPE_ID,
+      }),
+      listPhysicalWorkspaceCheckpoints: () => [],
+      listRunStorageQuotas: () => [quota],
+      markRunStorageQuotaExceeded: () => {
+        exceeded++;
+        return { ...quota, state: "exceeded" };
+      },
+      recordRunStorageObservation: (input: { kind: string }) => {
+        kinds.push(input.kind);
+      },
+      recordPhysicalWorkspaceCheckpoint: () => {
+        persisted++;
+      },
+    } as unknown as WorkflowRunDatabase;
+    const helper = {
+      inspect: async () => workspaceInspection,
+      snapshot: async () => {
+        throw Object.assign(new Error(failure.kind), {
+          errno: failure.errno,
+        });
+      },
+    } as unknown as BtrfsNativeHelper;
+    const graph = new WorkflowWorkspaceGraph({
+      database,
+      helper,
+      nativeRoot: "/runtime",
+      cwdRelative: ".",
+      inspect: async () => ({
+        stateHash: HASH,
+        inventoryHash: HASH,
+        changedPaths: [],
+      }),
+      inspectStorageReserve: async () => ({
+        capacityBytes: String(16 * 1024 ** 3),
+        availableBytes: String(8 * 1024 ** 3),
+        requiredBytes: String(1024 ** 3),
+        exhausted: false,
+      }),
+    });
+    Object.assign(graph as unknown as Record<string, unknown>, {
+      root: {
+        scopeId: ROOT_SCOPE_ID,
+        generationId: `generation_${"7".repeat(32)}`,
+        objectId: `obj_${"8".repeat(32)}`,
+        roots: [{
+          semanticPath: ".",
+          objectParent,
+          projectRelative: ".",
+          path: path.join(objectParent, `obj_${"8".repeat(32)}`),
+          inspection: workspaceInspection,
+        }],
+        lineageHash: HASH,
+        mutationHead: HASH,
+        agentViews: {},
+      },
+    });
+
+    await expect(graph.checkpoint({
+      operationId: `operation_${"9".repeat(32)}`,
+      scopeId: ROOT_SCOPE_ID,
+      signal: new AbortController().signal,
+    })).rejects.toMatchObject({ kind: failure.kind });
+
+    expect(persisted).toBe(0);
+    expect(exceeded).toBe(failure.exceeded);
+    expect(kinds).toEqual(["exceeded"]);
+    },
+  );
+
   it("mounts current W read-only for a read agent without calling it Q", async () => {
     const workspaceInspection = inspection({
       subvolumeUuid: uuid("2"),
@@ -682,6 +1175,7 @@ describe("universal root workspace authority", () => {
     });
     let durable: WorkflowScopeWorkspaceRecord | undefined;
     const accesses: Array<"read-only" | "read-write" | undefined> = [];
+    const storageKinds: string[] = [];
     const database = {
       readRun: () => ({
         runId: RUN_ID,
@@ -707,6 +1201,9 @@ describe("universal root workspace authority", () => {
       }],
       recordRunStorageQuota: () => undefined,
       recordRunStorageQuotaMember: () => undefined,
+      recordRunStorageObservation: (input: { kind: string }) => {
+        storageKinds.push(input.kind);
+      },
       recordScopeWorkspace: (
         value: Omit<WorkflowScopeWorkspaceRecord, "runId" | "recordHash"> & {
           lineageHash: string;
@@ -800,6 +1297,7 @@ describe("universal root workspace authority", () => {
       },
     });
     expect(accesses).toEqual(["read-only"]);
+    expect(storageKinds).toEqual(["mutation", "mutation"]);
   });
 
   it("rejects a W whose physical parent is not Q", async () => {

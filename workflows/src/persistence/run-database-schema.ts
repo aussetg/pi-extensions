@@ -1,5 +1,5 @@
 export const WORKFLOW_RUN_DATABASE_BUSY_TIMEOUT_MS = 5_000;
-export const WORKFLOW_RUN_DATABASE_FORMAT_VERSION = 6 as const;
+export const WORKFLOW_RUN_DATABASE_FORMAT_VERSION = 7 as const;
 
 /**
  * Semantic store for host-settled proposal state.
@@ -364,7 +364,7 @@ export const WORKFLOW_RUN_DATABASE_SQL = String.raw`
 CREATE TABLE run_database_metadata (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   format TEXT NOT NULL CHECK (format = 'pi-workflow-run-database'),
-  format_version INTEGER NOT NULL CHECK (format_version = 6),
+  format_version INTEGER NOT NULL CHECK (format_version = 7),
   created_at TEXT NOT NULL
 ) STRICT;
 
@@ -894,6 +894,30 @@ CREATE TABLE workspace_checkpoint_roots (
   PRIMARY KEY (checkpoint_id, ordinal),
   UNIQUE (checkpoint_id, semantic_path)
 ) STRICT;
+
+CREATE TABLE workspace_checkpoint_imports (
+  checkpoint_id TEXT PRIMARY KEY
+    REFERENCES physical_workspace_checkpoints(checkpoint_id)
+    ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  run_id TEXT NOT NULL
+    REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+  source_run_id TEXT NOT NULL,
+  source_checkpoint_id TEXT NOT NULL,
+  source_checkpoint_hash TEXT NOT NULL,
+  source_operation_id TEXT NOT NULL,
+  source_scope_path TEXT NOT NULL,
+  source_roots_json TEXT NOT NULL CHECK (json_valid(source_roots_json)),
+  imported_at TEXT NOT NULL,
+  import_hash TEXT NOT NULL UNIQUE,
+  UNIQUE (run_id, source_run_id, source_checkpoint_id, checkpoint_id),
+  CHECK (run_id <> source_run_id)
+) STRICT;
+CREATE INDEX workspace_checkpoint_imports_source
+  ON workspace_checkpoint_imports(
+    source_run_id,
+    source_checkpoint_id,
+    checkpoint_id
+  );
 
 CREATE TABLE workspace_edges (
   edge_id TEXT PRIMARY KEY,

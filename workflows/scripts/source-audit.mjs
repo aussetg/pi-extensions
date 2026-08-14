@@ -7,6 +7,10 @@ const release = JSON.parse(await fs.readFile(
   path.join(root, "dist", "release.json"),
   "utf8",
 ));
+const packageManifest = JSON.parse(await fs.readFile(
+  path.join(root, "package.json"),
+  "utf8",
+));
 if (
   release.productionAdmission !== false
   || release.agentResourcePolicy?.loaderMode
@@ -17,6 +21,53 @@ if (
 ) {
   throw new Error("Release lacks its closed agent resource policy");
 }
+if (!Array.isArray(release.files)) {
+  throw new Error("Release manifest lacks its exact file inventory");
+}
+const releasePaths = [
+  ...release.files.map(entry => entry?.path),
+  ...release.bundledRuntime.entrypoints,
+  ...release.bundledRuntime.assets,
+];
+for (const candidate of releasePaths) {
+  if (
+    typeof candidate !== "string"
+    || candidate.split("/").includes("node_modules")
+  ) {
+    throw new Error("Release contains an invalid or packaged node_modules path");
+  }
+  if (/(?:^|[/_.-])(?:writer|receiver|curation)(?:$|[/_.-])/u.test(candidate)) {
+    throw new Error(`Release contains retired architecture path ${candidate}`);
+  }
+}
+const releaseText = JSON.stringify(release);
+for (const term of [
+  "workflow-writer",
+  "proposal-writer",
+  "writer-supervisor",
+  "proposal-curation",
+  "\"role\":\"writer\"",
+]) {
+  if (releaseText.includes(term)) {
+    throw new Error(`Release contains retired architecture term ${term}`);
+  }
+}
+for (const name of [
+  "workflow-btrfs-helper-worker",
+  "workflow-btrfs-quota-client",
+  "workflow-btrfs-send-broker-worker",
+  "workflow-idmap-mount-worker",
+  "workflow-physical-broker",
+  "workflow-privileged-launcher",
+  "workflow-proposal-inventory-runner-worker",
+  "workflow-proposal-publisher-runner-worker",
+  "workflow-systemd-manager-worker",
+]) {
+  if (!release.files.some(entry => entry.path === `native/${name}`)) {
+    throw new Error(`Release omits installed launcher file ${name}`);
+  }
+}
+await assertPackageScripts(packageManifest);
 const generatedRuntimeArtifacts = new Set([
   ...release.bundledRuntime.entrypoints,
   ...release.bundledRuntime.assets,
@@ -40,6 +91,18 @@ const retiredPaths = [
   "src/measurements/metrics.ts",
   "src/ui/workflow-approval-dialog.ts",
   "src/workspaces/mutations.ts",
+  "native/workflow-writer-launcher.c",
+  "scripts/run-conformance-tests.mjs",
+  "src/agents/proposal-curation-tools.ts",
+  "src/agents/writer-supervisor-entry.js",
+  "src/artifacts/agent-inputs.ts",
+  "src/artifacts/manifest.ts",
+  "src/proposals/curation-contract.ts",
+  "src/proposals/curation.ts",
+  "src/systemd/proposal-writer-lifecycle.ts",
+  "src/systemd/proposal-writer-native.ts",
+  "src/systemd/proposal-writer.ts",
+  "tests/conformance",
 ];
 
 for (const relative of retiredPaths) {
@@ -52,7 +115,7 @@ for (const relative of retiredPaths) {
   throw new Error(`Retired source path is present: ${relative}`);
 }
 
-const retiredSourceRoots = ["src", "native", "scripts", "dist"];
+const retiredSourceRoots = ["src", "native", "scripts", "systemd", "dist"];
 const chronologyRoots = [...retiredSourceRoots, "tests"];
 const retiredTerms = [
   "workflow-btrfs-observer",
@@ -92,7 +155,34 @@ const retiredTerms = [
   "run-waiting-apply",
   "approvalId",
   "workspace replay is retired",
+  "workflow-writer-launcher",
+  "pi-workflow-writer",
+  "proposal-writer",
+  "writer-supervisor",
+  "proposal-curation",
+  "initialReceiverPromptBytesMaximum",
+  "receiverSemanticCallsMaximum",
+  "processRolesAbsentBeforeCuration",
+  "ProposalCodingProducerRuntime",
+  "prepareProducer",
+  "producerRuntime",
+  "WRITER_UID",
+  "WRITER_GID",
+  "Producer summary:",
+  "runtime curates",
 ];
+const retiredTermExceptions = new Map([
+  ...[
+    "workflow-writer-launcher",
+    "pi-workflow-writer",
+    "proposal-writer",
+    "writer-supervisor",
+    "proposal-curation",
+  ].map(term => [
+    term,
+    new Set(["scripts/install-privileged-boundary.mjs"]),
+  ]),
+]);
 
 for (const term of [
   "credentialMode",
@@ -156,12 +246,12 @@ const runSchemaSource = await fs.readFile(
 );
 if (
   !runSchemaSource.includes(
-    "WORKFLOW_RUN_DATABASE_FORMAT_VERSION = 6 as const",
+    "WORKFLOW_RUN_DATABASE_FORMAT_VERSION = 7 as const",
   )
-  || !runSchemaSource.includes("CHECK (format_version = 6)")
+  || !runSchemaSource.includes("CHECK (format_version = 7)")
 ) {
   throw new Error(
-    "Workflow run database capsule format is not consistently version 6",
+    "Workflow run database capsule format is not consistently version 7",
   );
 }
 
@@ -225,8 +315,12 @@ for (const relative of retiredSourceRoots) {
     }
     const source = await fs.readFile(file, "utf8");
     for (const term of retiredTerms) {
-      if (source.includes(term)) {
-        throw new Error(`Retired source term ${term} remains in ${path.relative(root, file)}`);
+      const relative = path.relative(root, file);
+      if (
+        source.includes(term)
+        && !retiredTermExceptions.get(term)?.has(relative)
+      ) {
+        throw new Error(`Retired source term ${term} remains in ${relative}`);
       }
     }
   }
@@ -273,6 +367,74 @@ for (const relative of [
 }
 
 console.log("Workflow source audit passed");
+
+async function assertPackageScripts(manifest) {
+  const scripts = manifest?.scripts;
+  if (!scripts || typeof scripts !== "object" || Array.isArray(scripts)) {
+    throw new Error("Package manifest lacks scripts");
+  }
+  for (const name of [
+    "build",
+    "typecheck",
+    "typecheck:flows",
+    "test",
+    "test:unit",
+    "test:production",
+    "test:source-audit",
+    "test:schedule-systemd",
+    "test:disposable-host-quota",
+    "check",
+  ]) {
+    if (typeof scripts[name] !== "string" || scripts[name].trim() === "") {
+      throw new Error(`Required package script is absent: ${name}`);
+    }
+  }
+  for (const name of [
+    "test:commands",
+    "test:conformance",
+    "test:coordinator",
+    "test:semantic-engine",
+    "test:systemd",
+  ]) {
+    if (Object.hasOwn(scripts, name)) {
+      throw new Error(`Retired package script remains: ${name}`);
+    }
+  }
+  if (scripts["test:unit"].includes("--passWithNoTests")) {
+    throw new Error("Unit tests still permit an empty suite");
+  }
+  if (!scripts.check.includes("npm run test:source-audit")) {
+    throw new Error("Main check omits the source audit");
+  }
+  for (const [name, command] of Object.entries(scripts)) {
+    for (const match of command.matchAll(/\bnpm run ([A-Za-z0-9:_-]+)/gu)) {
+      if (!Object.hasOwn(scripts, match[1])) {
+        throw new Error(
+          `Package script ${name} references absent script ${match[1]}`,
+        );
+      }
+    }
+    for (const match of command.matchAll(/\bnode (scripts\/[A-Za-z0-9_.-]+\.mjs)\b/gu)) {
+      const status = await fs.lstat(path.join(root, match[1])).catch(error => {
+        if (error?.code === "ENOENT") return undefined;
+        throw error;
+      });
+      if (!status?.isFile()) {
+        throw new Error(
+          `Package script ${name} references absent file ${match[1]}`,
+        );
+      }
+    }
+  }
+  const readme = await fs.readFile(path.join(root, "README.md"), "utf8");
+  for (const match of readme.matchAll(/\bnpm run ([A-Za-z0-9:_-]+)/gu)) {
+    if (!Object.hasOwn(scripts, match[1])) {
+      throw new Error(
+        `README references absent package script ${match[1]}`,
+      );
+    }
+  }
+}
 
 async function walk(directory) {
   const result = [];

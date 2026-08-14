@@ -1,4 +1,7 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { WorkflowRunCatalog, workflowShortRunIds, type WorkflowRunCatalogEntry } from "../persistence/run-catalog.js";
 import {
@@ -13,6 +16,22 @@ import {
   type WorkflowCoordinatorRuntime,
 } from "./coordinator-service.js";
 import type { WorkflowDeletionChallenge, WorkflowHumanChallenge, WorkflowRunSummary } from "./named-workflow-types.js";
+import {
+  WorkflowPrivilegedPhysicalClient,
+} from "./privileged-physical-client.js";
+import type {
+  BtrfsSubvolumeInspection,
+} from "../workspaces/btrfs-native.js";
+import {
+  isProposalNativeWorkflow,
+} from "../proposals/workflow-kinds.js";
+import {
+  deleteWorkflowPrivilegedEvidence,
+} from "./privileged-launch-client.js";
+import {
+  inspectWorkflowStorageReserve,
+  WorkflowStorageExhaustionError,
+} from "../workspaces/storage-policy.js";
 
 const CONTROL_WAIT_TIMEOUT_MS = 10_000;
 
@@ -96,6 +115,20 @@ export class WorkflowControlClient {
     const entry = await this.catalog.resolve(prepared.summary.runId);
     const state = await this.coordinator.inspect(entry.paths.root);
     if (["active", "activating", "deactivating", "reloading"].includes(state.activeState)) throw new Error("Workflow coordinator is active");
+    await this.catalog.assertNotRetained(prepared.summary.runId);
+    const reader = WorkflowRunDatabaseReader.open(entry.paths.database);
+    const proposalNative = (() => {
+      try {
+        return isProposalNativeWorkflow(reader.readRun().workflow.id);
+      } finally {
+        reader.close();
+      }
+    })();
+    if (proposalNative) {
+      await deleteWorkflowPrivilegedEvidence(prepared.summary.runId);
+    } else {
+      await retireRunPhysicalAuthority(entry, ctx.signal);
+    }
     await this.catalog.delete(prepared.summary.runId);
   }
 
@@ -269,6 +302,201 @@ export class WorkflowControlClient {
       updatedAt: run.updatedAt,
       ...(run.endedAt ? { endedAt: run.endedAt } : {}),
     };
+  }
+}
+
+async function retireRunPhysicalAuthority(
+  entry: WorkflowRunCatalogEntry,
+  signal?: AbortSignal,
+): Promise<void> {
+  const database = WorkflowRunDatabase.open(entry.paths.database);
+  try {
+    const run = database.readRun();
+    const objects = new Map<string, {
+      parent: string;
+      objectId: string;
+      inspection: BtrfsSubvolumeInspection;
+    }>();
+    const add = (
+      parent: string,
+      objectId: string,
+      inspection: BtrfsSubvolumeInspection,
+    ) => {
+      const key = path.join(parent, objectId);
+      const prior = objects.get(key);
+      if (
+        prior
+        && prior.inspection.subvolumeUuid !== inspection.subvolumeUuid
+      ) {
+        throw new Error(
+          `Workflow deletion found conflicting physical authority at ${key}`,
+        );
+      }
+      objects.set(key, { parent, objectId, inspection });
+    };
+    for (const checkpoint of database.listPhysicalWorkspaceCheckpoints()) {
+      for (const root of checkpoint.roots) {
+        add(
+          root.objectParent,
+          checkpoint.objectId,
+          root.inspection as unknown as BtrfsSubvolumeInspection,
+        );
+      }
+    }
+    for (const generation of database.listWorkspaceGenerations()) {
+      for (const root of generation.roots) {
+        add(
+          root.objectParent,
+          generation.storageName,
+          root.inspection as unknown as BtrfsSubvolumeInspection,
+        );
+      }
+    }
+    for (const object of database.listSubvolumeObjects()) {
+      add(
+        entry.paths.trees,
+        object.storageName,
+        object.inspection as BtrfsSubvolumeInspection,
+      );
+    }
+    if (!objects.size && !database.listRunStorageQuotas().length) return;
+    const physical = await WorkflowPrivilegedPhysicalClient.open(
+      physicalReleaseRoot(),
+      {
+        requireRootOwnership: Boolean(
+          process.env.PI_WORKFLOW_RELEASE_ROOT,
+        ),
+      },
+    );
+    const quotaRoots = new Map<string, string>();
+    for (const object of [...objects.values()].sort((left, right) =>
+      Number(left.inspection.readOnly)
+        - Number(right.inspection.readOnly))) {
+      signal?.throwIfAborted();
+      quotaRoots.set(object.inspection.filesystemUuid, object.parent);
+      const target = path.join(object.parent, object.objectId);
+      if (await pathExists(target)) {
+        await physical.retireSubvolume({
+          ...object,
+          ...(signal ? { signal } : {}),
+        });
+      }
+      database.retireRunStorageQuotaMember({
+        filesystemUuid: object.inspection.filesystemUuid,
+        subvolumeUuid: object.inspection.subvolumeUuid,
+        at: new Date().toISOString(),
+      });
+    }
+    for (const durableQuota of database.listRunStorageQuotas()) {
+      if (durableQuota.state === "removed") continue;
+      let quota = durableQuota;
+      const root = quotaRoots.get(quota.filesystemUuid);
+      if (!root || !await pathExists(root)) {
+        throw new Error(
+          `Workflow deletion lost quota root ${quota.filesystemUuid}`,
+        );
+      }
+      if (quota.state !== "cleanup-pending") {
+        try {
+          const current = await physical.inspectRunQuota({
+            root,
+            runId: run.runId,
+            filesystemUuid: quota.filesystemUuid,
+            metadataUuid: quota.metadataUuid,
+            ...(signal ? { signal } : {}),
+          });
+          const observedAt = new Date().toISOString();
+          quota = database.recordRunStorageQuota({
+            filesystemUuid: quota.filesystemUuid,
+            metadataUuid: quota.metadataUuid,
+            qgroupId: current.qgroupId,
+            statusFlags: current.statusFlags,
+            referencedBytes: current.referencedBytes,
+            exclusiveBytes: current.exclusiveBytes,
+            maximumExclusiveBytes: current.maximumExclusiveBytes,
+            receiptHash: stableHash({
+              format: "pi-workflow-run-quota-cleanup-observation",
+              runId: run.runId,
+              ...current,
+              observedAt,
+            }),
+            observedAt,
+          });
+        } catch (error) {
+          if (
+            !(error instanceof WorkflowStorageExhaustionError)
+            || error.kind !== "quota"
+          ) {
+            throw error;
+          }
+          quota = database.markRunStorageQuotaExceeded({
+            filesystemUuid: quota.filesystemUuid,
+            at: new Date().toISOString(),
+          });
+        }
+        const reserve = await inspectWorkflowStorageReserve(
+          root,
+          "mutation",
+        );
+        const observedAt = new Date().toISOString();
+        database.recordRunStorageObservation({
+          filesystemUuid: quota.filesystemUuid,
+          kind: "cleanup",
+          capacityBytes: reserve.capacityBytes,
+          availableBytes: reserve.availableBytes,
+          requiredReserveBytes: reserve.requiredBytes,
+          ...(quota.referencedBytes
+            ? { referencedBytes: quota.referencedBytes }
+            : {}),
+          ...(quota.exclusiveBytes
+            ? { exclusiveBytes: quota.exclusiveBytes }
+            : {}),
+          observedAt,
+        });
+        quota = database.beginRunStorageQuotaCleanup({
+          filesystemUuid: quota.filesystemUuid,
+          at: observedAt,
+        });
+      }
+      await physical.removeRunQuota({
+        root,
+        runId: run.runId,
+        filesystemUuid: quota.filesystemUuid,
+        metadataUuid: quota.metadataUuid,
+        ...(signal ? { signal } : {}),
+      });
+      database.completeRunStorageQuotaCleanup({
+        filesystemUuid: quota.filesystemUuid,
+        at: new Date().toISOString(),
+      });
+    }
+  } finally {
+    database.close();
+  }
+}
+
+function physicalReleaseRoot(): string {
+  const configured = process.env.PI_WORKFLOW_RELEASE_ROOT;
+  if (
+    configured
+    && path.isAbsolute(configured)
+    && path.resolve(configured) === configured
+  ) {
+    return configured;
+  }
+  return path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "../..",
+  );
+}
+
+async function pathExists(target: string): Promise<boolean> {
+  try {
+    await fs.promises.lstat(target);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
   }
 }
 

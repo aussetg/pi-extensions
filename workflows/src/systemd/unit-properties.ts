@@ -248,6 +248,6 @@ function nativePathAssignments(
     ) {
       throw new Error(`${property} contains an unsafe path`);
     }
-    return `${property}=${value}`;
+    return `${property}=${property === "InaccessiblePaths" ? "-" : ""}${value}`;
   });
 }

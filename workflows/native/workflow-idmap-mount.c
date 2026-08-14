@@ -42,8 +42,8 @@
 
 #define STORAGE_UID 1000U
 #define STORAGE_GID 1000U
-#define WRITER_UID 2000U
-#define WRITER_GID 2000U
+#define PUBLISHER_UID 2000U
+#define PUBLISHER_GID 2000U
 
 struct physical_authority {
 	uint8_t filesystem_uuid[BTRFS_FSID_SIZE];
@@ -465,13 +465,13 @@ static int validate_view(
 			? source_status.stx_uid
 			: provider || inventory || workspace ||
 				  workspace_read_only
-				? STORAGE_UID : WRITER_UID;
+				? STORAGE_UID : PUBLISHER_UID;
 	const gid_t expected_gid =
 		source_status.stx_gid == 0
 			? source_status.stx_gid
 			: provider || inventory || workspace ||
 				  workspace_read_only
-				? STORAGE_GID : WRITER_GID;
+				? STORAGE_GID : PUBLISHER_GID;
 	const bool expected_read_only =
 		provider || inventory || workspace_read_only ||
 		strcmp(role, "proposal") == 0;
@@ -682,11 +682,11 @@ static int graft_or_inspect(int argc, char **argv, bool create)
 		const uid_t view_uid =
 			provider || inventory || workspace ||
 				workspace_read_only
-				? STORAGE_UID : WRITER_UID;
+				? STORAGE_UID : PUBLISHER_UID;
 		const gid_t view_gid =
 			provider || inventory || workspace ||
 				workspace_read_only
-				? STORAGE_GID : WRITER_GID;
+				? STORAGE_GID : PUBLISHER_GID;
 		failure_stage = "graft-user-namespace";
 		const int userns = user_namespace(
 			view_uid, STORAGE_UID, view_gid, STORAGE_GID,
@@ -872,11 +872,11 @@ static int create_or_inspect(
 		const uid_t view_uid =
 			provider || inventory || workspace ||
 				workspace_read_only
-				? STORAGE_UID : WRITER_UID;
+				? STORAGE_UID : PUBLISHER_UID;
 		const gid_t view_gid =
 			provider || inventory || workspace ||
 				workspace_read_only
-				? STORAGE_GID : WRITER_GID;
+				? STORAGE_GID : PUBLISHER_GID;
 		const int userns = user_namespace(
 			view_uid, STORAGE_UID, view_gid, STORAGE_GID,
 			source_status.st_uid == 0 &&

@@ -150,6 +150,25 @@ export interface WorkflowRunStorageQuotaMemberRecord {
   retiredAt?: string;
 }
 
+export interface WorkflowRunStorageObservationRecord {
+  observationId: string;
+  runId: string;
+  filesystemUuid: string;
+  kind:
+    | "admission"
+    | "mutation"
+    | "checkpoint"
+    | "exceeded"
+    | "cleanup";
+  capacityBytes: string;
+  availableBytes: string;
+  requiredReserveBytes: string;
+  referencedBytes?: string;
+  exclusiveBytes?: string;
+  observationHash: string;
+  observedAt: string;
+}
+
 export interface WorkflowPresentationItemRecord {
   groupId: string;
   ordinal: number;
@@ -472,6 +491,29 @@ export interface WorkflowPhysicalWorkspaceCheckpointRecord {
   createdAt: string;
   checkpointHash: string;
   roots: WorkflowPhysicalWorkspaceCheckpointRootRecord[];
+}
+
+export interface WorkflowPhysicalWorkspaceCheckpointImportRootRecord {
+  ordinal: number;
+  semanticPath: string;
+  objectPath: string;
+  inspection: JsonObject;
+  authorityHash: string;
+  rootHash: string;
+}
+
+/** Cross-run authority for a target-owned immutable checkpoint derivative. */
+export interface WorkflowPhysicalWorkspaceCheckpointImportRecord {
+  checkpointId: string;
+  runId: string;
+  sourceRunId: string;
+  sourceCheckpointId: string;
+  sourceCheckpointHash: string;
+  sourceOperationId: string;
+  sourceScopePath: string;
+  sourceRoots: WorkflowPhysicalWorkspaceCheckpointImportRootRecord[];
+  importedAt: string;
+  importHash: string;
 }
 
 export interface WorkflowWorkspaceEdgeRecord {

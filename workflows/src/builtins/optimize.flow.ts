@@ -58,7 +58,7 @@ const ExperimentOutcome = s.object({
 });
 type ExperimentOutcome = Infer<typeof ExperimentOutcome>;
 
-const ProducerResult = s.object({
+const WorkflowResult = s.object({
   summary: s.string({ minLength: 1, maxLength: 8_000 }),
 });
 
@@ -73,7 +73,7 @@ const finalize = agent({
   profile: "builtin:implementer",
   access: "write",
   network: "research",
-  output: ProducerResult,
+  output: WorkflowResult,
 });
 
 interface ExperimentLedgerEntry {
@@ -108,10 +108,10 @@ export default workflow({
     })),
     maxIterations: s.optional(s.integer({ minimum: 1, maximum: 32 })),
   }),
-  output: ProducerResult,
+  output: WorkflowResult,
   concurrency: 1,
 
-  async run(flow, args): Promise<Infer<typeof ProducerResult>> {
+  async run(flow, args): Promise<Infer<typeof WorkflowResult>> {
     const sampling = args.sampling ?? { warmups: 0, samples: 1 };
     const baseline = await flow.measureProposal(
       args.evaluator,

@@ -71,8 +71,6 @@ export const PROPOSAL_LIVE_APPLY_POLICY = deepFreezeJson({
     conflictPreservationRate: 1,
     unaccountedSelectedPaths: 0,
     duplicateSettlementCount: 0,
-    initialReceiverPromptBytesMaximum: 64 * 1024,
-    receiverSemanticCallsMaximum: 2_048,
     inventoryStreamBytesMaximum: 256 * 1024 * 1024,
     userVisibleMutationHandoffs: 1,
   },

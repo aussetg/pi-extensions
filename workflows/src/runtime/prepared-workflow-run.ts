@@ -72,6 +72,9 @@ import {
 import {
   verifyAgentResourceCapsule,
 } from "../agents/resource-capsule.js";
+import type {
+  WorkflowReplayBinding,
+} from "./workflow-run-materializer.js";
 import {
   WORKFLOW_STORAGE_POLICY_HASH,
 } from "../workspaces/storage-policy.js";
@@ -85,12 +88,6 @@ const SEALED_PROPOSAL_RUNTIME =
   }).PI_WORKFLOW_SEALED_PROPOSAL_RUNTIME === true;
 const WORKFLOW_AGENT_UID = 1_000;
 const WORKFLOW_AGENT_GID = 1_000;
-
-export interface WorkflowReplayBinding {
-  sourceRunId: string;
-  sourceRunDir: string;
-  fresh: boolean;
-}
 
 /** Reconstruct exact snapshotted authority and execute one prepared run. */
 export async function executePreparedWorkflowRun(
@@ -121,8 +118,23 @@ export async function executePreparedWorkflowRun(
       ? normalizeWorkflowProposalRunContext(value)
       : undefined),
   ]);
-  if (replayBinding && Object.keys(replayBinding).sort().join(",") !== "fresh,sourceRunDir,sourceRunId") {
-    throw new Error("Prepared workflow replay binding has unexpected fields");
+  if (replayBinding) {
+    const fields = Object.keys(replayBinding).sort().join(",");
+    if (
+      typeof replayBinding.fresh !== "boolean"
+      || typeof replayBinding.sourceRunId !== "string"
+      || typeof replayBinding.sourceRunDir !== "string"
+      || (
+        replayBinding.fresh
+          ? fields !== "fresh,sourceRunDir,sourceRunId"
+          : fields !== "boundaryHash,checkpointHash,checkpointId,fresh,sourceRunDir,sourceRunId"
+            || typeof replayBinding.checkpointId !== "string"
+            || typeof replayBinding.checkpointHash !== "string"
+            || typeof replayBinding.boundaryHash !== "string"
+      )
+    ) {
+      throw new Error("Prepared workflow replay binding has unexpected fields");
+    }
   }
   const workflow = proposalNative || SEALED_PROPOSAL_RUNTIME
     ? reviewedWorkflowFromInvocationSnapshot(snapshot)
@@ -689,10 +701,19 @@ export async function executePreparedWorkflowRun(
       if (replayBinding.sourceRunId !== path.basename(replayBinding.sourceRunDir)) {
         throw new Error("Prepared workflow replay binding is invalid");
       }
+      if (!workspaceGraph) {
+        throw new Error(
+          "Checkpoint replay requires a physical workspace graph",
+        );
+      }
       replay = await WorkflowCausalReplay.open({
         targetRunDir: runDir,
         target: database,
         sourceRunDir: replayBinding.sourceRunDir,
+        sourceCheckpointId: replayBinding.checkpointId,
+        sourceCheckpointHash: replayBinding.checkpointHash,
+        sourceBoundaryHash: replayBinding.boundaryHash,
+        workspaces: workspaceGraph,
       });
     }
     return await new WorkflowExecutableRuntime({
@@ -739,6 +760,10 @@ export async function executePreparedWorkflowRun(
                 kind: "parallel" | "map";
                 signal: AbortSignal;
               }) => {
+                await replay?.prepareStructure({
+                  operation,
+                  signal: structureSignal,
+                });
                 await workspaceGraph!.fork({
                   operationId: operation.operationId,
                   parentScopeId: parentScope.scopeId,
@@ -782,6 +807,11 @@ export async function executePreparedWorkflowRun(
                 scope: import("../persistence/run-database-types.js").WorkflowScopeRecord;
                 signal: AbortSignal;
               }) => {
+                await replay?.prepareLaneTerminal({
+                  operation,
+                  scope,
+                  signal: structureSignal,
+                });
                 await workspaceGraph!.checkpoint({
                   operationId: `${operation.operationId}:lane-${
                     scope.scopeId.slice("scope_".length)

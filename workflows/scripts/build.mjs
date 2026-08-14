@@ -25,6 +25,7 @@ const piExtensionLoader = path.join(
   "loader.js",
 );
 
+await removeStaleBuildTrees();
 await fs.promises.rm(temporary, { recursive: true, force: true });
 await fs.promises.mkdir(temporary, { recursive: true });
 
@@ -718,7 +719,7 @@ try {
       format: "pi-workflow-privileged-launch-native",
       formatVersion: 1,
       productionAdmission: false,
-      protocol: "launch-v1-or-storage-v1-run-id-only",
+      protocol: "launch-v1-storage-v1-or-delete-v1-run-id-only",
       peer: { uid: 1000, gid: 1000 },
       coordinator: {
         uid: 1000,
@@ -1419,6 +1420,17 @@ async function sha256File(file) {
   return `sha256:${hash.digest("hex")}`;
 }
 
+async function removeStaleBuildTrees() {
+  for (const entry of await fs.promises.readdir(root, {
+    withFileTypes: true,
+  })) {
+    if (!/^\.dist-[0-9]+$/u.test(entry.name)) continue;
+    await fs.promises.rm(path.join(root, entry.name), {
+      recursive: true,
+      force: true,
+    });
+  }
+}
 
 async function releaseSourceHash() {
   const inputs = [

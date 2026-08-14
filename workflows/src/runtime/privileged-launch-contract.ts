@@ -4,9 +4,9 @@ import type {
 
 const RUN_ID = /^flow_[a-f0-9]{32}$/u;
 const REQUEST =
-  /^(launch-v1|storage-v1) (flow_[a-f0-9]{32})\n$/u;
+  /^(delete-v1|launch-v1|storage-v1) (flow_[a-f0-9]{32})\n$/u;
 const SUCCESS_RESPONSE =
-  /^ok-v1 (started|already-active|storage-admitted)\n$/u;
+  /^ok-v1 (started|already-active|storage-admitted|evidence-deleted)\n$/u;
 const ERROR_RESPONSE = /^error-v1 ([a-z][a-z-]{0,47})\n$/u;
 const MAXIMUM_RESPONSE_BYTES = 64;
 
@@ -24,7 +24,7 @@ export type WorkflowPrivilegedLaunchErrorCode =
   typeof WORKFLOW_PRIVILEGED_LAUNCH_ERROR_CODES[number];
 
 export interface WorkflowPrivilegedLaunchRequest {
-  operation: "launch" | "storage";
+  operation: "delete" | "launch" | "storage";
   runId: string;
 }
 
@@ -33,7 +33,8 @@ export type WorkflowPrivilegedLaunchResponse =
       status:
         | "started"
         | "already-active"
-        | "storage-admitted";
+        | "storage-admitted"
+        | "evidence-deleted";
     }
   | {
       status: "rejected";
@@ -41,7 +42,7 @@ export type WorkflowPrivilegedLaunchResponse =
     };
 
 /**
- * The privileged transport has one operation and one caller-selected value.
+ * The privileged transport has one caller-selected value: an exact run ID.
  * Implementations must exchange these exact bytes over the protected socket.
  */
 export interface WorkflowPrivilegedLaunchTransport {
@@ -75,6 +76,13 @@ export function encodeWorkflowPrivilegedStorageRequest(
   return Buffer.from(`storage-v1 ${runId}\n`, "ascii");
 }
 
+export function encodeWorkflowPrivilegedDeleteRequest(
+  runId: string,
+): Uint8Array {
+  assertExactWorkflowRunId(runId);
+  return Buffer.from(`delete-v1 ${runId}\n`, "ascii");
+}
+
 export function parseWorkflowPrivilegedLaunchRequest(
   bytes: Uint8Array,
 ): WorkflowPrivilegedLaunchRequest {
@@ -92,7 +100,11 @@ export function parseWorkflowPrivilegedLaunchRequest(
     throw new TypeError("Invalid privileged launch request");
   }
   return Object.freeze({
-    operation: match[1] === "launch-v1" ? "launch" : "storage",
+    operation: match[1] === "launch-v1"
+      ? "launch"
+      : match[1] === "storage-v1"
+        ? "storage"
+        : "delete",
     runId: match[2],
   });
 }
@@ -102,7 +114,8 @@ export function encodeWorkflowPrivilegedLaunchResponse(
 ): Uint8Array {
   if (response.status === "started"
     || response.status === "already-active"
-    || response.status === "storage-admitted") {
+    || response.status === "storage-admitted"
+    || response.status === "evidence-deleted") {
     return Buffer.from(`ok-v1 ${response.status}\n`, "ascii");
   }
   if (response.status !== "rejected"
@@ -123,7 +136,8 @@ export function parseWorkflowPrivilegedLaunchResponse(
   const success = SUCCESS_RESPONSE.exec(source);
   if (success?.[1] === "started"
     || success?.[1] === "already-active"
-    || success?.[1] === "storage-admitted") {
+    || success?.[1] === "storage-admitted"
+    || success?.[1] === "evidence-deleted") {
     return Object.freeze({ status: success[1] });
   }
   const rejected = ERROR_RESPONSE.exec(source);

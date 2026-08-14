@@ -556,19 +556,16 @@ export class WorkflowAgentEffectAdapter implements WorkflowSemanticEffectAdapter
         descriptorHash: descriptor.identity.definitionHash,
         bindingHash: binding.hash,
         prompt,
-        workspace: this.options.launchAuthority.launchAuthority(),
       }, limits()),
     };
   }
 }
 
 export function workflowAgentReplayPolicy(
-  descriptor: WorkflowAgentDescriptor,
+  _descriptor: WorkflowAgentDescriptor,
   _binding: WorkflowStaticEffectBinding,
 ): "immutable" | "never" {
-  return descriptor.access === "write"
-    ? "never"
-    : "immutable";
+  return "immutable";
 }
 
 interface CommandInput {
@@ -726,7 +723,6 @@ export class WorkflowCommandEffectAdapter implements WorkflowSemanticEffectAdapt
         descriptorHash: descriptor.identity.definitionHash,
         bindingHash: binding.hash,
         args,
-        workspace: this.options.launchAuthority.launchAuthority(),
       }, limits()),
     };
   }
@@ -748,7 +744,7 @@ export class WorkflowAskEffectAdapter implements WorkflowSemanticEffectAdapter {
   journalIdentity(
     context: WorkflowEffectAdapterContext & { operation: WorkflowOperationRecord },
   ): WorkflowEffectIdentity {
-    return identity("ask", context.semanticInput, "host-effect", "never");
+    return identity("ask", context.semanticInput, "host-effect", "immutable");
   }
 
   async execute(

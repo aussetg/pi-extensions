@@ -157,14 +157,17 @@ export function normalizeStorageError(
   return error;
 }
 
-export async function assertWorkflowStorageReserve(
-  target: string,
-  kind: "admission" | "mutation",
-): Promise<{
+export interface WorkflowStorageReserveObservation {
   capacityBytes: string;
   availableBytes: string;
   requiredBytes: string;
-}> {
+  exhausted: boolean;
+}
+
+export async function inspectWorkflowStorageReserve(
+  target: string,
+  kind: "admission" | "mutation",
+): Promise<WorkflowStorageReserveObservation> {
   const status = await import("node:fs").then(({ promises }) =>
     promises.statfs(target, { bigint: true }));
   const capacity = status.blocks * status.bsize;
@@ -174,15 +177,27 @@ export async function assertWorkflowStorageReserve(
       ? WORKFLOW_STORAGE_POLICY.filesystem.admissionReserveBytes
       : WORKFLOW_STORAGE_POLICY.filesystem.emergencyReserveBytes,
   );
-  if (available < required) {
-    throw new WorkflowStorageExhaustionError(
-      "filesystem-reserve",
-      `Workflow storage reserve is unavailable: ${available} < ${required} bytes`,
-    );
-  }
   return {
     capacityBytes: capacity.toString(),
     availableBytes: available.toString(),
     requiredBytes: required.toString(),
+    exhausted: available < required,
+  };
+}
+
+export async function assertWorkflowStorageReserve(
+  target: string,
+  kind: "admission" | "mutation",
+): Promise<Omit<WorkflowStorageReserveObservation, "exhausted">> {
+  const observation = await inspectWorkflowStorageReserve(target, kind);
+  if (observation.exhausted) {
+    throw new WorkflowStorageExhaustionError(
+      "filesystem-reserve",
+      `Workflow storage reserve is unavailable: ${observation.availableBytes} < ${observation.requiredBytes} bytes`,
+    );
+  }
+  const { exhausted: _exhausted, ...reserve } = observation;
+  return {
+    ...reserve,
   };
 }

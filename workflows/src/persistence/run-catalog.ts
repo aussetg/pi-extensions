@@ -90,24 +90,38 @@ export class WorkflowRunCatalog {
 
   async delete(runId: string): Promise<void> {
     if (!RUN_ID.test(runId)) throw new TypeError("Invalid workflow run id");
+    await this.assertNotRetained(runId);
     const target = workflowRunPaths(this.root, runId).root;
-    const reader = WorkflowRunDatabaseReader.open(
-      workflowRunPaths(this.root, runId).database,
-    );
-    try {
-      if (reader.listSubvolumeObjects().some(object =>
-        object.lifecycle !== "deleted")) {
-        throw new Error(
-          "Native Btrfs workflow deletion requires the subvolume deletion broker",
-        );
-      }
-    } finally {
-      reader.close();
-    }
     const quarantine = path.join(this.root, `.deleting-${runId}-${crypto.randomUUID()}`);
     await fs.promises.rename(target, quarantine);
     await makeRemovable(quarantine);
     await fs.promises.rm(quarantine, { recursive: true, force: false });
+  }
+
+  async assertNotRetained(runId: string): Promise<void> {
+    if (!RUN_ID.test(runId)) throw new TypeError("Invalid workflow run id");
+    for (const entry of await this.list()) {
+      if (entry.runId === runId) continue;
+      const replayPath = path.join(entry.paths.context, "replay.json");
+      let replay: unknown;
+      try {
+        replay = JSON.parse(await fs.promises.readFile(replayPath, "utf8"));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
+      }
+      if (
+        replay
+        && typeof replay === "object"
+        && !Array.isArray(replay)
+        && (replay as Record<string, unknown>).fresh === false
+        && (replay as Record<string, unknown>).sourceRunId === runId
+      ) {
+        throw new Error(
+          `Workflow run ${runId} is retained by replay ${entry.runId}`,
+        );
+      }
+    }
   }
 }
 

@@ -31,10 +31,22 @@ import {
 } from "./privileged-physical-broker.js";
 import {
   reconcileWorkflowProposalTerminalCleanupCatalog,
+  readWorkflowProposalFailedCleanup,
+  readWorkflowProposalTerminalCleanup,
 } from "./proposal-terminal-cleanup.js";
 import {
   WorkflowRunDatabase,
+  WorkflowRunDatabaseReader,
 } from "../persistence/run-database.js";
+import {
+  readWorkflowPrivilegedSourceSnapshot,
+} from "./privileged-physical-broker.js";
+import {
+  WorkflowPrivilegedPhysicalClient,
+} from "./privileged-physical-client.js";
+import type {
+  BtrfsSubvolumeInspection,
+} from "../workspaces/btrfs-native.js";
 
 type PrivilegedLaunchStage =
   | "runtime-custody"
@@ -55,6 +67,167 @@ type PrivilegedLaunchStage =
   | "coordinator-start";
 
 const terminalCleanupMonitors = new Map<string, Promise<void>>();
+
+export async function deleteWorkflowPrivilegedProposalEvidence(
+  runId: string,
+  options: {
+    policy?: WorkflowPrivilegedLaunchPolicy;
+    release?: VerifiedWorkflowRelease;
+    systemdManagerPath?: string;
+  } = {},
+): Promise<WorkflowPrivilegedLaunchResponse> {
+  const policy = options.policy
+    ?? workflowPrivilegedLaunchPolicyFromEnvironment();
+  const release = options.release
+    ?? await verifyInstalledWorkflowRelease(
+      policy.releaseRoot,
+      policy.releaseHash,
+      policy.releaseAttestationPath,
+      { requireRootOwnership: true },
+    );
+  const state = await inspectPrivilegedCoordinatorSystemUnit(
+    runId,
+    options.systemdManagerPath
+      ?? "/usr/lib/pi-workflows/launcher/workflow-systemd-manager-worker",
+  );
+  if (active(state.activeState)) {
+    throw new WorkflowPrivilegedRunBindingError(
+      "launch-failed",
+      `Privileged workflow ${runId} is still active`,
+    );
+  }
+  await assertNoPrivilegedReplayReferences(policy.runRoot, runId);
+  const runDir = path.join(policy.runRoot, runId);
+  const database = WorkflowRunDatabaseReader.open(
+    path.join(runDir, "run.sqlite"),
+  );
+  try {
+    const run = database.readRun();
+    if (
+      run.runId !== runId
+      || !["completed", "failed", "stopped"].includes(run.status)
+    ) {
+      throw new WorkflowPrivilegedRunBindingError(
+        "run-invalid",
+        "Privileged evidence deletion requires a terminal run",
+      );
+    }
+    const terminalObjects = run.status === "completed"
+      ? (await readWorkflowProposalTerminalCleanup(
+          policy.bindingRoot,
+          runId,
+        )).evidence.objects
+      : (await readWorkflowProposalFailedCleanup(
+          policy.bindingRoot,
+          runId,
+        )).intent.objects;
+    const source = await readWorkflowPrivilegedSourceSnapshot(
+      policy.bindingRoot,
+      runId,
+    );
+    const expected = new Set(terminalObjects
+      .filter(object => object.role === "S")
+      .map(object => `${object.semanticRoot}\u0000${object.objectId}`));
+    const checkpoints = database.listPhysicalWorkspaceCheckpoints();
+    const actual = new Set(checkpoints.flatMap(checkpoint =>
+      checkpoint.roots.map(root =>
+        `${root.semanticPath}\u0000${checkpoint.objectId}`)));
+    if (
+      expected.size !== actual.size
+      || [...expected].some(key => !actual.has(key))
+    ) {
+      throw new Error(
+        "Privileged evidence deletion changed checkpoint coverage",
+      );
+    }
+    const physical = await WorkflowPrivilegedPhysicalClient.open(
+      release.root,
+    );
+    for (const checkpoint of checkpoints) {
+      for (const root of checkpoint.roots) {
+        const target = root.objectPath;
+        if (!await pathExists(target)) continue;
+        await physical.retireSubvolume({
+          parent: root.objectParent,
+          objectId: checkpoint.objectId,
+          inspection:
+            root.inspection as unknown as BtrfsSubvolumeInspection,
+        });
+      }
+    }
+    if (run.status === "completed") {
+      for (const quota of source.quotas) {
+        await physical.removeRunQuota({
+          root: quota.storeRoot,
+          runId,
+          filesystemUuid: quota.filesystemUuid,
+          metadataUuid: quota.metadataUuid,
+        });
+      }
+    }
+    const storage = [{
+      root: path.join(source.storeRoot, "runs", runId),
+      stop: path.join(source.storeRoot, "runs"),
+    }, ...source.auxiliaryRoots.map(root => ({
+      root: root.storageRoot,
+      stop: path.join(root.storeRoot, "runs"),
+    }))].sort((left, right) =>
+      right.root.length - left.root.length);
+    for (const entry of storage) {
+      await removeEmptyRootDirectory(path.join(entry.root, "receipts"));
+      await removeEmptyRootDirectory(path.join(entry.root, "trees"));
+      let current = entry.root;
+      while (
+        current !== entry.stop
+        && current.startsWith(`${entry.stop}${path.sep}`)
+      ) {
+        await removeEmptyRootDirectory(current);
+        current = path.dirname(current);
+      }
+    }
+    for (const target of [
+      path.join(policy.bindingRoot, `${runId}.terminal-files`),
+      path.join(
+        policy.bindingRoot,
+        `${runId}.terminal-cleanup.json`,
+      ),
+      path.join(
+        policy.bindingRoot,
+        `${runId}.terminal-evidence.json`,
+      ),
+      path.join(
+        policy.bindingRoot,
+        `${runId}.failed-cleanup.json`,
+      ),
+      path.join(
+        policy.bindingRoot,
+        `${runId}.failed-cleanup-intent.json`,
+      ),
+      path.join(
+        policy.bindingRoot,
+        `${runId}.source-snapshot.json`,
+      ),
+      path.join(policy.bindingRoot, `${runId}.json`),
+    ]) {
+      await fs.promises.rm(target, {
+        recursive: true,
+        force: true,
+      });
+    }
+    const bindingRoot = await fs.promises.open(
+      policy.bindingRoot,
+      "r",
+    );
+    try {
+      await bindingRoot.sync();
+    } finally {
+      await bindingRoot.close();
+    }
+    return { status: "evidence-deleted" };
+  } finally {
+    database.close();
+  }
+}
 
 export async function launchWorkflowPrivilegedProposalCoordinator(
   runId: string,
@@ -344,10 +517,15 @@ export async function workflowPrivilegedBrokerMain(): Promise<number> {
             request.runId,
             { policy, release, physical },
           )
-        : await admitWorkflowOrdinaryStorage(
-            request.runId,
-            { policy, release, physical },
-          ).then(() => ({ status: "storage-admitted" as const }));
+        : request.operation === "storage"
+          ? await admitWorkflowOrdinaryStorage(
+              request.runId,
+              { policy, release, physical },
+            ).then(() => ({ status: "storage-admitted" as const }))
+          : await deleteWorkflowPrivilegedProposalEvidence(
+              request.runId,
+              { policy, release },
+            );
     } catch (error) {
       process.stderr.write(
         `Privileged workflow launch rejected: ${
@@ -425,6 +603,68 @@ function active(value: string): boolean {
   return ["active", "activating", "deactivating", "reloading"].includes(
     value,
   );
+}
+
+async function removeEmptyRootDirectory(target: string): Promise<void> {
+  let status: fs.Stats;
+  try {
+    status = await fs.promises.lstat(target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  if (!status.isDirectory() || status.isSymbolicLink()) {
+    throw new Error(`Privileged evidence directory is unsafe: ${target}`);
+  }
+  await fs.promises.rmdir(target);
+}
+
+async function pathExists(target: string): Promise<boolean> {
+  try {
+    await fs.promises.lstat(target);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+async function assertNoPrivilegedReplayReferences(
+  runRoot: string,
+  sourceRunId: string,
+): Promise<void> {
+  const names = await fs.promises.readdir(runRoot);
+  for (const name of names) {
+    if (
+      name === sourceRunId
+      || !/^flow_[a-f0-9]{32}$/u.test(name)
+    ) {
+      continue;
+    }
+    const target = path.join(
+      runRoot,
+      name,
+      "context",
+      "replay.json",
+    );
+    let source: string;
+    try {
+      source = await fs.promises.readFile(target, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    const replay = JSON.parse(source) as Record<string, unknown>;
+    if (
+      replay.fresh === false
+      && replay.sourceRunId === sourceRunId
+    ) {
+      throw new WorkflowPrivilegedRunBindingError(
+        "run-not-admitted",
+        `Workflow ${sourceRunId} is retained by replay ${name}`,
+      );
+    }
+  }
 }
 
 function launchTiming(runId: string): {

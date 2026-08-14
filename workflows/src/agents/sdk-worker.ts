@@ -199,7 +199,6 @@ export async function runSdkAgentWorker(
       capsuleHash: request.resources.capsuleHash,
       systemPrompt: buildSystemPrompt(request),
     });
-    const initialToolNames = workerInitialToolNames(request);
     const admittedToolNames = workerAdmittedToolNames(
       request,
       resourceLoader,
@@ -265,7 +264,7 @@ export async function runSdkAgentWorker(
         "Pi SDK changed the exact capsule extension count",
       );
     }
-    session.setActiveToolsByName(initialToolNames);
+    session.setActiveToolsByName(admittedToolNames);
     await session.bindExtensions?.({
       mode: "print",
       onError: reportExtensionRuntimeError,
@@ -993,13 +992,13 @@ function assertAdmittedActiveTools(
   const active = [...session.getActiveToolNames()].sort();
   const admittedNames = new Set(admitted);
   const unexpected = active.filter(name => !admittedNames.has(name));
-  const missingTerminal = TERMINAL_TOOL_NAMES.filter(name =>
+  const missing = admitted.filter(name =>
     !active.includes(name));
-  if (unexpected.length > 0 || missingTerminal.length > 0) {
+  if (unexpected.length > 0 || missing.length > 0) {
     throw new Error(
       unexpected.length > 0
         ? `Pi SDK activated unadmitted tools: ${unexpected.join(", ")}`
-        : `Pi SDK deactivated terminal tools: ${missingTerminal.join(", ")}`,
+        : `Pi SDK deactivated admitted tools: ${missing.join(", ")}`,
     );
   }
   if (active.some(name => RESERVED_WORKER_EXTENSION_TOOLS.has(name))) {

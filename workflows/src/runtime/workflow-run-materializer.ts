@@ -58,11 +58,18 @@ import {
   readAgentResourceCapsuleManifest,
 } from "../agents/resource-capsule.js";
 
-export interface WorkflowReplayBinding {
+export type WorkflowReplayBinding = {
   sourceRunId: string;
   sourceRunDir: string;
-  fresh: boolean;
-}
+} & (
+  | { fresh: true }
+  | {
+      fresh: false;
+      checkpointId: string;
+      checkpointHash: string;
+      boundaryHash: string;
+    }
+);
 
 export interface MaterializeWorkflowRunOptions {
   catalog: WorkflowRunCatalog;

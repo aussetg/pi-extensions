@@ -8,6 +8,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 
 #define LISTEN_FD 3
 #define MAXIMUM_REQUEST_BYTES (64U * 1024U)
@@ -28,6 +29,8 @@
 #define SYSTEMD_WORKER_PATH \
 	"/usr/lib/pi-workflows/launcher/workflow-systemd-manager-worker"
 #define MAXIMUM_DESCRIPTORS 8U
+#define QUOTA_REMOVAL_ATTEMPTS 300U
+#define QUOTA_REMOVAL_RETRY_NANOSECONDS 100000000L
 
 struct retirement_request {
 	char *name;
@@ -369,6 +372,25 @@ static int wait_for_quota(
 	int root_fd, const struct quota_request *request,
 	struct quota_observation *observation)
 {
+	if (request->operation == QUOTA_REMOVE) {
+		for (unsigned int attempt = 0;
+		     attempt < QUOTA_REMOVAL_ATTEMPTS; attempt++) {
+			const int error = apply_quota(
+				root_fd, request, observation);
+			if (error != EBUSY)
+				return error;
+			if (ioctl(root_fd, BTRFS_IOC_SYNC) < 0)
+				return errno;
+			struct timespec delay = {
+				.tv_nsec =
+					QUOTA_REMOVAL_RETRY_NANOSECONDS,
+			};
+			while (nanosleep(&delay, &delay) < 0)
+				if (errno != EINTR)
+					return errno;
+		}
+		return EBUSY;
+	}
 	const int error = apply_quota(
 		root_fd, request, observation);
 	if (!retryable_quota_observation(request, error))

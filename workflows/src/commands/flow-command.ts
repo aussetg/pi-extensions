@@ -155,12 +155,21 @@ export async function routeFlowCommand(
     }
     case "replay":
     case "fresh-run": {
-      const result = await workflows.replay({
-        sourceRunRef: command.sourceRunRef,
-        ...(command.args ? { args: command.args as JsonObject } : {}),
-        mode: command.mode,
-        fresh: command.action === "fresh-run",
-      }, authority(ctx), ctx);
+      const input = command.action === "fresh-run"
+        ? {
+            sourceRunRef: command.sourceRunRef,
+            ...(command.args ? { args: command.args as JsonObject } : {}),
+            mode: command.mode,
+            fresh: true as const,
+          }
+        : {
+            sourceRunRef: command.sourceRunRef,
+            ...(command.args ? { args: command.args as JsonObject } : {}),
+            mode: command.mode,
+            fresh: false as const,
+            checkpointId: command.checkpointId,
+          };
+      const result = await workflows.replay(input, authority(ctx), ctx);
       return runEnvelope(`flow-${command.action}`, result.summary, await workflows.open(result.runId, ctx), result.result);
     }
     case "status": {

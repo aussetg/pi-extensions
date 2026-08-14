@@ -39,6 +39,15 @@ export interface WorkflowDeletionChallenge {
   token: string;
 }
 
+export type WorkflowNamedReplayInput = {
+  sourceRunRef: string;
+  args?: JsonObject;
+  mode: "await" | "async";
+} & (
+  | { fresh: true }
+  | { fresh: false; checkpointId: string }
+);
+
 export interface WorkflowNamedClient {
   readonly registry: WorkflowRegistry;
   bindContext(ctx: ExtensionContext): void;
@@ -50,7 +59,7 @@ export interface WorkflowNamedClient {
       onStarted?: (summary: WorkflowRunSummary) => void | Promise<void>;
       onUpdate?: (summary: WorkflowRunSummary) => void | Promise<void>;
     }): Promise<WorkflowNamedResult>;
-  replay(input: { sourceRunRef: string; args?: JsonObject; mode: "await" | "async"; fresh: boolean }, authority: "model" | "user" | "rpc", ctx: ExtensionContext): Promise<WorkflowNamedResult>;
+  replay(input: WorkflowNamedReplayInput, authority: "model" | "user" | "rpc", ctx: ExtensionContext): Promise<WorkflowNamedResult>;
   list(ctx: ExtensionContext): Promise<WorkflowRunSummary[]>;
   open(runRef: string, ctx: ExtensionContext): Promise<WorkflowRunProjection>;
   inspectPage(runRef: string, kind: WorkflowInspectorPageKind, options: { cursor?: string; limit?: number }, ctx: ExtensionContext): Promise<WorkflowInspectorPage>;

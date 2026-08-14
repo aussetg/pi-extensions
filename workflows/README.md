@@ -66,6 +66,10 @@ qgroup authority still fails closed when quota support is present.
 Quota availability does not change the filesystem reserve and inspection
 bounds. Launch retains a 5 GiB admission reserve, mutation retains a 1 GiB
 emergency reserve, and `EDQUOT` or `ENOSPC` never advances semantic state.
+Admission, mutation, checkpoint, exhaustion, and cleanup observations are
+durable. Member retirement and qgroup removal use explicit recoverable states,
+so interruption cannot silently reactivate exhausted authority or forget a
+partially completed cleanup.
 
 Checkpoint inspection is independently bounded to 512 MiB per file, 4 GiB
 aggregate logical bytes, 100,000 entries, 10,000 changed paths, depth 128,
@@ -480,25 +484,49 @@ Same-run recovery re-executes exact admitted workflow code and consumes
 settled calls from durable state. Cross-run replay is explicit:
 
 ```text
-/flow replay SOURCE_RUN
-/flow replay SOURCE_RUN --args '{"question":"revised input"}'
+/flow replay SOURCE_RUN --checkpoint CHECKPOINT_ID
+/flow replay SOURCE_RUN --checkpoint CHECKPOINT_ID --args '{"question":"revised input"}'
 /flow fresh-run SOURCE_RUN
 ```
 
-Replay is conservative, lane-local, and prefix-only. Changed source, input,
-resources, artifacts, workspace authority, causal ancestry, or joins stop
-reuse at the affected prefix. Writable agent calls are never replayed across
-runs; eligible read-only calls can reuse immutable results.
+The source run must be completed. Use `/flow open SOURCE_RUN` to inspect
+completed operation checkpoint IDs.
 
-Terminal evidence remains until explicit deletion:
+The selected checkpoint is the last completed operation eligible for reuse.
+A branch-lane checkpoint cannot be selected by itself. Selecting a completed
+structural operation binds its fork checkpoint and every successful lane's
+terminal checkpoint as one closed boundary.
+
+Replay is exact and prefix-only. The runtime remints every source checkpoint
+as target-owned Btrfs authority, imports agent attempts, handoffs, evidence,
+transcripts, and artifacts, and does not launch effects inside the selected
+closed prefix. Writable and read-only agent calls follow the same rule.
+
+At the selected boundary, the host derives a fresh mutable root workspace from
+the imported immutable checkpoint. Primary and auxiliary roots move together,
+and SQLite records the recoverable replacement plus a `replay` graph edge.
+Calls after the boundary execute fresh against that W.
+
+Any changed input, resource binding, operation identity, causal ancestry,
+artifact, checkpoint authority, or structural join inside the selected prefix
+rejects the replay. It never silently executes an earlier call fresh against
+a later checkpoint.
+
+Terminal settlement retires mutable authority but retains immutable
+checkpoints and their quota charge until explicit deletion:
 
 ```text
 /flow delete RUN
 ```
 
-Deletion requires a terminal run, inactive coordinator, and exact human
-confirmation. Back up evidence that matters before deleting a run or
-rebuilding storage. There are no compatibility migrations for old schemas.
+Deletion requires a terminal run, inactive coordinator, no retained replay
+that references the source, and exact human confirmation. It retires retained
+checkpoint subvolumes and removes their run qgroups and privileged evidence.
+Failed and stopped proposal runs use a separate root-owned cleanup intent.
+They retire every discovered Q/W/S/R/P/C/F object, remove run qgroups, and
+retain a hashed cleanup receipt for explicit deletion. Back up evidence that
+matters before deleting a run or rebuilding storage. There are no
+compatibility migrations for old schemas.
 See [ORCHESTRATION.md](ORCHESTRATION.md#durability-and-replay) and
 [WORKSPACE.md](WORKSPACE.md#terminal-evidence-and-cleanup).
 
@@ -510,16 +538,36 @@ Run builds sequentially because concurrent builds share `dist/`:
 npm run build
 npm run typecheck
 npm run typecheck:flows
-npm run typecheck:conformance
 npm run test:unit -- --no-file-parallelism
-npm run test:conformance
 npm run test:production
 npm run test:source-audit
 npm run test:schedule-systemd
 git diff --check
 ```
 
-`npm run check` runs the main static, production, schedule-systemd, unit, and
-conformance gates. Kernel-level proposal acceptance additionally belongs in
+`npm run check` runs the static, production, source-audit, schedule-systemd,
+and unit gates. These gates validate replay contracts and recovery state
+machines but do not prove cross-run Btrfs replay on this host. Kernel-level
+proposal acceptance additionally belongs in
 the isolated Linux validation environment. It must finish with disposable
 runs, mounts, stores, releases, credentials, and network access removed.
+The destructive quota probe is separate from `npm run check`:
+
+```fish
+sudo --preserve-env=PI_WORKFLOW_PRIVILEGED_ADMISSION,PI_WORKFLOW_QUOTA_SCRATCH_ROOT \
+  npm run test:disposable-host-quota
+```
+
+It requires `PI_WORKFLOW_PRIVILEGED_ADMISSION=disposable-host`, root, an
+installed physical broker and Btrfs worker that exactly match the built
+release, and about 7 GiB of disposable scratch space. Set
+`PI_WORKFLOW_QUOTA_SCRATCH_ROOT` to a large disposable filesystem when `/tmp`
+is too small.
+
+The probe uses the built quota, snapshot, and deletion clients through the
+installed privileged broker. It proves deterministic 4 GiB qgroup admission,
+snapshot inheritance across Q/W/S/R/P/C/F, retained-S charging, independent
+auxiliary filesystem authority, aggregate kernel `EDQUOT`, quota-free
+`ENOSPC`, broker-restart recovery, idempotent removal, rejection of a hostile
+pre-existing qgroup, and the quota-disabled `run-without-limit` path. It fails
+if a qgroup, subvolume, mount, or image leaks.

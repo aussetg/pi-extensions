@@ -5,6 +5,7 @@ import {
 } from "./coordinator-identity.js";
 import {
   encodeWorkflowPrivilegedStorageRequest,
+  encodeWorkflowPrivilegedDeleteRequest,
   parseWorkflowPrivilegedLaunchResponse,
 } from "./privileged-launch-contract.js";
 import type {
@@ -111,6 +112,33 @@ export async function admitWorkflowPrivilegedStorage(
   if (response.status !== "storage-admitted") {
     throw new Error(
       `Privileged workflow storage admission returned ${response.status}`,
+    );
+  }
+}
+
+export async function deleteWorkflowPrivilegedEvidence(
+  runId: string,
+  options: {
+    transport?: WorkflowPrivilegedLaunchTransport;
+  } = {},
+): Promise<void> {
+  const transport = options.transport
+    ?? new UnixWorkflowPrivilegedLaunchTransport();
+  const response = parseWorkflowPrivilegedLaunchResponse(
+    await transport.exchange(
+      encodeWorkflowPrivilegedDeleteRequest(runId),
+    ),
+  );
+  if (response.status === "rejected") {
+    throw new Error(
+      `Privileged workflow evidence deletion rejected ${runId}: ${
+        response.code
+      }`,
+    );
+  }
+  if (response.status !== "evidence-deleted") {
+    throw new Error(
+      `Privileged workflow evidence deletion returned ${response.status}`,
     );
   }
 }

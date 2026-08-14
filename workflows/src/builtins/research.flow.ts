@@ -98,8 +98,13 @@ export default workflow({
     });
 
     const review = await flow.agent(critiqueReport, {
+      title: "Review research report",
       prompt: [
-        "Adversarially check the draft against the mounted incoming findings.",
+        `Research goal: ${question}`,
+        `Draft answer: ${draft.output.answer}`,
+        "The report under review is the complete output of the immediately preceding “Synthesize report” agent. It is mounted as incoming evidence.",
+        "Review only whether that report answers the research goal and whether its claims are supported by the mounted research findings.",
+        "Do not reinterpret “report” as a project document or review unrelated project source. Inspect /workspace only to verify a project-path citation made by the report.",
         `Unavailable angles: ${JSON.stringify(unavailable)}`,
       ].join("\n\n"),
     });
@@ -108,7 +113,14 @@ export default workflow({
 
     return (await flow.agent(writeReport, {
       title: "Revise report",
-      prompt: "Revise the draft from mounted incoming evidence. Fix every supported critique without inventing evidence.",
+      prompt: [
+        `Research goal: ${question}`,
+        `Previous draft answer: ${draft.output.answer}`,
+        `Critique: ${JSON.stringify(review.output.problems)}`,
+        "The report to revise is the complete output of the preceding “Synthesize report” agent. It is mounted as incoming evidence.",
+        "Return a corrected report that directly answers the research goal and uses only the mounted research findings.",
+        "Fix supported critique of that report, but ignore critique unrelated to the research goal or prior report. Do not create, publish, or revise project documents.",
+      ].join("\n\n"),
     })).output;
   },
 });

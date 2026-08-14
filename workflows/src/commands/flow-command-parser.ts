@@ -11,7 +11,8 @@ export type FlowCommand =
   | { action: "pause" | "resume" | "stop"; runRef: string }
   | { action: "stop-effect"; runRef: string; operationRef: string }
   | { action: "respond"; runRef: string; interactionId?: string; challenge?: string; value?: string }
-  | { action: "replay" | "fresh-run"; sourceRunRef: string; args?: Record<string, unknown>; mode: "await" | "async" }
+  | { action: "replay"; sourceRunRef: string; checkpointId: string; args?: Record<string, unknown>; mode: "await" | "async" }
+  | { action: "fresh-run"; sourceRunRef: string; args?: Record<string, unknown>; mode: "await" | "async" }
   | { action: "drafts"; draftId?: string; namespace?: "user" | "project" }
   | { action: "validate"; draftId: string }
   | { action: "promote"; draftId: string; exposure: "human" | "model"; challenge?: string }
@@ -105,7 +106,7 @@ export function flowHelpText(): string {
     "/flow stop RUN",
     "/flow stop-effect RUN OPERATION",
     "/flow respond RUN [INTERACTION] [--challenge HASH] [--value JSON]",
-    "/flow replay RUN [--await|--async] [--args JSON]",
+    "/flow replay RUN --checkpoint CHECKPOINT [--await|--async] [--args JSON]",
     "/flow fresh-run RUN [--await|--async] [--args JSON]",
     "/flow drafts [user:NAME|project:NAME] [--namespace user|project]",
     "/flow validate user:NAME|project:NAME",
@@ -137,15 +138,41 @@ function parseRun(argv: string[]): FlowCommand {
 }
 
 function parseReplay(action: "replay" | "fresh-run", argv: string[]): FlowCommand {
-  const sourceRunRef = positional(argv, `/flow ${action} RUN [--await|--async] [--args JSON]`);
-  const parsed = launchOptions(argv);
-  return { action, sourceRunRef, ...(parsed.args ? { args: parsed.args } : {}), mode: parsed.mode };
+  const usageText = action === "replay"
+    ? "/flow replay RUN --checkpoint CHECKPOINT [--await|--async] [--args JSON]"
+    : "/flow fresh-run RUN [--await|--async] [--args JSON]";
+  const sourceRunRef = positional(argv, usageText);
+  const parsed = launchOptions(argv, action === "replay");
+  if (action === "replay") {
+    if (!parsed.checkpointId) throw usage(usageText);
+    return {
+      action,
+      sourceRunRef,
+      checkpointId: parsed.checkpointId,
+      ...(parsed.args ? { args: parsed.args } : {}),
+      mode: parsed.mode,
+    };
+  }
+  return {
+    action,
+    sourceRunRef,
+    ...(parsed.args ? { args: parsed.args } : {}),
+    mode: parsed.mode,
+  };
 }
 
-function launchOptions(argv: string[]): { mode: "await" | "async"; args?: Record<string, unknown> } {
+function launchOptions(
+  argv: string[],
+  acceptCheckpoint = false,
+): {
+  mode: "await" | "async";
+  args?: Record<string, unknown>;
+  checkpointId?: string;
+} {
   let mode: "await" | "async" = "await";
   let modeSeen = false;
   let args: Record<string, unknown> | undefined;
+  let checkpointId: string | undefined;
   for (let index = 0; index < argv.length; index++) {
     const option = argv[index]!;
     if (option === "--await" || option === "--async") {
@@ -154,9 +181,19 @@ function launchOptions(argv: string[]): { mode: "await" | "async"; args?: Record
       mode = option === "--await" ? "await" : "async";
     } else if (option === "--args" && args === undefined) {
       args = jsonObject(requireValue(argv, ++index, option), option);
+    } else if (
+      acceptCheckpoint
+      && option === "--checkpoint"
+      && checkpointId === undefined
+    ) {
+      checkpointId = requireValue(argv, ++index, option);
     } else throw new Error(`Unknown workflow launch option: ${option}`);
   }
-  return { mode, ...(args ? { args } : {}) };
+  return {
+    mode,
+    ...(args ? { args } : {}),
+    ...(checkpointId ? { checkpointId } : {}),
+  };
 }
 
 function parseRespond(argv: string[]): FlowCommand {

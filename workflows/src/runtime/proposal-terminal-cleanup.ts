@@ -45,11 +45,17 @@ import {
 import {
   WorkflowPrivilegedPhysicalClient,
 } from "./privileged-physical-client.js";
+import {
+  inspectWorkflowStorageReserve,
+  WorkflowStorageExhaustionError,
+} from "../workspaces/storage-policy.js";
 
 const OBJECT_ID = /^obj_[a-f0-9]{32}$/u;
 const HASH = /^sha256:[a-f0-9]{64}$/u;
 const TERMINAL_EVIDENCE_SUFFIX = ".terminal-evidence.json";
 const TERMINAL_CLEANUP_SUFFIX = ".terminal-cleanup.json";
+const FAILED_CLEANUP_INTENT_SUFFIX = ".failed-cleanup-intent.json";
+const FAILED_CLEANUP_SUFFIX = ".failed-cleanup.json";
 const MAXIMUM_TERMINAL_EVIDENCE_BYTES = 64 * 1024 * 1024;
 const ROLE_ORDER = new Map([
   ["Q", 0],
@@ -121,7 +127,7 @@ export interface WorkflowProposalTerminalEvidence {
 
 export interface WorkflowProposalTerminalCleanupReceipt {
   format: "pi-workflow-proposal-terminal-cleanup";
-  formatVersion: 2;
+  formatVersion: 3;
   runId: string;
   evidenceHash: string;
   retiredObjectKeys: string[];
@@ -129,6 +135,37 @@ export interface WorkflowProposalTerminalCleanupReceipt {
   removedQgroupIds: string[];
   completedAt: string;
   cleanupHash: string;
+}
+
+export interface WorkflowProposalFailedCleanupIntent {
+  format: "pi-workflow-proposal-failed-cleanup-intent";
+  formatVersion: 1;
+  runId: string;
+  status: "failed" | "stopped";
+  proposalContextHash: string;
+  sourceReceiptHash: string;
+  reasonHash: string;
+  objects: WorkflowProposalTerminalObjectEvidence[];
+  createdAt: string;
+  intentHash: string;
+}
+
+export interface WorkflowProposalFailedCleanupReceipt {
+  format: "pi-workflow-proposal-failed-cleanup";
+  formatVersion: 1;
+  runId: string;
+  intentHash: string;
+  retiredObjectKeys: string[];
+  removedStorageRoots: string[];
+  removedQgroupIds: string[];
+  completedAt: string;
+  cleanupHash: string;
+}
+
+export function workflowTerminalObjectRetiresAtSettlement(
+  role: WorkflowProposalTerminalObjectEvidence["role"],
+): boolean {
+  return role !== "S";
 }
 
 /**
@@ -140,6 +177,7 @@ export interface WorkflowProposalTerminalCleanupReceipt {
 export async function reconcileWorkflowProposalTerminalCleanup(input: {
   runDir: string;
   database: WorkflowRunDatabase | WorkflowRunDatabaseReader;
+  accountingDatabase?: WorkflowRunDatabase;
   databaseAuthorityPath?: string;
   bindingRoot?: string;
   releaseRoot?: string;
@@ -273,26 +311,65 @@ export async function reconcileWorkflowProposalTerminalCleanup(input: {
       source,
       helper,
       physical,
+      retainCheckpoints: true,
       signal: input.signal,
     });
-    for (const quota of source.quotas) {
-      await physical.removeRunQuota({
-        root: quota.storeRoot,
-        runId: source.runId,
-        filesystemUuid: quota.filesystemUuid,
-        metadataUuid: quota.metadataUuid,
-        ...(input.signal ? { signal: input.signal } : {}),
+    // Immutable S is replay authority until explicit /flow delete. Its
+    // qgroup and tree parents therefore remain charged to the source run.
+    const retained = evidence.objects.filter(object =>
+      !workflowTerminalObjectRetiresAtSettlement(object.role));
+    const accounting = input.accountingDatabase
+      ?? (
+        input.database instanceof WorkflowRunDatabase
+          ? input.database
+          : undefined
+      );
+    if (accounting) {
+      await recordTerminalStorageCleanup({
+        database: accounting,
+        objects: evidence.objects,
+        source,
+        physical,
+        retained: retained.length > 0,
+        signal: input.signal,
+        now: input.now,
       });
     }
-    await removeTerminalStorage(source);
+    if (!retained.length) {
+      for (const quota of source.quotas) {
+        accounting?.beginRunStorageQuotaCleanup({
+          filesystemUuid: quota.filesystemUuid,
+          at: (input.now?.() ?? new Date()).toISOString(),
+        });
+        await physical.removeRunQuota({
+          root: quota.storeRoot,
+          runId: source.runId,
+          filesystemUuid: quota.filesystemUuid,
+          metadataUuid: quota.metadataUuid,
+          ...(input.signal ? { signal: input.signal } : {}),
+        });
+        accounting?.completeRunStorageQuotaCleanup({
+          filesystemUuid: quota.filesystemUuid,
+          at: (input.now?.() ?? new Date()).toISOString(),
+        });
+      }
+      await removeTerminalStorage(source);
+    }
     const body = {
       format: "pi-workflow-proposal-terminal-cleanup" as const,
-      formatVersion: 2 as const,
+      formatVersion: 3 as const,
       runId: run.runId,
       evidenceHash: evidence.evidenceHash,
-      retiredObjectKeys: evidence.objects.map(objectKey),
-      removedStorageRoots: terminalStorageRoots(source),
-      removedQgroupIds: source.quotas.map(quota => quota.qgroupId).sort(),
+      retiredObjectKeys: evidence.objects
+        .filter(object =>
+          workflowTerminalObjectRetiresAtSettlement(object.role))
+        .map(objectKey),
+      removedStorageRoots: retained.length
+        ? []
+        : terminalStorageRoots(source),
+      removedQgroupIds: retained.length
+        ? []
+        : source.quotas.map(quota => quota.qgroupId).sort(),
       completedAt: (input.now?.() ?? new Date()).toISOString(),
     };
     const receipt = {
@@ -304,6 +381,321 @@ export async function reconcileWorkflowProposalTerminalCleanup(input: {
   } finally {
     proposal.close();
     await proposalSnapshot.close();
+  }
+}
+
+export async function reconcileWorkflowProposalFailedCleanup(input: {
+  runDir: string;
+  database: WorkflowRunDatabase | WorkflowRunDatabaseReader;
+  accountingDatabase?: WorkflowRunDatabase;
+  databaseAuthorityPath?: string;
+  bindingRoot?: string;
+  releaseRoot?: string;
+  signal?: AbortSignal;
+  now?: () => Date;
+}): Promise<WorkflowProposalFailedCleanupReceipt | undefined> {
+  input.signal?.throwIfAborted();
+  if ((process.geteuid?.() ?? -1) !== 0) {
+    throw new Error("Failed proposal cleanup requires effective UID 0");
+  }
+  const runDir = path.resolve(input.runDir);
+  const run = input.database.readRun();
+  const databaseAuthorityPath = path.resolve(
+    input.databaseAuthorityPath ?? input.database.databasePath,
+  );
+  if (
+    !["failed", "stopped"].includes(run.status)
+    || !run.endedAt
+    || path.basename(runDir) !== run.runId
+    || databaseAuthorityPath !== path.join(runDir, "run.sqlite")
+  ) {
+    return undefined;
+  }
+  await assertWorkflowPrivilegedRunBindingForCleanup(runDir, run);
+  const context = normalizeWorkflowProposalRunContext(
+    await readCanonical(path.join(
+      runDir,
+      "context",
+      "proposal-project.json",
+    )),
+  );
+  const bindingRoot = exactBindingRoot(input.bindingRoot);
+  const source = await readWorkflowPrivilegedSourceSnapshot(
+    bindingRoot,
+    run.runId,
+  );
+  if (
+    source.proposalContextHash !== context.contextHash
+    || source.runId !== run.runId
+  ) {
+    throw new Error("Failed cleanup source changed run authority");
+  }
+  const reasonHash = failedRunReasonHash(run);
+  const intentPath = path.join(
+    bindingRoot,
+    `${run.runId}${FAILED_CLEANUP_INTENT_SUFFIX}`,
+  );
+  let intent = await readOptionalFailedCleanupIntent(intentPath);
+  if (!intent) {
+    const proposalSnapshot = await snapshotDatabaseForCleanup(
+      context.databasePath,
+      run.runId,
+      "proposal",
+    );
+    const proposal = WorkflowProposalDatabase.openReadOnly(
+      proposalSnapshot.databasePath,
+      { artifactRoot: `${context.databasePath}.artifacts` },
+    );
+    try {
+      const states = proposal.listProposalTransitions({
+        projectId: context.projectId,
+        limit: 2,
+      });
+      if (states.length > 1) {
+        throw new Error("Failed cleanup found multiple proposal epochs");
+      }
+      const state = states[0];
+      const proposalObjects = state
+        ? await terminalObjectEvidence(state, source)
+        : terminalSourceObjectEvidence(source);
+      const checkpointObjects =
+        workflowTerminalCheckpointObjectEvidence(input.database, source);
+      const workspaceObjects = workflowTerminalWorkspaceObjectEvidence(
+        input.database,
+        source,
+        new Set(state?.objectReceipts.map(receipt => receipt.objectId) ?? []),
+      );
+      const objects = [
+        ...proposalObjects,
+        ...checkpointObjects,
+        ...workspaceObjects,
+      ].sort(compareObjects);
+      if (new Set(objects.map(objectKey)).size !== objects.length) {
+        throw new Error("Failed cleanup object authority is duplicated");
+      }
+      const helper = new BtrfsNativeHelper({
+        helperPath: path.join(
+          exactReleaseRoot(input.releaseRoot),
+          "native",
+          "workflow-btrfs-helper",
+        ),
+      });
+      await assertTerminalObjectsBeforeIntent({
+        objects,
+        source,
+        helper,
+        signal: input.signal,
+      });
+      const body = {
+        format: "pi-workflow-proposal-failed-cleanup-intent" as const,
+        formatVersion: 1 as const,
+        runId: run.runId,
+        status: run.status as "failed" | "stopped",
+        proposalContextHash: context.contextHash,
+        sourceReceiptHash: source.receiptHash,
+        reasonHash,
+        objects,
+        createdAt: run.endedAt,
+      };
+      intent = normalizeWorkflowProposalFailedCleanupIntent({
+        ...body,
+        intentHash: stableHash(body),
+      });
+      await writeCanonicalNew(intentPath, intent);
+    } finally {
+      proposal.close();
+      await proposalSnapshot.close();
+    }
+  }
+  if (
+    intent.runId !== run.runId
+    || intent.status !== run.status
+    || intent.proposalContextHash !== context.contextHash
+    || intent.sourceReceiptHash !== source.receiptHash
+    || intent.reasonHash !== reasonHash
+    || intent.createdAt !== run.endedAt
+  ) {
+    throw new Error("Failed cleanup intent changed semantic authority");
+  }
+  const completionPath = path.join(
+    bindingRoot,
+    `${run.runId}${FAILED_CLEANUP_SUFFIX}`,
+  );
+  const completed = await readOptionalFailedCleanupReceipt(completionPath);
+  if (completed) {
+    assertFailedCleanupReceipt(completed, intent, source);
+    return completed;
+  }
+  const accounting = input.accountingDatabase
+    ?? (
+      input.database instanceof WorkflowRunDatabase
+        ? input.database
+        : undefined
+    );
+  if (!accounting) {
+    throw new Error("Failed cleanup lacks writable storage accounting");
+  }
+  if (
+    accounting.readRun().runId !== run.runId
+    || accounting.readRun().status !== run.status
+  ) {
+    throw new Error("Failed cleanup accounting changed run authority");
+  }
+  const helper = new BtrfsNativeHelper({
+    helperPath: path.join(
+      exactReleaseRoot(input.releaseRoot),
+      "native",
+      "workflow-btrfs-helper",
+    ),
+  });
+  const physical = await WorkflowPrivilegedPhysicalClient.open(
+    exactReleaseRoot(input.releaseRoot),
+  );
+  seedTerminalStorageAccounting({
+    database: accounting,
+    objects: intent.objects,
+    source,
+  });
+  await retireTerminalAuxiliaryReceipts(intent, source);
+  await retireTerminalObjects({
+    evidence: intent,
+    source,
+    helper,
+    physical,
+    retainCheckpoints: false,
+    signal: input.signal,
+  });
+  await recordTerminalStorageCleanup({
+    database: accounting,
+    objects: intent.objects,
+    source,
+    physical,
+    retained: false,
+    signal: input.signal,
+    now: input.now,
+  });
+  for (const quota of source.quotas) {
+    accounting.beginRunStorageQuotaCleanup({
+      filesystemUuid: quota.filesystemUuid,
+      at: (input.now?.() ?? new Date()).toISOString(),
+    });
+    await physical.removeRunQuota({
+      root: quota.storeRoot,
+      runId: source.runId,
+      filesystemUuid: quota.filesystemUuid,
+      metadataUuid: quota.metadataUuid,
+      ...(input.signal ? { signal: input.signal } : {}),
+    });
+    accounting.completeRunStorageQuotaCleanup({
+      filesystemUuid: quota.filesystemUuid,
+      at: (input.now?.() ?? new Date()).toISOString(),
+    });
+  }
+  await removeTerminalStorage(source);
+  const body = {
+    format: "pi-workflow-proposal-failed-cleanup" as const,
+    formatVersion: 1 as const,
+    runId: run.runId,
+    intentHash: intent.intentHash,
+    retiredObjectKeys: intent.objects.map(objectKey),
+    removedStorageRoots: terminalStorageRoots(source),
+    removedQgroupIds: source.quotas.map(quota => quota.qgroupId).sort(),
+    completedAt: (input.now?.() ?? new Date()).toISOString(),
+  };
+  const receipt = normalizeWorkflowProposalFailedCleanupReceipt({
+    ...body,
+    cleanupHash: stableHash(body),
+  });
+  await writeCanonicalNew(completionPath, receipt);
+  return receipt;
+}
+
+export function failedRunReasonHash(
+  run: Pick<WorkflowRunRecord, "status" | "reason">,
+): string {
+  if (!["failed", "stopped"].includes(run.status)) {
+    throw new TypeError("Failed cleanup reason requires a failed run");
+  }
+  return stableHash({
+    format: "pi-workflow-failed-run-reason",
+    status: run.status,
+    reason: run.reason ?? null,
+  });
+}
+
+function seedTerminalStorageAccounting(input: {
+  database: WorkflowRunDatabase;
+  objects: WorkflowProposalTerminalObjectEvidence[];
+  source: WorkflowPrivilegedSourceSnapshot;
+}): void {
+  const existingQuotas = new Map(
+    input.database.listRunStorageQuotas().map(quota =>
+      [quota.filesystemUuid, quota]),
+  );
+  for (const receipt of input.source.quotas) {
+    const existing = existingQuotas.get(receipt.filesystemUuid);
+    if (existing) {
+      if (
+        existing.metadataUuid !== receipt.metadataUuid
+        || existing.qgroupId !== receipt.qgroupId
+        || existing.maximumExclusiveBytes !== receipt.maximumExclusiveBytes
+      ) {
+        throw new Error("Failed cleanup changed durable quota identity");
+      }
+      continue;
+    }
+    input.database.recordRunStorageQuota({
+      filesystemUuid: receipt.filesystemUuid,
+      metadataUuid: receipt.metadataUuid,
+      qgroupId: receipt.qgroupId,
+      statusFlags: receipt.statusFlags,
+      referencedBytes: receipt.referencedBytes,
+      exclusiveBytes: receipt.exclusiveBytes,
+      maximumExclusiveBytes: receipt.maximumExclusiveBytes,
+      receiptHash: receipt.receiptHash,
+      observedAt: input.source.createdAt,
+    });
+    input.database.recordRunStorageObservation({
+      filesystemUuid: receipt.filesystemUuid,
+      kind: "admission",
+      capacityBytes: receipt.reserve.capacityBytes,
+      availableBytes: receipt.reserve.availableBytes,
+      requiredReserveBytes: receipt.reserve.requiredBytes,
+      referencedBytes: receipt.referencedBytes,
+      exclusiveBytes: receipt.exclusiveBytes,
+      observedAt: input.source.createdAt,
+    });
+  }
+  const existingMembers = new Map(
+    input.database.listRunStorageQuotaMembers().map(member =>
+      [`${member.filesystemUuid}\u0000${member.subvolumeUuid}`, member]),
+  );
+  for (const location of terminalObjectLocations(
+    input.objects,
+    input.source,
+  )) {
+    const quota = input.source.quotas.find(candidate =>
+      candidate.filesystemUuid
+        === location.evidence.authority.filesystemUuid);
+    if (!quota) continue;
+    const key = `${quota.filesystemUuid}\u0000${
+      location.evidence.authority.subvolumeUuid
+    }`;
+    const existing = existingMembers.get(key);
+    if (existing) {
+      if (existing.objectPath !== location.target) {
+        throw new Error("Failed cleanup changed quota member path");
+      }
+      continue;
+    }
+    input.database.recordRunStorageQuotaMember({
+      filesystemUuid: quota.filesystemUuid,
+      subvolumeId: location.evidence.authority.subvolumeId,
+      subvolumeUuid: location.evidence.authority.subvolumeUuid,
+      objectPath: location.target,
+      authorityHash: location.evidence.authorityHash,
+      assignedAt: input.source.createdAt,
+    });
   }
 }
 
@@ -342,6 +734,32 @@ export async function readWorkflowProposalTerminalCleanup(
   return { evidence, cleanup };
 }
 
+export async function readWorkflowProposalFailedCleanup(
+  bindingRoot: string,
+  runId: string,
+): Promise<{
+  intent: WorkflowProposalFailedCleanupIntent;
+  cleanup: WorkflowProposalFailedCleanupReceipt;
+}> {
+  assertExactWorkflowRunId(runId);
+  if (!path.isAbsolute(bindingRoot) || path.resolve(bindingRoot) !== bindingRoot) {
+    throw new TypeError("Proposal failed-cleanup root is not canonical");
+  }
+  const intent = await readOptionalFailedCleanupIntent(path.join(
+    bindingRoot,
+    `${runId}${FAILED_CLEANUP_INTENT_SUFFIX}`,
+  ));
+  const cleanup = await readOptionalFailedCleanupReceipt(path.join(
+    bindingRoot,
+    `${runId}${FAILED_CLEANUP_SUFFIX}`,
+  ));
+  if (!intent || !cleanup) {
+    throw new Error(`Proposal failed cleanup ${runId} is incomplete`);
+  }
+  assertFailedCleanupReceipt(cleanup, intent);
+  return { intent, cleanup };
+}
+
 export async function reconcileWorkflowProposalTerminalCleanupCatalog(input: {
   runRoot: string;
   bindingRoot: string;
@@ -367,22 +785,41 @@ export async function reconcileWorkflowProposalTerminalCleanupCatalog(input: {
   }> = [];
   for (const runId of runIds) {
     input.signal?.throwIfAborted();
+    const runDir = path.join(input.runRoot, runId);
+    const databasePath = path.join(runDir, "run.sqlite");
     if (!await pathExists(path.join(
       input.bindingRoot,
       `${runId}.source-snapshot.json`,
-    ))) {
+    )) || !await pathExists(databasePath)) {
       continue;
     }
     try {
-      await readWorkflowProposalTerminalCleanup(input.bindingRoot, runId);
+      const run = WorkflowRunDatabaseReader.open(databasePath);
+      try {
+        if (run.readRun().status === "completed") {
+          await readWorkflowProposalTerminalCleanup(
+            input.bindingRoot,
+            runId,
+          );
+        } else if (
+          ["failed", "stopped"].includes(run.readRun().status)
+        ) {
+          await readWorkflowProposalFailedCleanup(
+            input.bindingRoot,
+            runId,
+          );
+        } else {
+          continue;
+        }
+      } finally {
+        run.close();
+      }
       continue;
     } catch {
       // Missing, partial, or invalid evidence must enter exact reconciliation.
     }
-    const runDir = path.join(input.runRoot, runId);
-    const databasePath = path.join(runDir, "run.sqlite");
-    if (!await pathExists(databasePath)) continue;
     let database: WorkflowRunDatabaseReader | undefined;
+    let accounting: WorkflowRunDatabase | undefined;
     let snapshot: Awaited<
       ReturnType<typeof snapshotDatabaseForCleanup>
     > | undefined;
@@ -394,15 +831,28 @@ export async function reconcileWorkflowProposalTerminalCleanupCatalog(input: {
       );
       database = WorkflowRunDatabaseReader.open(snapshot.databasePath);
       const run = database.readRun();
-      if (run.status !== "completed") continue;
-      const receipt = await reconcileWorkflowProposalTerminalCleanup({
+      if (!["completed", "failed", "stopped"].includes(run.status)) {
+        continue;
+      }
+      accounting = WorkflowRunDatabase.open(databasePath);
+      if (
+        accounting.readRun().runId !== run.runId
+        || accounting.readRun().status !== run.status
+      ) {
+        throw new Error("Terminal cleanup accounting authority changed");
+      }
+      const cleanupInput = {
         runDir,
         database,
+        accountingDatabase: accounting,
         databaseAuthorityPath: databasePath,
         bindingRoot: input.bindingRoot,
         releaseRoot: input.releaseRoot,
         ...(input.signal ? { signal: input.signal } : {}),
-      });
+      };
+      const receipt = run.status === "completed"
+        ? await reconcileWorkflowProposalTerminalCleanup(cleanupInput)
+        : await reconcileWorkflowProposalFailedCleanup(cleanupInput);
       if (receipt) results.push({ runId, status: "cleaned" });
     } catch (error) {
       results.push({
@@ -411,11 +861,112 @@ export async function reconcileWorkflowProposalTerminalCleanupCatalog(input: {
         error: error instanceof Error ? error.message : String(error),
       });
     } finally {
+      accounting?.close();
       database?.close();
       await snapshot?.close();
     }
   }
   return results;
+}
+
+async function recordTerminalStorageCleanup(input: {
+  database: WorkflowRunDatabase;
+  objects: WorkflowProposalTerminalObjectEvidence[];
+  source: WorkflowPrivilegedSourceSnapshot;
+  physical: WorkflowPrivilegedPhysicalClient;
+  retained: boolean;
+  signal?: AbortSignal;
+  now?: () => Date;
+}): Promise<void> {
+  const run = input.database.readRun();
+  if (
+    run.runId !== input.source.runId
+    || !["completed", "failed", "stopped"].includes(run.status)
+  ) {
+    throw new Error("Terminal storage accounting changed run authority");
+  }
+  for (const object of input.objects) {
+    if (input.retained && object.role === "S") continue;
+    input.database.retireRunStorageQuotaMember({
+      filesystemUuid: object.authority.filesystemUuid,
+      subvolumeUuid: object.authority.subvolumeUuid,
+      at: (input.now?.() ?? new Date()).toISOString(),
+    });
+  }
+  const durableQuotas = new Map(
+    input.database.listRunStorageQuotas().map(quota =>
+      [quota.filesystemUuid, quota]),
+  );
+  for (const receipt of input.source.quotas) {
+    let quota = durableQuotas.get(receipt.filesystemUuid);
+    if (
+      !quota
+      || quota.metadataUuid !== receipt.metadataUuid
+      || quota.qgroupId !== receipt.qgroupId
+      || quota.maximumExclusiveBytes !== receipt.maximumExclusiveBytes
+      || quota.state === "removed"
+      || (input.retained && quota.state === "cleanup-pending")
+    ) {
+      throw new Error("Terminal cleanup changed durable quota authority");
+    }
+    if (quota.state !== "cleanup-pending") {
+      try {
+        const current = await input.physical.inspectRunQuota({
+          root: receipt.storeRoot,
+          runId: run.runId,
+          filesystemUuid: quota.filesystemUuid,
+          metadataUuid: quota.metadataUuid,
+          ...(input.signal ? { signal: input.signal } : {}),
+        });
+        const observedAt = (input.now?.() ?? new Date()).toISOString();
+        quota = input.database.recordRunStorageQuota({
+          filesystemUuid: quota.filesystemUuid,
+          metadataUuid: quota.metadataUuid,
+          qgroupId: current.qgroupId,
+          statusFlags: current.statusFlags,
+          referencedBytes: current.referencedBytes,
+          exclusiveBytes: current.exclusiveBytes,
+          maximumExclusiveBytes: current.maximumExclusiveBytes,
+          receiptHash: stableHash({
+            format: "pi-workflow-terminal-quota-observation",
+            runId: run.runId,
+            ...current,
+            observedAt,
+          }),
+          observedAt,
+        });
+      } catch (error) {
+        if (
+          !(error instanceof WorkflowStorageExhaustionError)
+          || error.kind !== "quota"
+        ) {
+          throw error;
+        }
+        quota = input.database.markRunStorageQuotaExceeded({
+          filesystemUuid: quota.filesystemUuid,
+          at: (input.now?.() ?? new Date()).toISOString(),
+        });
+      }
+      const reserve = await inspectWorkflowStorageReserve(
+        receipt.storeRoot,
+        "mutation",
+      );
+      input.database.recordRunStorageObservation({
+        filesystemUuid: quota.filesystemUuid,
+        kind: "cleanup",
+        capacityBytes: reserve.capacityBytes,
+        availableBytes: reserve.availableBytes,
+        requiredReserveBytes: reserve.requiredBytes,
+        ...(quota.referencedBytes
+          ? { referencedBytes: quota.referencedBytes }
+          : {}),
+        ...(quota.exclusiveBytes
+          ? { exclusiveBytes: quota.exclusiveBytes }
+          : {}),
+        observedAt: (input.now?.() ?? new Date()).toISOString(),
+      });
+    }
+  }
 }
 
 function terminalSemanticEvidence(
@@ -584,23 +1135,8 @@ async function terminalObjectEvidence(
     },
     storageRoot: root.storageRoot,
   }))];
-  const result: WorkflowProposalTerminalObjectEvidence[] = [];
+  const result = terminalSourceObjectEvidence(source);
   for (const root of roots) {
-    const sourceAuthority = proposalPhysicalAuthority(root.source.snapshot);
-    result.push(createObjectEvidence({
-      semanticRoot: root.semanticPath,
-      objectId: root.source.objectId,
-      role: "Q",
-      bindingHash: null,
-      receiptHash: root.source.receiptHash,
-      authority: sourceAuthority,
-      authorityHash: proposalPhysicalAuthorityHash(sourceAuthority),
-      inspectionHash: stableHash({
-        format: "pi-workflow-terminal-source-inspection",
-        inspection: root.source.snapshot,
-      }),
-      readOnly: true,
-    }));
     for (const { binding, receipt } of receipts) {
       if (root.semanticPath === ".") {
         result.push(objectEvidenceFromReceipt(
@@ -632,6 +1168,38 @@ async function terminalObjectEvidence(
     }
   }
   return result.sort(compareObjects);
+}
+
+function terminalSourceObjectEvidence(
+  source: WorkflowPrivilegedSourceSnapshot,
+): WorkflowProposalTerminalObjectEvidence[] {
+  return [{
+    semanticRoot: "." as const,
+    objectId: source.objectId,
+    receiptHash: source.receiptHash,
+    snapshot: source.snapshot,
+  }, ...source.auxiliaryRoots.map(root => ({
+    semanticRoot: root.semanticPath,
+    objectId: root.objectId,
+    receiptHash: root.rootHash,
+    snapshot: root.snapshot,
+  }))].map(root => {
+    const authority = proposalPhysicalAuthority(root.snapshot);
+    return createObjectEvidence({
+      semanticRoot: root.semanticRoot,
+      objectId: root.objectId,
+      role: "Q",
+      bindingHash: null,
+      receiptHash: root.receiptHash,
+      authority,
+      authorityHash: proposalPhysicalAuthorityHash(authority),
+      inspectionHash: stableHash({
+        format: "pi-workflow-terminal-source-inspection",
+        inspection: root.snapshot,
+      }),
+      readOnly: true,
+    });
+  }).sort(compareObjects);
 }
 
 export function workflowTerminalCheckpointObjectEvidence(
@@ -1219,10 +1787,11 @@ async function assertTerminalObjectsBeforeIntent(input: {
 }
 
 async function retireTerminalObjects(input: {
-  evidence: WorkflowProposalTerminalEvidence;
+  evidence: Pick<WorkflowProposalTerminalEvidence, "objects">;
   source: WorkflowPrivilegedSourceSnapshot;
   helper: BtrfsNativeHelper;
   physical: WorkflowPrivilegedPhysicalClient;
+  retainCheckpoints: boolean;
   signal?: AbortSignal;
 }): Promise<void> {
   const locations = terminalObjectLocations(
@@ -1237,6 +1806,7 @@ async function retireTerminalObjects(input: {
     await assertNoUnknownObjects(root, expected);
   }
   for (const location of locations) {
+    if (input.retainCheckpoints && location.evidence.role === "S") continue;
     input.signal?.throwIfAborted();
     if (!await pathExists(location.target)) continue;
     const inspection = await inspectExactTerminalObject(
@@ -1253,6 +1823,7 @@ async function retireTerminalObjects(input: {
     });
   }
   for (const location of locations) {
+    if (input.retainCheckpoints && location.evidence.role === "S") continue;
     if (await pathExists(location.target)) {
       throw new Error(
         `Proposal terminal object ${objectKey(location.evidence)} survived cleanup`,
@@ -1355,7 +1926,7 @@ async function assertNoUnknownObjects(
  * either case.
  */
 async function retireTerminalAuxiliaryReceipts(
-  evidence: WorkflowProposalTerminalEvidence,
+  evidence: Pick<WorkflowProposalTerminalEvidence, "objects">,
   source: WorkflowPrivilegedSourceSnapshot,
 ): Promise<void> {
   for (const auxiliary of source.auxiliaryRoots) {
@@ -1455,6 +2026,16 @@ function exactDirectoryStatus(
     && (status.mode & 0o7777) === mode;
 }
 
+function terminalStorageRoots(
+  source: WorkflowPrivilegedSourceSnapshot,
+): string[] {
+  return [
+    path.join(source.storeRoot, "runs", source.runId),
+    ...source.auxiliaryRoots.map(root => root.storageRoot),
+  ].filter((value, index, values) => values.indexOf(value) === index)
+    .sort(compareUtf8);
+}
+
 async function removeTerminalStorage(
   source: WorkflowPrivilegedSourceSnapshot,
 ): Promise<void> {
@@ -1477,16 +2058,6 @@ async function removeTerminalStorage(
   )) {
     await removeEmptyDirectory(directory);
   }
-}
-
-function terminalStorageRoots(
-  source: WorkflowPrivilegedSourceSnapshot,
-): string[] {
-  return [
-    path.join(source.storeRoot, "runs", source.runId),
-    ...source.auxiliaryRoots.map(root => root.storageRoot),
-  ].filter((value, index, values) => values.indexOf(value) === index)
-    .sort(compareUtf8);
 }
 
 function storageStoreRoot(
@@ -1534,11 +2105,20 @@ function assertCleanupReceipt(
     receipt.runId !== evidence.runId
     || receipt.evidenceHash !== evidence.evidenceHash
     || stableJson(receipt.retiredObjectKeys)
-      !== stableJson(evidence.objects.map(objectKey))
+      !== stableJson(evidence.objects
+        .filter(object =>
+          workflowTerminalObjectRetiresAtSettlement(object.role))
+        .map(objectKey))
     || stableJson(receipt.removedStorageRoots)
-      !== stableJson(terminalStorageRoots(source))
+      !== stableJson(evidence.objects.some(object =>
+        !workflowTerminalObjectRetiresAtSettlement(object.role))
+        ? []
+        : terminalStorageRoots(source))
     || stableJson(receipt.removedQgroupIds)
-      !== stableJson(source.quotas.map(quota => quota.qgroupId).sort())
+      !== stableJson(evidence.objects.some(object =>
+        !workflowTerminalObjectRetiresAtSettlement(object.role))
+        ? []
+        : source.quotas.map(quota => quota.qgroupId).sort())
   ) {
     throw new Error("Proposal terminal cleanup receipt changed authority");
   }
@@ -1586,6 +2166,50 @@ function compareUtf8(left: string, right: string): number {
   return Buffer.compare(Buffer.from(left), Buffer.from(right));
 }
 
+function assertTerminalObjectEvidence(
+  object: WorkflowProposalTerminalObjectEvidence,
+): void {
+  if (!object || typeof object !== "object") {
+    throw new Error("Proposal terminal object evidence changed shape");
+  }
+  const { objectHash: _hash, ...body } = object;
+  if (
+    !OBJECT_ID.test(object.objectId)
+    || !ROLE_ORDER.has(object.role)
+    || typeof object.semanticRoot !== "string"
+    || (
+      object.semanticRoot !== "."
+      && (
+        path.posix.normalize(object.semanticRoot) !== object.semanticRoot
+        || path.posix.isAbsolute(object.semanticRoot)
+        || object.semanticRoot.startsWith("../")
+      )
+    )
+    || (object.bindingHash !== null && !HASH.test(object.bindingHash))
+    || (
+      object.role === "S"
+      && (object.bindingHash === null || !object.readOnly)
+    )
+    || (
+      object.role === "R"
+      && (object.bindingHash === null || object.readOnly)
+    )
+    || !HASH.test(object.receiptHash)
+    || !HASH.test(object.authorityHash)
+    || !HASH.test(object.inspectionHash)
+    || typeof object.readOnly !== "boolean"
+    || proposalPhysicalAuthorityHash(object.authority)
+      !== object.authorityHash
+    || !HASH.test(object.objectHash)
+    || object.objectHash !== stableHash({
+      format: "pi-workflow-proposal-terminal-object",
+      value: body,
+    })
+  ) {
+    throw new Error("Proposal terminal object evidence changed hash");
+  }
+}
+
 async function readOptionalTerminalEvidence(
   target: string,
 ): Promise<WorkflowProposalTerminalEvidence | undefined> {
@@ -1631,44 +2255,7 @@ export function normalizeWorkflowProposalTerminalEvidence(
     throw new Error("Proposal terminal evidence changed shape");
   }
   for (const object of evidence.objects) {
-    const { objectHash: _hash, ...body } = object;
-    if (
-      !object
-      || typeof object !== "object"
-      || !OBJECT_ID.test(object.objectId)
-      || !ROLE_ORDER.has(object.role)
-      || typeof object.semanticRoot !== "string"
-      || (
-        object.semanticRoot !== "."
-        && (
-          path.posix.normalize(object.semanticRoot) !== object.semanticRoot
-          || path.posix.isAbsolute(object.semanticRoot)
-          || object.semanticRoot.startsWith("../")
-        )
-      )
-      || (object.bindingHash !== null && !HASH.test(object.bindingHash))
-      || (
-        object.role === "S"
-        && (object.bindingHash === null || !object.readOnly)
-      )
-      || (
-        object.role === "R"
-        && (object.bindingHash === null || object.readOnly)
-      )
-      || !HASH.test(object.receiptHash)
-      || !HASH.test(object.authorityHash)
-      || !HASH.test(object.inspectionHash)
-      || typeof object.readOnly !== "boolean"
-      || proposalPhysicalAuthorityHash(object.authority)
-        !== object.authorityHash
-      || !HASH.test(object.objectHash)
-      || object.objectHash !== stableHash({
-        format: "pi-workflow-proposal-terminal-object",
-        value: body,
-      })
-    ) {
-      throw new Error("Proposal terminal object evidence changed hash");
-    }
+    assertTerminalObjectEvidence(object);
   }
   for (const selected of evidence.selectedPaths) {
     const { pathEvidenceHash: _hash, ...body } = selected;
@@ -1748,6 +2335,125 @@ export function normalizeWorkflowProposalTerminalEvidence(
   return structuredClone(evidence);
 }
 
+async function readOptionalFailedCleanupIntent(
+  target: string,
+): Promise<WorkflowProposalFailedCleanupIntent | undefined> {
+  const value = await readOptionalRootRecord(target);
+  return value
+    ? normalizeWorkflowProposalFailedCleanupIntent(value)
+    : undefined;
+}
+
+export function normalizeWorkflowProposalFailedCleanupIntent(
+  input: unknown,
+): WorkflowProposalFailedCleanupIntent {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new TypeError("Proposal failed-cleanup intent is invalid");
+  }
+  const intent = input as WorkflowProposalFailedCleanupIntent;
+  if (
+    Object.keys(intent).sort().join(",")
+      !== "createdAt,format,formatVersion,intentHash,objects,proposalContextHash,reasonHash,runId,sourceReceiptHash,status"
+    || intent.format !== "pi-workflow-proposal-failed-cleanup-intent"
+    || intent.formatVersion !== 1
+    || !/^flow_[a-f0-9]{32}$/u.test(intent.runId)
+    || !["failed", "stopped"].includes(intent.status)
+    || !HASH.test(intent.proposalContextHash)
+    || !HASH.test(intent.sourceReceiptHash)
+    || !HASH.test(intent.reasonHash)
+    || !Array.isArray(intent.objects)
+    || intent.objects.length < 1
+    || intent.objects.length > 4_096
+    || !exactTime(intent.createdAt)
+    || !HASH.test(intent.intentHash)
+  ) {
+    throw new Error("Proposal failed-cleanup intent changed shape");
+  }
+  for (const object of intent.objects) {
+    assertTerminalObjectEvidence(object);
+  }
+  const { intentHash: _hash, ...body } = intent;
+  if (
+    intent.intentHash !== stableHash(body)
+    || stableJson(intent.objects)
+      !== stableJson([...intent.objects].sort(compareObjects))
+    || new Set(intent.objects.map(objectKey)).size !== intent.objects.length
+    || Buffer.byteLength(`${stableJson(intent)}\n`)
+      > MAXIMUM_TERMINAL_EVIDENCE_BYTES
+  ) {
+    throw new Error("Proposal failed-cleanup intent changed hash");
+  }
+  return structuredClone(intent);
+}
+
+async function readOptionalFailedCleanupReceipt(
+  target: string,
+): Promise<WorkflowProposalFailedCleanupReceipt | undefined> {
+  const value = await readOptionalRootRecord(target);
+  return value
+    ? normalizeWorkflowProposalFailedCleanupReceipt(value)
+    : undefined;
+}
+
+export function normalizeWorkflowProposalFailedCleanupReceipt(
+  input: unknown,
+): WorkflowProposalFailedCleanupReceipt {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new TypeError("Proposal failed-cleanup receipt is invalid");
+  }
+  const receipt = input as WorkflowProposalFailedCleanupReceipt;
+  const { cleanupHash: _hash, ...body } = receipt;
+  if (
+    Object.keys(receipt).sort().join(",")
+      !== "cleanupHash,completedAt,format,formatVersion,intentHash,removedQgroupIds,removedStorageRoots,retiredObjectKeys,runId"
+    || receipt.format !== "pi-workflow-proposal-failed-cleanup"
+    || receipt.formatVersion !== 1
+    || !/^flow_[a-f0-9]{32}$/u.test(receipt.runId)
+    || !HASH.test(receipt.intentHash)
+    || !HASH.test(receipt.cleanupHash)
+    || receipt.cleanupHash !== stableHash(body)
+    || !Array.isArray(receipt.retiredObjectKeys)
+    || !Array.isArray(receipt.removedStorageRoots)
+    || !Array.isArray(receipt.removedQgroupIds)
+    || !receipt.retiredObjectKeys.every(value =>
+      typeof value === "string"
+      && value.length <= 4_096
+      && value.includes("\u0000"))
+    || !receipt.removedStorageRoots.every(value =>
+      typeof value === "string"
+      && path.isAbsolute(value)
+      && path.resolve(value) === value)
+    || !receipt.removedQgroupIds.every(value =>
+      typeof value === "string"
+      && /^(?:0|[1-9][0-9]*)$/u.test(value))
+    || !exactTime(receipt.completedAt)
+  ) {
+    throw new Error("Proposal failed-cleanup receipt changed shape");
+  }
+  return structuredClone(receipt);
+}
+
+function assertFailedCleanupReceipt(
+  receipt: WorkflowProposalFailedCleanupReceipt,
+  intent: WorkflowProposalFailedCleanupIntent,
+  source?: WorkflowPrivilegedSourceSnapshot,
+): void {
+  if (
+    receipt.runId !== intent.runId
+    || receipt.intentHash !== intent.intentHash
+    || stableJson(receipt.retiredObjectKeys)
+      !== stableJson(intent.objects.map(objectKey))
+    || source && (
+      stableJson(receipt.removedStorageRoots)
+        !== stableJson(terminalStorageRoots(source))
+      || stableJson(receipt.removedQgroupIds)
+        !== stableJson(source.quotas.map(quota => quota.qgroupId).sort())
+    )
+  ) {
+    throw new Error("Proposal failed-cleanup receipt changed authority");
+  }
+}
+
 async function readOptionalCleanupReceipt(
   target: string,
 ): Promise<WorkflowProposalTerminalCleanupReceipt | undefined> {
@@ -1766,7 +2472,7 @@ export function normalizeWorkflowProposalTerminalCleanupReceipt(
   const { cleanupHash: _hash, ...body } = receipt;
   if (
     receipt.format !== "pi-workflow-proposal-terminal-cleanup"
-    || receipt.formatVersion !== 2
+    || receipt.formatVersion !== 3
     || !/^flow_[a-f0-9]{32}$/u.test(receipt.runId)
     || !HASH.test(receipt.evidenceHash)
     || !HASH.test(receipt.cleanupHash)

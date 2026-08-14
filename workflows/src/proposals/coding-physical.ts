@@ -90,7 +90,7 @@ import {
 import type {
   ProposalCodingApplicationResult,
   ProposalCodingPhysicalBoundary,
-  ProposalCodingProducerRuntime,
+  ProposalCodingWorkspaceRuntime,
 } from "./coding-lifecycle.js";
 import type {
   VerificationProfileSnapshot,
@@ -188,11 +188,11 @@ implements ProposalCodingPhysicalBoundary {
     this.treeSequestered = true;
   }
 
-  async prepareProducer(input: {
+  async prepareWorkspace(input: {
     state: ProposalTransitionState;
     writable: WorkflowProposalBtrfsObject;
     signal: AbortSignal;
-  }): Promise<ProposalCodingProducerRuntime> {
+  }): Promise<ProposalCodingWorkspaceRuntime> {
     await this.openRootWorkspace(input.writable, input.signal);
     return {
       workspace: await this.workspaceGraph.workspaceForScope({
@@ -229,7 +229,7 @@ implements ProposalCodingPhysicalBoundary {
     writable: WorkflowProposalBtrfsObject;
     scopeId: string;
     signal: AbortSignal;
-  }): Promise<ProposalCodingProducerRuntime> {
+  }): Promise<ProposalCodingWorkspaceRuntime> {
     await this.openRootWorkspace(input.writable, input.signal);
     return {
       workspace: await this.workspaceGraph.workspaceForScope({

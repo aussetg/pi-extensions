@@ -171,7 +171,7 @@ function projectActiveState(
   let summary: string;
   if (!transition.objectReceipts.some(entry => entry.role === "P")) {
     state = "proposal-capture";
-    title = "Capturing producer proposal";
+    title = "Capturing immutable proposal";
     summary = "Automatic settlement has not yet captured immutable P.";
   } else if (!transition.inventory) {
     state = "unresolved-inventory";

@@ -48,7 +48,7 @@ interface LedgerEntry {
   summary: string;
 }
 
-const ProducerResult = s.object({
+const WorkflowResult = s.object({
   summary: s.string({ minLength: 1, maxLength: 8_000 }),
 });
 
@@ -76,7 +76,7 @@ const finalize = agent({
   profile: "builtin:implementer",
   access: "write",
   network: "research",
-  output: ProducerResult,
+  output: WorkflowResult,
 });
 
 function duplicatePointId(
@@ -92,10 +92,10 @@ export default workflow({
   input: s.object({
     objective: s.string({ minLength: 1, maxLength: 20_000 }),
   }),
-  output: ProducerResult,
+  output: WorkflowResult,
   concurrency: 1,
 
-  async run(flow, { objective }): Promise<Infer<typeof ProducerResult>> {
+  async run(flow, { objective }): Promise<Infer<typeof WorkflowResult>> {
     const initial = await flow.agent(createPlan, {
       prompt: [
         `Objective: ${objective}`,

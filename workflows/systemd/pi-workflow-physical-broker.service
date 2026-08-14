@@ -17,8 +17,8 @@ NoNewPrivileges=yes
 LockPersonality=yes
 # Mount-namespace hardening is intentionally absent. The reviewed broker must
 # attach idmapped views in PID 1's namespace before systemd binds them into the
-# writer service. RestrictSUIDSGID is also absent because systemd 261 turns the
-# broker's descriptor-confined openat2 into ENOSYS.
+# transient collector and publisher services. RestrictSUIDSGID is also absent
+# because systemd 261 turns the broker's descriptor-confined openat2 into ENOSYS.
 RestrictAddressFamilies=AF_UNIX
 SystemCallArchitectures=native
 # Retirement receives one descriptor for an already-open exact object parent.

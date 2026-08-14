@@ -128,7 +128,7 @@ export const PROPOSAL_INVENTORY_POLICY = deepFreezeJson({
       "comparison",
       "process-absence",
     ],
-    processRolesAbsentBeforeCuration: [
+    processRolesAbsentBeforeSettlement: [
       "send-broker",
       "collector",
       "parser",

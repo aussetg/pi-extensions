@@ -215,12 +215,45 @@ export class WorkflowConsoleActionDispatcher {
     if (choice !== REPLAY_REUSE && choice !== REPLAY_FRESH) {
       throw new Error("Unknown workflow replay choice");
     }
+    let checkpointId: string | undefined;
+    if (choice === REPLAY_REUSE) {
+      const boundaries = run.operations
+        .filter(operation =>
+          operation.scopeKind === "root"
+          && operation.status === "completed"
+          && operation.checkpoint)
+        .sort((left, right) => right.ordinal - left.ordinal);
+      if (boundaries.length === 0) {
+        throw new Error(
+          "This run has no completed operation checkpoint to replay",
+        );
+      }
+      const labels = boundaries.map(operation =>
+        `${operation.path} · ${operation.checkpoint!.checkpointId}`);
+      const selected = await this.context.ui.select(
+        "Select the last operation to reuse",
+        labels,
+      );
+      if (selected === undefined) {
+        return { status: "cancelled", message: "Workflow replay cancelled" };
+      }
+      const index = labels.indexOf(selected);
+      if (index < 0) throw new Error("Unknown workflow replay boundary");
+      checkpointId = boundaries[index]!.checkpoint!.checkpointId;
+    }
     const result = await this.workflows.replay(
-      {
-        sourceRunRef: run.runId,
-        mode: "async",
-        fresh: choice === REPLAY_FRESH,
-      },
+      choice === REPLAY_FRESH
+        ? {
+            sourceRunRef: run.runId,
+            mode: "async",
+            fresh: true,
+          }
+        : {
+            sourceRunRef: run.runId,
+            mode: "async",
+            fresh: false,
+            checkpointId: requiredReplayCheckpoint(checkpointId),
+          },
       "user",
       this.context,
     );
@@ -509,6 +542,11 @@ function terminal(status: WorkflowRunProjection["status"]): boolean {
   return status === "completed"
     || status === "failed"
     || status === "stopped";
+}
+
+function requiredReplayCheckpoint(value: string | undefined): string {
+  if (!value) throw new Error("Workflow replay boundary is unavailable");
+  return value;
 }
 
 function plainObject(value: JsonValue | undefined): JsonObject | undefined {

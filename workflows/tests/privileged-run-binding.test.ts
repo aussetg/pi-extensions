@@ -6,11 +6,29 @@ import {
 import {
   WORKFLOW_STORAGE_POLICY_HASH,
 } from "../src/workspaces/storage-policy.js";
+import {
+  encodeWorkflowPrivilegedDeleteRequest,
+  encodeWorkflowPrivilegedLaunchResponse,
+  parseWorkflowPrivilegedLaunchRequest,
+  parseWorkflowPrivilegedLaunchResponse,
+} from "../src/runtime/privileged-launch-contract.js";
 
 const OLD_RELEASE = `sha256:${"a".repeat(64)}`;
 const ACTIVE_RELEASE = `sha256:${"b".repeat(64)}`;
 
 describe("privileged run binding release roles", () => {
+  it("binds explicit evidence deletion to one exact run id", () => {
+    const runId = `flow_${"1".repeat(32)}`;
+    expect(parseWorkflowPrivilegedLaunchRequest(
+      encodeWorkflowPrivilegedDeleteRequest(runId),
+    )).toEqual({ operation: "delete", runId });
+    expect(parseWorkflowPrivilegedLaunchResponse(
+      encodeWorkflowPrivilegedLaunchResponse({
+        status: "evidence-deleted",
+      }),
+    )).toEqual({ status: "evidence-deleted" });
+  });
+
   it("requires the active release for semantic execution", () => {
     expect(workflowPrivilegedBindingReleaseIsAdmitted(
       "semantic",

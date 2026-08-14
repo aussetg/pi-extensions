@@ -37,7 +37,7 @@ const ReviewOutcome = s.object({
 });
 type ReviewOutcome = Infer<typeof ReviewOutcome>;
 
-const ProducerResult = s.object({
+const WorkflowResult = s.object({
   summary: s.string({ minLength: 1, maxLength: 8_000 }),
 });
 
@@ -64,7 +64,7 @@ const finalize = agent({
   profile: "builtin:implementer",
   access: "write",
   network: "research",
-  output: ProducerResult,
+  output: WorkflowResult,
 });
 
 export default workflow({
@@ -73,10 +73,10 @@ export default workflow({
   input: s.object({
     objective: s.string({ minLength: 1, maxLength: 20_000 }),
   }),
-  output: ProducerResult,
+  output: WorkflowResult,
   concurrency: 1,
 
-  async run(flow, { objective }): Promise<Infer<typeof ProducerResult>> {
+  async run(flow, { objective }): Promise<Infer<typeof WorkflowResult>> {
     let summary = "Goal work has not started.";
     let nextWork: readonly string[] = [objective];
     let outputs: OutputDescriptor[] = [];
@@ -188,7 +188,7 @@ export default workflow({
           prompt: [
             `Objective: ${objective}`,
             `Proposal attempt ${attempt + 1} of at most 3.`,
-            `Producer summary: ${summary}`,
+            `Proposal summary: ${summary}`,
             `Claimed next work: ${JSON.stringify(nextWork)}`,
             `Accumulated outputs: ${JSON.stringify(outputs)}`,
             "Inspect current proposal W without editing it.",

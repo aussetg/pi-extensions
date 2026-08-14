@@ -176,7 +176,7 @@ implements WorkflowSemanticEffectAdapter {
     },
   ): Promise<JsonValue> {
     const resolved = this.resolve(context.input);
-    await this.options.lifecycle.prepareProducer(context.signal);
+    await this.options.lifecycle.prepareWorkspace(context.signal);
     const history = proposalExperimentHistory(
       this.options.database,
       context.operation.ordinal,
@@ -507,7 +507,7 @@ implements WorkflowSemanticEffectAdapter {
         context.semanticInput,
         context.run.contextIdentityHash,
       ),
-      replayPolicy: "never",
+      replayPolicy: "immutable",
     };
   }
 

@@ -57,6 +57,7 @@ import type {
 import {
   WORKFLOW_ROOT_SCOPE_SEED,
   workflowFreshCallKey,
+  workflowCausalResultHash,
   workflowLaneSeed,
   workflowOperationIdentity,
   workflowStructuralJoinKey,
@@ -180,11 +181,14 @@ import type {
   WorkflowSubvolumeObjectRecord,
   WorkflowSubvolumeObjectRole,
   WorkflowPhysicalWorkspaceCheckpointRecord,
+  WorkflowPhysicalWorkspaceCheckpointImportRecord,
+  WorkflowPhysicalWorkspaceCheckpointImportRootRecord,
   WorkflowPhysicalWorkspaceCheckpointRootRecord,
   WorkflowWorkspaceEdgeRecord,
   WorkflowWorkspaceGenerationRecord,
   WorkflowWorkspaceGenerationRootRecord,
   WorkflowWorkspaceReplacementRecord,
+  WorkflowRunStorageObservationRecord,
   WorkflowRunStorageQuotaMemberRecord,
   WorkflowRunStorageQuotaRecord,
 } from "./run-database-types.js";
@@ -1045,6 +1049,14 @@ export class WorkflowRunDatabaseReader implements Disposable {
     `).all() as SqlRow[]).map(runStorageQuotaMemberFromRow);
   }
 
+  listRunStorageObservations(): WorkflowRunStorageObservationRecord[] {
+    this.assertOpen();
+    return (this.database.prepare(`
+      SELECT * FROM run_storage_observations
+      ORDER BY observed_at, observation_id
+    `).all() as SqlRow[]).map(runStorageObservationFromRow);
+  }
+
   readAttempt(attemptId: string): WorkflowAttemptRecord | undefined {
     this.assertOpen();
     assertIdentifier(attemptId, "workflow attempt id");
@@ -1194,6 +1206,27 @@ export class WorkflowRunDatabaseReader implements Disposable {
       ORDER BY created_at, checkpoint_id
     `).all() as SqlRow[]).map(row =>
       physicalWorkspaceCheckpointFromRow(this.database, row));
+  }
+
+  readPhysicalWorkspaceCheckpointImport(
+    checkpointId: string,
+  ): WorkflowPhysicalWorkspaceCheckpointImportRecord | undefined {
+    this.assertOpen();
+    assertIdentifier(checkpointId, "physical workspace checkpoint import id");
+    const row = this.database.prepare(`
+      SELECT * FROM workspace_checkpoint_imports
+      WHERE checkpoint_id = ?
+    `).get(checkpointId) as SqlRow | undefined;
+    return row ? physicalWorkspaceCheckpointImportFromRow(row) : undefined;
+  }
+
+  listPhysicalWorkspaceCheckpointImports():
+  WorkflowPhysicalWorkspaceCheckpointImportRecord[] {
+    this.assertOpen();
+    return (this.database.prepare(`
+      SELECT * FROM workspace_checkpoint_imports
+      ORDER BY imported_at, checkpoint_id
+    `).all() as SqlRow[]).map(physicalWorkspaceCheckpointImportFromRow);
   }
 
   listWorkspaceEdges(): WorkflowWorkspaceEdgeRecord[] {
@@ -1544,7 +1577,10 @@ export class WorkflowRunDatabaseReader implements Disposable {
           ["call", call.callKey], ["result", call.resultHash],
         ] as const) assertHash(value, `workflow ${label} call hash`);
         const terminal = call.outcome === "success" ? operation.result : operation.failure;
-        if (terminal === undefined || stableHash(terminal) !== call.resultHash) {
+        if (
+          terminal === undefined
+          || workflowCausalResultHash(terminal) !== call.resultHash
+        ) {
           throw corrupt(`Workflow scope ${scope.path} call result hash is corrupt at cursor ${index}`);
         }
         if (call.replay && (call.replay.sourceRunId === runId
@@ -1573,7 +1609,11 @@ export class WorkflowRunDatabaseReader implements Disposable {
           || call.outcome !== settlement.outcome
           || call.completionAuthority !== settlement.completionAuthority
           || call.replayPolicy !== settlement.replayPolicy
-          || stableHash(settlement.outcome === "success" ? settlement.result! : settlement.failure!)
+          || workflowCausalResultHash(
+            settlement.outcome === "success"
+              ? settlement.result!
+              : settlement.failure!,
+          )
             !== call.resultHash
         )) {
           throw corrupt(`Workflow scope ${scope.path} call differs from its effect settlement at cursor ${index}`);
@@ -1652,6 +1692,58 @@ export class WorkflowRunDatabaseReader implements Disposable {
       checkpoints.map(checkpoint => [checkpoint.checkpointId, checkpoint]),
     );
     const edges = this.listWorkspaceEdges();
+    const imports = this.listPhysicalWorkspaceCheckpointImports();
+    const importByCheckpoint = new Map(
+      imports.map(record => [record.checkpointId, record]),
+    );
+    for (const imported of imports) {
+      const checkpoint = checkpointById.get(imported.checkpointId);
+      const { importHash, ...body } = imported;
+      if (
+        imported.runId !== runId
+        || imported.sourceRunId === runId
+        || !checkpoint
+        || imported.sourceRoots.length !== checkpoint.roots.length
+        || imported.sourceRoots.some((root, ordinal) => {
+          const target = checkpoint.roots[ordinal];
+          const sourceInspection =
+            root.inspection as unknown as WorkflowBtrfsSubvolumeInspectionRecord;
+          const targetInspection =
+            target?.inspection as unknown as WorkflowBtrfsSubvolumeInspectionRecord;
+          const { rootHash, ...rootBody } = root;
+          return root.ordinal !== ordinal
+            || !target
+            || root.semanticPath !== target.semanticPath
+            || root.authorityHash !== stableHash({
+              format: "pi-workflow-btrfs-physical-authority",
+              filesystemUuid: sourceInspection.filesystemUuid,
+              metadataUuid: sourceInspection.metadataUuid,
+              subvolumeUuid: sourceInspection.subvolumeUuid,
+              parentUuid: sourceInspection.parentUuid,
+              receivedUuid: sourceInspection.receivedUuid,
+              readOnly: sourceInspection.readOnly,
+            })
+            || rootHash !== stableHash({
+              format: "pi-workflow-checkpoint-import-source-root",
+              ...rootBody,
+            })
+            || targetInspection.filesystemUuid
+              !== sourceInspection.filesystemUuid
+            || targetInspection.metadataUuid
+              !== sourceInspection.metadataUuid
+            || targetInspection.parentUuid
+              !== sourceInspection.subvolumeUuid;
+        })
+        || importHash !== stableHash({
+          format: "pi-workflow-checkpoint-import",
+          ...body,
+        })
+      ) {
+        throw corrupt(
+          `Physical checkpoint import ${imported.checkpointId} changed authority`,
+        );
+      }
+    }
     for (const checkpoint of checkpoints) {
       const operation = this.readOperation(checkpoint.ownerOperationId);
       const scope = this.readScope(checkpoint.scopeId);
@@ -1693,9 +1785,32 @@ export class WorkflowRunDatabaseReader implements Disposable {
       for (let ordinal = 0; ordinal < checkpoint.roots.length; ordinal++) {
         const root = checkpoint.roots[ordinal]!;
         const { rootHash, ...rootBody } = root;
+        const inspection =
+          root.inspection as unknown as WorkflowBtrfsSubvolumeInspectionRecord;
+        const physicalAuthority = {
+          format: "pi-workflow-btrfs-physical-authority",
+          filesystemUuid: inspection.filesystemUuid,
+          metadataUuid: inspection.metadataUuid,
+          subvolumeUuid: inspection.subvolumeUuid,
+          parentUuid: inspection.parentUuid,
+          receivedUuid: inspection.receivedUuid,
+          readOnly: inspection.readOnly,
+        };
         if (
           root.ordinal !== ordinal
           || root.checkpointId !== checkpoint.checkpointId
+          || root.objectPath
+            !== path.join(root.objectParent, checkpoint.objectId)
+          || inspection.readOnly !== true
+          || root.authorityHash !== stableHash(physicalAuthority)
+          || root.receiptHash !== stableHash({
+            format:
+              "pi-workflow-workspace-checkpoint-root-receipt",
+            runId,
+            semanticPath: root.semanticPath,
+            objectId: checkpoint.objectId,
+            authorityHash: root.authorityHash,
+          })
           || rootHash !== stableHash({
             format: "pi-workflow-workspace-checkpoint-root",
             ...rootBody,
@@ -1729,6 +1844,34 @@ export class WorkflowRunDatabaseReader implements Disposable {
       if (checkpoint.checkpointHash !== stableHash(checkpointBody)) {
         throw corrupt(
           `Physical checkpoint ${checkpoint.checkpointId} changed identity`,
+        );
+      }
+      const generation = this.readWorkspaceGeneration(
+        checkpoint.generationId,
+      );
+      const imported = importByCheckpoint.get(checkpoint.checkpointId);
+      if (
+        !generation
+        || checkpoint.roots.some((root, ordinal) => {
+          const inspection =
+            root.inspection as unknown as WorkflowBtrfsSubvolumeInspectionRecord;
+          const parent = (
+            imported
+              ? imported.sourceRoots[ordinal]?.inspection
+              : generation.roots[ordinal]?.inspection
+          ) as unknown as
+            WorkflowBtrfsSubvolumeInspectionRecord | undefined;
+          return !parent
+            || root.semanticPath !== (
+              imported
+                ? imported.sourceRoots[ordinal]?.semanticPath
+                : generation.roots[ordinal]?.semanticPath
+            )
+            || inspection.parentUuid !== parent.subvolumeUuid;
+        })
+      ) {
+        throw corrupt(
+          `Physical checkpoint ${checkpoint.checkpointId} changed parent authority`,
         );
       }
       const boundaryEdges = edges.filter(edge =>
@@ -1799,13 +1942,16 @@ export class WorkflowRunDatabaseReader implements Disposable {
         }
       }
       if (current) {
+        const replacementCurrent = generation.sourceCheckpointId
+          === current.checkpointId;
         const currentEdges = edges.filter(edge =>
           edge.parentScopeId === workspace.scopeId
           && (
-            (edge.kind === "sequential"
-              || edge.kind === "restore"
-              || edge.kind === "replay")
-              && edge.targetCheckpointId === current.checkpointId
+            (
+              replacementCurrent
+                ? edge.kind === "restore" || edge.kind === "replay"
+                : edge.kind === "sequential"
+            ) && edge.targetCheckpointId === current.checkpointId
             || edge.kind === "join"
               && edge.sourceCheckpointId === current.checkpointId
           )
@@ -2267,6 +2413,8 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         || current.qgroupId !== input.qgroupId
         || current.policyHash !== run.storagePolicyHash
         || current.maximumExclusiveBytes !== input.maximumExclusiveBytes
+        || current.state === "cleanup-pending"
+        || current.state === "removed"
       ) {
         throw state("Workflow quota changed durable identity");
       }
@@ -2277,7 +2425,8 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
             updated_at = ?
         WHERE filesystem_uuid = ?
       `).run(
-        BigInt(input.exclusiveBytes) > BigInt(input.maximumExclusiveBytes)
+        current.state === "exceeded"
+          || BigInt(input.exclusiveBytes) > BigInt(input.maximumExclusiveBytes)
           ? "exceeded"
           : "active",
         input.statusFlags,
@@ -2364,10 +2513,141 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       record.subvolumeUuid !== input.subvolumeUuid
       || record.objectPath !== input.objectPath
       || record.authorityHash !== input.authorityHash
+      || record.state !== "assigned"
     ) {
       throw state("Workflow quota member changed durable identity");
     }
     return record;
+  }
+
+  markRunStorageQuotaExceeded(input: {
+    filesystemUuid: string;
+    at: string;
+  }): WorkflowRunStorageQuotaRecord {
+    this.assertOpen();
+    if (!BTRFS_UUID.test(input.filesystemUuid)) {
+      throw new TypeError("Workflow quota filesystem is invalid");
+    }
+    assertIsoDate(input.at, "workflow quota exhaustion time");
+    const current = this.listRunStorageQuotas().find(quota =>
+      quota.filesystemUuid === input.filesystemUuid);
+    if (!current) throw state("Workflow quota exhaustion lacks authority");
+    if (current.state === "cleanup-pending" || current.state === "removed") {
+      throw state("Workflow quota exhausted after cleanup began");
+    }
+    this.database.prepare(`
+      UPDATE run_storage_quotas
+      SET state = 'exceeded', updated_at = ?
+      WHERE filesystem_uuid = ?
+    `).run(input.at, input.filesystemUuid);
+    return runStorageQuotaFromRow(this.database.prepare(`
+      SELECT * FROM run_storage_quotas WHERE filesystem_uuid = ?
+    `).get(input.filesystemUuid) as SqlRow);
+  }
+
+  beginRunStorageQuotaCleanup(input: {
+    filesystemUuid: string;
+    at: string;
+  }): WorkflowRunStorageQuotaRecord {
+    this.assertOpen();
+    if (!BTRFS_UUID.test(input.filesystemUuid)) {
+      throw new TypeError("Workflow quota filesystem is invalid");
+    }
+    assertIsoDate(input.at, "workflow quota cleanup time");
+    const current = this.listRunStorageQuotas().find(quota =>
+      quota.filesystemUuid === input.filesystemUuid);
+    if (!current) throw state("Workflow quota cleanup lacks authority");
+    if (current.state === "removed") return current;
+    if (
+      current.state !== "active"
+      && current.state !== "exceeded"
+      && current.state !== "cleanup-pending"
+    ) {
+      throw state("Workflow quota cannot enter cleanup");
+    }
+    this.database.prepare(`
+      UPDATE run_storage_quotas
+      SET state = 'cleanup-pending', updated_at = ?
+      WHERE filesystem_uuid = ?
+    `).run(input.at, input.filesystemUuid);
+    return runStorageQuotaFromRow(this.database.prepare(`
+      SELECT * FROM run_storage_quotas WHERE filesystem_uuid = ?
+    `).get(input.filesystemUuid) as SqlRow);
+  }
+
+  completeRunStorageQuotaCleanup(input: {
+    filesystemUuid: string;
+    at: string;
+  }): WorkflowRunStorageQuotaRecord {
+    this.assertOpen();
+    if (!BTRFS_UUID.test(input.filesystemUuid)) {
+      throw new TypeError("Workflow quota filesystem is invalid");
+    }
+    assertIsoDate(input.at, "workflow quota removal time");
+    const current = this.listRunStorageQuotas().find(quota =>
+      quota.filesystemUuid === input.filesystemUuid);
+    if (!current) throw state("Workflow quota removal lacks authority");
+    if (current.state === "removed") return current;
+    if (current.state !== "cleanup-pending") {
+      throw state("Workflow quota removal lacks cleanup intent");
+    }
+    if (this.listRunStorageQuotaMembers().some(member =>
+      member.filesystemUuid === input.filesystemUuid
+      && member.state !== "retired")) {
+      throw state("Workflow quota removal has live members");
+    }
+    this.database.prepare(`
+      UPDATE run_storage_quotas
+      SET state = 'removed', updated_at = ?
+      WHERE filesystem_uuid = ?
+    `).run(input.at, input.filesystemUuid);
+    return runStorageQuotaFromRow(this.database.prepare(`
+      SELECT * FROM run_storage_quotas WHERE filesystem_uuid = ?
+    `).get(input.filesystemUuid) as SqlRow);
+  }
+
+  retireRunStorageQuotaMember(input: {
+    filesystemUuid: string;
+    subvolumeUuid: string;
+    at: string;
+  }): WorkflowRunStorageQuotaMemberRecord | undefined {
+    this.assertOpen();
+    if (
+      !BTRFS_UUID.test(input.filesystemUuid)
+      || !BTRFS_UUID.test(input.subvolumeUuid)
+    ) {
+      throw new TypeError("Workflow quota member retirement is invalid");
+    }
+    assertIsoDate(input.at, "workflow quota member retirement time");
+    const row = this.database.prepare(`
+      SELECT * FROM run_storage_quota_members
+      WHERE filesystem_uuid = ? AND subvolume_uuid = ?
+    `).get(
+      input.filesystemUuid,
+      input.subvolumeUuid,
+    ) as SqlRow | undefined;
+    if (!row) return undefined;
+    const current = runStorageQuotaMemberFromRow(row);
+    if (current.state === "retired") return current;
+    if (current.state !== "assigned") {
+      throw state("Workflow quota member cannot retire");
+    }
+    this.database.prepare(`
+      UPDATE run_storage_quota_members
+      SET state = 'retired', retired_at = ?
+      WHERE filesystem_uuid = ? AND subvolume_uuid = ?
+    `).run(
+      input.at,
+      input.filesystemUuid,
+      input.subvolumeUuid,
+    );
+    return runStorageQuotaMemberFromRow(this.database.prepare(`
+      SELECT * FROM run_storage_quota_members
+      WHERE filesystem_uuid = ? AND subvolume_uuid = ?
+    `).get(
+      input.filesystemUuid,
+      input.subvolumeUuid,
+    ) as SqlRow);
   }
 
   recordRunStorageObservation(input: {
@@ -3301,13 +3581,20 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         ...workspaceBody,
       }),
     };
+    const replay = Boolean(
+      this.readPhysicalWorkspaceCheckpointImport(
+        replacement.targetCheckpointId,
+      ),
+    );
     const edgeBody = {
       edgeId: `edge_${stableHash({
-        format: "pi-workflow-restore-edge",
+        format: replay
+          ? "pi-workflow-replay-edge"
+          : "pi-workflow-restore-edge",
         replacementId: replacement.replacementId,
       }).slice(7, 39)}`,
       runId: workspace.runId,
-      kind: "restore" as const,
+      kind: replay ? "replay" as const : "restore" as const,
       operationId: replacement.operationId,
       parentScopeId: workspace.scopeId,
       sourceCheckpointId: replacement.sourceCheckpointId,
@@ -3490,6 +3777,11 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       WorkflowPhysicalWorkspaceCheckpointRootRecord,
       "checkpointId" | "ordinal" | "rootHash"
     >>;
+    advanceWorkspace?: boolean;
+    replaySource?: Omit<
+      WorkflowPhysicalWorkspaceCheckpointImportRecord,
+      "checkpointId" | "runId" | "importHash"
+    >;
   }): WorkflowPhysicalWorkspaceCheckpointRecord {
     this.assertOpen();
     for (const [value, label] of [
@@ -3577,11 +3869,27 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       };
     });
     const record: WorkflowPhysicalWorkspaceCheckpointRecord = {
-      ...input,
+      checkpointId: input.checkpointId,
       runId: run.runId,
+      ownerOperationId: input.ownerOperationId,
+      operationId: input.operationId,
+      scopeId: input.scopeId,
+      generationId: input.generationId,
+      objectId: input.objectId,
+      stateHash: input.stateHash,
+      inventoryHash: input.inventoryHash,
       changedPaths: [...input.changedPaths],
+      createdAt: input.createdAt,
+      checkpointHash: input.checkpointHash,
       roots,
     };
+    const imported = input.replaySource
+      ? normalizePhysicalWorkspaceCheckpointImport({
+          checkpointId: record.checkpointId,
+          runId: run.runId,
+          ...input.replaySource,
+        })
+      : undefined;
     const existing = this.database.prepare(
       "SELECT * FROM physical_workspace_checkpoints WHERE checkpoint_id = ?",
     ).get(input.checkpointId) as SqlRow | undefined;
@@ -3639,6 +3947,26 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
           root.rootHash,
         );
       }
+      if (imported) {
+        this.database.prepare(`
+          INSERT INTO workspace_checkpoint_imports(
+            checkpoint_id, run_id, source_run_id, source_checkpoint_id,
+            source_checkpoint_hash, source_operation_id, source_scope_path,
+            source_roots_json, imported_at, import_hash
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          imported.checkpointId,
+          imported.runId,
+          imported.sourceRunId,
+          imported.sourceCheckpointId,
+          imported.sourceCheckpointHash,
+          imported.sourceOperationId,
+          imported.sourceScopePath,
+          json(imported.sourceRoots as unknown as JsonObject[]),
+          imported.importedAt,
+          imported.importHash,
+        );
+      }
       const workspaceRow = this.database.prepare(
         "SELECT * FROM scope_workspaces WHERE scope_id = ?",
       ).get(record.scopeId) as SqlRow | undefined;
@@ -3688,6 +4016,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
           ...edgeBody,
         }),
       );
+      const advanceWorkspace = input.advanceWorkspace ?? true;
       const workspaceBody = {
         scopeId: workspace.scopeId,
         runId: workspace.runId,
@@ -3696,7 +4025,11 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         ...(workspace.forkCheckpointId
           ? { forkCheckpointId: workspace.forkCheckpointId }
           : {}),
-        currentCheckpointId: record.checkpointId,
+        ...(advanceWorkspace
+          ? { currentCheckpointId: record.checkpointId }
+          : workspace.currentCheckpointId
+            ? { currentCheckpointId: workspace.currentCheckpointId }
+            : {}),
         state: workspace.state,
         authorityHash: workspace.authorityHash,
         createdAt: workspace.createdAt,
@@ -3706,17 +4039,19 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         format: "pi-workflow-scope-workspace",
         ...workspaceBody,
       });
-      assertOneChange(this.database.prepare(`
-        UPDATE scope_workspaces
-        SET current_checkpoint_id = ?, updated_at = ?, record_hash = ?
-        WHERE scope_id = ? AND record_hash = ?
-      `).run(
-        record.checkpointId,
-        record.createdAt,
-        workspaceHash,
-        workspace.scopeId,
-        workspace.recordHash,
-      ), "scope workspace current checkpoint");
+      if (advanceWorkspace) {
+        assertOneChange(this.database.prepare(`
+          UPDATE scope_workspaces
+          SET current_checkpoint_id = ?, updated_at = ?, record_hash = ?
+          WHERE scope_id = ? AND record_hash = ?
+        `).run(
+          record.checkpointId,
+          record.createdAt,
+          workspaceHash,
+          workspace.scopeId,
+          workspace.recordHash,
+        ), "scope workspace current checkpoint");
+      }
       this.database.exec("COMMIT");
     } catch (error) {
       try {
@@ -5312,12 +5647,15 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         || settlement.outcome !== input.outcome
         || settlement.completionAuthority !== input.completionAuthority
         || settlement.replayPolicy !== input.replayPolicy
-        || stableHash(settlement.outcome === "success" ? settlement.result! : settlement.failure!)
-          !== stableHash(terminalValue)
+        || workflowCausalResultHash(
+          settlement.outcome === "success"
+            ? settlement.result!
+            : settlement.failure!,
+        ) !== workflowCausalResultHash(terminalValue)
       )) {
         throw state(`Operation ${operation.path} differs from its durable effect settlement`);
       }
-      const resultHash = stableHash(terminalValue);
+      const resultHash = workflowCausalResultHash(terminalValue);
       if (join) {
         const expectedJoinKey = workflowStructuralJoinKey({
           previousCallKey: input.previousCallKey,
@@ -10599,6 +10937,113 @@ function physicalWorkspaceCheckpointFromRow(
   };
 }
 
+function physicalWorkspaceCheckpointImportFromRow(
+  row: SqlRow,
+): WorkflowPhysicalWorkspaceCheckpointImportRecord {
+  return {
+    checkpointId: requiredString(row, "checkpoint_id"),
+    runId: requiredString(row, "run_id"),
+    sourceRunId: requiredString(row, "source_run_id"),
+    sourceCheckpointId: requiredString(row, "source_checkpoint_id"),
+    sourceCheckpointHash: requiredString(row, "source_checkpoint_hash"),
+    sourceOperationId: requiredString(row, "source_operation_id"),
+    sourceScopePath: requiredString(row, "source_scope_path"),
+    sourceRoots: jsonColumnRequired<JsonObject[]>(
+      row,
+      "source_roots_json",
+    ) as unknown as WorkflowPhysicalWorkspaceCheckpointImportRootRecord[],
+    importedAt: requiredString(row, "imported_at"),
+    importHash: requiredString(row, "import_hash"),
+  };
+}
+
+function normalizePhysicalWorkspaceCheckpointImport(
+  input: Omit<
+    WorkflowPhysicalWorkspaceCheckpointImportRecord,
+    "importHash"
+  >,
+): WorkflowPhysicalWorkspaceCheckpointImportRecord {
+  for (const [value, label] of [
+    [input.checkpointId, "checkpoint import id"],
+    [input.runId, "checkpoint import run id"],
+    [input.sourceRunId, "checkpoint import source run id"],
+    [input.sourceCheckpointId, "checkpoint import source id"],
+    [input.sourceOperationId, "checkpoint import source operation id"],
+  ] as const) {
+    assertIdentifier(value, label);
+  }
+  assertHash(
+    input.sourceCheckpointHash,
+    "checkpoint import source hash",
+  );
+  assertScopePath(input.sourceScopePath);
+  assertIsoDate(input.importedAt, "checkpoint import time");
+  if (
+    input.runId === input.sourceRunId
+    || input.sourceRoots.length < 1
+    || input.sourceRoots.length > 64
+  ) {
+    throw new TypeError("Physical checkpoint import changed run authority");
+  }
+  const sourceRoots = input.sourceRoots.map((root, ordinal) => {
+    assertText(root.semanticPath, "checkpoint import semantic path", 4_096);
+    assertHash(root.authorityHash, "checkpoint import authority hash");
+    if (
+      root.ordinal !== ordinal
+      || !path.isAbsolute(root.objectPath)
+      || path.resolve(root.objectPath) !== root.objectPath
+    ) {
+      throw new TypeError("Physical checkpoint import root is invalid");
+    }
+    canonicalJsonValue(root.inspection, jsonLimits());
+    const body = {
+      ordinal,
+      semanticPath: root.semanticPath,
+      objectPath: root.objectPath,
+      inspection: structuredClone(root.inspection),
+      authorityHash: root.authorityHash,
+    };
+    const normalized = {
+      ...body,
+      rootHash: stableHash({
+        format: "pi-workflow-checkpoint-import-source-root",
+        ...body,
+      }),
+    };
+    if (root.rootHash !== normalized.rootHash) {
+      throw new TypeError(
+        "Physical checkpoint import source root changed identity",
+      );
+    }
+    return normalized;
+  });
+  if (
+    sourceRoots[0]?.semanticPath !== "."
+    || new Set(sourceRoots.map(root => root.semanticPath)).size
+      !== sourceRoots.length
+  ) {
+    throw new TypeError("Physical checkpoint import root set is invalid");
+  }
+  const body = {
+    checkpointId: input.checkpointId,
+    runId: input.runId,
+    sourceRunId: input.sourceRunId,
+    sourceCheckpointId: input.sourceCheckpointId,
+    sourceCheckpointHash: input.sourceCheckpointHash,
+    sourceOperationId: input.sourceOperationId,
+    sourceScopePath: input.sourceScopePath,
+    sourceRoots,
+    importedAt: input.importedAt,
+  };
+  return {
+    ...body,
+    importHash: stableHash({
+      format: "pi-workflow-checkpoint-import",
+      ...body,
+    }),
+  };
+}
+
 function workspaceEdgeFromRow(row: SqlRow): WorkflowWorkspaceEdgeRecord {
   return {
     edgeId: requiredString(row, "edge_id"),
@@ -12104,9 +12549,29 @@ function runStorageQuotaFromRow(
     || !BTRFS_UNSIGNED.test(record.qgroupId)
     || !BTRFS_UNSIGNED.test(record.maximumExclusiveBytes)
     || record.policyHash !== WORKFLOW_STORAGE_POLICY_HASH
+    || ![
+      "pending",
+      "active",
+      "exceeded",
+      "cleanup-pending",
+      "removed",
+    ].includes(record.state)
+    || record.statusFlags !== undefined
+      && !BTRFS_UNSIGNED.test(record.statusFlags)
+    || record.referencedBytes !== undefined
+      && !BTRFS_UNSIGNED.test(record.referencedBytes)
+    || record.exclusiveBytes !== undefined
+      && !BTRFS_UNSIGNED.test(record.exclusiveBytes)
   ) {
     throw corrupt("Workflow run storage quota changed authority");
   }
+  if (record.receiptHash) {
+    assertHash(record.receiptHash, "run storage quota receipt hash");
+  }
+  if (record.observedAt) {
+    assertIsoDate(record.observedAt, "run storage quota observation time");
+  }
+  assertIsoDate(record.updatedAt, "run storage quota update time");
   return record;
 }
 
@@ -12133,10 +12598,98 @@ function runStorageQuotaMemberFromRow(
     || !BTRFS_UUID.test(record.subvolumeUuid)
     || !BTRFS_UNSIGNED.test(record.subvolumeId)
     || !path.isAbsolute(record.objectPath)
+    || !["pending", "assigned", "retired"].includes(record.state)
+    || record.state === "assigned"
+      && (!record.assignedAt || record.retiredAt)
+    || record.state === "retired"
+      && (!record.assignedAt || !record.retiredAt)
   ) {
     throw corrupt("Workflow run quota member changed authority");
   }
   assertHash(record.authorityHash, "quota member authority hash");
+  if (record.assignedAt) {
+    assertIsoDate(record.assignedAt, "quota member assignment time");
+  }
+  if (record.retiredAt) {
+    assertIsoDate(record.retiredAt, "quota member retirement time");
+  }
+  return record;
+}
+
+function runStorageObservationFromRow(
+  row: SqlRow,
+): WorkflowRunStorageObservationRecord {
+  const record: WorkflowRunStorageObservationRecord = {
+    observationId: requiredString(row, "observation_id"),
+    runId: requiredString(row, "run_id"),
+    filesystemUuid: requiredString(row, "filesystem_uuid"),
+    kind: requiredString(row, "kind") as
+      WorkflowRunStorageObservationRecord["kind"],
+    capacityBytes: requiredString(row, "capacity_bytes"),
+    availableBytes: requiredString(row, "available_bytes"),
+    requiredReserveBytes: requiredString(
+      row,
+      "required_reserve_bytes",
+    ),
+    ...(optionalString(row, "referenced_bytes")
+      ? { referencedBytes: optionalString(row, "referenced_bytes")! }
+      : {}),
+    ...(optionalString(row, "exclusive_bytes")
+      ? { exclusiveBytes: optionalString(row, "exclusive_bytes")! }
+      : {}),
+    observationHash: requiredString(row, "observation_hash"),
+    observedAt: requiredString(row, "observed_at"),
+  };
+  if (
+    !/^storage_observation_[a-f0-9]{32}$/u.test(record.observationId)
+    || !BTRFS_UUID.test(record.filesystemUuid)
+    || ![
+      "admission",
+      "mutation",
+      "checkpoint",
+      "exceeded",
+      "cleanup",
+    ].includes(record.kind)
+    || ![
+      record.capacityBytes,
+      record.availableBytes,
+      record.requiredReserveBytes,
+      record.referencedBytes,
+      record.exclusiveBytes,
+    ].filter((value): value is string => value !== undefined)
+      .every(value => BTRFS_UNSIGNED.test(value))
+    || BigInt(record.availableBytes) > BigInt(record.capacityBytes)
+  ) {
+    throw corrupt("Workflow storage observation changed authority");
+  }
+  assertIdentifier(record.runId, "storage observation run id");
+  assertHash(record.observationHash, "storage observation hash");
+  assertIsoDate(record.observedAt, "storage observation time");
+  const body = {
+    runId: record.runId,
+    filesystemUuid: record.filesystemUuid,
+    kind: record.kind,
+    capacityBytes: record.capacityBytes,
+    availableBytes: record.availableBytes,
+    requiredReserveBytes: record.requiredReserveBytes,
+    ...(record.referencedBytes
+      ? { referencedBytes: record.referencedBytes }
+      : {}),
+    ...(record.exclusiveBytes
+      ? { exclusiveBytes: record.exclusiveBytes }
+      : {}),
+    observedAt: record.observedAt,
+  };
+  if (
+    record.observationHash !== stableHash({
+      format: "pi-workflow-run-storage-observation",
+      ...body,
+    })
+    || record.observationId
+      !== `storage_observation_${record.observationHash.slice(7, 39)}`
+  ) {
+    throw corrupt("Workflow storage observation changed hash");
+  }
   return record;
 }
 

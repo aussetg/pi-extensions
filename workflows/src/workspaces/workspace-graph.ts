@@ -18,7 +18,9 @@ import {
 } from "./btrfs-native.js";
 import {
   assertWorkflowStorageReserve,
+  inspectWorkflowStorageReserve,
   normalizeStorageError,
+  WorkflowStorageExhaustionError,
 } from "./storage-policy.js";
 import {
   createWorkflowProjectPrefixView,
@@ -141,6 +143,7 @@ export class WorkflowWorkspaceGraph {
     inspect: WorkflowWorkspaceCheckpointInspector;
     createView?: typeof createWorkflowProjectPrefixView;
     assertStorageReserve?: typeof assertWorkflowStorageReserve;
+    inspectStorageReserve?: typeof inspectWorkflowStorageReserve;
     physicalClient?: Pick<
       WorkflowPrivilegedPhysicalClient,
       "inspectRunQuotaMember" | "retireSubvolume"
@@ -228,6 +231,11 @@ export class WorkflowWorkspaceGraph {
           mutationHead: generation.mutationHead,
           agentViews: {},
         };
+        await this.enforceQuotaMembership(
+          this.root.roots,
+          "mutation",
+          input.signal,
+        );
         return;
       }
     }
@@ -261,13 +269,18 @@ export class WorkflowWorkspaceGraph {
         mutationHead: durableGeneration.mutationHead,
         agentViews: {},
       };
+      await this.enforceQuotaMembership(
+        this.root.roots,
+        "mutation",
+        input.signal,
+      );
       return;
     }
     const roots = await this.validateMutableRoots(
       cloneMutableRoots(input.roots),
       input.signal,
     );
-    await this.ensureQuotaMembership(roots, input.signal);
+    await this.enforceQuotaMembership(roots, "mutation", input.signal);
     assertWorkspaceRoots(input.objectId, roots);
     const authorityHash = workspaceAuthorityHash(roots);
     const generationId = initialGenerationId;
@@ -332,6 +345,11 @@ export class WorkflowWorkspaceGraph {
   }): Promise<AgentWorkspaceHandle> {
     const runtime = this.scopeRuntime(input.scopeId);
     await this.validateMutableRoots(runtime.roots, input.signal);
+    await this.enforceQuotaMembership(
+      runtime.roots,
+      "mutation",
+      input.signal,
+    );
     const durable = this.options.database.readScopeWorkspace(input.scopeId);
     if (!durable || durable.state !== "mutable") {
       throw new Error(`Workflow scope ${input.scopeId} is not mutable`);
@@ -426,6 +444,234 @@ export class WorkflowWorkspaceGraph {
     return structuredClone(checkpoint);
   }
 
+  /**
+   * Import one source-run checkpoint as a target-owned immutable derivative.
+   *
+   * Source IDs remain provenance only. The target checkpoint, object,
+   * operation, scope, Btrfs receipts, and quota membership are all reminted
+   * for this run.
+   */
+  async importReplayCheckpoint(input: {
+    sourceRunId: string;
+    sourceScopePath: string;
+    sourceCheckpoint: WorkflowPhysicalWorkspaceCheckpointRecord;
+    targetOperationId: string;
+    targetScopeId: string;
+    targetCheckpointOperationId?: string;
+    advanceWorkspace?: boolean;
+    signal: AbortSignal;
+  }): Promise<WorkflowWorkspaceCheckpoint> {
+    assertWorkspaceCoordinator();
+    input.signal.throwIfAborted();
+    const run = this.options.database.readRun();
+    const source = input.sourceCheckpoint;
+    if (
+      input.sourceRunId === run.runId
+      || source.runId !== input.sourceRunId
+      || !this.options.database.readOperation(input.targetOperationId)
+      || !this.options.database.readScope(input.targetScopeId)
+    ) {
+      throw new Error("Replay checkpoint changed cross-run authority");
+    }
+    const checkpointOperationId = input.targetCheckpointOperationId
+      ?? input.targetOperationId;
+    const durable = this.options.database.listPhysicalWorkspaceCheckpoints()
+      .find(checkpoint =>
+        checkpoint.operationId === checkpointOperationId);
+    if (durable) {
+      const imported = this.options.database
+        .readPhysicalWorkspaceCheckpointImport(durable.checkpointId);
+      if (
+        !imported
+        || imported.sourceRunId !== input.sourceRunId
+        || imported.sourceCheckpointId !== source.checkpointId
+        || imported.sourceCheckpointHash !== source.checkpointHash
+        || imported.sourceOperationId !== source.ownerOperationId
+        || imported.sourceScopePath !== input.sourceScopePath
+      ) {
+        throw new Error("Replay checkpoint import changed durable identity");
+      }
+      return await this.restoreCheckpoint(
+        checkpointFromRecord(durable),
+        input.signal,
+      );
+    }
+    const runtime = this.scopeRuntime(input.targetScopeId);
+    if (
+      source.roots.length !== runtime.roots.length
+      || source.roots.some((root, ordinal) => {
+        const target = runtime.roots[ordinal];
+        return !target
+          || root.semanticPath !== target.semanticPath
+          || root.projectRelative !== target.projectRelative;
+      })
+    ) {
+      throw new Error("Replay checkpoint changed semantic root coverage");
+    }
+    const objectId = `obj_${stableHash({
+      format: "pi-workflow-workspace-checkpoint-object",
+      runId: run.runId,
+      operationId: checkpointOperationId,
+      scopeId: input.targetScopeId,
+    }).slice(7, 39)}`;
+    const roots: WorkflowWorkspaceCheckpointRoot[] = [];
+    try {
+      for (let ordinal = 0; ordinal < source.roots.length; ordinal++) {
+        const sourceRoot = source.roots[ordinal]!;
+        const targetRoot = runtime.roots[ordinal]!;
+        const sourceInspection = structuredClone(
+          sourceRoot.inspection,
+        ) as unknown as BtrfsSubvolumeInspection;
+        const inspection = await snapshotOrRecover({
+          helper: this.options.helper,
+          sourcePath: sourceRoot.objectPath,
+          parentPath: targetRoot.objectParent,
+          name: objectId,
+          expectedSource: sourceInspection,
+          signal: input.signal,
+        });
+        roots.push(workspaceCheckpointRoot({
+          runId: run.runId,
+          semanticPath: targetRoot.semanticPath,
+          objectParent: targetRoot.objectParent,
+          projectRelative: targetRoot.projectRelative,
+          objectId,
+          inspection,
+        }));
+      }
+      await this.ensureQuotaMembership(roots, "checkpoint", input.signal);
+    } catch (error) {
+      await this.recordStorageExhaustion(
+        error,
+        runtime.roots,
+      );
+      if (roots.length) {
+        await this.retireRoots(
+          objectId,
+          roots,
+          true,
+          input.signal,
+        ).catch(() => undefined);
+      }
+      throw error;
+    }
+    const body = {
+      format: "pi-workflow-workspace-checkpoint" as const,
+      checkpointId: `checkpoint_${stableHash({
+        format: "pi-workflow-workspace-checkpoint",
+        runId: run.runId,
+        operationId: checkpointOperationId,
+        objectId,
+        scopeId: input.targetScopeId,
+      }).slice(7, 39)}`,
+      operationId: checkpointOperationId,
+      scopeId: input.targetScopeId,
+      objectId,
+      stateHash: source.stateHash,
+      inventoryHash: source.inventoryHash,
+      changedPaths: [...source.changedPaths],
+      roots,
+      createdAt: this.timestamp(),
+    };
+    const checkpoint = normalizeWorkspaceCheckpoint({
+      ...body,
+      checkpointHash: stableHash(body),
+    });
+    const sourceRoots = source.roots.map((root, ordinal) => {
+      const rootBody = {
+        ordinal,
+        semanticPath: root.semanticPath,
+        objectPath: root.objectPath,
+        inspection: structuredClone(root.inspection),
+        authorityHash: root.authorityHash,
+      };
+      return {
+        ...rootBody,
+        rootHash: stableHash({
+          format: "pi-workflow-checkpoint-import-source-root",
+          ...rootBody,
+        }),
+      };
+    });
+    try {
+      this.options.database.recordPhysicalWorkspaceCheckpoint({
+        checkpointId: checkpoint.checkpointId,
+        ownerOperationId: input.targetOperationId,
+        operationId: checkpoint.operationId,
+        scopeId: checkpoint.scopeId,
+        generationId: runtime.generationId,
+        objectId: checkpoint.objectId,
+        stateHash: checkpoint.stateHash,
+        inventoryHash: checkpoint.inventoryHash,
+        changedPaths: checkpoint.changedPaths,
+        createdAt: checkpoint.createdAt,
+        checkpointHash: checkpoint.checkpointHash,
+        roots: checkpoint.roots.map(root => ({
+          semanticPath: root.semanticPath,
+          objectParent: root.objectParent,
+          projectRelative: root.projectRelative,
+          objectPath: root.path,
+          inspection: structuredClone(root.inspection) as unknown as JsonObject,
+          authorityHash: root.authorityHash,
+          receiptHash: root.receiptHash,
+        })),
+        advanceWorkspace: input.advanceWorkspace ?? false,
+        replaySource: {
+          sourceRunId: input.sourceRunId,
+          sourceCheckpointId: source.checkpointId,
+          sourceCheckpointHash: source.checkpointHash,
+          sourceOperationId: source.ownerOperationId,
+          sourceScopePath: input.sourceScopePath,
+          sourceRoots,
+          importedAt: checkpoint.createdAt,
+        },
+      });
+      this.checkpoints.set(checkpoint.checkpointId, checkpoint);
+      return await this.restoreCheckpoint(checkpoint, input.signal);
+    } catch (error) {
+      await this.retireRoots(
+        checkpoint.objectId,
+        checkpoint.roots,
+        true,
+        input.signal,
+      ).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  /**
+   * Move root W to the selected imported checkpoint. The ordinary
+   * replacement state machine supplies crash-idempotent snapshot, exchange,
+   * SQLite cutover, and displaced-W retirement.
+   */
+  async seedReplayBoundary(input: {
+    sourceRunId: string;
+    sourceScopePath: string;
+    sourceCheckpoint: WorkflowPhysicalWorkspaceCheckpointRecord;
+    targetOperationId: string;
+    targetCheckpointOperationId?: string;
+    signal: AbortSignal;
+  }): Promise<WorkflowWorkspaceReplacement> {
+    const run = this.options.database.readRun();
+    const baseline = await this.checkpoint({
+      operationId: `${input.targetOperationId}:replay-base`,
+      scopeId: run.rootScopeId,
+      signal: input.signal,
+    });
+    const target = await this.importReplayCheckpoint({
+      ...input,
+      targetScopeId: run.rootScopeId,
+      advanceWorkspace: false,
+    });
+    return await this.replaceScopeWorkspaceFromCheckpoint({
+      scopeId: run.rootScopeId,
+      operationId: input.targetOperationId,
+      sourceCheckpointId: baseline.checkpointId,
+      targetCheckpointId: target.checkpointId,
+      signal: input.signal,
+    });
+  }
+
   async restoreCheckpoint(
     value: unknown,
     signal: AbortSignal,
@@ -456,6 +702,11 @@ export class WorkflowWorkspaceGraph {
     const durable = this.options.database.readPhysicalWorkspaceCheckpoint(
       checkpoint.checkpointId,
     );
+    const imported = durable
+      ? this.options.database.readPhysicalWorkspaceCheckpointImport(
+          durable.checkpointId,
+        )
+      : undefined;
     const generation = durable
       ? this.options.database.readWorkspaceGeneration(durable.generationId)
       : runtime
@@ -491,8 +742,11 @@ export class WorkflowWorkspaceGraph {
     for (const root of checkpoint.roots) {
       signal.throwIfAborted();
       const inspected = await this.options.helper.inspect(root.path, signal);
-      const source = generation.roots.find(candidate =>
-        candidate.semanticPath === root.semanticPath);
+      const source = imported
+        ? imported.sourceRoots.find(candidate =>
+            candidate.semanticPath === root.semanticPath)
+        : generation.roots.find(candidate =>
+            candidate.semanticPath === root.semanticPath);
       if (
         !inspected.readOnly
         || stableJson(inspected) !== stableJson(root.inspection)
@@ -760,10 +1014,12 @@ export class WorkflowWorkspaceGraph {
         roots: stagedRoots,
         signal: input.signal,
       });
+      const importedTarget = this.options.database
+        .readPhysicalWorkspaceCheckpointImport(target.checkpointId);
       if (
         metadata.stateHash !== target.stateHash
         || metadata.inventoryHash !== target.inventoryHash
-        || stableJson(metadata.changedPaths)
+        || !importedTarget && stableJson(metadata.changedPaths)
           !== stableJson(target.changedPaths)
       ) {
         throw new Error(
@@ -898,6 +1154,11 @@ export class WorkflowWorkspaceGraph {
           );
         }
         await this.validateMutableRoots(existing.roots, input.signal);
+        await this.enforceQuotaMembership(
+          existing.roots,
+          "mutation",
+          input.signal,
+        );
         continue;
       }
       const objectId = `obj_${stableHash({
@@ -908,20 +1169,41 @@ export class WorkflowWorkspaceGraph {
         laneKey: child.laneKey ?? null,
         forkCheckpointId: checkpoint.checkpointId,
       }).slice(7, 39)}`;
-      const roots = await Promise.all(checkpoint.roots.map(async root => ({
-        semanticPath: root.semanticPath,
-        objectParent: root.objectParent,
-        projectRelative: root.projectRelative,
-        path: path.join(root.objectParent, objectId),
-        inspection: await mutableSnapshotOrRecover({
-          helper: this.options.helper,
-          sourcePath: root.path,
-          parentPath: root.objectParent,
-          name: objectId,
-          expectedSource: root.inspection,
-          signal: input.signal,
-        }),
-      })));
+      const roots: WorkflowMutableWorkspaceRoot[] = [];
+      try {
+        for (const root of checkpoint.roots) {
+          roots.push({
+            semanticPath: root.semanticPath,
+            objectParent: root.objectParent,
+            projectRelative: root.projectRelative,
+            path: path.join(root.objectParent, objectId),
+            inspection: await mutableSnapshotOrRecover({
+              helper: this.options.helper,
+              sourcePath: root.path,
+              parentPath: root.objectParent,
+              name: objectId,
+              expectedSource: root.inspection,
+              signal: input.signal,
+            }),
+          });
+        }
+        await this.ensureQuotaMembership(
+          roots,
+          "mutation",
+          input.signal,
+        );
+      } catch (error) {
+        await this.recordStorageExhaustion(error, checkpoint.roots);
+        if (roots.length) {
+          await this.retireRoots(
+            objectId,
+            roots,
+            false,
+            input.signal,
+          ).catch(() => undefined);
+        }
+        throw error;
+      }
       const branch: ScopeWorkspaceRuntime = {
         scopeId: child.scopeId,
         generationId: initialWorkspaceGenerationId({
@@ -1173,8 +1455,13 @@ export class WorkflowWorkspaceGraph {
           inspection,
         }));
       }
-      await this.ensureQuotaMembership(roots, input.signal);
+      await this.ensureQuotaMembership(
+        roots,
+        "checkpoint",
+        input.signal,
+      );
     } catch (error) {
+      await this.recordStorageExhaustion(error, mutableRoots);
       if (roots.length) {
         await this.retireRoots(
           input.objectId,
@@ -1315,8 +1602,10 @@ export class WorkflowWorkspaceGraph {
             inspection,
           });
         }
+        await this.ensureQuotaMembership(roots, "mutation", signal);
         return roots;
       } catch (error) {
+        await this.recordStorageExhaustion(error, target.roots);
         if (roots.length) {
           await this.retireRootsAtStorageName(
             replacement.newObjectId,
@@ -1611,10 +1900,14 @@ export class WorkflowWorkspaceGraph {
       roots: input.roots,
       signal: input.signal,
     });
+    const imported = this.options.database
+      .readPhysicalWorkspaceCheckpointImport(
+        input.target.checkpointId,
+      );
     if (
       metadata.stateHash !== input.target.stateHash
       || metadata.inventoryHash !== input.target.inventoryHash
-      || stableJson(metadata.changedPaths)
+      || !imported && stableJson(metadata.changedPaths)
         !== stableJson(input.target.changedPaths)
     ) {
       throw new Error(
@@ -1657,6 +1950,7 @@ export class WorkflowWorkspaceGraph {
     roots: readonly (
       WorkflowMutableWorkspaceRoot | WorkflowWorkspaceCheckpointRoot
     )[],
+    observationKind: "mutation" | "checkpoint",
     signal: AbortSignal,
   ): Promise<void> {
     const run = this.options.database.readRun();
@@ -1665,7 +1959,7 @@ export class WorkflowWorkspaceGraph {
         [quota.filesystemUuid, quota]),
     );
     for (const root of roots) {
-      await (
+      const reserve = await (
         this.options.assertStorageReserve
           ?? assertWorkflowStorageReserve
       )(root.objectParent, "mutation");
@@ -1718,6 +2012,83 @@ export class WorkflowWorkspaceGraph {
         authorityHash: stableHash(btrfsPhysicalAuthority(root.inspection)),
         assignedAt: observedAt,
       });
+      this.options.database.recordRunStorageObservation({
+        filesystemUuid: root.inspection.filesystemUuid,
+        kind: observationKind,
+        capacityBytes: reserve.capacityBytes,
+        availableBytes: reserve.availableBytes,
+        requiredReserveBytes: reserve.requiredBytes,
+        referencedBytes: observation.referencedBytes,
+        exclusiveBytes: observation.exclusiveBytes,
+        observedAt,
+      });
+    }
+  }
+
+  private async recordStorageExhaustion(
+    error: unknown,
+    roots: readonly (
+      WorkflowMutableWorkspaceRoot | WorkflowWorkspaceCheckpointRoot
+    )[],
+  ): Promise<void> {
+    const exhaustion = normalizeStorageError(
+      error,
+      "Workflow workspace storage",
+    );
+    if (!(exhaustion instanceof WorkflowStorageExhaustionError)) return;
+    const quotas = new Map(
+      this.options.database.listRunStorageQuotas().map(quota =>
+        [quota.filesystemUuid, quota]),
+    );
+    const seen = new Set<string>();
+    for (const root of roots) {
+      const quota = quotas.get(root.inspection.filesystemUuid);
+      if (!quota || seen.has(quota.filesystemUuid)) continue;
+      seen.add(quota.filesystemUuid);
+      const reserve = await (
+        this.options.inspectStorageReserve
+          ?? inspectWorkflowStorageReserve
+      )(root.objectParent, "mutation");
+      const observedAt = this.timestamp();
+      if (exhaustion.kind === "quota") {
+        this.options.database.markRunStorageQuotaExceeded({
+          filesystemUuid: quota.filesystemUuid,
+          at: observedAt,
+        });
+      }
+      this.options.database.recordRunStorageObservation({
+        filesystemUuid: quota.filesystemUuid,
+        kind: "exceeded",
+        capacityBytes: reserve.capacityBytes,
+        availableBytes: reserve.availableBytes,
+        requiredReserveBytes: reserve.requiredBytes,
+        ...(quota.referencedBytes
+          ? { referencedBytes: quota.referencedBytes }
+          : {}),
+        ...(quota.exclusiveBytes
+          ? { exclusiveBytes: quota.exclusiveBytes }
+          : {}),
+        observedAt,
+      });
+    }
+  }
+
+  private async enforceQuotaMembership(
+    roots: readonly (
+      WorkflowMutableWorkspaceRoot | WorkflowWorkspaceCheckpointRoot
+    )[],
+    observationKind: "mutation" | "checkpoint",
+    signal: AbortSignal,
+  ): Promise<void> {
+    try {
+      await this.ensureQuotaMembership(
+        roots,
+        observationKind,
+        signal,
+      );
+    } catch (error) {
+      await this.recordStorageExhaustion(error, roots);
+      throw error;
     }
   }
 
@@ -1819,7 +2190,14 @@ export class WorkflowWorkspaceGraph {
       try {
         await fs.promises.lstat(target);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          this.options.database.retireRunStorageQuotaMember({
+            filesystemUuid: root.inspection.filesystemUuid,
+            subvolumeUuid: root.inspection.subvolumeUuid,
+            at: this.timestamp(),
+          });
+          continue;
+        }
         throw error;
       }
       const inspection = await this.options.helper.inspect(target, signal);
@@ -1837,6 +2215,11 @@ export class WorkflowWorkspaceGraph {
         objectId: storageName,
         inspection,
         signal,
+      });
+      this.options.database.retireRunStorageQuotaMember({
+        filesystemUuid: inspection.filesystemUuid,
+        subvolumeUuid: inspection.subvolumeUuid,
+        at: this.timestamp(),
       });
     }
   }
