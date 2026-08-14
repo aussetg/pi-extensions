@@ -151,6 +151,8 @@ export interface WorkflowSemanticEngineOptions {
     completeLane(input: {
       operation: WorkflowOperationRecord;
       scope: WorkflowScopeRecord;
+      outcome: "success" | "failure" | "cancelled";
+      terminalKey: string;
       signal: AbortSignal;
     }): Promise<void>;
   };
@@ -444,9 +446,14 @@ export class WorkflowSemanticEngine {
         at: this.timestamp(),
         signal: scope.signal,
       });
-      if (decision.kind === "hit") {
+      if (decision.kind === "hit" || decision.kind === "failure") {
         const current = this.database.readOperation(operation.operationId)!;
-        await this.fault("after-operation-complete", current);
+        await this.fault(
+          decision.kind === "hit"
+            ? "after-operation-complete"
+            : "after-operation-failure",
+          current,
+        );
         return await this.restoreCommitted(scope, adapter, invocation.input, semanticInput, current, identity);
       }
     }
@@ -824,8 +831,23 @@ export class WorkflowSemanticEngine {
   private async runLane(lane: StructuredLane, signal: AbortSignal): Promise<StructuredLaneOutcome> {
     let current = this.database.readScope(lane.scope.scopeId);
     if (!current) throw new Error(`Workflow lane ${lane.scope.path} disappeared`);
-    if (current.status === "failed") return laneFromTerminal(current);
-    if (current.status === "cancelled") return laneFromTerminal(current);
+    const group = this.database.readOperation(lane.groupOperationId);
+    if (!group || group.kind !== "parallel" && group.kind !== "map") {
+      throw new WorkflowSemanticDriftError(
+        `Workflow lane ${current.path} lost its structural owner`,
+      );
+    }
+    if (current.status === "failed" || current.status === "cancelled") {
+      const terminal = laneFromTerminal(current);
+      await this.options.workspaceStructure?.completeLane({
+        operation: group,
+        scope: current,
+        outcome: terminal.outcome,
+        terminalKey: terminal.terminalKey,
+        signal: this.controller.signal,
+      });
+      return terminal;
+    }
     const scope: CursorScope = {
       record: current,
       cursor: 0,
@@ -841,15 +863,11 @@ export class WorkflowSemanticEngine {
       const value = await this.storage.run(scope, async () => await lane.body());
       if (this.fatalFault !== undefined) throw this.fatalFault;
       if (signal.aborted) throw signal.reason;
-      const group = this.database.readOperation(lane.groupOperationId);
-      if (!group || group.kind !== "parallel" && group.kind !== "map") {
-        throw new WorkflowSemanticDriftError(
-          `Workflow lane ${current.path} lost its structural owner`,
-        );
-      }
       await this.options.workspaceStructure?.completeLane({
         operation: group,
         scope: current,
+        outcome: "success",
+        terminalKey: scope.previousCallKey,
         signal,
       });
       current = this.database.readScope(current.scopeId)!;
@@ -878,7 +896,11 @@ export class WorkflowSemanticEngine {
       if (this.fatalFault !== undefined) throw this.fatalFault;
       if (this.controller.signal.aborted) throw error;
       if (signal.aborted && signal.reason instanceof WorkflowSiblingCancellation) {
-        return await this.cancelLane(lane, cancellationFailure(signal.reason.laneKey));
+        return await this.cancelLane(
+          lane,
+          cancellationFailure(signal.reason.laneKey),
+          scope.previousCallKey,
+        );
       }
       if (signal.aborted) throw error;
       const failure = failureFromError(error);
@@ -889,6 +911,13 @@ export class WorkflowSemanticEngine {
         }
       } else if (current.status === "active") {
         const terminalKey = failedScopeTerminal(scope.previousCallKey, failure);
+        await this.options.workspaceStructure?.completeLane({
+          operation: group,
+          scope: current,
+          outcome: "failure",
+          terminalKey,
+          signal: this.controller.signal,
+        });
         await this.completeScope(current, "failed", terminalKey, failure);
         await this.fault("after-lane-scope-failure");
         current = this.database.readScope(current.scopeId)!;
@@ -908,12 +937,48 @@ export class WorkflowSemanticEngine {
   private async cancelLane(
     lane: StructuredLane,
     failure: JsonObject,
+    previousCallKey?: string,
   ): Promise<StructuredLaneOutcome> {
     for (let retry = 0; retry < MAX_REVISION_RETRIES; retry++) {
       const current = this.database.readScope(lane.scope.scopeId);
       if (!current) throw new Error(`Workflow lane ${lane.scope.path} disappeared`);
-      if (current.status !== "active") return laneFromTerminal(current);
+      const group = this.database.readOperation(lane.groupOperationId);
+      if (!group || group.kind !== "parallel" && group.kind !== "map") {
+        throw new WorkflowSemanticDriftError(
+          `Workflow lane ${current.path} lost its structural owner`,
+        );
+      }
+      if (current.status !== "active") {
+        const terminal = laneFromTerminal(current);
+        await this.options.workspaceStructure?.completeLane({
+          operation: group,
+          scope: current,
+          outcome: terminal.outcome,
+          terminalKey: terminal.terminalKey,
+          signal: this.controller.signal,
+        });
+        return terminal;
+      }
+      if (
+        previousCallKey === undefined
+        && this.database.readOperationAt(current.scopeId, 0)
+      ) {
+        throw new WorkflowSemanticDriftError(
+          `Workflow cancellation lost lane ${current.path} call position`,
+        );
+      }
+      const terminalKey = cancelledScopeTerminal(
+        previousCallKey ?? current.seedKey,
+        failure,
+      );
       try {
+        await this.options.workspaceStructure?.completeLane({
+          operation: group,
+          scope: current,
+          outcome: "cancelled",
+          terminalKey,
+          signal: this.controller.signal,
+        });
         const cancelled = this.database.cancelScopeTree({
           expectedRevision: this.database.readRun().revision,
           scopeId: current.scopeId,
@@ -921,6 +986,11 @@ export class WorkflowSemanticEngine {
           at: this.timestamp(),
         });
         await this.fault("after-lane-scope-cancelled");
+        if (cancelled.terminalKey !== terminalKey) {
+          throw new WorkflowSemanticDriftError(
+            `Workflow cancelled lane ${current.path} changed terminal key`,
+          );
+        }
         return laneFromTerminal(cancelled);
       } catch (error) {
         if (error instanceof WorkflowRunDatabaseRevisionConflictError) continue;
@@ -1212,7 +1282,7 @@ export class WorkflowSemanticEngine {
 
   private async completeScope(
     scope: WorkflowScopeRecord,
-    status: "completed" | "failed",
+    status: "completed" | "failed" | "cancelled",
     terminalKey: string,
     failure?: JsonObject,
   ): Promise<void> {
@@ -1419,6 +1489,17 @@ function failedScopeTerminal(previousCallKey: string, failure: JsonObject): stri
   });
 }
 
+function cancelledScopeTerminal(
+  previousCallKey: string,
+  failure: JsonObject,
+): string {
+  return stableHash({
+    kind: "workflow-scope-cancellation",
+    previousCallKey,
+    failure,
+  });
+}
+
 function laneFromTerminal(scope: WorkflowScopeRecord): StructuredLaneOutcome {
   if (scope.status !== "failed" && scope.status !== "cancelled") {
     throw new WorkflowSemanticDriftError(`Workflow lane ${scope.path} is not failed or cancelled`);
@@ -1462,7 +1543,6 @@ function branchError(failure: JsonObject): JsonObject {
   return {
     kind,
     summary: typeof failure.summary === "string" ? failure.summary : "Concurrent workflow lane failed",
-    evidence: [],
   };
 }
 

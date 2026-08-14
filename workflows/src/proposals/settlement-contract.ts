@@ -10,17 +10,17 @@ import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
 import {
   PROPOSAL_FAILURE_CLASSES,
-  PROPOSAL_HANDOFF_FORMAT_VERSION,
+  PROPOSAL_SETTLEMENT_FORMAT_VERSION,
   PROPOSAL_OBJECT_ROLES,
   PROPOSAL_PROCESS_ROLES,
   PROPOSAL_PROTECTION_REASONS,
   PROPOSAL_RECOVERY_CLASSIFICATIONS,
   PROPOSAL_SETTLEMENT_CLASSIFICATIONS,
-  PROPOSAL_TRANSITION_STATUSES,
-  type AnyProposalTransitionCommand,
-  type ProposalCommandAttempt,
-  type ProposalCommandKind,
-  type ProposalCommandPayloads,
+  PROPOSAL_SETTLEMENT_STATUSES,
+  type AnyProposalSettlementCommand,
+  type ProposalSettlementCommandAttempt,
+  type ProposalSettlementCommandKind,
+  type ProposalSettlementCommandPayloads,
   type ProposalFailureClass,
   type ProposalFailureRecord,
   type ProposalFinalInspection,
@@ -43,19 +43,19 @@ import {
   type ProposalSettlementRecord,
   type ProposalSourceCheckpointReference,
   type ProposalStatusTransitionRecord,
-  type ProposalTransitionCommand,
-  type ProposalTransitionReservation,
-  type ProposalTransitionStatus,
+  type ProposalSettlementCommand,
+  type ProposalSettlementReservation,
+  type ProposalSettlementStatus,
   type ProposalVerificationCheck,
   type ProposalVerificationResult,
-} from "./handoff-types.js";
+} from "./settlement-types.js";
 
 /**
- * Executable handoff contract. Constructors canonicalize new records;
+ * Executable physical settlement contract. Constructors canonicalize records;
  * normalizers fail closed on extra fields, changed hashes, or broken bindings.
  * This module performs no filesystem or database I/O.
  */
-export * from "./handoff-types.js";
+export * from "./settlement-types.js";
 
 const HASH = /^sha256:[a-f0-9]{64}$/u;
 const TRANSITION_ID = /^transition_[a-f0-9]{32}$/u;
@@ -77,12 +77,12 @@ const UUID =
   /^(?:[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|00000000-0000-0000-0000-000000000000)$/u;
 const DECIMAL = /^(?:0|[1-9][0-9]*)$/u;
 
-const PROPOSAL_HANDOFF_LIMIT_VALUES = {
+const PROPOSAL_PHYSICAL_LIMIT_VALUES = {
   path: {
     maximumBytes: 4_096,
     maximumComponentBytes: 255,
     maximumInventoryEntries: 10_000,
-    maximumCandidatePaths: 100_000,
+    maximumCuratedPaths: 100_000,
     maximumAggregateBytes: 64 * 1024 * 1024,
     maximumDependenciesPerChange: 256,
   },
@@ -118,27 +118,27 @@ const PROPOSAL_HANDOFF_LIMIT_VALUES = {
   },
 } as const;
 
-export const PROPOSAL_HANDOFF_LIMITS = deepFreezeJson(
-  PROPOSAL_HANDOFF_LIMIT_VALUES as unknown as JsonValue,
-) as unknown as typeof PROPOSAL_HANDOFF_LIMIT_VALUES;
+export const PROPOSAL_PHYSICAL_LIMITS = deepFreezeJson(
+  PROPOSAL_PHYSICAL_LIMIT_VALUES as unknown as JsonValue,
+) as unknown as typeof PROPOSAL_PHYSICAL_LIMIT_VALUES;
 
 export const PROPOSAL_STATUS_TRANSITIONS: Readonly<
-  Record<ProposalTransitionStatus, readonly ProposalTransitionStatus[]>
+  Record<ProposalSettlementStatus, readonly ProposalSettlementStatus[]>
 > = Object.freeze({
-  preparing: Object.freeze<ProposalTransitionStatus[]>([
+  preparing: Object.freeze<ProposalSettlementStatus[]>([
     "proposal-ready", "rejected",
   ]),
-  "proposal-ready": Object.freeze<ProposalTransitionStatus[]>([
+  "proposal-ready": Object.freeze<ProposalSettlementStatus[]>([
     "projecting", "rejected",
   ]),
-  projecting: Object.freeze<ProposalTransitionStatus[]>([
+  projecting: Object.freeze<ProposalSettlementStatus[]>([
     "physical-ready", "rejected",
   ]),
-  "physical-ready": Object.freeze<ProposalTransitionStatus[]>([
+  "physical-ready": Object.freeze<ProposalSettlementStatus[]>([
     "accepted", "rejected",
   ]),
-  accepted: Object.freeze<ProposalTransitionStatus[]>([]),
-  rejected: Object.freeze<ProposalTransitionStatus[]>([]),
+  accepted: Object.freeze<ProposalSettlementStatus[]>([]),
+  rejected: Object.freeze<ProposalSettlementStatus[]>([]),
 });
 
 export const PROPOSAL_RECORD_HASH_DOMAINS = Object.freeze([
@@ -251,7 +251,7 @@ const CANONICAL_FORMAT_FIELDS = deepFreezeJson({
   ],
   publicationManifest: [
     "format", "formatVersion", "transitionId", "selectionId",
-    "sourceObjectId", "proposalObjectId", "candidateBindingHash",
+    "sourceObjectId", "proposalObjectId", "curatedBindingHash",
     "finalBindingHash", "policyHash", "entries", "createdAt", "manifestHash",
   ],
   publicationManifestEntry: [
@@ -261,7 +261,7 @@ const CANONICAL_FORMAT_FIELDS = deepFreezeJson({
   publicationReceipt: [
     "format", "formatVersion", "publicationAttemptId", "transitionId",
     "selectionId", "manifestHash", "publisherExecutableHash",
-    "candidateAuthorityHash", "entries", "synchronized", "publisherAbsent",
+    "curatedAuthorityHash", "entries", "synchronized", "publisherAbsent",
     "processEvidenceHash", "completedAt", "receiptHash",
   ],
   publicationEntryReceipt: [
@@ -341,7 +341,7 @@ const CANONICAL_FORMAT_FIELDS = deepFreezeJson({
   ],
 } as unknown as JsonValue);
 
-export const PROPOSAL_HANDOFF_POLICY_FIELDS = Object.freeze([
+export const PROPOSAL_PHYSICAL_POLICY_FIELDS = Object.freeze([
   "format",
   "formatVersion",
   "hashing",
@@ -365,9 +365,9 @@ export const PROPOSAL_HANDOFF_POLICY_FIELDS = Object.freeze([
   "productionAdmission",
 ] as const);
 
-export const PROPOSAL_HANDOFF_POLICY = deepFreezeJson({
-  format: "pi-workflow-proposal-handoff-policy",
-  formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
+export const PROPOSAL_PHYSICAL_POLICY = deepFreezeJson({
+  format: "pi-workflow-proposal-physical-policy",
+  formatVersion: PROPOSAL_SETTLEMENT_FORMAT_VERSION,
   hashing: {
     algorithm: "sha256",
     serialization: "stable-json-sorted-object-keys",
@@ -379,18 +379,18 @@ export const PROPOSAL_HANDOFF_POLICY = deepFreezeJson({
       stateRecords: [...PROPOSAL_STATE_RECORD_HASH_DOMAINS],
       objectIdentity: "pi-workflow-proposal-object-identity",
     },
-    policyHashFields: [...PROPOSAL_HANDOFF_POLICY_FIELDS],
+    policyHashFields: [...PROPOSAL_PHYSICAL_POLICY_FIELDS],
   },
   identities: {
     transition: "random-128-bit-reservation",
     writableAndProposal:
       "sha256(transition,role,policy)-derived-128-bit-object-id",
-    candidateAndFinal:
+    curatedAndFinal:
       "sha256(transition,selection-id,role,policy)-derived-128-bit-object-id",
     failedRetry: "fresh-attempt-id-required",
     duplicateDelivery: "same-command-id-and-command-hash-is-idempotent",
   },
-  statuses: [...PROPOSAL_TRANSITION_STATUSES],
+  statuses: [...PROPOSAL_SETTLEMENT_STATUSES],
   statusTransitions: PROPOSAL_STATUS_TRANSITIONS,
   objectRoles: {
     roles: [...PROPOSAL_OBJECT_ROLES],
@@ -442,32 +442,32 @@ export const PROPOSAL_HANDOFF_POLICY = deepFreezeJson({
     completeProcessAbsenceRequired: true,
     exactImmutableFinalRequired: true,
   },
-  limits: PROPOSAL_HANDOFF_LIMITS,
+  limits: PROPOSAL_PHYSICAL_LIMITS,
   productionAdmission: false,
 } as unknown as JsonValue);
 
-export const PROPOSAL_HANDOFF_POLICY_HASH =
-  stableHash(PROPOSAL_HANDOFF_POLICY);
+export const PROPOSAL_PHYSICAL_POLICY_HASH =
+  stableHash(PROPOSAL_PHYSICAL_POLICY);
 
 const RECORD_LIMITS: CanonicalJsonLimits = Object.freeze({
   maxBytes: 72 * 1024 * 1024,
   maxDepth: 16,
   maxNodes: 1_000_000,
-  maxStringScalars: PROPOSAL_HANDOFF_LIMITS.text.maximumTextScalars,
+  maxStringScalars: PROPOSAL_PHYSICAL_LIMITS.text.maximumTextScalars,
 });
 
 const TEXT_RECORD_LIMITS: CanonicalJsonLimits = Object.freeze({
-  maxBytes: PROPOSAL_HANDOFF_LIMITS.text.maximumBytes,
+  maxBytes: PROPOSAL_PHYSICAL_LIMITS.text.maximumBytes,
   maxDepth: 10,
   maxNodes: 50_000,
-  maxStringScalars: PROPOSAL_HANDOFF_LIMITS.text.maximumTextScalars,
+  maxStringScalars: PROPOSAL_PHYSICAL_LIMITS.text.maximumTextScalars,
 });
 
-export function newProposalTransitionId(): string {
+export function newProposalSettlementId(): string {
   return `transition_${crypto.randomBytes(16).toString("hex")}`;
 }
 
-export function newProposalCommandId(): string {
+export function newProposalSettlementCommandId(): string {
   return `command_${crypto.randomBytes(16).toString("hex")}`;
 }
 
@@ -476,16 +476,16 @@ export function newProposalAttemptId(): string {
 }
 
 export function canTransitionProposalStatus(
-  from: ProposalTransitionStatus,
-  to: ProposalTransitionStatus,
+  from: ProposalSettlementStatus,
+  to: ProposalSettlementStatus,
 ): boolean {
-  if (!isTransitionStatus(from) || !isTransitionStatus(to)) return false;
+  if (!isSettlementStatus(from) || !isSettlementStatus(to)) return false;
   return from === to || PROPOSAL_STATUS_TRANSITIONS[from].includes(to);
 }
 
 export function assertProposalStatusTransition(
-  from: ProposalTransitionStatus,
-  to: ProposalTransitionStatus,
+  from: ProposalSettlementStatus,
+  to: ProposalSettlementStatus,
 ): void {
   if (!canTransitionProposalStatus(from, to)) {
     throw new TypeError(`Invalid proposal transition ${from} → ${to}`);
@@ -498,7 +498,7 @@ export function assertProposalPath(value: unknown, label = "proposal path"): ass
   }
   const bytes = Buffer.from(value, "utf8");
   if (
-    bytes.length > PROPOSAL_HANDOFF_LIMITS.path.maximumBytes
+    bytes.length > PROPOSAL_PHYSICAL_LIMITS.path.maximumBytes
     || !Buffer.from(bytes.toString("utf8"), "utf8").equals(bytes)
     || value.startsWith("/")
     || value.endsWith("/")
@@ -513,7 +513,7 @@ export function assertProposalPath(value: unknown, label = "proposal path"): ass
     || component === "."
     || component === ".."
     || Buffer.byteLength(component, "utf8")
-      > PROPOSAL_HANDOFF_LIMITS.path.maximumComponentBytes
+      > PROPOSAL_PHYSICAL_LIMITS.path.maximumComponentBytes
   )) {
     throw new TypeError(`Invalid ${label}`);
   }
@@ -542,7 +542,7 @@ export function deriveProposalObjectBinding(input: {
     throw new TypeError("Invalid proposal object role");
   }
   assertPattern(input.sourceObjectId, OBJECT_ID, "proposal source object id");
-  const policyHash = input.policyHash ?? PROPOSAL_HANDOFF_POLICY_HASH;
+  const policyHash = input.policyHash ?? PROPOSAL_PHYSICAL_POLICY_HASH;
   assertHash(policyHash, "proposal policy hash");
   const executionRole = input.role === "W" || input.role === "P";
   if (executionRole !== (input.selectionId === null)) {
@@ -561,7 +561,7 @@ export function deriveProposalObjectBinding(input: {
   const objectId = `obj_${identity.slice(7, 39)}`;
   const body = {
     format: "pi-workflow-proposal-object-binding" as const,
-    formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
+    formatVersion: PROPOSAL_SETTLEMENT_FORMAT_VERSION,
     transitionId: input.transitionId,
     objectId,
     storageName: objectId,
@@ -588,7 +588,7 @@ export function normalizeProposalPhysicalObjectBinding(
   ], "proposal object binding");
   if (
     value.format !== "pi-workflow-proposal-object-binding"
-    || value.formatVersion !== PROPOSAL_HANDOFF_FORMAT_VERSION
+    || value.formatVersion !== PROPOSAL_SETTLEMENT_FORMAT_VERSION
   ) {
     throw new TypeError("Proposal object binding uses another format");
   }
@@ -623,16 +623,16 @@ export function normalizeProposalPhysicalObjectBinding(
   return deepFreezeJson(value) as unknown as ProposalPhysicalObjectBinding;
 }
 
-export function createProposalTransitionReservation(input: {
+export function createProposalSettlementReservation(input: {
   transitionId?: string;
   projectId: string;
   source: ProposalSourceCheckpointReference;
   runId: string;
   reservedAt: string;
   policyHash?: string;
-}): ProposalTransitionReservation {
-  const transitionId = input.transitionId ?? newProposalTransitionId();
-  const policyHash = input.policyHash ?? PROPOSAL_HANDOFF_POLICY_HASH;
+}): ProposalSettlementReservation {
+  const transitionId = input.transitionId ?? newProposalSettlementId();
+  const policyHash = input.policyHash ?? PROPOSAL_PHYSICAL_POLICY_HASH;
   const writableObject = deriveProposalObjectBinding({
     transitionId,
     role: "W",
@@ -648,8 +648,8 @@ export function createProposalTransitionReservation(input: {
     policyHash,
   });
   const body = {
-    format: "pi-workflow-proposal-transition" as const,
-    formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
+    format: "pi-workflow-proposal-settlement-reservation" as const,
+    formatVersion: PROPOSAL_SETTLEMENT_FORMAT_VERSION,
     transitionId,
     projectId: input.projectId,
     source: structuredClone(input.source),
@@ -659,15 +659,15 @@ export function createProposalTransitionReservation(input: {
     proposalObject,
     reservedAt: input.reservedAt,
   };
-  return normalizeProposalTransitionReservation({
+  return normalizeProposalSettlementReservation({
     ...body,
     reservationHash: recordHash("transition-reservation", body),
   });
 }
 
-export function normalizeProposalTransitionReservation(
+export function normalizeProposalSettlementReservation(
   input: unknown,
-): ProposalTransitionReservation {
+): ProposalSettlementReservation {
   const value = canonicalRecord(input, "proposal transition reservation");
   exactKeys(value, [
     "format", "formatVersion", "transitionId", "projectId", "source",
@@ -675,8 +675,8 @@ export function normalizeProposalTransitionReservation(
     "reservationHash",
   ], "proposal transition reservation");
   if (
-    value.format !== "pi-workflow-proposal-transition"
-    || value.formatVersion !== PROPOSAL_HANDOFF_FORMAT_VERSION
+    value.format !== "pi-workflow-proposal-settlement-reservation"
+    || value.formatVersion !== PROPOSAL_SETTLEMENT_FORMAT_VERSION
   ) {
     throw new TypeError("Proposal transition uses another format");
   }
@@ -701,7 +701,7 @@ export function normalizeProposalTransitionReservation(
   }
   assertIsoDate(value.reservedAt, "proposal reservation time");
   assertRecordHash(value, "reservationHash", "transition-reservation");
-  return deepFreezeJson(value) as unknown as ProposalTransitionReservation;
+  return deepFreezeJson(value) as unknown as ProposalSettlementReservation;
 }
 
 export function createProposalPhysicalObjectReceipt(input: {
@@ -719,7 +719,7 @@ export function createProposalPhysicalObjectReceipt(input: {
   );
   const body = {
     format: "pi-workflow-proposal-object-receipt" as const,
-    formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
+    formatVersion: PROPOSAL_SETTLEMENT_FORMAT_VERSION,
     transitionId: binding.transitionId,
     objectId: binding.objectId,
     role: binding.role,
@@ -748,7 +748,7 @@ export function normalizeProposalPhysicalObjectReceipt(
   ], "proposal object receipt");
   if (
     value.format !== "pi-workflow-proposal-object-receipt"
-    || value.formatVersion !== PROPOSAL_HANDOFF_FORMAT_VERSION
+    || value.formatVersion !== PROPOSAL_SETTLEMENT_FORMAT_VERSION
   ) {
     throw new TypeError("Proposal object receipt uses another format");
   }
@@ -844,7 +844,7 @@ export function normalizeProposalPathState(input: unknown): ProposalPathState {
     ], "file proposal path state");
     assertMode(value.mode, "file mode");
     assertNonNegativeInteger(value.bytes, "file byte count");
-    if (value.bytes > PROPOSAL_HANDOFF_LIMITS.file.maximumBytes) {
+    if (value.bytes > PROPOSAL_PHYSICAL_LIMITS.file.maximumBytes) {
       throw new TypeError("Proposal file exceeds its byte limit");
     }
     assertHash(value.contentHash, "file content hash");
@@ -858,7 +858,7 @@ export function normalizeProposalPathState(input: unknown): ProposalPathState {
     ], "symlink proposal path state");
     assertMode(value.mode, "symlink mode");
     assertPositiveInteger(value.targetBytes, "symlink target byte count");
-    if (value.targetBytes > PROPOSAL_HANDOFF_LIMITS.file.maximumSymlinkTargetBytes) {
+    if (value.targetBytes > PROPOSAL_PHYSICAL_LIMITS.file.maximumSymlinkTargetBytes) {
       throw new TypeError("Proposal symlink target exceeds its byte limit");
     }
     assertHash(value.targetHash, "symlink target hash");
@@ -903,7 +903,7 @@ export function createProposalObservedInventory(input: {
   entries.sort((left, right) => compareUtf8(left.path, right.path));
   const body = {
     format: "pi-workflow-proposal-observed-inventory" as const,
-    formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
+    formatVersion: PROPOSAL_SETTLEMENT_FORMAT_VERSION,
     transitionId: input.transitionId,
     sourceObjectId: input.sourceObjectId,
     proposalObjectId: input.proposalObjectId,
@@ -932,7 +932,7 @@ export function normalizeProposalObservedInventory(
   ], "proposal observed inventory");
   if (
     value.format !== "pi-workflow-proposal-observed-inventory"
-    || value.formatVersion !== PROPOSAL_HANDOFF_FORMAT_VERSION
+    || value.formatVersion !== PROPOSAL_SETTLEMENT_FORMAT_VERSION
     || value.complete !== true
   ) {
     throw new TypeError("Proposal observed inventory uses another format");
@@ -945,7 +945,7 @@ export function normalizeProposalObservedInventory(
   assertHash(value.comparisonReceiptHash, "comparison receipt hash");
   if (
     !Array.isArray(value.entries)
-    || value.entries.length > PROPOSAL_HANDOFF_LIMITS.path.maximumInventoryEntries
+    || value.entries.length > PROPOSAL_PHYSICAL_LIMITS.path.maximumInventoryEntries
   ) {
     throw new TypeError("Proposal observed inventory exceeds its path limit");
   }
@@ -966,7 +966,7 @@ export function normalizeProposalObservedInventory(
       0,
     );
   }
-  if (aggregatePathBytes > PROPOSAL_HANDOFF_LIMITS.path.maximumAggregateBytes) {
+  if (aggregatePathBytes > PROPOSAL_PHYSICAL_LIMITS.path.maximumAggregateBytes) {
     throw new TypeError("Proposal observed inventory exceeds aggregate path bytes");
   }
   assertIsoDate(value.createdAt, "proposal inventory creation time");
@@ -1016,7 +1016,7 @@ export function createProposalProtectedSet(input: {
   }).sort((left, right) => compareUtf8(left.path, right.path));
   const body = {
     format: "pi-workflow-proposal-protected-set" as const,
-    formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
+    formatVersion: PROPOSAL_SETTLEMENT_FORMAT_VERSION,
     transitionId: inventory.transitionId,
     inventoryHash: inventory.inventoryHash,
     entries,
@@ -1039,7 +1039,7 @@ export function normalizeProposalProtectedSet(
   ], "proposal protected set");
   if (
     value.format !== "pi-workflow-proposal-protected-set"
-    || value.formatVersion !== PROPOSAL_HANDOFF_FORMAT_VERSION
+    || value.formatVersion !== PROPOSAL_SETTLEMENT_FORMAT_VERSION
   ) {
     throw new TypeError("Proposal protected set uses another format");
   }
@@ -1090,7 +1090,7 @@ export function createProposalSelection(input: {
   );
   const core = {
     format: "pi-workflow-proposal-selection" as const,
-    formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
+    formatVersion: PROPOSAL_SETTLEMENT_FORMAT_VERSION,
     transitionId: inventory.transitionId,
     proposalObjectId: inventory.proposalObjectId,
     inventoryHash: inventory.inventoryHash,
@@ -1120,7 +1120,7 @@ export function normalizeProposalSelection(
   ], "proposal selection");
   if (
     value.format !== "pi-workflow-proposal-selection"
-    || value.formatVersion !== PROPOSAL_HANDOFF_FORMAT_VERSION
+    || value.formatVersion !== PROPOSAL_SETTLEMENT_FORMAT_VERSION
   ) {
     throw new TypeError("Proposal selection uses another format");
   }
@@ -1157,7 +1157,7 @@ export function createProposalPublicationManifest(input: {
   selection: ProposalSelection;
   inventory: ProposalObservedInventory;
   protectedSet: ProposalProtectedSet;
-  candidateObject: ProposalPhysicalObjectBinding;
+  curatedObject: ProposalPhysicalObjectBinding;
   finalObject: ProposalPhysicalObjectBinding;
   sourceObjectId: string;
   policyHash?: string;
@@ -1172,8 +1172,8 @@ export function createProposalPublicationManifest(input: {
     inventory,
     protectedSet,
   });
-  const candidate = normalizeProposalPhysicalObjectBinding(
-    input.candidateObject,
+  const curated = normalizeProposalPhysicalObjectBinding(
+    input.curatedObject,
   );
   const final = normalizeProposalPhysicalObjectBinding(input.finalObject);
   const protectedIds = new Set(
@@ -1196,14 +1196,14 @@ export function createProposalPublicationManifest(input: {
   }).sort((left, right) => compareUtf8(left.path, right.path));
   const body = {
     format: "pi-workflow-proposal-publication-manifest" as const,
-    formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
+    formatVersion: PROPOSAL_SETTLEMENT_FORMAT_VERSION,
     transitionId: selection.transitionId,
     selectionId: selection.selectionId,
     sourceObjectId: input.sourceObjectId,
     proposalObjectId: selection.proposalObjectId,
-    candidateBindingHash: candidate.bindingHash,
+    curatedBindingHash: curated.bindingHash,
     finalBindingHash: final.bindingHash,
-    policyHash: input.policyHash ?? PROPOSAL_HANDOFF_POLICY_HASH,
+    policyHash: input.policyHash ?? PROPOSAL_PHYSICAL_POLICY_HASH,
     entries,
     createdAt: input.createdAt,
   };
@@ -1214,7 +1214,7 @@ export function createProposalPublicationManifest(input: {
     selection,
     inventory,
     protectedSet,
-    candidateObject: candidate,
+    curatedObject: curated,
     finalObject: final,
   });
 }
@@ -1225,19 +1225,19 @@ export function normalizeProposalPublicationManifest(
     selection: ProposalSelection;
     inventory: ProposalObservedInventory;
     protectedSet: ProposalProtectedSet;
-    candidateObject: ProposalPhysicalObjectBinding;
+    curatedObject: ProposalPhysicalObjectBinding;
     finalObject: ProposalPhysicalObjectBinding;
   },
 ): ProposalPublicationManifest {
   const value = canonicalRecord(input, "proposal publication manifest");
   exactKeys(value, [
     "format", "formatVersion", "transitionId", "selectionId",
-    "sourceObjectId", "proposalObjectId", "candidateBindingHash",
+    "sourceObjectId", "proposalObjectId", "curatedBindingHash",
     "finalBindingHash", "policyHash", "entries", "createdAt", "manifestHash",
   ], "proposal publication manifest");
   if (
     value.format !== "pi-workflow-proposal-publication-manifest"
-    || value.formatVersion !== PROPOSAL_HANDOFF_FORMAT_VERSION
+    || value.formatVersion !== PROPOSAL_SETTLEMENT_FORMAT_VERSION
   ) {
     throw new TypeError("Proposal publication manifest uses another format");
   }
@@ -1245,13 +1245,13 @@ export function normalizeProposalPublicationManifest(
   assertPattern(value.selectionId, SELECTION_ID, "proposal selection id");
   assertPattern(value.sourceObjectId, OBJECT_ID, "publication source object id");
   assertPattern(value.proposalObjectId, OBJECT_ID, "publication proposal object id");
-  assertHash(value.candidateBindingHash, "candidate binding hash");
+  assertHash(value.curatedBindingHash, "curated binding hash");
   assertHash(value.finalBindingHash, "final binding hash");
   assertHash(value.policyHash, "publication policy hash");
   if (
     !Array.isArray(value.entries)
     || value.entries.length
-      > PROPOSAL_HANDOFF_LIMITS.file.maximumPublicationEntries
+      > PROPOSAL_PHYSICAL_LIMITS.file.maximumPublicationEntries
   ) {
     throw new TypeError("Proposal publication manifest exceeds its entry limit");
   }
@@ -1270,22 +1270,22 @@ export function normalizeProposalPublicationManifest(
       inventory,
       protectedSet,
     });
-    const candidate = normalizeProposalPhysicalObjectBinding(
-      binding.candidateObject,
+    const curated = normalizeProposalPhysicalObjectBinding(
+      binding.curatedObject,
     );
     const final = normalizeProposalPhysicalObjectBinding(binding.finalObject);
     if (
       value.transitionId !== selection.transitionId
       || value.selectionId !== selection.selectionId
-      || value.sourceObjectId !== candidate.sourceObjectId
+      || value.sourceObjectId !== curated.sourceObjectId
       || value.proposalObjectId !== selection.proposalObjectId
-      || value.candidateBindingHash !== candidate.bindingHash
+      || value.curatedBindingHash !== curated.bindingHash
       || value.finalBindingHash !== final.bindingHash
-      || candidate.selectionId !== selection.selectionId
+      || curated.selectionId !== selection.selectionId
       || final.selectionId !== selection.selectionId
-      || candidate.role !== "C"
+      || curated.role !== "C"
       || final.role !== "F"
-      || final.sourceObjectId !== candidate.objectId
+      || final.sourceObjectId !== curated.objectId
     ) {
       throw new TypeError("Proposal publication manifest binding changed");
     }
@@ -1319,7 +1319,7 @@ export function createProposalPublicationReceipt(input: {
   publicationAttemptId: string;
   manifest: ProposalPublicationManifest;
   publisherExecutableHash: string;
-  candidateAuthorityHash: string;
+  curatedAuthorityHash: string;
   entries: Array<Omit<ProposalPublicationEntryReceipt, "entryReceiptHash">>;
   processEvidenceHash: string;
   completedAt: string;
@@ -1343,13 +1343,13 @@ export function createProposalPublicationReceipt(input: {
   )) as unknown as ProposalPublicationEntryReceipt[];
   const body = {
     format: "pi-workflow-proposal-publication-receipt" as const,
-    formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
+    formatVersion: PROPOSAL_SETTLEMENT_FORMAT_VERSION,
     publicationAttemptId: input.publicationAttemptId,
     transitionId: manifest.transitionId,
     selectionId: manifest.selectionId,
     manifestHash: manifest.manifestHash,
     publisherExecutableHash: input.publisherExecutableHash,
-    candidateAuthorityHash: input.candidateAuthorityHash,
+    curatedAuthorityHash: input.curatedAuthorityHash,
     entries,
     synchronized: true as const,
     publisherAbsent: true as const,
@@ -1370,12 +1370,12 @@ export function normalizeProposalPublicationReceipt(
   exactKeys(value, [
     "format", "formatVersion", "publicationAttemptId", "transitionId",
     "selectionId", "manifestHash", "publisherExecutableHash",
-    "candidateAuthorityHash", "entries", "synchronized", "publisherAbsent",
+    "curatedAuthorityHash", "entries", "synchronized", "publisherAbsent",
     "processEvidenceHash", "completedAt", "receiptHash",
   ], "proposal publication receipt");
   if (
     value.format !== "pi-workflow-proposal-publication-receipt"
-    || value.formatVersion !== PROPOSAL_HANDOFF_FORMAT_VERSION
+    || value.formatVersion !== PROPOSAL_SETTLEMENT_FORMAT_VERSION
     || value.synchronized !== true
     || value.publisherAbsent !== true
   ) {
@@ -1390,7 +1390,7 @@ export function normalizeProposalPublicationReceipt(
   assertPattern(value.selectionId, SELECTION_ID, "proposal selection id");
   assertHash(value.manifestHash, "publication manifest hash");
   assertHash(value.publisherExecutableHash, "publisher executable hash");
-  assertHash(value.candidateAuthorityHash, "candidate authority hash");
+  assertHash(value.curatedAuthorityHash, "curated authority hash");
   if (!Array.isArray(value.entries)) {
     throw new TypeError("Publication receipt entries must be an array");
   }
@@ -1432,7 +1432,7 @@ export function createProposalFinalInspection(
 ): ProposalFinalInspection {
   const core = {
     format: "pi-workflow-proposal-final-inspection" as const,
-    formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
+    formatVersion: PROPOSAL_SETTLEMENT_FORMAT_VERSION,
     ...structuredClone(input),
   };
   const inspectionHash = recordHash("final-inspection", core);
@@ -1457,7 +1457,7 @@ export function normalizeProposalFinalInspection(
   ], "proposal final inspection");
   if (
     value.format !== "pi-workflow-proposal-final-inspection"
-    || value.formatVersion !== PROPOSAL_HANDOFF_FORMAT_VERSION
+    || value.formatVersion !== PROPOSAL_SETTLEMENT_FORMAT_VERSION
   ) {
     throw new TypeError("Proposal final inspection uses another format");
   }
@@ -1527,7 +1527,7 @@ export function createProposalVerificationResult(
   )) as unknown as ProposalVerificationCheck[];
   const core = {
     format: "pi-workflow-proposal-verification" as const,
-    formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
+    formatVersion: PROPOSAL_SETTLEMENT_FORMAT_VERSION,
     ...structuredClone(input),
     checks,
   };
@@ -1551,7 +1551,7 @@ export function normalizeProposalVerificationResult(
   ], "proposal verification result");
   if (
     value.format !== "pi-workflow-proposal-verification"
-    || value.formatVersion !== PROPOSAL_HANDOFF_FORMAT_VERSION
+    || value.formatVersion !== PROPOSAL_SETTLEMENT_FORMAT_VERSION
   ) {
     throw new TypeError("Proposal verification uses another format");
   }
@@ -1633,7 +1633,7 @@ export function createProposalProcessAbsenceEvidence(input: {
       entry.absent && entry.residentPids.length === 0);
   const body = {
     format: "pi-workflow-proposal-process-absence" as const,
-    formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
+    formatVersion: PROPOSAL_SETTLEMENT_FORMAT_VERSION,
     transitionId: input.transitionId,
     selectionId: input.selectionId,
     finalObjectId: input.finalObjectId,
@@ -1659,7 +1659,7 @@ export function normalizeProposalProcessAbsenceEvidence(
   ], "proposal process-absence evidence");
   if (
     value.format !== "pi-workflow-proposal-process-absence"
-    || value.formatVersion !== PROPOSAL_HANDOFF_FORMAT_VERSION
+    || value.formatVersion !== PROPOSAL_SETTLEMENT_FORMAT_VERSION
   ) {
     throw new TypeError("Proposal process-absence evidence uses another format");
   }
@@ -1699,7 +1699,7 @@ export function createProposalFailure(input: {
 }): ProposalFailureRecord {
   const core = {
     format: "pi-workflow-proposal-failure" as const,
-    formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
+    formatVersion: PROPOSAL_SETTLEMENT_FORMAT_VERSION,
     transitionId: input.transitionId,
     attemptId: input.attemptId,
     failureClass: input.failureClass,
@@ -1725,7 +1725,7 @@ export function normalizeProposalFailure(input: unknown): ProposalFailureRecord 
   ], "proposal failure");
   if (
     value.format !== "pi-workflow-proposal-failure"
-    || value.formatVersion !== PROPOSAL_HANDOFF_FORMAT_VERSION
+    || value.formatVersion !== PROPOSAL_SETTLEMENT_FORMAT_VERSION
   ) {
     throw new TypeError("Proposal failure uses another format");
   }
@@ -1754,7 +1754,7 @@ export function createProposalSettlement(
 ): ProposalSettlementRecord {
   const body = {
     format: "pi-workflow-proposal-settlement" as const,
-    formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
+    formatVersion: PROPOSAL_SETTLEMENT_FORMAT_VERSION,
     ...structuredClone(input),
     classification: "committed" as const,
   };
@@ -1780,7 +1780,7 @@ export function normalizeProposalSettlement(
   ], "proposal settlement");
   if (
     value.format !== "pi-workflow-proposal-settlement"
-    || value.formatVersion !== PROPOSAL_HANDOFF_FORMAT_VERSION
+    || value.formatVersion !== PROPOSAL_SETTLEMENT_FORMAT_VERSION
     || value.classification !== "committed"
   ) {
     throw new TypeError("Proposal settlement uses another committed format");
@@ -1820,7 +1820,7 @@ export function createProposalRecoveryRecord(
 ): ProposalRecoveryRecord {
   const body = {
     format: "pi-workflow-proposal-recovery" as const,
-    formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
+    formatVersion: PROPOSAL_SETTLEMENT_FORMAT_VERSION,
     ...structuredClone(input),
   };
   return normalizeProposalRecoveryRecord({
@@ -1841,14 +1841,14 @@ export function normalizeProposalRecoveryRecord(
   ], "proposal recovery record");
   if (
     value.format !== "pi-workflow-proposal-recovery"
-    || value.formatVersion !== PROPOSAL_HANDOFF_FORMAT_VERSION
+    || value.formatVersion !== PROPOSAL_SETTLEMENT_FORMAT_VERSION
   ) {
     throw new TypeError("Proposal recovery record uses another format");
   }
   if (value.transitionId !== null) {
     assertPattern(value.transitionId, TRANSITION_ID, "recovery transition id");
   }
-  if (value.semanticStatus !== null && !isTransitionStatus(value.semanticStatus)) {
+  if (value.semanticStatus !== null && !isSettlementStatus(value.semanticStatus)) {
     throw new TypeError("Invalid recovery semantic status");
   }
   if (value.semanticRevision !== null) {
@@ -1876,7 +1876,7 @@ export function normalizeProposalRecoveryRecord(
   ) {
     throw new TypeError("Invalid proposal recovery failure class");
   }
-  if (value.resumeStatus !== null && !isTransitionStatus(value.resumeStatus)) {
+  if (value.resumeStatus !== null && !isSettlementStatus(value.resumeStatus)) {
     throw new TypeError("Invalid proposal recovery resume status");
   }
   const semanticPresent = value.semanticStatus !== null;
@@ -1960,15 +1960,15 @@ export function normalizeProposalRecoveryRecord(
 
 export function createProposalStatusTransition(input: {
   transitionId: string;
-  from: ProposalTransitionStatus | null;
-  to: ProposalTransitionStatus;
+  from: ProposalSettlementStatus | null;
+  to: ProposalSettlementStatus;
   causeId: string;
   semanticRevision: number;
   transitionedAt: string;
 }): ProposalStatusTransitionRecord {
   const body = {
-    format: "pi-workflow-proposal-status-transition" as const,
-    formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
+    format: "pi-workflow-proposal-settlement-status" as const,
+    formatVersion: PROPOSAL_SETTLEMENT_FORMAT_VERSION,
     ...input,
   };
   return normalizeProposalStatusTransition({
@@ -1986,16 +1986,16 @@ export function normalizeProposalStatusTransition(
     "semanticRevision", "transitionedAt", "transitionHash",
   ], "proposal status transition");
   if (
-    value.format !== "pi-workflow-proposal-status-transition"
-    || value.formatVersion !== PROPOSAL_HANDOFF_FORMAT_VERSION
+    value.format !== "pi-workflow-proposal-settlement-status"
+    || value.formatVersion !== PROPOSAL_SETTLEMENT_FORMAT_VERSION
   ) {
     throw new TypeError("Proposal status transition uses another format");
   }
   assertPattern(value.transitionId, TRANSITION_ID, "proposal transition id");
-  if (value.from !== null && !isTransitionStatus(value.from)) {
+  if (value.from !== null && !isSettlementStatus(value.from)) {
     throw new TypeError("Invalid source proposal status");
   }
-  if (!isTransitionStatus(value.to)) {
+  if (!isSettlementStatus(value.to)) {
     throw new TypeError("Invalid target proposal status");
   }
   if (value.from === null) {
@@ -2012,37 +2012,37 @@ export function normalizeProposalStatusTransition(
   return deepFreezeJson(value) as unknown as ProposalStatusTransitionRecord;
 }
 
-export function createProposalTransitionCommand<K extends ProposalCommandKind>(
+export function createProposalSettlementCommand<K extends ProposalSettlementCommandKind>(
   input: {
     commandId?: string;
     transitionId: string;
     expectedRevision: number;
     policyHash?: string;
     kind: K;
-    payload: ProposalCommandPayloads[K];
+    payload: ProposalSettlementCommandPayloads[K];
     issuedAt: string;
   },
-): ProposalTransitionCommand<K> {
+): ProposalSettlementCommand<K> {
   const body = {
-    format: "pi-workflow-proposal-command" as const,
-    formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
-    commandId: input.commandId ?? newProposalCommandId(),
+    format: "pi-workflow-proposal-settlement-command" as const,
+    formatVersion: PROPOSAL_SETTLEMENT_FORMAT_VERSION,
+    commandId: input.commandId ?? newProposalSettlementCommandId(),
     transitionId: input.transitionId,
     expectedRevision: input.expectedRevision,
-    policyHash: input.policyHash ?? PROPOSAL_HANDOFF_POLICY_HASH,
+    policyHash: input.policyHash ?? PROPOSAL_PHYSICAL_POLICY_HASH,
     kind: input.kind,
     payload: normalizeCommandPayload(input.kind, input.payload),
     issuedAt: input.issuedAt,
   };
-  return normalizeProposalTransitionCommand({
+  return normalizeProposalSettlementCommand({
     ...body,
     commandHash: recordHash("command", body),
-  }) as ProposalTransitionCommand<K>;
+  }) as ProposalSettlementCommand<K>;
 }
 
-export function normalizeProposalTransitionCommand(
+export function normalizeProposalSettlementCommand(
   input: unknown,
-): AnyProposalTransitionCommand {
+): AnyProposalSettlementCommand {
   const value = canonicalRecord(input, "proposal command");
   exactKeys(value, [
     "format", "formatVersion", "commandId", "transitionId",
@@ -2050,8 +2050,8 @@ export function normalizeProposalTransitionCommand(
     "commandHash",
   ], "proposal command");
   if (
-    value.format !== "pi-workflow-proposal-command"
-    || value.formatVersion !== PROPOSAL_HANDOFF_FORMAT_VERSION
+    value.format !== "pi-workflow-proposal-settlement-command"
+    || value.formatVersion !== PROPOSAL_SETTLEMENT_FORMAT_VERSION
   ) {
     throw new TypeError("Proposal command uses another format");
   }
@@ -2065,46 +2065,46 @@ export function normalizeProposalTransitionCommand(
   normalizeCommandPayload(value.kind, value.payload);
   assertIsoDate(value.issuedAt, "proposal command issue time");
   assertRecordHash(value, "commandHash", "command");
-  return deepFreezeJson(value) as unknown as AnyProposalTransitionCommand;
+  return deepFreezeJson(value) as unknown as AnyProposalSettlementCommand;
 }
 
-export function createProposalCommandAttempt(input: {
+export function createProposalSettlementAttempt(input: {
   attemptId?: string;
-  command: ProposalTransitionCommand;
+  command: ProposalSettlementCommand;
   attemptedAt: string;
-}): ProposalCommandAttempt {
+}): ProposalSettlementCommandAttempt {
   const body = {
-    format: "pi-workflow-proposal-command-attempt" as const,
-    formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
+    format: "pi-workflow-proposal-settlement-command-attempt" as const,
+    formatVersion: PROPOSAL_SETTLEMENT_FORMAT_VERSION,
     attemptId: input.attemptId ?? newProposalAttemptId(),
-    command: normalizeProposalTransitionCommand(input.command),
+    command: normalizeProposalSettlementCommand(input.command),
     attemptedAt: input.attemptedAt,
   };
-  return normalizeProposalCommandAttempt({
+  return normalizeProposalSettlementAttempt({
     ...body,
     attemptHash: recordHash("command-attempt", body),
   });
 }
 
-export function normalizeProposalCommandAttempt(
+export function normalizeProposalSettlementAttempt(
   input: unknown,
-): ProposalCommandAttempt {
+): ProposalSettlementCommandAttempt {
   const value = canonicalRecord(input, "proposal command attempt");
   exactKeys(value, [
     "format", "formatVersion", "attemptId", "command", "attemptedAt",
     "attemptHash",
   ], "proposal command attempt");
   if (
-    value.format !== "pi-workflow-proposal-command-attempt"
-    || value.formatVersion !== PROPOSAL_HANDOFF_FORMAT_VERSION
+    value.format !== "pi-workflow-proposal-settlement-command-attempt"
+    || value.formatVersion !== PROPOSAL_SETTLEMENT_FORMAT_VERSION
   ) {
     throw new TypeError("Proposal command attempt uses another format");
   }
   assertPattern(value.attemptId, ATTEMPT_ID, "proposal command attempt id");
-  normalizeProposalTransitionCommand(value.command);
+  normalizeProposalSettlementCommand(value.command);
   assertIsoDate(value.attemptedAt, "proposal command attempt time");
   assertRecordHash(value, "attemptHash", "command-attempt");
-  return deepFreezeJson(value) as unknown as ProposalCommandAttempt;
+  return deepFreezeJson(value) as unknown as ProposalSettlementCommandAttempt;
 }
 
 function normalizeSourceCheckpoint(
@@ -2201,7 +2201,7 @@ function createObservedChange(
   );
   if (
     dependencyPaths.length
-      > PROPOSAL_HANDOFF_LIMITS.path.maximumDependenciesPerChange
+      > PROPOSAL_PHYSICAL_LIMITS.path.maximumDependenciesPerChange
   ) {
     throw new TypeError("Observed change exceeds its dependency path limit");
   }
@@ -2267,7 +2267,7 @@ function normalizeObservedChange(
   );
   if (
     dependencies.length
-      > PROPOSAL_HANDOFF_LIMITS.path.maximumDependenciesPerChange
+      > PROPOSAL_PHYSICAL_LIMITS.path.maximumDependenciesPerChange
     || stableJson(dependencies) !== stableJson(value.dependencyPaths)
   ) {
     throw new TypeError("Observed change dependencies are not canonical");
@@ -2367,7 +2367,7 @@ function normalizePublicationEntryReceipt(
   assertHash(value.sourceStateHash, "publication receipt source-state hash");
   assertHash(value.resultStateHash, "publication receipt result-state hash");
   assertNonNegativeInteger(value.bytesCopied, "publication copied byte count");
-  if (value.bytesCopied > PROPOSAL_HANDOFF_LIMITS.file.maximumBytes) {
+  if (value.bytesCopied > PROPOSAL_PHYSICAL_LIMITS.file.maximumBytes) {
     throw new TypeError("Publication copied byte count exceeds the file limit");
   }
   if (value.mode !== null) assertMode(value.mode, "publication result mode");
@@ -2445,16 +2445,16 @@ function normalizeProcessAbsenceEntry(
   return deepFreezeJson(value) as unknown as ProposalProcessAbsenceEntry;
 }
 
-function normalizeCommandPayload<K extends ProposalCommandKind>(
+function normalizeCommandPayload<K extends ProposalSettlementCommandKind>(
   kind: K,
   input: unknown,
-): ProposalCommandPayloads[K] {
+): ProposalSettlementCommandPayloads[K] {
   const value = canonicalRecord(input, `proposal ${kind} payload`);
   if (kind === "record-object") {
     exactKeys(value, ["receipt"], "record-object payload");
     return deepFreezeJson({
       receipt: normalizeProposalPhysicalObjectReceipt(value.receipt),
-    } as unknown as JsonValue) as unknown as ProposalCommandPayloads[K];
+    } as unknown as JsonValue) as unknown as ProposalSettlementCommandPayloads[K];
   }
   if (kind === "record-inventory") {
     exactKeys(value, [
@@ -2464,7 +2464,7 @@ function normalizeCommandPayload<K extends ProposalCommandKind>(
     return deepFreezeJson({
       inventory,
       protectedSet: normalizeProposalProtectedSet(value.protectedSet, inventory),
-    } as unknown as JsonValue) as unknown as ProposalCommandPayloads[K];
+    } as unknown as JsonValue) as unknown as ProposalSettlementCommandPayloads[K];
   }
   if (kind === "record-publication") {
     exactKeys(value, [
@@ -2474,44 +2474,44 @@ function normalizeCommandPayload<K extends ProposalCommandKind>(
     return deepFreezeJson({
       manifest,
       receipt: normalizeProposalPublicationReceipt(value.receipt, manifest),
-    } as unknown as JsonValue) as unknown as ProposalCommandPayloads[K];
+    } as unknown as JsonValue) as unknown as ProposalSettlementCommandPayloads[K];
   }
   if (kind === "record-final-inspection") {
     exactKeys(value, ["inspection"], "record-final-inspection payload");
     return deepFreezeJson({
       inspection: normalizeProposalFinalInspection(value.inspection),
-    } as unknown as JsonValue) as unknown as ProposalCommandPayloads[K];
+    } as unknown as JsonValue) as unknown as ProposalSettlementCommandPayloads[K];
   }
   if (kind === "record-verification") {
     exactKeys(value, ["verification"], "record-verification payload");
     return deepFreezeJson({
       verification: normalizeProposalVerificationResult(value.verification),
-    } as unknown as JsonValue) as unknown as ProposalCommandPayloads[K];
+    } as unknown as JsonValue) as unknown as ProposalSettlementCommandPayloads[K];
   }
   if (kind === "record-process-absence") {
     exactKeys(value, ["evidence"], "record-process-absence payload");
     return deepFreezeJson({
       evidence: normalizeProposalProcessAbsenceEvidence(value.evidence),
-    } as unknown as JsonValue) as unknown as ProposalCommandPayloads[K];
+    } as unknown as JsonValue) as unknown as ProposalSettlementCommandPayloads[K];
   }
   if (kind === "mark-physical-ready") {
     exactKeys(value, [], "mark-physical-ready payload");
-    return deepFreezeJson({}) as ProposalCommandPayloads[K];
+    return deepFreezeJson({}) as ProposalSettlementCommandPayloads[K];
   }
   if (kind === "settle") {
     exactKeys(value, ["settledAt"], "settle payload");
     assertIsoDate(value.settledAt, "proposal settlement time");
     return deepFreezeJson({
       settledAt: value.settledAt,
-    } as unknown as JsonValue) as unknown as ProposalCommandPayloads[K];
+    } as unknown as JsonValue) as unknown as ProposalSettlementCommandPayloads[K];
   }
   exactKeys(value, ["failure"], "reject payload");
   return deepFreezeJson({
     failure: normalizeProposalFailure(value.failure),
-  } as unknown as JsonValue) as unknown as ProposalCommandPayloads[K];
+  } as unknown as JsonValue) as unknown as ProposalSettlementCommandPayloads[K];
 }
 
-function isCommandKind(value: unknown): value is ProposalCommandKind {
+function isCommandKind(value: unknown): value is ProposalSettlementCommandKind {
   return typeof value === "string" && [
     "record-object",
     "record-inventory",
@@ -2634,7 +2634,7 @@ function assertText(
     typeof value !== "string"
     || (!allowEmpty && value.length === 0)
     || scalarLength(value)
-      > PROPOSAL_HANDOFF_LIMITS.text.maximumTextScalars
+      > PROPOSAL_PHYSICAL_LIMITS.text.maximumTextScalars
     || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(value)
   ) {
     throw new TypeError(`Invalid ${label}`);
@@ -2739,11 +2739,11 @@ function assertCanonicalPathOrder(
   }
 }
 
-function isTransitionStatus(
+function isSettlementStatus(
   value: unknown,
-): value is ProposalTransitionStatus {
+): value is ProposalSettlementStatus {
   return typeof value === "string"
-    && PROPOSAL_TRANSITION_STATUSES.includes(
-      value as ProposalTransitionStatus,
+    && PROPOSAL_SETTLEMENT_STATUSES.includes(
+      value as ProposalSettlementStatus,
     );
 }

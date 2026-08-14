@@ -5,17 +5,17 @@ import {
   WorkflowProposalDatabaseStateError,
 } from "../persistence/run-database.js";
 import {
-  createProposalCommandAttempt,
-  createProposalTransitionCommand,
+  createProposalSettlementAttempt,
+  createProposalSettlementCommand,
   normalizeProposalPhysicalObjectReceipt,
-  type ProposalCommandKind,
-  type ProposalCommandPayloads,
+  type ProposalSettlementCommandKind,
+  type ProposalSettlementCommandPayloads,
   type ProposalPhysicalObjectBinding,
   type ProposalPhysicalObjectReceipt,
   type ProposalPublicationManifest,
   type ProposalPublicationReceipt,
-  type ProposalTransitionState,
-} from "./handoff-contract.js";
+  type ProposalSettlementState,
+} from "./settlement-contract.js";
 import {
   WorkflowProposalBtrfsObjectStore,
   type WorkflowProposalBtrfsObject,
@@ -43,13 +43,13 @@ export interface WorkflowProposalProjectionResult {
   publicationAttemptId: string;
   manifest: ProposalPublicationManifest;
   plan: ProposalProjectionPlan;
-  candidate: WorkflowProposalBtrfsObject;
+  curated: WorkflowProposalBtrfsObject;
   publicationReceipt: ProposalPublicationReceipt;
   final: WorkflowProposalBtrfsObject;
-  finalInspection: ProposalTransitionState["finalInspections"][number];
+  finalInspection: ProposalSettlementState["finalInspections"][number];
   finalInspectionEvidence: ProposalFinalInspectionEvidence;
   boundaryEvidence: ProposalPublisherBoundaryEvidence;
-  state: ProposalTransitionState;
+  state: ProposalSettlementState;
 }
 
 /**
@@ -142,7 +142,7 @@ export class WorkflowProposalProjectionService {
       selection,
       inventory: state.inventory,
       protectedSet: state.protectedSet,
-      candidateObject: selectionObjects.candidateObject,
+      curatedObject: selectionObjects.curatedObject,
       finalObject: selectionObjects.finalObject,
       sourceObjectId: state.reservation.source.objectId,
       createdAt,
@@ -170,8 +170,8 @@ export class WorkflowProposalProjectionService {
       0o400,
     );
 
-    const candidate = await this.objects.createSnapshot({
-      binding: selectionObjects.candidateObject,
+    const curated = await this.objects.createSnapshot({
+      binding: selectionObjects.curatedObject,
       source: input.source,
       createdAt,
       ...(input.signal ? { signal: input.signal } : {}),
@@ -179,9 +179,9 @@ export class WorkflowProposalProjectionService {
     state = this.apply(
       state,
       "record-object",
-      { receipt: candidate.receipt },
+      { receipt: curated.receipt },
       createdAt,
-      candidate.receipt.receiptHash,
+      curated.receipt.receiptHash,
     );
 
     const execution = await this.publisher.publish({
@@ -189,7 +189,7 @@ export class WorkflowProposalProjectionService {
       planBytes,
       publicationAttemptId,
       proposal: input.proposal,
-      candidate,
+      curated,
       evidenceDirectory: attemptDirectory,
       completedAt: this.timestamp(),
       projectRelative: input.projectRelative ?? ".",
@@ -199,7 +199,7 @@ export class WorkflowProposalProjectionService {
       publicationAttemptId,
       manifest,
       plan,
-      candidate,
+      curated,
       execution,
       completedAt: execution.boundaryEvidence.checkedAt,
     });
@@ -213,7 +213,7 @@ export class WorkflowProposalProjectionService {
 
     const final = await this.objects.createSnapshot({
       binding: selectionObjects.finalObject,
-      source: candidate,
+      source: curated,
       createdAt: this.timestamp(),
       ...(input.signal ? { signal: input.signal } : {}),
     });
@@ -246,8 +246,8 @@ export class WorkflowProposalProjectionService {
           readOnly: input.proposal.receipt.readOnly,
         },
       },
-      candidate: projectionObjectView(
-        candidate,
+      curated: projectionObjectView(
+        curated,
         input.projectRelative,
       ),
       final: projectionObjectView(final, input.projectRelative),
@@ -268,7 +268,7 @@ export class WorkflowProposalProjectionService {
       publicationAttemptId,
       manifest,
       plan,
-      candidate,
+      curated,
       publicationReceipt,
       final,
       finalInspection: inspectionResult.inspection,
@@ -278,13 +278,13 @@ export class WorkflowProposalProjectionService {
     };
   }
 
-  private apply<K extends ProposalCommandKind>(
-    state: ProposalTransitionState,
+  private apply<K extends ProposalSettlementCommandKind>(
+    state: ProposalSettlementState,
     kind: K,
-    payload: ProposalCommandPayloads[K],
+    payload: ProposalSettlementCommandPayloads[K],
     issuedAt: string,
     evidenceHash: string,
-  ): ProposalTransitionState {
+  ): ProposalSettlementState {
     const commandHash = stableHash({
       format: "pi-workflow-projection-command-identity",
       transitionId: state.reservation.transitionId,
@@ -298,10 +298,10 @@ export class WorkflowProposalProjectionService {
       commandId,
       evidenceHash,
     });
-    const application = this.database.applyProposalCommand({
-      attempt: createProposalCommandAttempt({
+    const application = this.database.applyProposalSettlementCommand({
+      attempt: createProposalSettlementAttempt({
         attemptId: `attempt_${attemptHash.slice(7, 39)}`,
-        command: createProposalTransitionCommand({
+        command: createProposalSettlementCommand({
           commandId,
           transitionId: state.reservation.transitionId,
           expectedRevision: state.revision,
@@ -322,8 +322,8 @@ export class WorkflowProposalProjectionService {
     return application.state;
   }
 
-  private requiredState(transitionId: string): ProposalTransitionState {
-    const state = this.database.readProposalTransition(transitionId);
+  private requiredState(transitionId: string): ProposalSettlementState {
+    const state = this.database.readProposalSettlement(transitionId);
     if (!state) {
       throw new WorkflowProposalDatabaseStateError(
         `Unknown proposal transition ${transitionId}`,

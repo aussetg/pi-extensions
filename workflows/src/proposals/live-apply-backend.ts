@@ -3,7 +3,7 @@ import path from "node:path";
 import type {
   ProposalPathState,
   ProposalPublicationManifestEntry,
-} from "./handoff-types.js";
+} from "./settlement-types.js";
 import { proposalPathStateFromBtrfs } from "./inventory.js";
 import type { ProposalLiveApplyBackend } from "./live-apply-service.js";
 import {

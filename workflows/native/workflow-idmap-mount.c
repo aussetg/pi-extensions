@@ -576,7 +576,7 @@ static int graft_or_inspect(int argc, char **argv, bool create)
 	     strcmp(argv[2], "workspace-read-only") != 0 &&
 	     strcmp(argv[2], "inventory") != 0 &&
 	     strcmp(argv[2], "proposal") != 0 &&
-	     strcmp(argv[2], "candidate") != 0) ||
+	     strcmp(argv[2], "curated") != 0) ||
 	    !safe_absolute_path(argv[3]) ||
 	    !valid_object_name(argv[4]) ||
 	    !safe_relative_path(argv[5]) ||
@@ -777,7 +777,7 @@ static int create_or_inspect(
 	     strcmp(argv[2], "workspace-read-only") != 0 &&
 	     strcmp(argv[2], "inventory") != 0 &&
 	     strcmp(argv[2], "proposal") != 0 &&
-	     strcmp(argv[2], "candidate") != 0) ||
+	     strcmp(argv[2], "curated") != 0) ||
 	    !safe_absolute_path(argv[3]) ||
 	    !valid_object_name(argv[4]) ||
 	    !safe_absolute_path(argv[5]) ||
@@ -834,7 +834,7 @@ static int create_or_inspect(
 		const bool admitted_ancestor_root =
 			(strcmp(argv[2], "inventory") == 0 ||
 			 strcmp(argv[2], "proposal") == 0 ||
-			 strcmp(argv[2], "candidate") == 0) &&
+			 strcmp(argv[2], "curated") == 0) &&
 			source_status.st_uid == 0 &&
 			source_status.st_gid == 0;
 		if ((!admitted_ancestor_root &&
@@ -963,7 +963,7 @@ static int detach_view(int argc, char **argv)
 	     strcmp(argv[2], "workspace-read-only") != 0 &&
 	     strcmp(argv[2], "inventory") != 0 &&
 	     strcmp(argv[2], "proposal") != 0 &&
-	     strcmp(argv[2], "candidate") != 0) ||
+	     strcmp(argv[2], "curated") != 0) ||
 	    !safe_absolute_path(argv[3]) ||
 	    !parse_u64(argv[4], &expected_mount))
 		return EINVAL;

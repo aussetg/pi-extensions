@@ -29,14 +29,14 @@ import {
   createProposalPhysicalObjectReceipt,
   normalizeProposalPhysicalObjectBinding,
   normalizeProposalPhysicalObjectReceipt,
-} from "../proposals/handoff-contract.js";
+} from "../proposals/settlement-contract.js";
 import type {
   ProposalObjectRole,
   ProposalPhysicalAuthority,
   ProposalPhysicalObjectBinding,
   ProposalPhysicalObjectReceipt,
   ProposalPhysicalObservation,
-} from "../proposals/handoff-types.js";
+} from "../proposals/settlement-types.js";
 import {
 } from "../proposals/settlement-policy.js";
 import {
@@ -709,15 +709,15 @@ export class WorkflowProposalBtrfsPhysicalObserver {
     const accounting: ReturnType<
       typeof createWorkflowProposalPhysicalAccounting
     >[] = [];
-    const transitions: WorkflowProposalStartupObservation["transitions"] = [];
+    const transitions: WorkflowProposalStartupObservation["settlements"] = [];
 
-    for (const state of input.snapshot.transitions) {
+    for (const state of input.snapshot.settlements) {
       const bindings = [
         state.reservation.writableObject,
         state.reservation.proposalObject,
         ...(state.selectionObjects
           ? [
-              state.selectionObjects.candidateObject,
+              state.selectionObjects.curatedObject,
               state.selectionObjects.finalObject,
             ]
           : []),
@@ -917,7 +917,7 @@ export class WorkflowProposalBtrfsPhysicalObserver {
       { bigint: true },
     );
     return {
-      transitions,
+      settlements: transitions,
       orphanedObjects,
       acceptedObjects,
       accounting,

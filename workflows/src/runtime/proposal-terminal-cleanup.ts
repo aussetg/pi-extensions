@@ -16,8 +16,8 @@ import type {
   ProposalPhysicalAuthority,
   ProposalPhysicalObjectBinding,
   ProposalPhysicalObjectReceipt,
-  ProposalTransitionState,
-} from "../proposals/handoff-types.js";
+  ProposalSettlementState,
+} from "../proposals/settlement-types.js";
 import {
   proposalPhysicalAuthority,
   proposalPhysicalAuthorityHash,
@@ -229,7 +229,7 @@ export async function reconcileWorkflowProposalTerminalCleanup(input: {
     { artifactRoot: `${context.databasePath}.artifacts` },
   );
   try {
-    const states = proposal.listProposalTransitions({
+    const states = proposal.listProposalSettlements({
       projectId: context.projectId,
       limit: 1_024,
     });
@@ -447,7 +447,7 @@ export async function reconcileWorkflowProposalFailedCleanup(input: {
       { artifactRoot: `${context.databasePath}.artifacts` },
     );
     try {
-      const states = proposal.listProposalTransitions({
+      const states = proposal.listProposalSettlements({
         projectId: context.projectId,
         limit: 2,
       });
@@ -974,7 +974,7 @@ function terminalSemanticEvidence(
   context: WorkflowProposalRunContext,
   source: WorkflowPrivilegedSourceSnapshot,
   proposal: WorkflowProposalDatabase,
-  state: ProposalTransitionState,
+  state: ProposalSettlementState,
 ): Omit<
   WorkflowProposalTerminalEvidence,
   "objects" | "recordedAt" | "evidenceHash"
@@ -1053,7 +1053,7 @@ async function createTerminalEvidence(input: {
     WorkflowProposalTerminalEvidence,
     "objects" | "recordedAt" | "evidenceHash"
   >;
-  state: ProposalTransitionState;
+  state: ProposalSettlementState;
   source: WorkflowPrivilegedSourceSnapshot;
   checkpointObjects: WorkflowProposalTerminalObjectEvidence[];
   workspaceObjects: WorkflowProposalTerminalObjectEvidence[];
@@ -1099,7 +1099,7 @@ async function createTerminalEvidence(input: {
 }
 
 async function terminalObjectEvidence(
-  state: ProposalTransitionState,
+  state: ProposalSettlementState,
   source: WorkflowPrivilegedSourceSnapshot,
 ): Promise<WorkflowProposalTerminalObjectEvidence[]> {
   const bindings = transitionBindings(state);
@@ -1338,14 +1338,14 @@ function terminalCheckpointInspectionHash(
 }
 
 function transitionBindings(
-  state: ProposalTransitionState,
+  state: ProposalSettlementState,
 ): Map<string, ProposalPhysicalObjectBinding> {
   const values = [
     state.reservation.writableObject,
     state.reservation.proposalObject,
     ...(state.selectionObjects
       ? [
-          state.selectionObjects.candidateObject,
+          state.selectionObjects.curatedObject,
           state.selectionObjects.finalObject,
         ]
       : []),
@@ -1384,7 +1384,7 @@ function createObjectEvidence(
 }
 
 function selectedPathEvidence(
-  state: ProposalTransitionState,
+  state: ProposalSettlementState,
   conflictPaths: ReadonlySet<string>,
 ): WorkflowProposalTerminalSelectedPathEvidence[] {
   if (state.status !== "accepted") return [];
@@ -1471,7 +1471,7 @@ function retainedBody(
 
 async function retainRequiredSelectedBodies(
   selectedPaths: WorkflowProposalTerminalSelectedPathEvidence[],
-  state: ProposalTransitionState,
+  state: ProposalSettlementState,
   source: WorkflowPrivilegedSourceSnapshot,
   bodyRoot: string,
 ): Promise<void> {
@@ -1515,7 +1515,7 @@ async function retainRequiredSelectedBodies(
 }
 
 function terminalSelectedPath(
-  state: ProposalTransitionState,
+  state: ProposalSettlementState,
   source: WorkflowPrivilegedSourceSnapshot,
   semanticPath: string,
 ): string {
@@ -1662,7 +1662,7 @@ function assertTerminalEvidenceSemantic(
     WorkflowProposalTerminalEvidence,
     "objects" | "recordedAt" | "evidenceHash"
   >,
-  state: ProposalTransitionState,
+  state: ProposalSettlementState,
   source: WorkflowPrivilegedSourceSnapshot,
   checkpointObjects: WorkflowProposalTerminalObjectEvidence[],
   workspaceObjects: WorkflowProposalTerminalObjectEvidence[],

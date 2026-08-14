@@ -10,7 +10,6 @@ import { AgentProtocolServer } from "../agents/sdk-protocol-server.js";
 import { HostAgentWebToolExecutor } from "../agents/web-mediator.js";
 import { KagiWebMediator } from "../agents/kagi-mediator.js";
 import { WorkflowArtifactStore } from "../artifacts/store.js";
-import { WorkflowEffectProductFactory } from "../artifacts/products.js";
 import {
   WorkflowLaunchAuthority,
 } from "./launch-authority.js";
@@ -51,9 +50,10 @@ import {
   WorkflowProposalMeasurementEffectAdapter,
 } from "../proposals/experiment-effects.js";
 import {
-  isProposalMutationWorkflow,
-  isProposalNativeWorkflow,
-} from "../proposals/workflow-kinds.js";
+  workflowProposalAuthority,
+  workflowSettlesProposal,
+  workflowUsesPrivilegedWorkspace,
+} from "../proposals/workflow-authority.js";
 import {
   readWorkflowPrivilegedSourceSnapshot,
 } from "./privileged-physical-broker.js";
@@ -100,7 +100,7 @@ export async function executePreparedWorkflowRun(
     throw new Error("Prepared workflow runtime and database directories differ");
   }
   const run = database.readRun();
-  const proposalNative = isProposalNativeWorkflow(run.workflow.id);
+  const proposalNative = workflowUsesPrivilegedWorkspace(run.capabilities);
   if (SEALED_PROPOSAL_RUNTIME && !proposalNative) {
     throw new Error(
       "Sealed proposal coordinator received a non-proposal workflow",
@@ -139,6 +139,16 @@ export async function executePreparedWorkflowRun(
   const workflow = proposalNative || SEALED_PROPOSAL_RUNTIME
     ? reviewedWorkflowFromInvocationSnapshot(snapshot)
     : await parseOrdinaryWorkflow(snapshot);
+  if (
+    stableJson([...workflow.review.capabilities].sort())
+      !== stableJson(run.capabilities)
+    || workflowProposalAuthority(workflow.review.capabilities)
+      !== workflowProposalAuthority(run.capabilities)
+  ) {
+    throw new Error(
+      "Prepared workflow proposal authority differs from its run database",
+    );
+  }
   const usesAgents = workflowHasAgentOperations(workflow);
   assertWorkflowStaticEffectResources(workflow, resources);
   await verifyPreparedAgentCapsules(runDir, database);
@@ -441,14 +451,15 @@ export async function executePreparedWorkflowRun(
   const projectCwd = sourceView?.cwd ?? launch!.cwd;
   const authority = new WorkflowControlAuthorityRegistry(`${run.runId}:${snapshot.definitionHash}`);
   const artifacts = new WorkflowArtifactStore(runDir, database);
-  const products = new WorkflowEffectProductFactory(authority, artifacts);
   let proposalProject: WorkflowProposalProjectContext | undefined;
   let proposalLifecycle: WorkflowProposalCodingLifecycle | undefined;
   let proposalPhysical: WorkflowProposalCodingPhysicalBoundary | undefined;
   let workspaceGraph: WorkflowWorkspaceGraph | undefined;
   if (proposalRunContext) {
-    if (!isProposalNativeWorkflow(snapshot.workflowId)) {
-      throw new Error("Only proposal-native workflows may carry proposal run authority");
+    if (!proposalNative) {
+      throw new Error(
+        "Only workflows with reviewed workspace authority may carry a proposal context",
+      );
     }
     if (!proposalSource) {
       throw new Error("Proposal-native workflow lacks privileged source Q");
@@ -526,8 +537,10 @@ export async function executePreparedWorkflowRun(
         );
       }
     }
-  } else if (isProposalNativeWorkflow(snapshot.workflowId)) {
-    throw new Error("Proposal-native workflow lacks prepared proposal authority");
+  } else if (proposalNative) {
+    throw new Error(
+      "Workflow with reviewed workspace authority lacks a proposal context",
+    );
   }
   if (!proposalRunContext && usesAgents) {
     if (!projectStorage || !launch) {
@@ -611,7 +624,7 @@ export async function executePreparedWorkflowRun(
           && !proposalLifecycle
         ) {
           throw new Error(
-            "Ordinary write agents lack proposal settlement authority",
+            "Write agent lacks reviewed proposal settlement authority",
           );
         }
         return request.descriptor.access === "write"
@@ -721,7 +734,7 @@ export async function executePreparedWorkflowRun(
       invocation: snapshot,
       database,
       authority,
-      products,
+      artifacts,
       launchAuthority,
       resources,
       ...(usesAgents ? { agent } : {}),
@@ -737,7 +750,9 @@ export async function executePreparedWorkflowRun(
               terminalKey: string;
               signal: AbortSignal;
             }) => {
-              if (isProposalMutationWorkflow(snapshot.workflowId)) {
+              if (workflowSettlesProposal(
+                workflow.review.capabilities,
+              )) {
                 await proposalLifecycle.settleAutomatically(completionSignal);
               } else {
                 await proposalLifecycle.discardAutomatically(completionSignal);
@@ -789,27 +804,34 @@ export async function executePreparedWorkflowRun(
                 kind: "parallel" | "map";
                 signal: AbortSignal;
               }) => {
-                const successful = lanes.filter(lane =>
-                  lane.outcome === "success"
-                );
                 await workspaceGraph!.join({
                   operationId: operation.operationId,
-                  childScopeIds: successful.map(lane => lane.scope.scopeId),
+                  lanes: lanes.map(lane => ({
+                    scopeId: lane.scope.scopeId,
+                    outcome: lane.outcome,
+                    terminalKey: lane.terminalKey,
+                  })),
                   signal: structureSignal,
                 });
               },
               completeLane: async ({
                 operation,
                 scope,
+                outcome,
+                terminalKey,
                 signal: structureSignal,
               }: {
                 operation: import("../persistence/run-database-types.js").WorkflowOperationRecord;
                 scope: import("../persistence/run-database-types.js").WorkflowScopeRecord;
+                outcome: "success" | "failure" | "cancelled";
+                terminalKey: string;
                 signal: AbortSignal;
               }) => {
                 await replay?.prepareLaneTerminal({
                   operation,
                   scope,
+                  outcome,
+                  terminalKey,
                   signal: structureSignal,
                 });
                 await workspaceGraph!.checkpoint({

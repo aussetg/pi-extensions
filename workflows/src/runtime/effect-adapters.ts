@@ -35,7 +35,7 @@ import {
   type WorkflowEffectRestoreContext,
   type WorkflowSemanticEffectAdapter,
 } from "./semantic-engine.js";
-import { WorkflowEffectProductFactory } from "../artifacts/products.js";
+import { WorkflowArtifactStore } from "../artifacts/store.js";
 import { WorkflowLaunchAuthority } from "./launch-authority.js";
 
 export interface WorkflowStaticEffectBinding {
@@ -357,7 +357,7 @@ export interface WorkflowAskExecutor {
 
 interface AdapterOptions {
   database: WorkflowRunDatabase;
-  products: WorkflowEffectProductFactory;
+  artifacts: WorkflowArtifactStore;
   launchAuthority: WorkflowLaunchAuthority;
   workflow: ParsedWorkflow;
   resources: WorkflowStaticEffectResources;
@@ -370,7 +370,6 @@ interface AgentInput {
 }
 
 interface StoredAgentResult {
-  authorityId: string;
   finishReceiptId: string;
   output: JsonObject;
   handoff: string;
@@ -442,28 +441,24 @@ export class WorkflowAgentEffectAdapter implements WorkflowSemanticEffectAdapter
       }
       boundedText(executed.finish.receiptId, "agent finish receipt", 512);
       validateSchema(resolved.descriptor.output, executed.finish.output, "agent output");
-      const published = (executed.published ?? [])
-        .map(record => this.options.products.artifact(record));
-      const authorityId = `agent-${context.operation.operationId.slice(-40)
-        .replace(/[^a-z0-9-]/gu, "-")}`;
-      const product = await this.options.products.agentResult({
-        authorityId,
-        output: executed.finish.output,
-        published,
-      }) as { artifact: object };
+      const output = canonicalJsonObject(executed.finish.output, limits());
+      const outputArtifact = await this.options.artifacts.putJson({
+        kind: "agent-output",
+        value: output,
+      });
+      const publishedDigests = (executed.published ?? []).map(record =>
+        requireStoredArtifact(this.options.database, record).digest);
       const result: StoredAgentResult = {
-        authorityId,
         finishReceiptId: executed.finish.receiptId,
-        output: canonicalJsonObject(executed.finish.output, limits()),
+        output,
         handoff: boundedText(
           executed.finish.handoff,
           "agent handoff",
           16_000,
         ),
         checkpoint: canonicalJsonObject(executed.checkpoint, limits()),
-        artifactDigest: this.options.products.artifactRecord(product.artifact).digest,
-        publishedDigests: published.map(value =>
-          this.options.products.artifactRecord(value).digest),
+        artifactDigest: outputArtifact.record.digest,
+        publishedDigests,
       };
       await finishAttempt(
         this.options.database,
@@ -513,21 +508,11 @@ export class WorkflowAgentEffectAdapter implements WorkflowSemanticEffectAdapter
     return { artifacts: [...outputs, ...evidence] };
   }
 
-  async restore(context: WorkflowEffectRestoreContext): Promise<unknown> {
+  restore(context: WorkflowEffectRestoreContext): unknown {
     const result = storedAgent(context.result);
-    return await this.options.products.agentResult({
-      authorityId: result.authorityId,
-      output: result.output,
-      published: result.publishedDigests.map(digest => this.artifact(digest)),
-    });
-  }
-
-  private artifact(digest: string): object {
-    const record = this.options.database.readArtifact(digest);
-    if (!record) {
-      throw new Error(`Workflow agent result artifact ${digest} is unavailable`);
-    }
-    return this.options.products.artifact(record);
+    return deepFreezeJson({
+      output: structuredClone(result.output),
+    } as unknown as JsonValue);
   }
 
   private resolve(value: unknown) {
@@ -574,7 +559,6 @@ interface CommandInput {
 }
 
 interface StoredCommandResult {
-  authorityId: string;
   ok: boolean;
   exitCode: number;
   durationMs: number;
@@ -643,15 +627,7 @@ export class WorkflowCommandEffectAdapter implements WorkflowSemanticEffectAdapt
         );
       }
       const output = commandOutput(resolved.descriptor, executed);
-      const authorityId = `command-${context.operation.operationId.slice(-40)
-        .replace(/[^a-z0-9-]/gu, "-")}`;
-      const product = await this.options.products.commandResult({
-        authorityId,
-        ...executed,
-        output,
-      }) as { artifact: object };
-      const result: StoredCommandResult = {
-        authorityId,
+      const publicResult = canonicalJsonObject({
         ok: executed.ok,
         exitCode: executed.exitCode,
         durationMs: executed.durationMs,
@@ -659,7 +635,20 @@ export class WorkflowCommandEffectAdapter implements WorkflowSemanticEffectAdapt
         ...(executed.stderrPreview !== undefined
           ? { stderrPreview: executed.stderrPreview }
           : {}),
-        artifactDigest: this.options.products.artifactRecord(product.artifact).digest,
+      }, limits());
+      const outputArtifact = await this.options.artifacts.putJson({
+        kind: "command-result",
+        value: publicResult,
+      });
+      const result: StoredCommandResult = {
+        ok: executed.ok,
+        exitCode: executed.exitCode,
+        durationMs: executed.durationMs,
+        output,
+        ...(executed.stderrPreview !== undefined
+          ? { stderrPreview: executed.stderrPreview }
+          : {}),
+        artifactDigest: outputArtifact.record.digest,
       };
       await finishAttempt(
         this.options.database,
@@ -692,9 +681,17 @@ export class WorkflowCommandEffectAdapter implements WorkflowSemanticEffectAdapt
     };
   }
 
-  async restore(context: WorkflowEffectRestoreContext): Promise<unknown> {
+  restore(context: WorkflowEffectRestoreContext): unknown {
     const result = storedCommand(context.result);
-    return await this.options.products.commandResult(result);
+    return deepFreezeJson({
+      ok: result.ok,
+      exitCode: result.exitCode,
+      durationMs: result.durationMs,
+      output: structuredClone(result.output),
+      ...(result.stderrPreview !== undefined
+        ? { stderrPreview: result.stderrPreview }
+        : {}),
+    } as unknown as JsonValue);
   }
 
   private resolve(value: unknown) {
@@ -892,16 +889,32 @@ function artifactLinks(
   });
 }
 
+function requireStoredArtifact(
+  database: WorkflowRunDatabase,
+  record: WorkflowArtifactRecord,
+): WorkflowArtifactRecord {
+  const stored = database.readArtifact(record.digest);
+  if (
+    !stored
+    || stored.runId !== database.readRun().runId
+    || stableJson(stored) !== stableJson(record)
+  ) {
+    throw new Error(
+      `Workflow published artifact ${record.digest} is not bound to this run`,
+    );
+  }
+  return stored;
+}
+
 function storedAgent(value: JsonValue): StoredAgentResult {
   const result = plainRecord(value, "workflow stored agent result") as unknown as StoredAgentResult;
   exactKeys(
     result,
-    ["authorityId", "finishReceiptId", "output", "handoff", "checkpoint", "artifactDigest", "publishedDigests"],
+    ["finishReceiptId", "output", "handoff", "checkpoint", "artifactDigest", "publishedDigests"],
     "workflow stored agent result",
   );
   if (
-    typeof result.authorityId !== "string"
-    || typeof result.finishReceiptId !== "string"
+    typeof result.finishReceiptId !== "string"
     || typeof result.handoff !== "string"
     || typeof result.artifactDigest !== "string"
     || !Array.isArray(result.publishedDigests)
@@ -920,11 +933,11 @@ function storedCommand(value: JsonValue): StoredCommandResult {
   const result = plainRecord(value, "workflow stored command result") as unknown as StoredCommandResult;
   exactKeys(
     result,
-    ["authorityId", "ok", "exitCode", "durationMs", "output", "stderrPreview", "artifactDigest"],
+    ["ok", "exitCode", "durationMs", "output", "stderrPreview", "artifactDigest"],
     "workflow stored command result",
     true,
   );
-  if (typeof result.authorityId !== "string" || typeof result.artifactDigest !== "string") {
+  if (typeof result.artifactDigest !== "string") {
     throw new Error("Workflow stored command result is invalid");
   }
   return result;

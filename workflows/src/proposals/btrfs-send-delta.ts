@@ -38,7 +38,7 @@ export interface BtrfsNormalizedDelta {
     format: "pi-workflow-btrfs-native-state-reader";
     helperSha256: string;
   };
-  candidatePathCount: number;
+  observedPathCount: number;
   discardedPathCount: number;
   streamRootReferenceCount: number;
   inspectedPathStateCount: number;
@@ -81,7 +81,7 @@ export async function normalizeBtrfsSendDelta(
     paths.length > MAX_CANDIDATE_PATHS
     || paths.length !== options.parserReceipt.semanticPathCount
   ) {
-    throw new TypeError("Btrfs send candidate path count is invalid");
+    throw new TypeError("Btrfs send observed path count is invalid");
   }
   assertCanonicalPaths(paths);
 
@@ -154,7 +154,7 @@ export async function normalizeBtrfsSendDelta(
     sourceAuthorityHash: options.parserReceipt.sourceAuthorityHash,
     targetAuthorityHash: options.parserReceipt.targetAuthorityHash,
     stateReader,
-    candidatePathCount: paths.length,
+    observedPathCount: paths.length,
     discardedPathCount: paths.length - entries.length,
     streamRootReferenceCount:
       options.parserReceipt.streamRootReferenceCount,
@@ -238,7 +238,7 @@ export function validateBtrfsNormalizedDelta(
   validateParserBinding(binding.evidence, binding.parserReceipt);
   const value = record(input, "normalized delta");
   exactKeys(value, [
-    "candidatePathCount",
+    "observedPathCount",
     "comparisonHash",
     "deltaHash",
     "discardedPathCount",
@@ -263,8 +263,8 @@ export function validateBtrfsNormalizedDelta(
       !== binding.parserReceipt.sourceAuthorityHash
     || delta.targetAuthorityHash
       !== binding.parserReceipt.targetAuthorityHash
-    || delta.candidatePathCount !== binding.evidence.semanticPaths.length
-    || delta.inspectedPathStateCount !== delta.candidatePathCount * 2
+    || delta.observedPathCount !== binding.evidence.semanticPaths.length
+    || delta.inspectedPathStateCount !== delta.observedPathCount * 2
     || delta.streamRootReferenceCount
       !== binding.parserReceipt.streamRootReferenceCount
     || !Number.isSafeInteger(delta.discardedPathCount)
@@ -284,7 +284,7 @@ export function validateBtrfsNormalizedDelta(
     )
     || !Array.isArray(delta.entries)
     || delta.entries.length > MAX_DELTA_PATHS
-    || delta.candidatePathCount
+    || delta.observedPathCount
       !== delta.entries.length + delta.discardedPathCount
   ) {
     throw new TypeError("Btrfs normalized delta is invalid");

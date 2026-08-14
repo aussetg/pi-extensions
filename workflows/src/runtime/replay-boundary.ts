@@ -5,6 +5,7 @@ import type {
   WorkflowPhysicalWorkspaceCheckpointRecord,
   WorkflowScopeRecord,
   WorkflowScopeWorkspaceRecord,
+  WorkflowStructuralJoinRecord,
   WorkflowWorkspaceEdgeRecord,
 } from "../persistence/run-database-types.js";
 import { stableHash } from "../utils/hashes.js";
@@ -48,6 +49,7 @@ export interface WorkflowReplayBoundaryOperation {
   previousCallKey: string;
   semanticKey: string;
   callKey: string;
+  outcome: WorkflowOperationBoundaryRecord["outcome"];
   resultHash: string;
   completionAuthority: WorkflowOperationBoundaryRecord["completionAuthority"];
   replayPolicy: WorkflowOperationBoundaryRecord["replayPolicy"];
@@ -57,12 +59,12 @@ export interface WorkflowReplayBoundaryOperation {
 
 /**
  * One exact semantic replay frontier and the immutable checkpoint closure
- * needed to reach it. `operationIds` contains only successful calls that are
- * at or before the selected frontier.
+ * needed to reach it. `operationIds` contains successful calls and any
+ * terminal failed lane call closed by a successful collected join.
  */
 export interface WorkflowReplayBoundary {
   format: "pi-workflow-replay-boundary";
-  formatVersion: 1;
+  formatVersion: 2;
   sourceRunId: string;
   checkpointId: string;
   checkpointHash: string;
@@ -88,7 +90,7 @@ export class WorkflowReplayBoundaryError extends Error {
  *
  * A normal operation checkpoint ends reuse after that operation. A completed
  * structural operation is represented by its fork checkpoint and includes
- * every successful lane's terminal checkpoint. A synthetic lane-terminal
+ * every terminal lane's checkpoint and outcome. A synthetic lane-terminal
  * checkpoint is evidence for its join, never a standalone replay boundary.
  */
 export function resolveWorkflowReplayBoundary(
@@ -232,6 +234,7 @@ class ReplayBoundaryResolver {
           previousCallKey: candidateCall.previousCallKey,
           semanticKey: candidateCall.semanticKey,
           callKey: candidateCall.callKey,
+          outcome: candidateCall.outcome,
           resultHash: candidateCall.resultHash,
           completionAuthority: candidateCall.completionAuthority,
           replayPolicy: candidateCall.replayPolicy,
@@ -247,7 +250,7 @@ class ReplayBoundaryResolver {
         left.checkpointId.localeCompare(right.checkpointId));
     const body = {
       format: "pi-workflow-replay-boundary" as const,
-      formatVersion: 1 as const,
+      formatVersion: 2 as const,
       sourceRunId: this.run.runId,
       checkpointId: selected.checkpointId,
       checkpointHash: selected.checkpointHash,
@@ -286,7 +289,7 @@ class ReplayBoundaryResolver {
           `Replay scope ${scope.path} has a non-successful call before the selected boundary`,
         );
       }
-      this.includeCompletedOperation(operation, call);
+      this.includeReplayOperation(operation, call);
     }
   }
 
@@ -302,14 +305,58 @@ class ReplayBoundaryResolver {
       ) {
         return;
       }
-      this.includeCompletedOperation(operation, call);
+      this.includeReplayOperation(operation, call);
     }
     throw new WorkflowReplayBoundaryError(
       `Replay scope ${scope.path} exceeds the operation limit`,
     );
   }
 
-  private includeCompletedOperation(
+  private collectTerminalLanePrefix(
+    scope: WorkflowScopeRecord,
+    outcome: "failure" | "cancelled",
+  ): void {
+    for (let cursor = 0; cursor < MAXIMUM_REPLAY_OPERATIONS; cursor++) {
+      const operation = this.source.readOperationAt(scope.scopeId, cursor);
+      if (!operation) return;
+      const call = this.source.readOperationBoundary(operation.operationId);
+      if (
+        operation.status === "completed"
+        && call?.outcome === "success"
+      ) {
+        this.includeReplayOperation(operation, call);
+        continue;
+      }
+      if (
+        outcome === "failure"
+        && operation.status === "failed"
+        && call?.outcome === "failure"
+      ) {
+        if (this.source.readOperationAt(scope.scopeId, cursor + 1)) {
+          throw new WorkflowReplayBoundaryError(
+            `Replay lane ${scope.path} has operations after its failure`,
+          );
+        }
+        this.includeReplayOperation(operation, call);
+        return;
+      }
+      if (
+        outcome === "cancelled"
+        && operation.status === "cancelled"
+        && !call
+      ) {
+        return;
+      }
+      throw new WorkflowReplayBoundaryError(
+        `Replay lane ${scope.path} has an invalid terminal call`,
+      );
+    }
+    throw new WorkflowReplayBoundaryError(
+      `Replay scope ${scope.path} exceeds the operation limit`,
+    );
+  }
+
+  private includeReplayOperation(
     operation: WorkflowOperationRecord,
     call: WorkflowOperationBoundaryRecord,
   ): void {
@@ -320,12 +367,21 @@ class ReplayBoundaryResolver {
       || call.operationId !== operation.operationId
       || call.scopeId !== operation.scopeId
       || call.cursor !== operation.cursor
+      || (
+        call.outcome === "success"
+          ? operation.status !== "completed"
+          : operation.status !== "failed"
+      )
     ) {
       throw new WorkflowReplayBoundaryError(
         `Replay operation ${operation.path} changed causal identity`,
       );
     }
-    if (call.replayPolicy !== "immutable") {
+    if (
+      call.outcome === "success"
+        ? call.replayPolicy !== "immutable"
+        : call.replayPolicy !== "never"
+    ) {
       throw new WorkflowReplayBoundaryError(
         `Replay operation ${operation.path} is not checkpoint-replayable`,
       );
@@ -394,16 +450,13 @@ class ReplayBoundaryResolver {
       );
     }
     for (const lane of join.lanes) {
-      if (lane.outcome !== "success") {
-        throw new WorkflowReplayBoundaryError(
-          `Replay structure ${operation.path} has a non-successful lane`,
-        );
-      }
       const child = childById.get(lane.scopeId);
       if (
         !child
         || child.parentScopeId !== operation.scopeId
         || child.ownerOperationId !== operation.operationId
+        || child.terminalKey !== lane.terminalKey
+        || scopeLaneOutcome(child.status) !== lane.outcome
       ) {
         throw new WorkflowReplayBoundaryError(
           `Replay structure ${operation.path} has an invalid lane closure`,
@@ -414,8 +467,12 @@ class ReplayBoundaryResolver {
         child,
         fork,
       );
-      this.collectSuccessfulScopePrefix(child);
-      this.includeLaneCheckpoint(operation, child, workspace);
+      if (lane.outcome === "success") {
+        this.collectSuccessfulScopePrefix(child);
+      } else {
+        this.collectTerminalLanePrefix(child, lane.outcome);
+      }
+      this.includeLaneCheckpoint(operation, child, workspace, lane);
     }
   }
 
@@ -447,6 +504,7 @@ class ReplayBoundaryResolver {
     operation: WorkflowOperationRecord,
     child: WorkflowScopeRecord,
     workspace: WorkflowScopeWorkspaceRecord,
+    lane: WorkflowStructuralJoinRecord["lanes"][number],
   ): void {
     const expectedOperationId = `${operation.operationId}:lane-${
       child.scopeId.slice("scope_".length)
@@ -467,6 +525,8 @@ class ReplayBoundaryResolver {
         parentScopeId: operation.scopeId,
         childScopeId: child.scopeId,
         sourceCheckpointId: checkpoint.checkpointId,
+        laneTerminalKey: lane.terminalKey,
+        laneOutcome: lane.outcome,
       })
     ) {
       throw new WorkflowReplayBoundaryError(
@@ -529,15 +589,32 @@ class ReplayBoundaryResolver {
       | "operationId"
       | "parentScopeId"
       | "sourceCheckpointId"
-    > & { childScopeId?: string },
+    > & {
+      childScopeId?: string;
+      laneTerminalKey?: string;
+      laneOutcome?: WorkflowWorkspaceEdgeRecord["laneOutcome"];
+    },
   ): boolean {
     return this.edges.some(edge =>
       edge.kind === expected.kind
       && edge.operationId === expected.operationId
       && edge.parentScopeId === expected.parentScopeId
       && edge.childScopeId === expected.childScopeId
-      && edge.sourceCheckpointId === expected.sourceCheckpointId);
+      && edge.sourceCheckpointId === expected.sourceCheckpointId
+      && edge.laneTerminalKey === expected.laneTerminalKey
+      && edge.laneOutcome === expected.laneOutcome);
   }
+}
+
+function scopeLaneOutcome(
+  status: WorkflowScopeRecord["status"],
+): "success" | "failure" | "cancelled" {
+  if (status === "completed") return "success";
+  if (status === "failed") return "failure";
+  if (status === "cancelled") return "cancelled";
+  throw new WorkflowReplayBoundaryError(
+    "Replay structural lane is not terminal",
+  );
 }
 
 function checkpointKind(

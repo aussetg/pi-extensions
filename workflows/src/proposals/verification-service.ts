@@ -9,19 +9,19 @@ import { stableJson } from "../utils/stable-json.js";
 import type { VerificationProfileSnapshot } from "../verification/profiles.js";
 import {
   PROPOSAL_PROCESS_ROLES,
-  createProposalCommandAttempt,
+  createProposalSettlementAttempt,
   createProposalProcessAbsenceEvidence,
-  createProposalTransitionCommand,
+  createProposalSettlementCommand,
   createProposalVerificationResult,
   normalizeProposalPhysicalObjectBinding,
   normalizeProposalPhysicalObjectReceipt,
-  type ProposalCommandKind,
-  type ProposalCommandPayloads,
+  type ProposalSettlementCommandKind,
+  type ProposalSettlementCommandPayloads,
   type ProposalPhysicalObjectBinding,
   type ProposalPhysicalObjectReceipt,
-  type ProposalTransitionState,
+  type ProposalSettlementState,
   type ProposalVerificationResult,
-} from "./handoff-contract.js";
+} from "./settlement-contract.js";
 import {
   createProposalSettlementReview,
   createProposalVerificationBoundary,
@@ -53,7 +53,7 @@ export interface ProposalFinalObjectValidator {
 
 export interface ProposalProcessAbsenceProbe {
   inspect(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     verification: ProposalVerificationResult;
     final: {
       binding: ProposalPhysicalObjectBinding;
@@ -74,7 +74,7 @@ export interface WorkflowProposalVerificationResult {
   verification: ProposalVerificationResult;
   boundaryEvidence?: ProposalVerificationBoundaryEvidence;
   review: ProposalSettlementReview;
-  state: ProposalTransitionState;
+  state: ProposalSettlementState;
   replayedVerification: boolean;
 }
 
@@ -210,7 +210,7 @@ export class WorkflowProposalVerificationService {
   }
 
   private async executeOrRecover(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     final: {
       binding: ProposalPhysicalObjectBinding;
       receipt: ProposalPhysicalObjectReceipt;
@@ -309,7 +309,7 @@ export class WorkflowProposalVerificationService {
   }
 
   private async completePhysicalEvidence(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     verification: ProposalVerificationResult;
     final: {
       binding: ProposalPhysicalObjectBinding;
@@ -318,7 +318,7 @@ export class WorkflowProposalVerificationService {
     };
     evidenceDirectory: string;
     signal?: AbortSignal;
-  }): Promise<ProposalTransitionState> {
+  }): Promise<ProposalSettlementState> {
     let state = input.state;
     const selection = state.selection!;
     let processAbsence = state.processAbsenceEvidence.find(entry =>
@@ -379,7 +379,7 @@ export class WorkflowProposalVerificationService {
   }
 
   private assertCurrentFinal(
-    state: ProposalTransitionState,
+    state: ProposalSettlementState,
     input: {
       binding: ProposalPhysicalObjectBinding;
       receipt: ProposalPhysicalObjectReceipt;
@@ -441,13 +441,13 @@ export class WorkflowProposalVerificationService {
     };
   }
 
-  private apply<K extends ProposalCommandKind>(
-    state: ProposalTransitionState,
+  private apply<K extends ProposalSettlementCommandKind>(
+    state: ProposalSettlementState,
     kind: K,
-    payload: ProposalCommandPayloads[K],
+    payload: ProposalSettlementCommandPayloads[K],
     issuedAt: string,
     evidenceHash: string,
-  ): ProposalTransitionState {
+  ): ProposalSettlementState {
     const commandHash = stableHash({
       format: "pi-workflow-proposal-verification-command-identity",
       transitionId: state.reservation.transitionId,
@@ -465,12 +465,12 @@ export class WorkflowProposalVerificationService {
     }).state;
   }
 
-  private applyCommand<K extends ProposalCommandKind>(input: {
-    state: ProposalTransitionState;
+  private applyCommand<K extends ProposalSettlementCommandKind>(input: {
+    state: ProposalSettlementState;
     commandId: string;
     attemptId?: string;
     kind: K;
-    payload: ProposalCommandPayloads[K];
+    payload: ProposalSettlementCommandPayloads[K];
     issuedAt: string;
     evidenceHash: string;
   }) {
@@ -478,10 +478,10 @@ export class WorkflowProposalVerificationService {
       input.commandId,
       input.evidenceHash,
     );
-    const application = this.database.applyProposalCommand({
-      attempt: createProposalCommandAttempt({
+    const application = this.database.applyProposalSettlementCommand({
+      attempt: createProposalSettlementAttempt({
         attemptId,
-        command: createProposalTransitionCommand({
+        command: createProposalSettlementCommand({
           commandId: input.commandId,
           transitionId: input.state.reservation.transitionId,
           expectedRevision: input.state.revision,
@@ -505,8 +505,8 @@ export class WorkflowProposalVerificationService {
     return application;
   }
 
-  private requiredState(transitionId: string): ProposalTransitionState {
-    const state = this.database.readProposalTransition(transitionId);
+  private requiredState(transitionId: string): ProposalSettlementState {
+    const state = this.database.readProposalSettlement(transitionId);
     if (!state) {
       throw new WorkflowProposalDatabaseStateError(
         `Unknown proposal transition ${transitionId}`,
@@ -544,7 +544,7 @@ function proposalCommandAttemptId(
   evidenceHash: string,
 ): string {
   const hash = stableHash({
-    format: "pi-workflow-proposal-command-attempt",
+    format: "pi-workflow-proposal-settlement-command-attempt",
     commandId,
     evidenceHash,
   });

@@ -16,16 +16,16 @@ import type {
   WorkflowSubvolumeObjectRecord,
 } from "../persistence/run-database-types.js";
 import {
-  PROPOSAL_HANDOFF_LIMITS,
-  PROPOSAL_HANDOFF_POLICY_HASH,
+  PROPOSAL_PHYSICAL_LIMITS,
+  PROPOSAL_PHYSICAL_POLICY_HASH,
   assertProposalPath,
   isGitAuthorityProposalPath,
   isWorkflowInternalProposalPath,
-} from "../proposals/handoff-contract.js";
+} from "../proposals/settlement-contract.js";
 import type {
   ProposalSourceCheckpointReference,
-  ProposalTransitionReservation,
-} from "../proposals/handoff-types.js";
+  ProposalSettlementReservation,
+} from "../proposals/settlement-types.js";
 import type { JsonValue } from "../types.js";
 import { sha256, stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
@@ -100,11 +100,11 @@ const WORKFLOW_BTRFS_BOOTSTRAP_POLICY_VALUE = {
   limits: {
     maximumEntries: 100_000,
     maximumDepth: 128,
-    maximumFileBytes: PROPOSAL_HANDOFF_LIMITS.file.maximumBytes,
+    maximumFileBytes: PROPOSAL_PHYSICAL_LIMITS.file.maximumBytes,
     maximumAggregateBytes:
-      PROPOSAL_HANDOFF_LIMITS.file.maximumAggregateInspectedBytes,
+      PROPOSAL_PHYSICAL_LIMITS.file.maximumAggregateInspectedBytes,
     maximumSymlinkTargetBytes:
-      PROPOSAL_HANDOFF_LIMITS.file.maximumSymlinkTargetBytes,
+      PROPOSAL_PHYSICAL_LIMITS.file.maximumSymlinkTargetBytes,
     maximumGitPointerBytes: MAX_GIT_POINTER_BYTES,
     maximumAttemptsPerProject: MAX_BOOTSTRAP_ATTEMPTS,
     maximumAuxiliaryRootsPerEpoch: MAX_AUXILIARY_ROOTS,
@@ -204,7 +204,7 @@ export interface WorkflowBtrfsBootstrapIntent {
         hash: string;
         gitDir: string;
       };
-  handoffPolicyHash: string;
+  physicalPolicyHash: string;
   bootstrapPolicyHash: string;
   createdAt: string;
   intentHash: string;
@@ -226,7 +226,7 @@ export interface WorkflowBtrfsBootstrapReceipt {
   authority: ReturnType<typeof proposalPhysicalAuthority>;
   authorityHash: string;
   rootStateHash: string;
-  handoffPolicyHash: string;
+  physicalPolicyHash: string;
   bootstrapPolicyHash: string;
   createdAt: string;
   receiptHash: string;
@@ -286,7 +286,7 @@ export interface WorkflowAuxiliaryRootDeclaration {
     host: WorkflowAuxiliaryRootIdentity;
     mappingHash: string;
   }>;
-  handoffPolicyHash: string;
+  physicalPolicyHash: string;
   bootstrapPolicyHash: string;
   declaredAt: string;
   declarationHash: string;
@@ -438,7 +438,7 @@ export class WorkflowManagedBtrfsProjectStorage {
         objectId,
         state: rootState,
       }),
-      handoffPolicyHash: PROPOSAL_HANDOFF_POLICY_HASH,
+      physicalPolicyHash: PROPOSAL_PHYSICAL_POLICY_HASH,
       bootstrapPolicyHash: WORKFLOW_BTRFS_BOOTSTRAP_POLICY_HASH,
       createdAt: input.createdAt,
     };
@@ -552,7 +552,7 @@ export class WorkflowManagedBtrfsProjectStorage {
   }
 
   async declareAuxiliaryRoots(input: {
-    reservation: ProposalTransitionReservation;
+    reservation: ProposalSettlementReservation;
     mappings: WorkflowAuxiliaryRootMapping[];
     declaredAt: string;
   }): Promise<WorkflowAuxiliaryRootDeclaration> {
@@ -568,7 +568,7 @@ export class WorkflowManagedBtrfsProjectStorage {
         !== reservation.transitionId
       || reservation.writableObject.sourceObjectId
         !== reservation.source.objectId
-      || reservation.policyHash !== PROPOSAL_HANDOFF_POLICY_HASH
+      || reservation.policyHash !== PROPOSAL_PHYSICAL_POLICY_HASH
     ) {
       throw new TypeError("Auxiliary roots require an exact W reservation");
     }
@@ -638,7 +638,7 @@ export class WorkflowManagedBtrfsProjectStorage {
       writableObjectId: reservation.writableObject.objectId,
       writableBindingHash: reservation.writableObject.bindingHash,
       mappings,
-      handoffPolicyHash: PROPOSAL_HANDOFF_POLICY_HASH,
+      physicalPolicyHash: PROPOSAL_PHYSICAL_POLICY_HASH,
       bootstrapPolicyHash: WORKFLOW_BTRFS_BOOTSTRAP_POLICY_HASH,
       declaredAt: input.declaredAt,
     };
@@ -761,7 +761,7 @@ export class WorkflowManagedBtrfsProjectStorage {
     this.fault("after-registration");
     if (
       !sameInitialSource(project.initialSource, source)
-      || project.policyHash !== PROPOSAL_HANDOFF_POLICY_HASH
+      || project.policyHash !== PROPOSAL_PHYSICAL_POLICY_HASH
     ) {
       throw new WorkflowBtrfsObjectAuthorityError(
         "Managed accepted lineage differs from bootstrap Q",
@@ -1379,7 +1379,7 @@ export function deriveWorkflowBootstrapObjectId(
     format: "pi-workflow-bootstrap-q-identity",
     bootstrapId,
     role: "Q",
-    handoffPolicyHash: PROPOSAL_HANDOFF_POLICY_HASH,
+    physicalPolicyHash: PROPOSAL_PHYSICAL_POLICY_HASH,
     bootstrapPolicyHash: WORKFLOW_BTRFS_BOOTSTRAP_POLICY_HASH,
   }).slice(7, 39)}`;
 }
@@ -1519,7 +1519,7 @@ function createBootstrapIntent(input: {
     canonicalRoot: input.admission.root,
     cwdRelative: input.admission.cwdRelative,
     expectedGit: structuredClone(input.admission.git),
-    handoffPolicyHash: PROPOSAL_HANDOFF_POLICY_HASH,
+    physicalPolicyHash: PROPOSAL_PHYSICAL_POLICY_HASH,
     bootstrapPolicyHash: WORKFLOW_BTRFS_BOOTSTRAP_POLICY_HASH,
     createdAt: input.createdAt,
   };
@@ -1610,7 +1610,7 @@ function sourceFromReceipt(
     objectId: receipt.objectId,
     receiptHash: receipt.receiptHash,
     authorityHash: receipt.authorityHash,
-    policyHash: receipt.handoffPolicyHash,
+    policyHash: receipt.physicalPolicyHash,
   });
   return {
     role: "Q",
@@ -1750,7 +1750,7 @@ function normalizeBootstrapIntent(
     "expectedGit",
     "format",
     "formatVersion",
-    "handoffPolicyHash",
+    "physicalPolicyHash",
     "intentHash",
     "objectId",
     "projectId",
@@ -1802,7 +1802,7 @@ function normalizeBootstrapReceipt(
     "createdAt",
     "format",
     "formatVersion",
-    "handoffPolicyHash",
+    "physicalPolicyHash",
     "inspection",
     "inspectionHash",
     "objectId",
@@ -2126,7 +2126,7 @@ function normalizeAuxiliaryRootDeclaration(
     "declaredAt",
     "format",
     "formatVersion",
-    "handoffPolicyHash",
+    "physicalPolicyHash",
     "mappings",
     "projectId",
     "source",
@@ -2529,7 +2529,7 @@ async function pathExists(target: string): Promise<boolean> {
 
 function assertCurrentPolicies(value: Record<string, unknown>): void {
   if (
-    value.handoffPolicyHash !== PROPOSAL_HANDOFF_POLICY_HASH
+    value.physicalPolicyHash !== PROPOSAL_PHYSICAL_POLICY_HASH
     || value.bootstrapPolicyHash !== WORKFLOW_BTRFS_BOOTSTRAP_POLICY_HASH
   ) {
     throw new TypeError("Managed physical record uses another policy");

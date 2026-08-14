@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
-  isProposalNativeWorkflow,
-} from "../proposals/workflow-kinds.js";
+  workflowProposalAuthority,
+  type WorkflowProposalAuthority,
+} from "../proposals/workflow-authority.js";
 import { WorkflowRunDatabaseReader } from "../persistence/run-database.js";
 import type {
   WorkflowRunRecord,
@@ -36,6 +37,7 @@ export type WorkflowCoordinatorRoute = "user" | "privileged-proposal";
 export interface WorkflowCoordinatorTarget {
   runId: string;
   workflowId: WorkflowRunRecord["workflow"]["id"];
+  proposalAuthority: WorkflowProposalAuthority;
   runDirectory: string;
 }
 
@@ -363,6 +365,7 @@ implements WorkflowCoordinatorRuntime {
     return Object.freeze({
       runId: target.runId,
       workflowId: target.workflowId,
+      proposalAuthority: target.proposalAuthority,
       runDirectory: requested,
     });
   }
@@ -370,16 +373,17 @@ implements WorkflowCoordinatorRuntime {
   private backend(
     target: WorkflowCoordinatorTarget,
   ): WorkflowCoordinatorBackend {
-    return workflowCoordinatorRoute(target.workflowId) === "privileged-proposal"
+    return workflowCoordinatorRoute(target.proposalAuthority)
+      === "privileged-proposal"
       ? this.privileged
       : this.user;
   }
 }
 
 export function workflowCoordinatorRoute(
-  workflowId: string,
+  authority: WorkflowProposalAuthority,
 ): WorkflowCoordinatorRoute {
-  return isProposalNativeWorkflow(workflowId)
+  return authority !== "ordinary"
     ? "privileged-proposal"
     : "user";
 }
@@ -408,6 +412,7 @@ export async function resolveWorkflowCoordinatorTarget(
     const target = {
       runId: run.runId,
       workflowId: run.workflow.id,
+      proposalAuthority: workflowProposalAuthority(run.capabilities),
       runDirectory,
     };
     assertCoordinatorTarget(target, runDirectory);
@@ -429,6 +434,9 @@ function assertCoordinatorTarget(
     || !/^(?:builtin|user|project):[a-z][a-z0-9_-]{0,63}$/u.test(
       target.workflowId,
     )
+    || !["ordinary", "workspace", "settlement"].includes(
+      target.proposalAuthority,
+    )
     || !path.isAbsolute(target.runDirectory)
     || path.resolve(target.runDirectory) !== requestedDirectory
     || path.basename(requestedDirectory) !== target.runId) {
@@ -440,7 +448,7 @@ function assertTargetRoute(
   target: WorkflowCoordinatorTarget,
   expected: WorkflowCoordinatorRoute,
 ): void {
-  if (workflowCoordinatorRoute(target.workflowId) !== expected) {
+  if (workflowCoordinatorRoute(target.proposalAuthority) !== expected) {
     throw new Error(
       `Workflow ${target.workflowId} does not use the ${expected} coordinator`,
     );

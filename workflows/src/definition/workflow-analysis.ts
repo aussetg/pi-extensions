@@ -199,12 +199,6 @@ export function analyzeWorkflowSource(
       humanInteractionSites,
     });
   }
-  if (input.descriptors.some(descriptor =>
-    descriptor.kind === "agent-task" && descriptor.access === "write"
-  )) {
-    verificationProfiles.add("builtin:coding");
-  }
-
   rejectDescriptorEscape(input, descriptors);
   const loops = collectNativeLoops(input, model, effectful);
   const capabilities = deriveCapabilities(
@@ -212,6 +206,9 @@ export function analyzeWorkflowSource(
     internalSites,
     dynamicResources,
   );
+  if (capabilities.has("proposal-write")) {
+    verificationProfiles.add("builtin:coding");
+  }
   const helpers = model.functions
     .filter((fn) => fn !== input.runNode && !model.names.get(fn)!.startsWith("<callback@"))
     .map((fn): WorkflowHelperSummary => ({

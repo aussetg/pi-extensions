@@ -1,7 +1,7 @@
 import fs from "node:fs";
-import {
-  isProposalNativeWorkflow,
-} from "../proposals/workflow-kinds.js";
+import type {
+  WorkflowProposalAuthority,
+} from "../proposals/workflow-authority.js";
 
 const RUN_ID = /^flow_[a-f0-9]{32}$/;
 
@@ -15,11 +15,11 @@ export function proposalCoordinatorUnitName(runId: string): string {
   return `pi-workflow-proposal-coordinator-${runId.slice(5)}.service`;
 }
 
-export function coordinatorUnitNameForWorkflow(
+export function coordinatorUnitNameForAuthority(
   runId: string,
-  workflowId: string,
+  authority: WorkflowProposalAuthority,
 ): string {
-  return isProposalNativeWorkflow(workflowId)
+  return authority !== "ordinary"
     ? proposalCoordinatorUnitName(runId)
     : coordinatorUnitName(runId);
 }
@@ -37,10 +37,10 @@ export interface CoordinatorProcessIdentity {
  */
 export function assertCoordinatorProcessIdentity(
   runId: string,
-  workflowId: string,
+  authority: WorkflowProposalAuthority,
   identity: CoordinatorProcessIdentity,
 ): string {
-  const unit = coordinatorUnitNameForWorkflow(runId, workflowId);
+  const unit = coordinatorUnitNameForAuthority(runId, authority);
   if (identity.expectedUnit !== unit) throw new Error(`Coordinator expected unit is not ${unit}`);
   if (!identity.invocationId || !/^[a-f0-9]{32}$/.test(identity.invocationId)) {
     throw new Error("Coordinator has no valid systemd invocation identity");
@@ -54,10 +54,10 @@ export function assertCoordinatorProcessIdentity(
 
 export async function assertCurrentCoordinatorProcessIdentity(
   runId: string,
-  workflowId: string,
+  authority: WorkflowProposalAuthority,
 ): Promise<string> {
   const cgroupText = await fs.promises.readFile("/proc/self/cgroup", "utf8");
-  return assertCoordinatorProcessIdentity(runId, workflowId, {
+  return assertCoordinatorProcessIdentity(runId, authority, {
     expectedUnit: process.env.PI_WORKFLOW_COORDINATOR_UNIT,
     invocationId: process.env.INVOCATION_ID,
     cgroupText,

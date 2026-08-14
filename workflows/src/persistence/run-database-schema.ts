@@ -1,5 +1,5 @@
 export const WORKFLOW_RUN_DATABASE_BUSY_TIMEOUT_MS = 5_000;
-export const WORKFLOW_RUN_DATABASE_FORMAT_VERSION = 7 as const;
+export const WORKFLOW_RUN_DATABASE_FORMAT_VERSION = 10 as const;
 
 /**
  * Semantic store for host-settled proposal state.
@@ -7,21 +7,21 @@ export const WORKFLOW_RUN_DATABASE_FORMAT_VERSION = 7 as const;
  * This is deliberately a separate SQLite format from the per-run execution
  * database below. It has no candidate, workspace-mutation, or migration
  * tables. The execution database owns ordinary workflow execution only; it is
- * not an authority or compatibility backend for proposal transitions.
+ * not an authority or compatibility backend for proposal settlement state.
  */
 export const WORKFLOW_PROPOSAL_DATABASE_FORMAT =
   "pi-workflow-proposal-database" as const;
-export const WORKFLOW_PROPOSAL_DATABASE_FORMAT_VERSION = 6 as const;
+export const WORKFLOW_PROPOSAL_DATABASE_FORMAT_VERSION = 7 as const;
 
 export const WORKFLOW_PROPOSAL_DATABASE_SQL = String.raw`
 CREATE TABLE proposal_database_metadata (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   format TEXT NOT NULL CHECK (format = 'pi-workflow-proposal-database'),
-    format_version INTEGER NOT NULL CHECK (format_version = 6),
+  format_version INTEGER NOT NULL CHECK (format_version = 7),
   policy_hash TEXT NOT NULL,
   selection_policy_hash TEXT NOT NULL,
   settlement_policy_hash TEXT NOT NULL,
-    live_apply_policy_hash TEXT NOT NULL,
+  live_apply_policy_hash TEXT NOT NULL,
   created_at TEXT NOT NULL
 ) STRICT;
 
@@ -43,7 +43,7 @@ CREATE TABLE accepted_lineages (
   accepted_authority_hash TEXT NOT NULL,
   lineage_hash TEXT NOT NULL UNIQUE,
   source_transition_id TEXT
-    REFERENCES proposal_transitions(transition_id) ON DELETE RESTRICT,
+    REFERENCES proposal_settlement_states(transition_id) ON DELETE RESTRICT,
   policy_hash TEXT NOT NULL,
   accepted_at TEXT NOT NULL,
   record_hash TEXT NOT NULL UNIQUE,
@@ -57,7 +57,7 @@ CREATE TABLE accepted_lineage_history (
   accepted_object_id TEXT NOT NULL,
   lineage_hash TEXT NOT NULL UNIQUE,
   source_transition_id TEXT
-    REFERENCES proposal_transitions(transition_id) ON DELETE RESTRICT,
+    REFERENCES proposal_settlement_states(transition_id) ON DELETE RESTRICT,
   record_hash TEXT NOT NULL UNIQUE,
   record_json TEXT NOT NULL CHECK (json_valid(record_json)),
   accepted_at TEXT NOT NULL,
@@ -65,7 +65,7 @@ CREATE TABLE accepted_lineage_history (
   UNIQUE (project_id, accepted_object_id)
 ) STRICT;
 
-CREATE TABLE proposal_transitions (
+CREATE TABLE proposal_settlement_states (
   transition_id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL
     REFERENCES managed_projects(project_id) ON DELETE RESTRICT,
@@ -89,16 +89,18 @@ CREATE TABLE proposal_transitions (
     (protected_artifact_digest IS NULL)
   )
 ) STRICT;
-CREATE UNIQUE INDEX proposal_transitions_one_open_per_project
-  ON proposal_transitions(project_id)
+CREATE UNIQUE INDEX proposal_settlement_states_one_open_per_project
+  ON proposal_settlement_states(project_id)
   WHERE status NOT IN ('accepted', 'rejected');
-CREATE INDEX proposal_transitions_project_status
-  ON proposal_transitions(project_id, status, reserved_at, transition_id);
+CREATE INDEX proposal_settlement_states_project_status
+  ON proposal_settlement_states(
+    project_id, status, reserved_at, transition_id
+  );
 
 CREATE TABLE proposal_object_bindings (
   object_id TEXT PRIMARY KEY,
   transition_id TEXT NOT NULL
-    REFERENCES proposal_transitions(transition_id) ON DELETE RESTRICT,
+    REFERENCES proposal_settlement_states(transition_id) ON DELETE RESTRICT,
   role TEXT NOT NULL CHECK (role IN ('W', 'P', 'C', 'F')),
   selection_id TEXT,
   source_object_id TEXT NOT NULL,
@@ -140,7 +142,7 @@ CREATE TABLE proposal_artifacts (
 
 CREATE TABLE proposal_inventories (
   transition_id TEXT PRIMARY KEY
-    REFERENCES proposal_transitions(transition_id) ON DELETE RESTRICT,
+    REFERENCES proposal_settlement_states(transition_id) ON DELETE RESTRICT,
   inventory_hash TEXT NOT NULL UNIQUE,
   protected_set_hash TEXT NOT NULL UNIQUE,
   inventory_artifact_digest TEXT NOT NULL UNIQUE
@@ -184,7 +186,7 @@ CREATE INDEX proposal_inventory_index_protected
 
 CREATE TABLE proposal_state_records (
   transition_id TEXT NOT NULL
-    REFERENCES proposal_transitions(transition_id) ON DELETE RESTRICT,
+    REFERENCES proposal_settlement_states(transition_id) ON DELETE RESTRICT,
   family TEXT NOT NULL CHECK (family IN (
     'status-transition', 'object-receipt', 'selection',
     'selection-objects', 'publication-manifest', 'publication-receipt',
@@ -202,10 +204,10 @@ CREATE TABLE proposal_state_records (
 CREATE UNIQUE INDEX proposal_state_records_identity
   ON proposal_state_records(family, record_id);
 
-CREATE TABLE proposal_command_attempts (
+CREATE TABLE proposal_settlement_commands (
   attempt_id TEXT PRIMARY KEY,
   transition_id TEXT NOT NULL
-    REFERENCES proposal_transitions(transition_id) ON DELETE RESTRICT,
+    REFERENCES proposal_settlement_states(transition_id) ON DELETE RESTRICT,
   ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
   command_id TEXT NOT NULL,
   command_hash TEXT NOT NULL,
@@ -224,15 +226,15 @@ CREATE TABLE proposal_command_attempts (
   UNIQUE (transition_id, ordinal),
   CHECK ((outcome = 'rejected') = (failure_class IS NOT NULL))
 ) STRICT;
-CREATE INDEX proposal_command_attempts_command
-  ON proposal_command_attempts(transition_id, command_id, ordinal);
-CREATE INDEX proposal_command_attempts_kind
-  ON proposal_command_attempts(transition_id, kind, ordinal);
+CREATE INDEX proposal_settlement_commands_command
+  ON proposal_settlement_commands(transition_id, command_id, ordinal);
+CREATE INDEX proposal_settlement_commands_kind
+  ON proposal_settlement_commands(transition_id, kind, ordinal);
 
 CREATE TABLE proposal_settlements (
   settlement_id TEXT PRIMARY KEY,
   transition_id TEXT NOT NULL UNIQUE
-    REFERENCES proposal_transitions(transition_id) ON DELETE RESTRICT,
+    REFERENCES proposal_settlement_states(transition_id) ON DELETE RESTRICT,
   project_id TEXT NOT NULL
     REFERENCES managed_projects(project_id) ON DELETE RESTRICT,
   settlement_hash TEXT NOT NULL UNIQUE,
@@ -243,7 +245,7 @@ CREATE TABLE proposal_settlements (
 CREATE TABLE proposal_workflow_settlements (
   workflow_settlement_id TEXT PRIMARY KEY,
   transition_id TEXT NOT NULL UNIQUE
-    REFERENCES proposal_settlements(transition_id) ON DELETE RESTRICT,
+    REFERENCES proposal_settlement_states(transition_id) ON DELETE RESTRICT,
   project_id TEXT NOT NULL
     REFERENCES managed_projects(project_id) ON DELETE RESTRICT,
   accepted_object_id TEXT NOT NULL,
@@ -255,7 +257,7 @@ CREATE TABLE proposal_workflow_settlements (
 CREATE TABLE proposal_recoveries (
   recovery_hash TEXT PRIMARY KEY,
   transition_id TEXT
-    REFERENCES proposal_transitions(transition_id) ON DELETE RESTRICT,
+    REFERENCES proposal_settlement_states(transition_id) ON DELETE RESTRICT,
   classification TEXT NOT NULL CHECK (classification IN (
     'absent', 'resume-preparing', 'proposal-unresolved',
     'resume-projecting', 'resume-settlement', 'accepted',
@@ -287,7 +289,7 @@ CREATE INDEX proposal_accepted_object_recoveries_project
 CREATE TABLE proposal_retention_classifications (
   classification_id TEXT PRIMARY KEY,
   transition_id TEXT
-    REFERENCES proposal_transitions(transition_id) ON DELETE RESTRICT,
+    REFERENCES proposal_settlement_states(transition_id) ON DELETE RESTRICT,
   object_id TEXT NOT NULL,
   role TEXT CHECK (role IS NULL OR role IN ('Q', 'W', 'P', 'C', 'F')),
   classification TEXT NOT NULL CHECK (classification IN (
@@ -328,7 +330,7 @@ CREATE TABLE proposal_live_applications (
   project_id TEXT NOT NULL
     REFERENCES managed_projects(project_id) ON DELETE RESTRICT,
   transition_id TEXT NOT NULL UNIQUE
-    REFERENCES proposal_settlements(transition_id) ON DELETE RESTRICT,
+    REFERENCES proposal_settlement_states(transition_id) ON DELETE RESTRICT,
   accepted_lineage_hash TEXT NOT NULL,
   final_object_id TEXT NOT NULL,
   selection_id TEXT NOT NULL,
@@ -364,7 +366,7 @@ export const WORKFLOW_RUN_DATABASE_SQL = String.raw`
 CREATE TABLE run_database_metadata (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   format TEXT NOT NULL CHECK (format = 'pi-workflow-run-database'),
-  format_version INTEGER NOT NULL CHECK (format_version = 7),
+  format_version INTEGER NOT NULL CHECK (format_version = 10),
   created_at TEXT NOT NULL
 ) STRICT;
 
@@ -774,7 +776,7 @@ CREATE TABLE agent_handoffs (
   instruction_hash TEXT NOT NULL,
   output_schema_hash TEXT NOT NULL,
   finish_schema_hash TEXT NOT NULL,
-  evidence_index_hash TEXT NOT NULL,
+  evidence_boundary_hash TEXT NOT NULL,
   checkpoint_id TEXT NOT NULL
     REFERENCES physical_workspace_checkpoints(checkpoint_id)
     DEFERRABLE INITIALLY DEFERRED,
@@ -816,7 +818,7 @@ CREATE TABLE workspace_generations (
   state TEXT NOT NULL CHECK (state IN ('active', 'staged', 'displaced', 'retired')),
   authority_hash TEXT NOT NULL,
   lineage_hash TEXT NOT NULL,
-  mutation_head TEXT NOT NULL,
+  generation_anchor_hash TEXT NOT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   record_hash TEXT NOT NULL,
@@ -935,11 +937,28 @@ CREATE TABLE workspace_edges (
   child_scope_id TEXT REFERENCES scopes(scope_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   source_checkpoint_id TEXT REFERENCES physical_workspace_checkpoints(checkpoint_id) DEFERRABLE INITIALLY DEFERRED,
   target_checkpoint_id TEXT REFERENCES physical_workspace_checkpoints(checkpoint_id) DEFERRABLE INITIALLY DEFERRED,
+  lane_terminal_key TEXT,
+  lane_outcome TEXT CHECK (
+    lane_outcome IS NULL
+    OR lane_outcome IN ('success', 'failure', 'cancelled')
+  ),
   created_at TEXT NOT NULL,
   edge_hash TEXT NOT NULL,
   UNIQUE (
     run_id, kind, operation_id, parent_scope_id, child_scope_id,
     source_checkpoint_id, target_checkpoint_id
+  ),
+  CHECK (
+    (
+      kind = 'join-evidence'
+      AND lane_terminal_key IS NOT NULL
+      AND lane_outcome IS NOT NULL
+    )
+    OR (
+      kind <> 'join-evidence'
+      AND lane_terminal_key IS NULL
+      AND lane_outcome IS NULL
+    )
   )
 ) STRICT;
 CREATE INDEX workspace_edges_operation_kind

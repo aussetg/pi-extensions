@@ -772,11 +772,6 @@ class WorkerEventStream {
     await this.drain();
   }
 
-  async workspaceChange(mutationHead: string, changedPaths: string[]): Promise<void> {
-    this.meaningfulProgress = true;
-    await this.emit({ type: "workspace-change", mutationHead, changedPaths });
-  }
-
   async drain(): Promise<void> {
     await this.chain;
     if (this.failure) throw this.failure;
@@ -1072,22 +1067,8 @@ async function dispatchInstruction(session: WorkerSession, request: AgentExecuti
     }
     return;
   }
-  const inputs = request.evidence.inputs.length
-    ? request.evidence.inputs.map((entry) =>
-        `- ${entry.id}: ${entry.root} (handoff ${entry.handoffPath}${
-          entry.workspacePath
-            ? `; immutable workspace ${entry.workspacePath}`
-            : ""
-        })`
-      ).join("\n")
-    : "- none";
-  const joins = request.evidence.joinWorkspaces.length
-    ? request.evidence.joinWorkspaces.map(entry =>
-        `- ${entry.id}: immutable lane workspace ${entry.workspacePath}`
-      ).join("\n")
-    : "- none";
   const prompt = request.instruction.kind === "initial-task"
-    ? `${request.instruction.task}\n\nMounted incoming evidence:\n${inputs}\n\nMounted join workspaces:\n${joins}`
+    ? request.instruction.task
     : request.instruction.text;
   await session.prompt(prompt, { expandPromptTemplates: false });
 }

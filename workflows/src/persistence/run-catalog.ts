@@ -46,7 +46,6 @@ export interface WorkflowRunPaths {
   staticResources: string;
   sessions: string;
   trees: string;
-  mutationBlobs: string;
   artifacts: string;
   outputs: string;
 }
@@ -197,7 +196,6 @@ export function workflowRunPaths(rootInput: string, runId: string): WorkflowRunP
     staticResources: path.join(context, "static-resources.json"),
     sessions: path.join(root, "sessions"),
     trees: path.join(root, "trees"),
-    mutationBlobs: path.join(root, "mutation-blobs"),
     artifacts: path.join(root, "artifacts"),
     outputs: path.join(root, "outputs"),
   };

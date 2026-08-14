@@ -135,7 +135,7 @@ export async function graftWorkflowProjectView(input: {
     | "workspace-read-only"
     | "inventory"
     | "proposal"
-    | "candidate";
+    | "curated";
   targetRoot: string;
   targetMountId: unknown;
   source: WorkflowAuxiliaryViewSource;

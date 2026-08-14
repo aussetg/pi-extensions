@@ -13,17 +13,17 @@ import type {
   WorkflowPresentationItemStatus,
 } from "../runtime/presentation-contract.js";
 import type {
-  ProposalCommandAttempt,
-  ProposalCommandAttemptResult,
+  ProposalSettlementCommandAttempt,
+  ProposalSettlementCommandResult,
   ProposalObservedInventory,
   ProposalPhysicalObservation,
   ProposalProtectedSet,
   ProposalRecoveryRecord,
   ProposalSelection,
   ProposalSourceCheckpointReference,
-  ProposalTransitionReservation,
-  ProposalTransitionState,
-} from "../proposals/handoff-types.js";
+  ProposalSettlementReservation,
+  ProposalSettlementState,
+} from "../proposals/settlement-types.js";
 import type {
   WorkflowProposalAcceptedObjectObservation,
   WorkflowProposalAcceptedObjectRecovery,
@@ -394,7 +394,7 @@ export interface WorkflowAgentHandoffRecord {
   instructionHash: string;
   outputSchemaHash: string;
   finishSchemaHash: string;
-  evidenceIndexHash: string;
+  evidenceBoundaryHash: string;
   checkpointId: string;
   output: JsonObject;
   outputHash: string;
@@ -457,7 +457,7 @@ export interface WorkflowWorkspaceGenerationRecord {
   state: "active" | "staged" | "displaced" | "retired";
   authorityHash: string;
   lineageHash: string;
-  mutationHead: string;
+  generationAnchorHash: string;
   createdAt: string;
   updatedAt: string;
   recordHash: string;
@@ -531,6 +531,8 @@ export interface WorkflowWorkspaceEdgeRecord {
   childScopeId?: string;
   sourceCheckpointId?: string;
   targetCheckpointId?: string;
+  laneTerminalKey?: string;
+  laneOutcome?: "success" | "failure" | "cancelled";
   createdAt: string;
   edgeHash: string;
 }
@@ -774,14 +776,14 @@ export interface WorkflowProposalInventoryPage {
   nextOrdinal?: number;
 }
 
-export interface WorkflowProposalCommandApplication {
-  state: ProposalTransitionState;
-  attempt: ProposalCommandAttemptResult;
+export interface WorkflowProposalSettlementMutation {
+  state: ProposalSettlementState;
+  attempt: ProposalSettlementCommandResult;
   replayedAttempt: boolean;
 }
 
-export interface WorkflowProposalCommandInput {
-  attempt: ProposalCommandAttempt;
+export interface WorkflowProposalSettlementMutationInput {
+  attempt: ProposalSettlementCommandAttempt;
   inventoryArtifacts?: WorkflowProposalInventoryArtifacts;
 }
 
@@ -810,7 +812,7 @@ export interface WorkflowProposalRetentionRecord {
 }
 
 export interface WorkflowProposalStartupObservation {
-  transitions: Array<{
+  settlements: Array<{
     transitionId: string;
     objects: ProposalPhysicalObservation[];
   }>;
@@ -829,19 +831,19 @@ export interface WorkflowProposalStartupReconciliation {
 export interface WorkflowProposalDatabaseSnapshot {
   managedProjects: WorkflowManagedProjectRecord[];
   acceptedLineages: WorkflowAcceptedLineageRecord[];
-  transitions: ProposalTransitionState[];
+  settlements: ProposalSettlementState[];
   liveApplications: WorkflowProposalLiveApplicationRecord[];
 }
 
 export interface WorkflowProposalSettlementInput {
-  attempt: ProposalCommandAttempt;
+  attempt: ProposalSettlementCommandAttempt;
   physicalObjects: ProposalPhysicalObservation[];
   acceptedSource: WorkflowProposalAcceptedObjectObservation;
   storage: WorkflowProposalStorageObservation;
 }
 
 export interface WorkflowProposalSettlementApplication {
-  application: WorkflowProposalCommandApplication;
+  application: WorkflowProposalSettlementMutation;
   workflowSettlement: WorkflowProposalWorkflowSettlementRecord;
 }
 
@@ -851,9 +853,9 @@ export interface WorkflowProposalInventoryArtifactInput {
   createdAt: string;
 }
 
-export interface WorkflowProposalTransitionSummary {
-  reservation: ProposalTransitionReservation;
-  status: ProposalTransitionState["status"];
+export interface WorkflowProposalSettlementSummary {
+  reservation: ProposalSettlementReservation;
+  status: ProposalSettlementState["status"];
   revision: number;
   stateHash: string;
   inventoryHash: string | null;

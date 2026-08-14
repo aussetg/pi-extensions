@@ -2,14 +2,14 @@ import { deepFreezeJson } from "../definition/canonical-json.js";
 import type { JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 import {
-  PROPOSAL_HANDOFF_POLICY_HASH,
+  PROPOSAL_PHYSICAL_POLICY_HASH,
   createProposalSelection,
-} from "./handoff-contract.js";
+} from "./settlement-contract.js";
 import type {
   ProposalObservedInventory,
   ProposalProtectedSet,
   ProposalSelection,
-} from "./handoff-types.js";
+} from "./settlement-types.js";
 
 /**
  * Selection is a fixed host policy. It promotes every observed project
@@ -19,7 +19,7 @@ import type {
 export const PROPOSAL_SELECTION_POLICY = deepFreezeJson({
   format: "pi-workflow-fixed-selection-policy",
   formatVersion: 1,
-  handoffPolicyHash: PROPOSAL_HANDOFF_POLICY_HASH,
+  physicalPolicyHash: PROPOSAL_PHYSICAL_POLICY_HASH,
   productionAdmission: false,
   selection: {
     observedProjectChanges: "promote-exact",

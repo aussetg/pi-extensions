@@ -171,19 +171,6 @@ const retiredTerms = [
   "Producer summary:",
   "runtime curates",
 ];
-const retiredTermExceptions = new Map([
-  ...[
-    "workflow-writer-launcher",
-    "pi-workflow-writer",
-    "proposal-writer",
-    "writer-supervisor",
-    "proposal-curation",
-  ].map(term => [
-    term,
-    new Set(["scripts/install-privileged-boundary.mjs"]),
-  ]),
-]);
-
 for (const term of [
   "credentialMode",
   "readOnlyCredentialSnapshot",
@@ -246,12 +233,16 @@ const runSchemaSource = await fs.readFile(
 );
 if (
   !runSchemaSource.includes(
-    "WORKFLOW_RUN_DATABASE_FORMAT_VERSION = 7 as const",
+    "WORKFLOW_RUN_DATABASE_FORMAT_VERSION = 10 as const",
   )
+  || !runSchemaSource.includes(
+    "WORKFLOW_PROPOSAL_DATABASE_FORMAT_VERSION = 7 as const",
+  )
+  || !runSchemaSource.includes("CHECK (format_version = 10)")
   || !runSchemaSource.includes("CHECK (format_version = 7)")
 ) {
   throw new Error(
-    "Workflow run database capsule format is not consistently version 7",
+    "Workflow database formats are not consistently versioned",
   );
 }
 
@@ -315,12 +306,10 @@ for (const relative of retiredSourceRoots) {
     }
     const source = await fs.readFile(file, "utf8");
     for (const term of retiredTerms) {
-      const relative = path.relative(root, file);
-      if (
-        source.includes(term)
-        && !retiredTermExceptions.get(term)?.has(relative)
-      ) {
-        throw new Error(`Retired source term ${term} remains in ${relative}`);
+      if (source.includes(term)) {
+        throw new Error(
+          `Retired source term ${term} remains in ${path.relative(root, file)}`,
+        );
       }
     }
   }

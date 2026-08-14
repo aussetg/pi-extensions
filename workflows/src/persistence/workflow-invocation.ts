@@ -192,9 +192,9 @@ export async function writeWorkflowInvocationSnapshot(
 
 /**
  * Persist a launch template that was reviewed by the live registry.
- * Privileged proposal admission later binds it to the sealed built-in
- * authority, so repeating the TypeScript frontend here adds latency but no
- * authority.
+ * Privileged workspace admission later repeats review with the sealed
+ * frontend and binds the exact snapshot. Built-ins additionally match sealed
+ * release-definition authority.
  */
 export async function writePreparedWorkflowInvocationSnapshot(
   runDirInput: string,
@@ -742,11 +742,35 @@ async function readCanonicalJson<T>(filePath: string, maximumBytes: number): Pro
 }
 
 async function readText(filePath: string, maximumBytes: number): Promise<string> {
-  const stat = await fs.promises.lstat(filePath);
-  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > maximumBytes) {
-    throw new Error(`Unsafe workflow snapshot file ${filePath}`);
+  const handle = await fs.promises.open(
+    filePath,
+    fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
+  );
+  try {
+    const before = await handle.stat();
+    if (
+      !before.isFile()
+      || before.nlink !== 1
+      || before.size > maximumBytes
+    ) {
+      throw new Error(`Unsafe workflow snapshot file ${filePath}`);
+    }
+    const contents = await handle.readFile();
+    const after = await handle.stat();
+    if (
+      contents.byteLength > maximumBytes
+      || after.dev !== before.dev
+      || after.ino !== before.ino
+      || after.size !== before.size
+      || after.mtimeMs !== before.mtimeMs
+      || after.ctimeMs !== before.ctimeMs
+    ) {
+      throw new Error(`Workflow snapshot file changed while read: ${filePath}`);
+    }
+    return contents.toString("utf8");
+  } finally {
+    await handle.close();
   }
-  return await fs.promises.readFile(filePath, "utf8");
 }
 
 async function writeExclusive(

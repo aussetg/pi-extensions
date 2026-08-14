@@ -80,7 +80,7 @@ interface StagedBody {
 interface ArtifactMetadata extends WorkflowArtifactRecord {
 }
 
-/** Content-addressed artifact storage used by product factories and replay. */
+/** Runtime-owned content-addressed evidence storage. */
 export class WorkflowArtifactStore {
   readonly runDir: string;
   readonly root: string;

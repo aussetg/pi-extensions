@@ -3,8 +3,8 @@ import {
   WorkflowProposalCodingLifecycle,
 } from "../src/proposals/coding-lifecycle.js";
 import type {
-  ProposalTransitionState,
-} from "../src/proposals/handoff-types.js";
+  ProposalSettlementState,
+} from "../src/proposals/settlement-types.js";
 import type {
   WorkflowProposalProjectContext,
 } from "../src/proposals/project-service.js";
@@ -17,14 +17,14 @@ describe("proposal coding lifecycle", () => {
       reservation: { transitionId },
       status: "preparing",
       revision: 1,
-    } as ProposalTransitionState;
+    } as ProposalSettlementState;
     let attempted:
-      | Parameters<WorkflowProposalProjectContext["database"]["applyProposalCommand"]>[0]
+      | Parameters<WorkflowProposalProjectContext["database"]["applyProposalSettlementCommand"]>[0]
       | undefined;
     const project = {
       database: {
-        readProposalTransition: () => state,
-        applyProposalCommand: (
+        readProposalSettlement: () => state,
+        applyProposalSettlementCommand: (
           input: NonNullable<typeof attempted>,
         ) => {
           attempted = input;

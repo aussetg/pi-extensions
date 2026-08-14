@@ -7,7 +7,7 @@ import {
 import { SqliteChangeWaiter } from "../persistence/sqlite-change-waiter.js";
 import {
   assertCurrentCoordinatorProcessIdentity,
-  coordinatorUnitNameForWorkflow,
+  coordinatorUnitNameForAuthority,
 } from "./coordinator-identity.js";
 import { COORDINATOR_TELEMETRY_LIMITS } from "./agent-progress-limits.js";
 import { executePreparedWorkflowRun } from "./prepared-workflow-run.js";
@@ -15,15 +15,15 @@ import {
   assertCurrentWorkflowPrivilegedRunBinding,
 } from "./privileged-run-binding.js";
 import {
-  isProposalNativeWorkflow,
-} from "../proposals/workflow-kinds.js";
+  workflowProposalAuthority,
+} from "../proposals/workflow-authority.js";
 
 const SETTLED = new Set(["waiting", "paused", "completed", "failed", "stopped"]);
 
 export interface WorkflowRunCoordinatorOptions {
   processIdentityCheck?: false | ((
     runId: string,
-    workflowId: string,
+    authority: ReturnType<typeof workflowProposalAuthority>,
   ) => void | Promise<void>);
   execute?: (database: WorkflowRunDatabase, signal: AbortSignal) => Promise<unknown>;
   inbox?: false | {
@@ -45,8 +45,8 @@ export class WorkflowRunCoordinator {
   constructor(runDir: string, options: WorkflowRunCoordinatorOptions = {}) {
     this.runDir = path.resolve(runDir);
     this.identityCheck = options.processIdentityCheck === undefined
-      ? async (runId, workflowId) => {
-          await assertCurrentCoordinatorProcessIdentity(runId, workflowId);
+      ? async (runId, authority) => {
+          await assertCurrentCoordinatorProcessIdentity(runId, authority);
         }
       : options.processIdentityCheck;
     this.execute = options.execute ?? (async (database, signal) =>
@@ -71,22 +71,27 @@ export class WorkflowRunCoordinator {
     let observation: { unit: string; pid: number } | undefined;
     try {
       const initial = database.readRun();
+      const proposalAuthority = workflowProposalAuthority(
+        initial.capabilities,
+      );
       if (path.basename(this.runDir) !== initial.runId) throw new Error("Coordinator run directory and database identity differ");
-      if (isProposalNativeWorkflow(initial.workflow.id)) {
+      if (proposalAuthority !== "ordinary") {
         await assertCurrentWorkflowPrivilegedRunBinding(
           this.runDir,
           initial,
         );
       } else if ((process.geteuid?.() ?? -1) === 0) {
-        throw new Error("Root coordinator may execute only proposal-native workflows");
+        throw new Error(
+          "Root coordinator may execute only workflows with reviewed workspace authority",
+        );
       }
       if (this.identityCheck) {
-        await this.identityCheck(initial.runId, initial.workflow.id);
+        await this.identityCheck(initial.runId, proposalAuthority);
       }
       const coordinator = {
-        unit: coordinatorUnitNameForWorkflow(
+        unit: coordinatorUnitNameForAuthority(
           initial.runId,
-          initial.workflow.id,
+          proposalAuthority,
         ),
         pid: process.pid,
       };

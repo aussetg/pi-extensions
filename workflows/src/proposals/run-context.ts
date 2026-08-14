@@ -1,5 +1,5 @@
 import path from "node:path";
-import { PROPOSAL_HANDOFF_POLICY_HASH } from "./handoff-contract.js";
+import { PROPOSAL_PHYSICAL_POLICY_HASH } from "./settlement-contract.js";
 import { PROPOSAL_LIVE_APPLY_POLICY_HASH } from "./live-apply.js";
 import { stableHash } from "../utils/hashes.js";
 import { workflowManagedHostProjectId } from "../workspaces/btrfs-project-storage.js";
@@ -26,7 +26,7 @@ export interface WorkflowProposalRunContext {
   auxiliaryRootsHash: string;
   databasePath: string;
   evidenceRoot: string;
-  handoffPolicyHash: string;
+  physicalPolicyHash: string;
   liveApplyPolicyHash: string;
   createdAt: string;
   contextHash: string;
@@ -71,7 +71,7 @@ export function createWorkflowProposalRunContext(input: {
     ),
     databasePath,
     evidenceRoot,
-    handoffPolicyHash: PROPOSAL_HANDOFF_POLICY_HASH,
+    physicalPolicyHash: PROPOSAL_PHYSICAL_POLICY_HASH,
     liveApplyPolicyHash: PROPOSAL_LIVE_APPLY_POLICY_HASH,
     createdAt: exactTime(input.createdAt),
   };
@@ -97,7 +97,7 @@ export function normalizeWorkflowProposalRunContext(
     "evidenceRoot",
     "format",
     "formatVersion",
-    "handoffPolicyHash",
+    "physicalPolicyHash",
     "hostProjectCwd",
     "hostProjectRoot",
     "liveApplyPolicyHash",
@@ -111,7 +111,7 @@ export function normalizeWorkflowProposalRunContext(
     || !PROJECT_ID.test(value.projectId)
     || typeof value.contextHash !== "string"
     || !HASH.test(value.contextHash)
-    || value.handoffPolicyHash !== PROPOSAL_HANDOFF_POLICY_HASH
+    || value.physicalPolicyHash !== PROPOSAL_PHYSICAL_POLICY_HASH
     || value.liveApplyPolicyHash !== PROPOSAL_LIVE_APPLY_POLICY_HASH
   ) {
     throw new TypeError("Proposal run context changed authority");
@@ -147,7 +147,7 @@ export function normalizeWorkflowProposalRunContext(
     ),
     databasePath,
     evidenceRoot,
-    handoffPolicyHash: value.handoffPolicyHash,
+    physicalPolicyHash: value.physicalPolicyHash,
     liveApplyPolicyHash: value.liveApplyPolicyHash,
     createdAt: exactTime(value.createdAt),
   };

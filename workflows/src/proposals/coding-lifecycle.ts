@@ -10,19 +10,19 @@ import type {
   AgentWorkspaceHandle,
 } from "../agents/executor.js";
 import {
-  createProposalCommandAttempt,
+  createProposalSettlementAttempt,
   createProposalFailure,
-  createProposalTransitionCommand,
-  createProposalTransitionReservation,
-  newProposalTransitionId,
-  type ProposalCommandKind,
-  type ProposalCommandPayloads,
-} from "./handoff-contract.js";
+  createProposalSettlementCommand,
+  createProposalSettlementReservation,
+  newProposalSettlementId,
+  type ProposalSettlementCommandKind,
+  type ProposalSettlementCommandPayloads,
+} from "./settlement-contract.js";
 import type {
   ProposalObservedInventory,
   ProposalProtectedSet,
-  ProposalTransitionState,
-} from "./handoff-types.js";
+  ProposalSettlementState,
+} from "./settlement-types.js";
 import type {
   WorkflowProposalProjectContext,
 } from "./project-service.js";
@@ -65,40 +65,40 @@ export interface ProposalCodingWorkspaceRuntime {
  */
 export interface ProposalCodingPhysicalBoundary {
   prepareMutation(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     signal: AbortSignal;
   }): Promise<void>;
   prepareWorkspace(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     writable: WorkflowProposalBtrfsObject;
     signal: AbortSignal;
   }): Promise<ProposalCodingWorkspaceRuntime>;
   createWorkspace(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     source: WorkflowProposalBtrfsSourceObject;
     signal: AbortSignal;
   }): Promise<WorkflowProposalBtrfsObject>;
   capture(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     writable: WorkflowProposalBtrfsObject;
     signal: AbortSignal;
   }): Promise<ProposalCodingCaptureResult>;
   inventory(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     proposal: WorkflowProposalBtrfsObject;
     signal: AbortSignal;
   }): Promise<ProposalCodingInventoryResult>;
   recoverWorkspaceGraph?(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     writable: WorkflowProposalBtrfsObject;
     signal: AbortSignal;
   }): Promise<void>;
   projectAndVerify(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     signal: AbortSignal;
   }): Promise<ProposalCodingReviewedResult>;
   settleAndApply(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     signal: AbortSignal;
   }): Promise<ProposalCodingApplicationResult>;
   close?(): Promise<void>;
@@ -132,7 +132,7 @@ export class WorkflowProposalCodingLifecycle {
     this.now = options.now ?? (() => new Date());
   }
 
-  async initialize(signal: AbortSignal): Promise<ProposalTransitionState> {
+  async initialize(signal: AbortSignal): Promise<ProposalSettlementState> {
     signal.throwIfAborted();
     let state = this.currentOpenTransition();
     if (!state) {
@@ -150,8 +150,8 @@ export class WorkflowProposalCodingLifecycle {
       ) {
         throw new Error("Proposal coding launch source is no longer accepted");
       }
-      const reservation = createProposalTransitionReservation({
-        transitionId: newProposalTransitionId(),
+      const reservation = createProposalSettlementReservation({
+        transitionId: newProposalSettlementId(),
         projectId: this.options.project.projectId,
         source: {
           role: "Q",
@@ -164,17 +164,17 @@ export class WorkflowProposalCodingLifecycle {
         runId: this.options.runId,
         reservedAt: this.timestamp(),
       });
-      state = this.options.project.database.reserveProposalTransition(
+      state = this.options.project.database.reserveProposalSettlement(
         reservation,
       );
     } else if (
       state.reservation.runId !== this.options.runId
     ) {
       throw new Error(
-        `Project mutation epoch ${state.reservation.transitionId} belongs to another run`,
+        `Project settlement ${state.reservation.transitionId} belongs to another run`,
       );
     }
-    if (!state) throw new Error("Proposal mutation reservation failed");
+    if (!state) throw new Error("Proposal settlement reservation failed");
     this.transitionId = state.reservation.transitionId;
     if (state.status === "accepted" || state.status === "rejected") {
       return state;
@@ -319,11 +319,11 @@ export class WorkflowProposalCodingLifecycle {
     );
   }
 
-  state(): ProposalTransitionState {
+  state(): ProposalSettlementState {
     if (!this.transitionId) {
       throw new Error("Proposal coding lifecycle is not initialized");
     }
-    const state = this.options.project.database.readProposalTransition(
+    const state = this.options.project.database.readProposalSettlement(
       this.transitionId,
     );
     if (!state) throw new Error("Proposal coding transition disappeared");
@@ -332,7 +332,7 @@ export class WorkflowProposalCodingLifecycle {
 
   private async captureAndInventory(
     signal: AbortSignal,
-  ): Promise<ProposalTransitionState> {
+  ): Promise<ProposalSettlementState> {
     let state = this.state();
     await this.options.physical.recoverWorkspaceGraph?.({
       state,
@@ -407,14 +407,14 @@ export class WorkflowProposalCodingLifecycle {
 
   private async ensureInventory(
     signal: AbortSignal,
-  ): Promise<ProposalTransitionState> {
+  ): Promise<ProposalSettlementState> {
     const state = await this.initialize(signal);
     if (state.inventory && state.protectedSet) return state;
     return await this.captureAndInventory(signal);
   }
 
-  private currentOpenTransition(): ProposalTransitionState | undefined {
-    const transitions = this.options.project.database.listProposalTransitions({
+  private currentOpenTransition(): ProposalSettlementState | undefined {
+    const transitions = this.options.project.database.listProposalSettlements({
       projectId: this.options.project.projectId,
       limit: 1_024,
     });
@@ -431,20 +431,20 @@ export class WorkflowProposalCodingLifecycle {
       "physical-ready",
     ].includes(state.status));
     if (open.length > 1) {
-      throw new Error("Project has multiple open mutation epochs");
+      throw new Error("Project has multiple open settlements");
     }
     return open[0];
   }
 
-  private apply<K extends ProposalCommandKind>(
-    state: ProposalTransitionState,
+  private apply<K extends ProposalSettlementCommandKind>(
+    state: ProposalSettlementState,
     kind: K,
-    payload: ProposalCommandPayloads[K],
+    payload: ProposalSettlementCommandPayloads[K],
     evidenceHash: string,
     inventoryArtifacts?: ReturnType<
       WorkflowProposalDatabase["stageProposalInventoryArtifacts"]
     >,
-  ): ProposalTransitionState {
+  ): ProposalSettlementState {
     const issuedAt = this.timestamp();
     const commandHash = stableHash({
       format: "pi-workflow-proposal-coding-command",
@@ -458,10 +458,10 @@ export class WorkflowProposalCodingLifecycle {
       commandId,
       evidenceHash,
     }).slice(7, 39)}`;
-    const application = this.options.project.database.applyProposalCommand({
-      attempt: createProposalCommandAttempt({
+    const application = this.options.project.database.applyProposalSettlementCommand({
+      attempt: createProposalSettlementAttempt({
         attemptId,
-        command: createProposalTransitionCommand({
+        command: createProposalSettlementCommand({
           commandId,
           transitionId: state.reservation.transitionId,
           expectedRevision: state.revision,
@@ -494,8 +494,8 @@ export class WorkflowProposalCodingLifecycle {
 
 async function objectFromReceipt(
   project: WorkflowProposalProjectContext,
-  binding: ProposalTransitionState["reservation"]["writableObject"],
-  receipt: ProposalTransitionState["objectReceipts"][number],
+  binding: ProposalSettlementState["reservation"]["writableObject"],
+  receipt: ProposalSettlementState["objectReceipts"][number],
   signal: AbortSignal,
 ): Promise<WorkflowProposalBtrfsObject> {
   const inspection = await project.storage.objects.validateObject({

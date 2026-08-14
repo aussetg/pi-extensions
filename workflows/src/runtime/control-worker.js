@@ -2,7 +2,7 @@ import vm from "node:vm";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createWorkflowControlRealm } from "./control-realm.js";
 
-const RUNTIME_API_HASH = "sha256:4765c25a65bff187c4c8074edc7e5638940a1631036ca50e58982e70b429d6b2";
+const RUNTIME_API_HASH = "sha256:859f443779a5e22fff6f10ed55d55fb535bda46d1e6c762620344a3bcc0783dd";
 const WIRE_BYTES = 4 * 1024 * 1024;
 const WIRE_DEPTH = 48;
 const WIRE_NODES = 50_000;
@@ -12,9 +12,6 @@ const ASYNC_METHODS = Object.freeze([
   "measureProposal", "settleExperiment",
 ]);
 const DESCRIPTOR_KINDS = new Set(["agent-task", "command-task"]);
-const PRODUCT_KINDS = new Set([
-  "artifact", "agent-result", "command-result",
-]);
 const REFERENCE_KINDS = new Set(["launch-snapshot"]);
 const HASH = /^sha256:[a-f0-9]{64}$/u;
 const ID = /^[a-z][a-z0-9-]{0,127}$/u;
@@ -321,7 +318,6 @@ function encodeWire(value) {
     const sourceSite = controlRealm ? controlRealm.authority(current) : undefined;
     if (sourceSite) {
       if (sourceSite.family === "descriptor") return { type: "descriptor-ref", id: sourceSite.id, identity: sourceSite.identity };
-      if (sourceSite.family === "product") return { type: "product-ref", id: sourceSite.id, identity: sourceSite.identity };
       if (sourceSite.family === "reference") return { type: "reference-ref", id: sourceSite.id, identity: sourceSite.identity };
     }
     const siteRecord = controlRealm && current ? sourceSiteRecord(current) : undefined;
@@ -386,10 +382,10 @@ function decodeWire(wire) {
       assertExactKeys(current, ["type", "entries"], "object wire value");
       return controlRealm.copyObject(decodeEntries(current.entries, depth, counter, visit));
     }
-    if (current.type === "product" || current.type === "reference") {
+    if (current.type === "reference") {
       assertExactKeys(current, ["type", "id", "identity", "fields"], `${current.type} wire value`);
       const id = requireId(current.id, `${current.type} transport`);
-      const identity = current.type === "product" ? productIdentity(current.identity) : referenceIdentity(current.identity);
+      const identity = referenceIdentity(current.identity);
       const fields = decodeEntries(current.fields, depth, counter, visit);
       return controlRealm.createRemoteAuthority(current.type, id, identity, fields);
     }
@@ -431,10 +427,6 @@ function descriptorIdentity(value) {
     throw new Error("Workflow descriptor identity is invalid");
   }
   return identity;
-}
-
-function productIdentity(value) {
-  return authorityIdentity(value, PRODUCT_KINDS, "product");
 }
 
 function referenceIdentity(value) {

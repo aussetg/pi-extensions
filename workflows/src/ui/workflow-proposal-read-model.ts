@@ -61,7 +61,7 @@ export function readWorkflowProposalUi(
   const database = WorkflowProposalDatabase.open(databasePath);
   try {
     const result: WorkflowProposalUiProjection[] = [];
-    const transitions = database.listProposalTransitions({
+    const transitions = database.listProposalSettlements({
       projectId,
       limit: 1_024,
     });
@@ -71,7 +71,7 @@ export function readWorkflowProposalUi(
 
     const accepted = database.readAcceptedLineage(projectId);
     if (accepted?.sourceTransitionId) {
-      const acceptedTransition = database.readProposalTransition(
+      const acceptedTransition = database.readProposalSettlement(
         accepted.sourceTransitionId,
       );
       const application = database.readProposalLiveApplication(
@@ -89,7 +89,7 @@ export function readWorkflowProposalUi(
             : "Accepted proposal is not yet live-applied",
           summary: conflicted
             ? `${application.conflicts.length} host path(s) differ from both Q and F; no conflicting path was overwritten.`
-            : "Accepted F remains authoritative. The next mutation epoch is paused until live publication completes.",
+            : "Accepted F remains authoritative. The next settlement is paused until live publication completes.",
           createdAt: application?.updatedAt ?? accepted.acceptedAt,
           transitionId: accepted.sourceTransitionId,
           ...(acceptedTransition
@@ -164,7 +164,7 @@ export function workflowProposalAttention(
 function projectActiveState(
   projectId: string,
   transition: ReturnType<
-    WorkflowProposalDatabase["listProposalTransitions"]
+    WorkflowProposalDatabase["listProposalSettlements"]
   >[number],
 ): WorkflowProposalUiProjection {
   const selection = transition.selection;

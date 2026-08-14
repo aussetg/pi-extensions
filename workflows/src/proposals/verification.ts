@@ -5,7 +5,7 @@ import type { JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
 import {
-  PROPOSAL_HANDOFF_POLICY_HASH,
+  PROPOSAL_PHYSICAL_POLICY_HASH,
   PROPOSAL_PROCESS_ROLES,
   normalizeProposalFinalInspection,
   normalizeProposalPhysicalObjectReceipt,
@@ -15,9 +15,9 @@ import {
   normalizeProposalSelection,
   normalizeProposalVerificationResult,
   type ProposalProcessAbsenceEvidence,
-  type ProposalTransitionState,
+  type ProposalSettlementState,
   type ProposalVerificationResult,
-} from "./handoff-contract.js";
+} from "./settlement-contract.js";
 import { PROPOSAL_SELECTION_POLICY_HASH } from "./selection-policy.js";
 import { PROPOSAL_PROJECTION_POLICY_HASH } from "./projection-policy.js";
 import {
@@ -51,7 +51,7 @@ export interface ProposalVerificationPlan {
   selectionId: string;
   finalObjectId: string;
   finalObjectReceiptHash: string;
-  handoffPolicyHash: string;
+  physicalPolicyHash: string;
   projectionPolicyHash: string;
   verificationPolicyHash: string;
   sourceProfileHash: string;
@@ -159,7 +159,7 @@ export interface ProposalSettlementReview {
     readOnly: true;
   };
   policies: {
-    handoffPolicyHash: string;
+    physicalPolicyHash: string;
     selectionPolicyHash: string;
     projectionPolicyHash: string;
     verificationPolicyHash: string;
@@ -284,7 +284,7 @@ export function normalizeProposalVerificationProfile(
 }
 
 export function createProposalVerificationPlan(input: {
-  state: ProposalTransitionState;
+  state: ProposalSettlementState;
   profile: VerificationProfileSnapshot;
   executor: HostCommandExecutorDescriptor;
   verificationAttemptId?: string;
@@ -339,7 +339,7 @@ export function createProposalVerificationPlan(input: {
     selectionId: selection.selectionId,
     finalObjectId: objects.finalObject.objectId,
     finalObjectReceiptHash: finalReceipt.receiptHash,
-    handoffPolicyHash: state.reservation.policyHash,
+    physicalPolicyHash: state.reservation.policyHash,
     projectionPolicyHash: PROPOSAL_PROJECTION_POLICY_HASH,
     verificationPolicyHash: PROPOSAL_VERIFICATION_POLICY_HASH,
     sourceProfileHash: profile.hash,
@@ -532,7 +532,7 @@ export function createProposalVerificationBoundary(input: {
 }
 
 export function createProposalSettlementReview(
-  state: ProposalTransitionState,
+  state: ProposalSettlementState,
 ): ProposalSettlementReview {
   const selection = state.selection;
   if (!selection) {
@@ -649,7 +649,7 @@ export function createProposalSettlementReview(
       readOnly: true as const,
     },
     policies: {
-      handoffPolicyHash: state.reservation.policyHash,
+      physicalPolicyHash: state.reservation.policyHash,
       selectionPolicyHash: PROPOSAL_SELECTION_POLICY_HASH,
       projectionPolicyHash: PROPOSAL_PROJECTION_POLICY_HASH,
       verificationPolicyHash: PROPOSAL_VERIFICATION_POLICY_HASH,
@@ -727,7 +727,7 @@ export function proposalVerificationResultFromBoundary(input: {
     selectionId: input.plan.selectionId,
     finalObjectId: input.plan.finalObjectId,
     finalObjectReceiptHash: input.plan.finalObjectReceiptHash,
-    policyHash: PROPOSAL_HANDOFF_POLICY_HASH,
+    policyHash: PROPOSAL_PHYSICAL_POLICY_HASH,
     profileHash: input.plan.profileBindingHash,
     cleanSource: boundary.cleanSource,
     verificationWritesDiscarded: true,

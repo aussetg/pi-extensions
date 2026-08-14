@@ -91,7 +91,7 @@ export interface ProposalInventoryBuildResult extends ProposalInventoryEvidence 
 
 /**
  * Capability-empty parser/comparator. It reads only the bounded stream and
- * exact candidate paths from immutable Q/P through the native descriptor
+ * exact observed paths from immutable Q/P through the native descriptor
  * helper. It does not walk either project tree.
  */
 export class WorkflowProposalInventoryBuilder {

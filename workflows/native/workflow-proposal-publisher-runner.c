@@ -239,8 +239,8 @@ static int controlled_private_root(const char *path)
 	     (status.st_mode & 07777) != 0755))
 		result = EPERM;
 	const char *names[6] = {
-		"proposal", "proposal-authority", "candidate",
-		"candidate-authority", "publisher", "empty",
+		"proposal", "proposal-authority", "curated",
+		"curated-authority", "publisher", "empty",
 	};
 	for (size_t index = 0; !result && index < 6; index++) {
 		if (fstatat(
@@ -281,8 +281,8 @@ static int controlled_private_root(const char *path)
 			continue;
 		if (strcmp(entry->d_name, "proposal") != 0 &&
 		    strcmp(entry->d_name, "proposal-authority") != 0 &&
-		    strcmp(entry->d_name, "candidate") != 0 &&
-		    strcmp(entry->d_name, "candidate-authority") != 0 &&
+		    strcmp(entry->d_name, "curated") != 0 &&
+		    strcmp(entry->d_name, "curated-authority") != 0 &&
 		    strcmp(entry->d_name, "publisher") != 0 &&
 		    strcmp(entry->d_name, "empty") != 0)
 			result = ENOTEMPTY;
@@ -578,8 +578,8 @@ static int exec_start(
 
 static int launch_publisher(
 	const char *unit, const char *proposal_view,
-	const char *proposal_semantic, const char *candidate_view,
-	const char *candidate_semantic, const char *publisher,
+	const char *proposal_semantic, const char *curated_view,
+	const char *curated_semantic, const char *publisher,
 	const char *root_directory, char **publisher_arguments,
 	int control, sd_bus **bus_output)
 {
@@ -675,12 +675,12 @@ static int launch_publisher(
 		call, "BindReadOnlyPaths",
 		proposal_semantic, "/proposal",
 		proposal_view, "/proposal-authority",
-		candidate_view, "/candidate-authority",
+		curated_view, "/curated-authority",
 		publisher, "/publisher",
 		empty_directory, "/usr"));
 	PROPERTY(bind_path(
 		call, "BindPaths",
-		candidate_semantic, "/candidate"));
+		curated_semantic, "/curated"));
 	PROPERTY(property_h(
 		call, "StandardInputFileDescriptor", PLAN_FD));
 	PROPERTY(property_h(
@@ -841,7 +841,7 @@ int main(int argc, char **argv)
 			argv[2], true, values[2], values[3], values[4]);
 	}
 	if (!error) {
-		preflight_stage = "candidate-view";
+		preflight_stage = "curated-view";
 		error = validate_view(
 			argv[3], false, values[5], values[6], values[7]);
 	}
@@ -850,7 +850,7 @@ int main(int argc, char **argv)
 		error = controlled_private_root(argv[33]);
 	}
 	char proposal_semantic[8192];
-	char candidate_semantic[8192];
+	char curated_semantic[8192];
 	if (!error) {
 		preflight_stage = "project-prefix";
 		error = semantic_view(
@@ -858,7 +858,7 @@ int main(int argc, char **argv)
 	}
 	if (!error)
 		error = semantic_view(
-			argv[3], argv[34], candidate_semantic);
+			argv[3], argv[34], curated_semantic);
 	if (!error)
 		preflight_stage = "publisher-executable";
 	const int publisher = !error ? controlled_regular(argv[4]) : -1;
@@ -891,7 +891,7 @@ int main(int argc, char **argv)
 	sd_bus *bus = NULL;
 	error = launch_publisher(
 		argv[1], argv[2], proposal_semantic,
-		argv[3], candidate_semantic, argv[4],
+		argv[3], curated_semantic, argv[4],
 		argv[33], publisher_arguments, control[1], &bus);
 	close(control[1]);
 	if (error < 0)

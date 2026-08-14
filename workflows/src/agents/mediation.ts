@@ -10,7 +10,7 @@ export interface AgentProtocolWorkspaceAuthority {
   workspaceId: string;
   objectId: string;
   authorityHash: string;
-  mutationHead: string;
+  generationAnchorHash: string;
 }
 
 export interface AgentMediatedToolRequest {
@@ -51,7 +51,9 @@ export async function assertMediatedWorkspace(workspace: AgentProtocolWorkspaceA
   if (!/^(?:workspace|snapshot)_[a-z0-9_]+$/u.test(workspace.workspaceId)
     || !/^obj_[a-f0-9]{32}$/u.test(workspace.objectId)
     || !/^sha256:[a-f0-9]{64}$/u.test(workspace.authorityHash)
-    || !/^sha256:[a-f0-9]{64}$/u.test(workspace.mutationHead)) {
+    || !/^sha256:[a-f0-9]{64}$/u.test(
+      workspace.generationAnchorHash,
+    )) {
     throw new TypeError("Invalid mediated workspace authority");
   }
   const [root, cwd] = await Promise.all([

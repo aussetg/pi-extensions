@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { WorkflowReplayArtifactImporter } from "../artifacts/replay.js";
+import { readAgentEvidenceBoundary } from "../evidence/agent-evidence.js";
 import type {
   CompleteWorkflowStructuralJoinInput,
   WorkflowAgentHandoffRecord,
@@ -14,9 +15,8 @@ import {
   WorkflowRunDatabaseReader,
   WorkflowRunDatabaseRevisionConflictError,
 } from "../persistence/run-database.js";
-import type { JsonValue } from "../types.js";
+import type { JsonObject, JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
-import { stableJson } from "../utils/stable-json.js";
 import {
   sameWorkflowJoin,
   workflowCausalResultHash,
@@ -76,7 +76,19 @@ export interface WorkflowReplayHit {
   artifacts: number;
 }
 
-export type WorkflowReplayDecision = WorkflowReplayMiss | WorkflowReplayHit;
+export interface WorkflowReplayFailure {
+  kind: "failure";
+  operation: WorkflowOperationRecord;
+  call: WorkflowOperationBoundaryRecord;
+  failure: JsonObject;
+  source: WorkflowReplayHit["source"];
+  artifacts: number;
+}
+
+export type WorkflowReplayDecision =
+  | WorkflowReplayMiss
+  | WorkflowReplayHit
+  | WorkflowReplayFailure;
 
 export interface WorkflowReplayCallRequest {
   operationId: string;
@@ -208,8 +220,8 @@ export class WorkflowCausalReplay implements Disposable {
     this.assertSourceUnchanged();
     const operation = this.target.readOperation(request.operationId);
     if (!operation) throw new WorkflowCausalReplayError(`Unknown replay target operation ${request.operationId}`);
-    if (operation.status === "completed") {
-      return this.readExistingHit(operation, request);
+    if (operation.status === "completed" || operation.status === "failed") {
+      return this.readExistingDecision(operation, request);
     }
     if (operation.status !== "running" && operation.status !== "waiting") {
       throw new WorkflowCausalReplayError(`Replay target operation ${operation.path} is ${operation.status}`);
@@ -249,10 +261,14 @@ export class WorkflowCausalReplay implements Disposable {
           previousCallKey: match.sourceCall.previousCallKey,
           semanticKey: request.semanticKey,
           callKey: match.sourceCall.callKey,
-          outcome: "success",
+          outcome: prepared.outcome,
           completionAuthority: request.completionAuthority,
-          replayPolicy: request.replayPolicy,
-          result: prepared.result,
+          replayPolicy: prepared.outcome === "success"
+            ? request.replayPolicy
+            : "never",
+          ...(prepared.outcome === "success"
+            ? { result: prepared.result }
+            : { failure: prepared.failure }),
           ...(artifacts.length > 0 ? { artifacts } : {}),
           replay,
           at: request.at,
@@ -261,27 +277,39 @@ export class WorkflowCausalReplay implements Disposable {
       } catch (error) {
         if (error instanceof WorkflowRunDatabaseRevisionConflictError) continue;
         const current = this.target.readOperation(operation.operationId);
-        if (current?.status === "completed") return this.readExistingHit(current, request);
+        if (current?.status === "completed" || current?.status === "failed") {
+          return this.readExistingDecision(current, request);
+        }
         throw error;
       }
     }
     if (!completed) throw new WorkflowCausalReplayError("Could not commit replay after repeated revision races");
     this.fault("after-call-commit");
     const call = this.target.readOperationBoundary(completed.operationId)!;
-    return {
-      kind: "hit",
-      operation: completed,
-      call,
-      result: structuredClone(prepared.result),
-      source: {
-        runId: replay.sourceRunId,
-        operationId: replay.sourceOperationId,
-        scopePath: replay.sourceScopePath,
-        cursor: replay.sourceCursor,
-        callKey: replay.sourceCallKey,
-      },
-      artifacts: artifacts.length,
+    const source = {
+      runId: replay.sourceRunId,
+      operationId: replay.sourceOperationId,
+      scopePath: replay.sourceScopePath,
+      cursor: replay.sourceCursor,
+      callKey: replay.sourceCallKey,
     };
+    return prepared.outcome === "success"
+      ? {
+          kind: "hit",
+          operation: completed,
+          call,
+          result: structuredClone(prepared.result),
+          source,
+          artifacts: artifacts.length,
+        }
+      : {
+          kind: "failure",
+          operation: completed,
+          call,
+          failure: structuredClone(prepared.failure),
+          source,
+          artifacts: artifacts.length,
+        };
   }
 
   /**
@@ -336,10 +364,12 @@ export class WorkflowCausalReplay implements Disposable {
     this.fault("after-checkpoint-imported");
   }
 
-  /** Import a successful source lane's exact terminal checkpoint. */
+  /** Import one source lane's exact observational terminal checkpoint. */
   async prepareLaneTerminal(input: {
     operation: WorkflowOperationRecord;
     scope: WorkflowScopeRecord;
+    outcome: "success" | "failure" | "cancelled";
+    terminalKey: string;
     signal: AbortSignal;
   }): Promise<void> {
     input.signal.throwIfAborted();
@@ -348,10 +378,22 @@ export class WorkflowCausalReplay implements Disposable {
     const match = this.matchBoundaryOperation(input.operation);
     if (!match) return;
     const sourceScope = this.source.readScopeByPath(input.scope.path);
+    const sourceJoin = this.source.readStructuralJoin(
+      match.sourceOperation.operationId,
+    );
+    const sourceLane = sourceJoin?.lanes.find(
+      lane => lane.scopeId === sourceScope?.scopeId,
+    );
     if (
       !sourceScope
       || sourceScope.ownerOperationId !== match.sourceOperation.operationId
       || sourceScope.laneKey !== input.scope.laneKey
+      || !sourceLane
+      || sourceLane.laneKey !== input.scope.laneKey
+      || sourceLane.outcome !== input.outcome
+      || sourceLane.terminalKey !== input.terminalKey
+      || sourceScope.terminalKey !== input.terminalKey
+      || scopeLaneOutcome(sourceScope.status) !== input.outcome
     ) {
       throw new WorkflowCausalReplayError(
         `Replay lane ${input.scope.path} changed structural identity`,
@@ -387,10 +429,18 @@ export class WorkflowCausalReplay implements Disposable {
     sourceOperation: WorkflowOperationRecord,
     sourceCall: WorkflowOperationBoundaryRecord,
     request: WorkflowReplayCallRequest,
-  ): Promise<{
-    result: JsonValue;
-    checkpoint?: WorkflowWorkspaceCheckpoint;
-  }> {
+  ): Promise<
+    | {
+        outcome: "success";
+        result: JsonValue;
+        checkpoint?: WorkflowWorkspaceCheckpoint;
+      }
+    | {
+        outcome: "failure";
+        failure: JsonObject;
+        checkpoint?: WorkflowWorkspaceCheckpoint;
+      }
+  > {
     let checkpoint: WorkflowWorkspaceCheckpoint | undefined;
     if (sourceCall.checkpointId) {
       const sourceCheckpoint = this.source.readPhysicalWorkspaceCheckpoint(
@@ -433,11 +483,19 @@ export class WorkflowCausalReplay implements Disposable {
       }
       this.fault("after-checkpoint-imported");
     }
-    const result = remapReplayCheckpoint(
-      sourceOperation.result!,
-      checkpoint,
-    );
-    if (targetOperation.kind === "agent") {
+    const terminal = sourceCall.outcome === "success"
+      ? sourceOperation.result
+      : sourceOperation.failure;
+    if (terminal === undefined) {
+      throw new WorkflowCausalReplayError(
+        `Replay source operation ${sourceOperation.path} lost its terminal value`,
+      );
+    }
+    const remapped = remapReplayCheckpoint(terminal, checkpoint);
+    if (
+      targetOperation.kind === "agent"
+      && sourceCall.outcome === "success"
+    ) {
       if (!checkpoint) {
         throw new WorkflowCausalReplayError(
           `Replay agent ${sourceOperation.path} lacks a checkpoint`,
@@ -449,17 +507,27 @@ export class WorkflowCausalReplay implements Disposable {
         checkpoint,
       });
       this.fault("after-handoff-imported");
-    } else if (targetOperation.kind === "command") {
+    } else if (
+      targetOperation.kind === "command"
+      && sourceCall.outcome === "success"
+    ) {
       await this.importCommandAttempt({
         targetOperation,
         sourceOperation,
         committedAt: sourceCall.committedAt,
       });
     }
-    return {
-      result,
-      ...(checkpoint ? { checkpoint } : {}),
-    };
+    return sourceCall.outcome === "success"
+      ? {
+          outcome: "success",
+          result: remapped,
+          ...(checkpoint ? { checkpoint } : {}),
+        }
+      : {
+          outcome: "failure",
+          failure: remapped as JsonObject,
+          ...(checkpoint ? { checkpoint } : {}),
+        };
   }
 
   private async importAgentHandoff(input: {
@@ -556,7 +624,7 @@ export class WorkflowCausalReplay implements Disposable {
       instructionHash: sourceHandoff.instructionHash,
       outputSchemaHash: sourceHandoff.outputSchemaHash,
       finishSchemaHash: sourceHandoff.finishSchemaHash,
-      evidenceIndexHash: sourceHandoff.evidenceIndexHash,
+      evidenceBoundaryHash: sourceHandoff.evidenceBoundaryHash,
       checkpointId: input.checkpoint.checkpointId,
       output: structuredClone(sourceHandoff.output),
       handoff: sourceHandoff.handoff,
@@ -662,15 +730,21 @@ export class WorkflowCausalReplay implements Disposable {
       "agents",
       targetOperationId,
     );
-    const sourceIndex = await readEvidenceIndex(sourceEvidence);
-    if (sourceIndex.hash !== sourceHandoff.evidenceIndexHash) {
+    const sourceBoundary = await readAgentEvidenceBoundary(
+      sourceEvidence,
+      sourceHandoff.evidenceBoundaryHash,
+    );
+    if (sourceBoundary.hash !== sourceHandoff.evidenceBoundaryHash) {
       throw new WorkflowCausalReplayError(
         `Replay agent ${sourceHandoff.operationId} changed evidence`,
       );
     }
     await copyReplayTree(sourceEvidence, targetEvidence);
-    const copiedIndex = await readEvidenceIndex(targetEvidence);
-    if (copiedIndex.hash !== sourceHandoff.evidenceIndexHash) {
+    const copiedBoundary = await readAgentEvidenceBoundary(
+      targetEvidence,
+      sourceHandoff.evidenceBoundaryHash,
+    );
+    if (copiedBoundary.hash !== sourceHandoff.evidenceBoundaryHash) {
       throw new WorkflowCausalReplayError(
         `Replay agent ${targetOperationId} copied different evidence`,
       );
@@ -846,14 +920,15 @@ export class WorkflowCausalReplay implements Disposable {
         `Replay drift at ${targetOperation.path}: source call disappeared`,
       );
     }
-    if (sourceCall.outcome !== "success" || sourceOperation.status !== "completed") {
+    if (
+      sourceCall.outcome === "success"
+        ? sourceOperation.status !== "completed"
+          || sourceCall.replayPolicy === "never"
+        : sourceOperation.status !== "failed"
+          || sourceCall.replayPolicy !== "never"
+    ) {
       throw new WorkflowCausalReplayError(
-        `Replay drift at ${targetOperation.path}: source call is not successful`,
-      );
-    }
-    if (sourceCall.replayPolicy === "never") {
-      throw new WorkflowCausalReplayError(
-        `Replay drift at ${targetOperation.path}: source call is not checkpoint-replayable`,
+        `Replay drift at ${targetOperation.path}: source terminal call is invalid`,
       );
     }
     if (sourceCall.previousCallKey !== this.targetPreviousCallKey(
@@ -873,17 +948,30 @@ export class WorkflowCausalReplay implements Disposable {
         `Replay drift at ${targetOperation.path}: completion authority changed`,
       );
     }
-    if (sourceCall.replayPolicy !== request.replayPolicy) {
+    if (
+      sourceCall.outcome === "success"
+      && sourceCall.replayPolicy !== request.replayPolicy
+    ) {
       throw new WorkflowCausalReplayError(
         `Replay drift at ${targetOperation.path}: effect replay policy changed`,
       );
     }
     if (
-      sourceOperation.result === undefined
-      || workflowCausalResultHash(sourceOperation.result)
+      (
+        sourceCall.outcome === "success"
+          ? sourceOperation.result
+          : sourceOperation.failure
+      ) === undefined
+      || workflowCausalResultHash(
+        sourceCall.outcome === "success"
+          ? sourceOperation.result!
+          : sourceOperation.failure!,
+      )
         !== sourceCall.resultHash
     ) {
-      throw new WorkflowCausalReplayError(`Source operation ${sourceOperation.path} result is corrupt`);
+      throw new WorkflowCausalReplayError(
+        `Source operation ${sourceOperation.path} terminal value is corrupt`,
+      );
     }
     return {
       kind: "match",
@@ -959,31 +1047,55 @@ export class WorkflowCausalReplay implements Disposable {
     };
   }
 
-  private readExistingHit(
+  private readExistingDecision(
     operation: WorkflowOperationRecord,
     request: WorkflowReplayCallRequest,
-  ): WorkflowReplayHit {
+  ): WorkflowReplayHit | WorkflowReplayFailure {
     const call = this.target.readOperationBoundary(operation.operationId);
+    const terminal = call?.outcome === "success"
+      ? operation.result
+      : operation.failure;
     if (!call?.replay || call.replay.sourceRunId !== this.source.readRun().runId
-      || call.semanticKey !== request.semanticKey || call.replayPolicy !== request.replayPolicy
-      || call.completionAuthority !== request.completionAuthority || operation.result === undefined
+      || call.semanticKey !== request.semanticKey
+      || (
+        call.outcome === "success"
+          ? call.replayPolicy !== request.replayPolicy
+          : call.replayPolicy !== "never"
+      )
+      || call.completionAuthority !== request.completionAuthority
+      || terminal === undefined
       || !this.boundaryOperationIds.has(call.replay.sourceOperationId)) {
-      throw new WorkflowCausalReplayError(`Completed operation ${operation.path} is not this replay hit`);
+      throw new WorkflowCausalReplayError(
+        `Terminal operation ${operation.path} is not this replay decision`,
+      );
     }
-    return {
-      kind: "hit",
-      operation,
-      call,
-      result: structuredClone(operation.result),
-      source: {
-        runId: call.replay.sourceRunId,
-        operationId: call.replay.sourceOperationId,
-        scopePath: call.replay.sourceScopePath,
-        cursor: call.replay.sourceCursor,
-        callKey: call.replay.sourceCallKey,
-      },
-      artifacts: this.target.listOperationArtifacts(operation.operationId).length,
+    const source = {
+      runId: call.replay.sourceRunId,
+      operationId: call.replay.sourceOperationId,
+      scopePath: call.replay.sourceScopePath,
+      cursor: call.replay.sourceCursor,
+      callKey: call.replay.sourceCallKey,
     };
+    const artifacts = this.target.listOperationArtifacts(
+      operation.operationId,
+    ).length;
+    return call.outcome === "success"
+      ? {
+          kind: "hit",
+          operation,
+          call,
+          result: structuredClone(operation.result!),
+          source,
+          artifacts,
+        }
+      : {
+          kind: "failure",
+          operation,
+          call,
+          failure: structuredClone(operation.failure!),
+          source,
+          artifacts,
+        };
   }
 
   private assertOpen(): void {
@@ -1027,6 +1139,17 @@ function miss(code: WorkflowReplayMissCode, pathValue: string, reason: string): 
   return { kind: "miss", code, path: pathValue, reason };
 }
 
+function scopeLaneOutcome(
+  status: WorkflowScopeRecord["status"],
+): "success" | "failure" | "cancelled" {
+  if (status === "completed") return "success";
+  if (status === "failed") return "failure";
+  if (status === "cancelled") return "cancelled";
+  throw new WorkflowCausalReplayError(
+    "Replay source lane is not terminal",
+  );
+}
+
 async function realRunDirectory(input: string, label: string): Promise<string> {
   const requested = path.resolve(input);
   const stat = await fs.promises.lstat(requested);
@@ -1060,37 +1183,6 @@ function remapReplayCheckpoint(
     checkpoint,
   ) as unknown as JsonValue;
   return result;
-}
-
-async function readEvidenceIndex(
-  root: string,
-): Promise<{ hash: string }> {
-  const target = path.join(root, "index.json");
-  const status = await fs.promises.lstat(target);
-  if (
-    !status.isFile()
-    || status.isSymbolicLink()
-    || status.size < 2
-    || status.size > 16 * 1024 * 1024
-  ) {
-    throw new WorkflowCausalReplayError(
-      "Replay agent evidence index is unsafe",
-    );
-  }
-  const source = await fs.promises.readFile(target, "utf8");
-  const value = JSON.parse(source) as Record<string, unknown>;
-  const { hash, ...body } = value;
-  if (
-    typeof hash !== "string"
-    || !/^sha256:[a-f0-9]{64}$/u.test(hash)
-    || hash !== stableHash(body)
-    || source !== `${stableJson(value)}\n`
-  ) {
-    throw new WorkflowCausalReplayError(
-      "Replay agent evidence index is invalid",
-    );
-  }
-  return { hash };
 }
 
 async function copyReplayTree(

@@ -28,7 +28,6 @@ const IMMEDIATE_AGENT_EVENTS = new Set<AgentEvent["type"]>([
   "progress",
   "result-log",
   "artifact-published",
-  "workspace-change",
   "compaction-end",
   "provider-retry",
   "infrastructure-retry",
@@ -161,9 +160,6 @@ function initialState(event: AgentEvent, runId: string): WorkflowAgentTelemetryR
     modelTurn: 0,
     toolCount: 0,
     retries: 0,
-    workspaceChanged: false,
-    workspaceChangeCount: 0,
-    recentWorkspaceChanges: [],
     updatedAt: event.at,
   };
   return {
@@ -189,7 +185,6 @@ function reduce(
     ...state.progress,
     metrics: structuredClone(state.progress.metrics),
     usage: structuredClone(state.progress.usage),
-    recentWorkspaceChanges: [...state.progress.recentWorkspaceChanges],
     updatedAt: event.at,
   };
   let phase = state.phase;
@@ -254,17 +249,6 @@ function reduce(
       artifact(event.artifact);
       if (event.name !== undefined) boundedText(event.name, "agent artifact name", 128);
       break;
-    case "workspace-change": {
-      hash(event.mutationHead, "agent workspace mutation head");
-      const changed = paths(event.changedPaths);
-      progress.workspaceChanged = true;
-      progress.workspaceChangeCount++;
-      progress.recentWorkspaceChanges = uniqueTail(
-        [...progress.recentWorkspaceChanges, ...changed],
-        AGENT_PROGRESS_LIMITS.recentWindow,
-      );
-      break;
-    }
     case "compaction-start":
       break;
     case "compaction-end":
@@ -364,11 +348,6 @@ function activityPayload(
       return {
         artifact: artifact(event.artifact) as unknown as JsonObject,
         ...(event.name ? { name: event.name } : {}),
-      };
-    case "workspace-change":
-      return {
-        mutationHead: event.mutationHead,
-        changedPaths: paths(event.changedPaths),
       };
     case "compaction-start":
       return {};
@@ -508,22 +487,6 @@ function artifact(value: ArtifactRef): ArtifactRef {
     mediaType: value.mediaType,
     bytes: value.bytes,
   };
-}
-
-function paths(values: readonly string[]): string[] {
-  if (!Array.isArray(values)) throw new TypeError("Invalid agent workspace changes");
-  return values.slice(0, AGENT_PROGRESS_LIMITS.recentWorkspacePaths).map(value =>
-    boundedText(value, "agent workspace path", AGENT_PROGRESS_LIMITS.workspacePathScalars));
-}
-
-function uniqueTail(values: readonly string[], maximum: number): string[] {
-  const result: string[] = [];
-  for (const value of values) {
-    const existing = result.indexOf(value);
-    if (existing >= 0) result.splice(existing, 1);
-    result.push(value);
-  }
-  return result.slice(-maximum);
 }
 
 function assertEventBase(event: AgentEvent): void {

@@ -153,7 +153,7 @@ export async function openWorkflowOrdinaryRootWorkspace(input: {
       inspection,
     }],
     lineageHash: identity.lineageHash,
-    mutationHead: workspace.bindingHash,
+    generationAnchorHash: workspace.bindingHash,
     signal: input.signal,
   });
   return workspace;

@@ -27,7 +27,8 @@ const SOURCE_BYTES = 512 * 1024;
 
 /**
  * Read a proposal invocation only after the privileged run binding has tied
- * its snapshot and definition hashes to the sealed installed authority.
+ * its snapshot, reviewed capabilities, and definition hash to the sealed
+ * frontend. Built-ins also carry exact release-definition authority.
  */
 export async function readAdmittedWorkflowInvocationSnapshot(
   runDirInput: string,

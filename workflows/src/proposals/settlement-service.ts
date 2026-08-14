@@ -11,9 +11,9 @@ import type {
 } from "../persistence/run-database-types.js";
 import { stableHash } from "../utils/hashes.js";
 import {
-  createProposalCommandAttempt,
-  createProposalTransitionCommand,
-} from "./handoff-contract.js";
+  createProposalSettlementAttempt,
+  createProposalSettlementCommand,
+} from "./settlement-contract.js";
 
 export interface WorkflowProposalSettlementObserver {
   observe(input: {
@@ -67,7 +67,7 @@ export class WorkflowProposalSettlementService {
     signal?: AbortSignal;
   }): Promise<WorkflowProposalSettlementResult> {
     input.signal?.throwIfAborted();
-    const state = this.database.readProposalTransition(input.transitionId);
+    const state = this.database.readProposalSettlement(input.transitionId);
     if (!state) {
       throw new WorkflowProposalDatabaseStateError(
         `Unknown proposal transition ${input.transitionId}`,
@@ -77,7 +77,7 @@ export class WorkflowProposalSettlementService {
       input.transitionId,
     );
     if (existing) {
-      const attempt = this.database.listProposalCommandAttempts(
+      const attempt = this.database.listProposalSettlementCommands(
         input.transitionId,
         { kind: "settle", limit: 1_024 },
       ).find(entry => entry.result.outcome === "applied");
@@ -110,7 +110,7 @@ export class WorkflowProposalSettlementService {
       ...(input.signal ? { signal: input.signal } : {}),
     });
     input.signal?.throwIfAborted();
-    const physicalObjects = observation.transitions.find(entry =>
+    const physicalObjects = observation.settlements.find(entry =>
       entry.transitionId === input.transitionId)?.objects;
     const acceptedSource = observation.acceptedObjects?.find(entry =>
       entry.projectId === state.reservation.projectId
@@ -133,9 +133,9 @@ export class WorkflowProposalSettlementService {
     const attemptId =
       input.attemptId
       ?? `attempt_${crypto.randomBytes(16).toString("hex")}`;
-    const attempt = createProposalCommandAttempt({
+    const attempt = createProposalSettlementAttempt({
       attemptId,
-      command: createProposalTransitionCommand({
+      command: createProposalSettlementCommand({
         commandId,
         transitionId: state.reservation.transitionId,
         expectedRevision: state.revision,
@@ -145,7 +145,7 @@ export class WorkflowProposalSettlementService {
       }),
       attemptedAt: settledAt,
     });
-    const result = this.database.settleProposalTransition({
+    const result = this.database.commitProposalSettlement({
       attempt,
       physicalObjects,
       acceptedSource,

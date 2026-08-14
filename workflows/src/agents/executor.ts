@@ -198,7 +198,6 @@ export type AgentEvent = AgentEventBase &
       }
     | { type: "result-log"; message: string; artifact?: ArtifactRef }
     | { type: "artifact-published"; artifact: ArtifactRef; name?: string }
-    | { type: "workspace-change"; mutationHead: string; changedPaths: string[] }
     | { type: "compaction-start" }
     | { type: "compaction-end"; summaryBytes: number }
     | { type: "provider-retry"; delayMs?: number; message?: string }

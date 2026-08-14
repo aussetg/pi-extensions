@@ -34,8 +34,8 @@ import {
   createWorkflowProposalRunContext,
 } from "../proposals/run-context.js";
 import {
-  isProposalNativeWorkflow,
-} from "../proposals/workflow-kinds.js";
+  workflowUsesPrivilegedWorkspace,
+} from "../proposals/workflow-authority.js";
 import {
   inspectWorkflowBtrfsAncestor,
 } from "../workspaces/btrfs-ancestor.js";
@@ -157,8 +157,8 @@ export async function materializeWorkflowRun(
     manifest: import("../agents/resource-capsule.js").AgentResourceCapsuleManifest;
   }> = [];
   try {
-    const proposalNative = isProposalNativeWorkflow(
-      options.template.invocation.workflowId,
+    const proposalNative = workflowUsesPrivilegedWorkspace(
+      options.template.invocation.review.capabilities,
     );
     await (
       proposalNative
@@ -177,7 +177,6 @@ export async function materializeWorkflowRun(
     for (const directory of [
       "sessions",
       "trees",
-      "mutation-blobs",
       "artifacts",
       "outputs",
       "resources",
@@ -490,7 +489,6 @@ function temporaryRunPaths(root: string): WorkflowRunPaths {
     staticResources: path.join(context, "static-resources.json"),
     sessions: path.join(root, "sessions"),
     trees: path.join(root, "trees"),
-    mutationBlobs: path.join(root, "mutation-blobs"),
     artifacts: path.join(root, "artifacts"),
     outputs: path.join(root, "outputs"),
   };

@@ -71,6 +71,7 @@ describe("privileged run binding release roles", () => {
       projectBindingHash: ACTIVE_RELEASE,
       storagePolicyHash: WORKFLOW_STORAGE_POLICY_HASH,
       workflow: { id: "user:ordinary" },
+      capabilities: [],
     } as Parameters<
       typeof workflowOrdinaryStorageAuthorityIsAdmitted
     >[0]["run"];
@@ -93,7 +94,8 @@ describe("privileged run binding release roles", () => {
       ...initial,
       run: {
         ...run,
-        workflow: { id: "builtin:coding" },
+        workflow: { id: "user:reviewed-writer" },
+        capabilities: ["read-project", "proposal-write"],
       },
     })).toBe(false);
     expect(workflowOrdinaryStorageAuthorityIsAdmitted({

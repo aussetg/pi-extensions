@@ -2,14 +2,14 @@ import {
   createProposalObservedInventory,
   createProposalPathState,
   createProposalProtectedSet,
-} from "./handoff-contract.js";
+} from "./settlement-contract.js";
 import type {
   ProposalObservedInventory,
   ProposalPathState,
   ProposalProtectedChange,
   ProposalProtectedSet,
   ProposalProtectionReason,
-} from "./handoff-types.js";
+} from "./settlement-types.js";
 import {
   validateBtrfsNormalizedDelta,
   type BtrfsNormalizedDelta,
@@ -53,7 +53,7 @@ export interface ProposalComparisonReceipt {
   rootSourceHash: string;
   rootProposalHash: string;
   rootSemanticsEqual: true;
-  candidatePathCount: number;
+  observedPathCount: number;
   inventoryEntryCount: number;
   dependencyGraphHash: string;
   complete: true;
@@ -69,7 +69,7 @@ export interface ProposalInventoryEvidence {
 }
 
 /**
- * Converts complete parser/comparison evidence into the durable handoff O/H
+ * Converts complete parser/comparison evidence into durable observation
  * records. Any root semantic difference or incomplete binding throws before
  * O exists.
  */
@@ -135,7 +135,7 @@ export function createProposalInventoryEvidence(input: {
     rootSourceHash,
     rootProposalHash,
     rootSemanticsEqual: true as const,
-    candidatePathCount: delta.candidatePathCount,
+    observedPathCount: delta.observedPathCount,
     inventoryEntryCount: entries.length,
     dependencyGraphHash: stableHash(
       Object.fromEntries([...dependencyGraph.entries()]),

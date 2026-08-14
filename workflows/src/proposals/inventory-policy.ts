@@ -1,7 +1,7 @@
 import { deepFreezeJson } from "../definition/canonical-json.js";
 import type { JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
-import { PROPOSAL_HANDOFF_LIMITS } from "./handoff-contract.js";
+import { PROPOSAL_PHYSICAL_LIMITS } from "./settlement-contract.js";
 
 /**
  * Selected inventory mechanism policy.
@@ -45,7 +45,7 @@ export const PROPOSAL_INVENTORY_POLICY = deepFreezeJson({
     noFileData: true,
     cloneSources: 0,
     pipeCapacityBytes: 1024 * 1024,
-    maximumBytes: PROPOSAL_HANDOFF_LIMITS.stream.maximumBytes,
+    maximumBytes: PROPOSAL_PHYSICAL_LIMITS.stream.maximumBytes,
     deadlineMilliseconds: 120_000,
   },
   parser: {
@@ -71,39 +71,39 @@ export const PROPOSAL_INVENTORY_POLICY = deepFreezeJson({
     rejectMalformed: true,
     rejectTrailingBytes: true,
     maximumCommandBytes:
-      PROPOSAL_HANDOFF_LIMITS.stream.maximumCommandBytes,
-    maximumCommands: PROPOSAL_HANDOFF_LIMITS.stream.maximumCommands,
-    maximumAttributes: PROPOSAL_HANDOFF_LIMITS.stream.maximumAttributes,
+      PROPOSAL_PHYSICAL_LIMITS.stream.maximumCommandBytes,
+    maximumCommands: PROPOSAL_PHYSICAL_LIMITS.stream.maximumCommands,
+    maximumAttributes: PROPOSAL_PHYSICAL_LIMITS.stream.maximumAttributes,
     maximumAttributesPerCommand:
-      PROPOSAL_HANDOFF_LIMITS.stream.maximumAttributesPerCommand,
+      PROPOSAL_PHYSICAL_LIMITS.stream.maximumAttributesPerCommand,
     maximumAggregateAttributeBytes:
-      PROPOSAL_HANDOFF_LIMITS.stream.maximumAggregateAttributeBytes,
+      PROPOSAL_PHYSICAL_LIMITS.stream.maximumAggregateAttributeBytes,
     maximumRetainedEvidenceBytes:
-      PROPOSAL_HANDOFF_LIMITS.stream.maximumRetainedEvidenceBytes,
+      PROPOSAL_PHYSICAL_LIMITS.stream.maximumRetainedEvidenceBytes,
   },
   paths: {
     strictUtf8: true,
     canonicalRelativePosix: true,
     dotGit: "observed-and-protected",
     workflowInternal: "reject-completeness",
-    maximumCandidatePaths:
-      PROPOSAL_HANDOFF_LIMITS.path.maximumCandidatePaths,
+    maximumCuratedPaths:
+      PROPOSAL_PHYSICAL_LIMITS.path.maximumCuratedPaths,
     maximumInventoryEntries:
-      PROPOSAL_HANDOFF_LIMITS.path.maximumInventoryEntries,
-    maximumPathBytes: PROPOSAL_HANDOFF_LIMITS.path.maximumBytes,
+      PROPOSAL_PHYSICAL_LIMITS.path.maximumInventoryEntries,
+    maximumPathBytes: PROPOSAL_PHYSICAL_LIMITS.path.maximumBytes,
     maximumComponentBytes:
-      PROPOSAL_HANDOFF_LIMITS.path.maximumComponentBytes,
+      PROPOSAL_PHYSICAL_LIMITS.path.maximumComponentBytes,
     maximumAggregateBytes:
-      PROPOSAL_HANDOFF_LIMITS.path.maximumAggregateBytes,
+      PROPOSAL_PHYSICAL_LIMITS.path.maximumAggregateBytes,
   },
   comparison: {
     reader: "native-exact-immutable-state",
     timestamps: "ignored",
     extentLayout: "ignored-except-sparse-state",
     rootSemanticChange: "reject-completeness",
-    maximumFileBytes: PROPOSAL_HANDOFF_LIMITS.file.maximumBytes,
+    maximumFileBytes: PROPOSAL_PHYSICAL_LIMITS.file.maximumBytes,
     maximumAggregateFileBytes:
-      PROPOSAL_HANDOFF_LIMITS.file.maximumAggregateInspectedBytes,
+      PROPOSAL_PHYSICAL_LIMITS.file.maximumAggregateInspectedBytes,
     maximumAggregateXattrBytes: 16 * 1024 * 1024,
     temporaryNames: "no-pattern-special-case",
   },
@@ -150,7 +150,7 @@ export const PROPOSAL_INVENTORY_POLICY = deepFreezeJson({
     readonly deadlineMilliseconds: number;
   };
   readonly paths: {
-    readonly maximumCandidatePaths: number;
+    readonly maximumCuratedPaths: number;
     readonly maximumInventoryEntries: number;
     readonly maximumPathBytes: number;
     readonly maximumComponentBytes: number;

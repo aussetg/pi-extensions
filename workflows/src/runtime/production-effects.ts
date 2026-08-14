@@ -18,6 +18,7 @@ import type { CommandProfileSnapshot } from "../commands/profiles.js";
 import { DEFINITION_LIMITS } from "../definition/limits.js";
 import type { JsonObject, JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
+import { stableJson } from "../utils/stable-json.js";
 import type { WorkflowRunDatabase } from "../persistence/run-database.js";
 import type {
   WorkflowOperationRecord,
@@ -96,8 +97,33 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
         operation: request.operation,
         executionId,
         instruction: prompt,
-        profileId: authority.profile.id,
-        routeId: authority.route.id,
+        authority: {
+          staticBindingHash: request.binding.hash,
+          descriptor: {
+            sourceSite: request.descriptor.identity.sourceSite,
+            definitionHash: request.descriptor.identity.definitionHash,
+            access: request.descriptor.access,
+            network: request.descriptor.network,
+            outputSchemaHash: stableHash(request.descriptor.output),
+          },
+          profile: {
+            id: authority.profile.id,
+            hash: authority.profile.hash,
+          },
+          route: {
+            id: authority.route.id,
+            hash: authority.route.hash,
+            provider: authority.route.provider,
+            model: authority.route.model,
+            thinking: authority.route.thinking,
+          },
+          tools: structuredClone(authority.tools) as unknown as JsonValue,
+          capsule: {
+            bindingHash: String(authority.capsule.hash),
+            capsuleHash: String(authority.capsule.capsuleHash),
+          },
+          safety: structuredClone(request.run.safety) as unknown as JsonValue,
+        },
         ...(this.options.resolveEvidenceWorkspace
           ? {
               resolveWorkspace: async operation =>
@@ -133,7 +159,8 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
             workspaceId: workspace.workspace.workspaceId,
             objectId: workspace.workspace.objectId,
             authorityHash: workspace.workspace.authorityHash,
-            mutationHead: workspace.workspace.mutationHead,
+            generationAnchorHash:
+              workspace.workspace.generationAnchorHash,
           },
           network: request.descriptor.network,
           provider: authority.route.provider,
@@ -268,11 +295,88 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
         executionId,
         signal: request.signal,
       });
-      await finalizeAgentEvidence(evidence, finish);
       const checkpoint = await this.options.afterFinish(request, finish);
       if (!checkpoint || typeof checkpoint.checkpointId !== "string") {
         throw new Error("Successful workflow agent lacks its physical checkpoint");
       }
+      const physicalCheckpoint = this.protocol.database
+        .readPhysicalWorkspaceCheckpoint(checkpoint.checkpointId);
+      if (
+        !physicalCheckpoint
+        || physicalCheckpoint.ownerOperationId
+          !== request.operation.operationId
+        || physicalCheckpoint.checkpointHash !== checkpoint.checkpointHash
+      ) {
+        throw new Error(
+          "Successful workflow agent changed its physical checkpoint",
+        );
+      }
+      const published = await this.protocol.published(executionId);
+      const outputArtifact = await this.protocol.artifacts.putJson({
+        kind: "agent-output",
+        value: structuredClone(finish.value),
+      });
+      const telemetryUsage = this.protocol.database
+        .readAgentTelemetry(request.attempt.attemptId)?.progress.usage;
+      const persistedObservation = await readPersistedAgentObservation(
+        this.protocol.runDir,
+        executionId,
+        finish,
+      );
+      const usage = observed?.usage
+        ?? telemetryUsage
+        ?? persistedObservation?.usage
+        ?? {
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          providerRequests: 0,
+          cost: 0,
+          elapsedMs: 0,
+          complete: false,
+        };
+      const resources = observed?.resources
+        ?? persistedObservation?.resources;
+      const boundary = await finalizeAgentEvidence({
+        evidence,
+        runDir: this.protocol.runDir,
+        database: this.protocol.database,
+        operation: request.operation,
+        attempt: request.attempt,
+        finish,
+        checkpoint: physicalCheckpoint,
+        usage: structuredClone(usage) as unknown as JsonObject,
+        ...(resources
+          ? {
+              resources: structuredClone(
+                resources,
+              ) as unknown as JsonObject,
+            }
+          : {}),
+        transcriptComplete: observed?.transcriptComplete
+          ?? persistedObservation?.transcriptComplete
+          ?? false,
+        artifacts: [
+          {
+            role: "output",
+            ordinal: 0,
+            artifact: outputArtifact.record,
+            bodyPath: outputArtifact.bodyPath,
+          },
+          ...await Promise.all(published.map(async (artifact, ordinal) => {
+            const stored = await this.protocol.artifacts.read(artifact);
+            const name = artifact.metadata.name;
+            return {
+              role: "evidence" as const,
+              ordinal,
+              ...(typeof name === "string" ? { name } : {}),
+              artifact: stored.record,
+              bodyPath: stored.bodyPath,
+            };
+          })),
+        ],
+      });
       this.protocol.database.recordAgentHandoff({
         operationId: request.operation.operationId,
         attemptId: request.attempt.attemptId,
@@ -284,14 +388,12 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
         }),
         outputSchemaHash: finish.outputSchemaHash,
         finishSchemaHash: finish.schemaHash,
-        evidenceIndexHash: evidence.hash,
+        evidenceBoundaryHash: boundary.hash,
         checkpointId: checkpoint.checkpointId,
         output: structuredClone(finish.value) as JsonObject,
         handoff: finish.handoff,
         committedAt: finish.committedAt,
       });
-      const telemetryUsage = this.protocol.database
-        .readAgentTelemetry(request.attempt.attemptId)?.progress.usage;
       return {
         finish: {
           receiptId: `${executionId}-${finish.toolCallId}`,
@@ -299,12 +401,10 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
           output: finish.value as JsonObject,
           handoff: finish.handoff,
         },
-        published: await this.protocol.published(executionId),
-        ...((observed?.usage ?? telemetryUsage)
-          ? { usage: structuredClone(observed?.usage ?? telemetryUsage!) as unknown as JsonObject }
-          : {}),
-        ...(observed?.resources
-          ? { resources: structuredClone(observed.resources) as unknown as JsonObject }
+        published,
+        usage: structuredClone(usage) as unknown as JsonObject,
+        ...(resources
+          ? { resources: structuredClone(resources) as unknown as JsonObject }
           : {}),
         checkpoint,
       };
@@ -446,6 +546,78 @@ function agentAuthority(binding: WorkflowStaticEffectBinding): {
     throw new Error("Pinned agent authority is corrupt");
   }
   return { profile, route, tools, capsule };
+}
+
+async function readPersistedAgentObservation(
+  runDir: string,
+  executionId: string,
+  finish: AgentFinishRecord,
+): Promise<{
+  transcriptComplete: boolean;
+  usage: JsonObject;
+  resources?: JsonObject;
+} | undefined> {
+  const target = path.join(
+    path.resolve(runDir),
+    "sessions",
+    executionId,
+    "worker-result.json",
+  );
+  let source: string;
+  try {
+    const status = await fs.promises.lstat(target);
+    if (
+      !status.isFile()
+      || status.isSymbolicLink()
+      || status.size < 2
+      || status.size > 2 * 1024 * 1024
+    ) {
+      throw new Error("Persisted agent observation is unsafe");
+    }
+    source = await fs.promises.readFile(target, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return undefined;
+    }
+    throw error;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(source);
+  } catch {
+    throw new Error("Persisted agent observation is invalid JSON");
+  }
+  const value = record(parsed, "persisted agent observation");
+  const persistedFinish = record(
+    value.finish,
+    "persisted agent finish",
+  );
+  if (
+    source !== `${stableJson(parsed)}\n`
+    || value.outcome !== "finished"
+    || stableJson(persistedFinish) !== stableJson(finish)
+    || typeof value.transcriptComplete !== "boolean"
+    || !value.usage
+    || typeof value.usage !== "object"
+    || Array.isArray(value.usage)
+    || value.resources !== undefined
+      && (
+        !value.resources
+        || typeof value.resources !== "object"
+        || Array.isArray(value.resources)
+      )
+  ) {
+    throw new Error("Persisted agent observation changed identity");
+  }
+  return {
+    transcriptComplete: value.transcriptComplete,
+    usage: structuredClone(value.usage) as JsonObject,
+    ...(value.resources
+      ? {
+          resources: structuredClone(value.resources) as JsonObject,
+        }
+      : {}),
+  };
 }
 
 function commandValue(

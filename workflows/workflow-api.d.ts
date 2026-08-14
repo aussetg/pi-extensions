@@ -7,7 +7,6 @@ declare module "pi/workflows" {
   const schemaValue: unique symbol;
   const optionalValue: unique symbol;
   const opaqueValue: unique symbol;
-  const attachableValue: unique symbol;
   const taskValue: unique symbol;
 
   export interface Schema<T> {
@@ -124,20 +123,9 @@ declare module "pi/workflows" {
     title?: string;
   }): CommandTask<M, E>;
 
-  export interface Artifact<T extends JsonValue = JsonValue> {
-    readonly [opaqueValue]: "artifact";
-    readonly [attachableValue]: true;
-  }
-
-  interface AttachableProduct {
-    readonly [attachableValue]: true;
-  }
-
   export type AgentResult<Output extends JsonObject> = Readonly<{
     output: Output;
-    artifact: Artifact<Output>;
-    published: readonly Artifact[];
-  }> & AttachableProduct;
+  }>;
 
   export interface CommandSummary extends JsonObject {
     ok: boolean;
@@ -150,12 +138,11 @@ declare module "pi/workflows" {
       : M extends "json" ? JsonValue
         : CommandSummary;
 
-  export interface CommandResult<M extends CommandMode> extends AttachableProduct {
+  export interface CommandResult<M extends CommandMode> {
     readonly ok: boolean;
     readonly exitCode: number;
     readonly durationMs: number;
     readonly output: CommandOutput<M>;
-    readonly artifact: Artifact;
     readonly stderrPreview?: string;
   }
 
@@ -190,7 +177,6 @@ declare module "pi/workflows" {
   export interface BranchError {
     kind: "agent" | "command" | "output" | "control" | "infrastructure";
     summary: string;
-    evidence: Artifact[];
   }
 
   export type Result<T, E> =

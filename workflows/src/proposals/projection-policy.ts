@@ -1,7 +1,7 @@
 import { deepFreezeJson } from "../definition/canonical-json.js";
 import type { JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
-import { PROPOSAL_HANDOFF_LIMITS } from "./handoff-contract.js";
+import { PROPOSAL_PHYSICAL_LIMITS } from "./settlement-contract.js";
 
 /**
  * This policy selects one publisher mechanism. There is no in-process publisher,
@@ -12,7 +12,7 @@ export const PROPOSAL_PROJECTION_POLICY = deepFreezeJson({
   formatVersion: 1,
   input: {
     source: "exact-immutable-P",
-    candidate: "writable-C-snapshot-of-exact-Q",
+    curated: "writable-C-snapshot-of-exact-Q",
     selection: "exact-expanded-manifest",
     staleManifest: "reject",
   },
@@ -29,7 +29,7 @@ export const PROPOSAL_PROJECTION_POLICY = deepFreezeJson({
     privateNetwork: true,
     rootFilesystem: "empty-private-root-with-static-publisher",
     proposalView: "read-only-idmapped",
-    candidateView: "read-write-idmapped",
+    curatedView: "read-write-idmapped",
     lookup: [
       "RESOLVE_BENEATH",
       "RESOLVE_NO_XDEV",
@@ -74,15 +74,15 @@ export const PROPOSAL_PROJECTION_POLICY = deepFreezeJson({
     symlinkMode: 0o777,
   },
   limits: {
-    maximumEntries: PROPOSAL_HANDOFF_LIMITS.file.maximumPublicationEntries,
-    maximumPathBytes: PROPOSAL_HANDOFF_LIMITS.path.maximumBytes,
+    maximumEntries: PROPOSAL_PHYSICAL_LIMITS.file.maximumPublicationEntries,
+    maximumPathBytes: PROPOSAL_PHYSICAL_LIMITS.path.maximumBytes,
     maximumComponentBytes:
-      PROPOSAL_HANDOFF_LIMITS.path.maximumComponentBytes,
-    maximumFileBytes: PROPOSAL_HANDOFF_LIMITS.file.maximumBytes,
+      PROPOSAL_PHYSICAL_LIMITS.path.maximumComponentBytes,
+    maximumFileBytes: PROPOSAL_PHYSICAL_LIMITS.file.maximumBytes,
     maximumAggregateBytes:
-      PROPOSAL_HANDOFF_LIMITS.file.maximumAggregateInspectedBytes,
+      PROPOSAL_PHYSICAL_LIMITS.file.maximumAggregateInspectedBytes,
     maximumSymlinkTargetBytes:
-      PROPOSAL_HANDOFF_LIMITS.file.maximumSymlinkTargetBytes,
+      PROPOSAL_PHYSICAL_LIMITS.file.maximumSymlinkTargetBytes,
     maximumPlanBytes: 16 * 1024 * 1024,
     maximumNativeReceiptBytes: 32 * 1024 * 1024,
     maximumDepth: 128,

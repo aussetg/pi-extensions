@@ -30,8 +30,8 @@ import {
   type WorkflowProposalRunContext,
 } from "../proposals/run-context.js";
 import {
-  isProposalNativeWorkflow,
-} from "../proposals/workflow-kinds.js";
+  workflowUsesPrivilegedWorkspace,
+} from "../proposals/workflow-authority.js";
 import {
   assertWorkflowScheduleId,
   newWorkflowScheduleOccurrenceId,
@@ -934,7 +934,7 @@ async function restorePublishedRun(
     });
     const projectMatches = proposalContext
       ? (
-          isProposalNativeWorkflow(snapshot.workflowId)
+          workflowUsesPrivilegedWorkspace(snapshot.review.capabilities)
           && proposalContext.hostProjectRoot
             === stored.definition.project.root
           && path.relative(

@@ -98,7 +98,7 @@ export interface WorkflowRootWorkspaceInput {
   objectId: string;
   roots: WorkflowMutableWorkspaceRoot[];
   lineageHash: string;
-  mutationHead: string;
+  generationAnchorHash: string;
 }
 
 interface ScopeWorkspaceRuntime {
@@ -107,7 +107,7 @@ interface ScopeWorkspaceRuntime {
   objectId: string;
   roots: WorkflowMutableWorkspaceRoot[];
   lineageHash: string;
-  mutationHead: string;
+  generationAnchorHash: string;
   forkCheckpointId?: string;
   agentViews: Partial<Record<"read" | "write", WorkflowProjectPrefixView>>;
 }
@@ -228,7 +228,7 @@ export class WorkflowWorkspaceGraph {
                 input.signal,
               ),
           lineageHash: generation.lineageHash,
-          mutationHead: generation.mutationHead,
+          generationAnchorHash: generation.generationAnchorHash,
           agentViews: {},
         };
         await this.enforceQuotaMembership(
@@ -266,7 +266,8 @@ export class WorkflowWorkspaceGraph {
         objectId: input.objectId,
         roots: recoveredRoots,
         lineageHash: durableGeneration.lineageHash,
-        mutationHead: durableGeneration.mutationHead,
+        generationAnchorHash:
+          durableGeneration.generationAnchorHash,
         agentViews: {},
       };
       await this.enforceQuotaMembership(
@@ -290,7 +291,8 @@ export class WorkflowWorkspaceGraph {
         || this.root.generationId !== generationId
         || this.root.scopeId !== run.rootScopeId
         || this.root.lineageHash !== input.lineageHash
-        || this.root.mutationHead !== input.mutationHead
+        || this.root.generationAnchorHash
+          !== input.generationAnchorHash
         || workspaceAuthorityHash(this.root.roots) !== authorityHash
       ) {
         throw new Error("Root workspace changed physical authority");
@@ -314,7 +316,7 @@ export class WorkflowWorkspaceGraph {
       createdAt,
       updatedAt: existing?.updatedAt ?? createdAt,
       lineageHash: input.lineageHash,
-      mutationHead: input.mutationHead,
+      generationAnchorHash: input.generationAnchorHash,
       roots: generationRoots(roots),
     });
     this.root = {
@@ -323,7 +325,7 @@ export class WorkflowWorkspaceGraph {
       objectId: input.objectId,
       roots,
       lineageHash: input.lineageHash,
-      mutationHead: input.mutationHead,
+      generationAnchorHash: input.generationAnchorHash,
       agentViews: {},
     };
   }
@@ -382,7 +384,7 @@ export class WorkflowWorkspaceGraph {
         }).slice(7, 39)}`,
         objectId: runtime.objectId,
         authorityHash,
-        mutationHead: runtime.mutationHead,
+        generationAnchorHash: runtime.generationAnchorHash,
         lineageHash: runtime.lineageHash,
         writeScopeHash: stableHash({
           format: "pi-workflow-scope-write-authority",
@@ -898,7 +900,7 @@ export class WorkflowWorkspaceGraph {
         objectId: oldRuntime.objectId,
         roots: oldRoots,
         lineageHash: oldGeneration.lineageHash,
-        mutationHead: oldGeneration.mutationHead,
+        generationAnchorHash: oldGeneration.generationAnchorHash,
         ...(oldRuntime.forkCheckpointId
           ? { forkCheckpointId: oldRuntime.forkCheckpointId }
           : {}),
@@ -957,7 +959,8 @@ export class WorkflowWorkspaceGraph {
         objectId: replacement.oldObjectId,
         roots: activeRoots,
         lineageHash: activeGeneration.lineageHash,
-        mutationHead: activeGeneration.mutationHead,
+        generationAnchorHash:
+          activeGeneration.generationAnchorHash,
         ...(oldRuntime.forkCheckpointId
           ? { forkCheckpointId: oldRuntime.forkCheckpointId }
           : {}),
@@ -1030,7 +1033,7 @@ export class WorkflowWorkspaceGraph {
         replacementId: replacement.replacementId,
         authorityHash: workspaceAuthorityHash(stagedRoots),
         lineageHash: oldRuntime.lineageHash,
-        mutationHead: target.checkpointHash,
+        generationAnchorHash: target.checkpointHash,
         at: this.timestamp(),
         oldRoots: generationRoots(oldRuntime.roots),
         roots: generationRoots(stagedRoots),
@@ -1072,7 +1075,7 @@ export class WorkflowWorkspaceGraph {
       objectId: oldRuntime.objectId,
       roots: activeRoots,
       lineageHash: generation.lineageHash,
-      mutationHead: generation.mutationHead,
+      generationAnchorHash: generation.generationAnchorHash,
       ...(oldRuntime.forkCheckpointId
         ? { forkCheckpointId: oldRuntime.forkCheckpointId }
         : {}),
@@ -1214,7 +1217,7 @@ export class WorkflowWorkspaceGraph {
         objectId,
         roots,
         lineageHash: parent.lineageHash,
-        mutationHead: checkpoint.checkpointHash,
+        generationAnchorHash: checkpoint.checkpointHash,
         forkCheckpointId: checkpoint.checkpointId,
         agentViews: {},
       };
@@ -1234,7 +1237,7 @@ export class WorkflowWorkspaceGraph {
         createdAt,
         updatedAt: durable?.updatedAt ?? createdAt,
         lineageHash: branch.lineageHash,
-        mutationHead: branch.mutationHead,
+        generationAnchorHash: branch.generationAnchorHash,
         roots: generationRoots(roots),
       });
     }
@@ -1242,7 +1245,11 @@ export class WorkflowWorkspaceGraph {
 
   async join(input: {
     operationId: string;
-    childScopeIds: string[];
+    lanes: Array<{
+      scopeId: string;
+      outcome: "success" | "failure" | "cancelled";
+      terminalKey: string;
+    }>;
     signal: AbortSignal;
   }): Promise<void> {
     const operation = this.options.database.readOperation(input.operationId);
@@ -1265,7 +1272,8 @@ export class WorkflowWorkspaceGraph {
       );
     }
     this.forkCheckpoints.set(input.operationId, forkCheckpoint);
-    for (const scopeId of input.childScopeIds) {
+    for (const lane of input.lanes) {
+      const scopeId = lane.scopeId;
       const branch = this.branches.get(scopeId);
       if (!branch) throw new Error(`Workflow join lost branch ${scopeId}`);
       await this.validateMutableRoots(branch.roots, input.signal);
@@ -1278,6 +1286,9 @@ export class WorkflowWorkspaceGraph {
         : undefined;
       if (
         !scope
+        || scope.status === "active"
+        || scope.terminalKey !== lane.terminalKey
+        || scopeLaneOutcome(scope.status) !== lane.outcome
         || !terminal
         || terminal.scopeId !== scopeId
         || terminal.ownerOperationId !== operation.operationId
@@ -1297,12 +1308,16 @@ export class WorkflowWorkspaceGraph {
           parentScopeId: operation.scopeId,
           childScopeId: scopeId,
           checkpointId: terminal.checkpointId,
+          terminalKey: lane.terminalKey,
+          outcome: lane.outcome,
         }).slice(7, 39)}`,
         kind: "join-evidence",
         operationId: input.operationId,
         parentScopeId: operation.scopeId,
         childScopeId: scopeId,
         sourceCheckpointId: terminal.checkpointId,
+        laneTerminalKey: lane.terminalKey,
+        laneOutcome: lane.outcome,
         createdAt: terminal.createdAt,
       });
       await this.closeScopeViews(branch);
@@ -1368,9 +1383,13 @@ export class WorkflowWorkspaceGraph {
       ) {
         await this.join({
           operationId: operation.operationId,
-          childScopeIds: children
-            .filter(scope => scope.status === "completed")
-            .map(scope => scope.scopeId),
+          lanes: children
+            .filter(scope => scope.status !== "active")
+            .map(scope => ({
+              scopeId: scope.scopeId,
+              outcome: scopeLaneOutcome(scope.status),
+              terminalKey: scope.terminalKey!,
+            })),
           signal: input.signal,
         });
       }
@@ -2588,6 +2607,15 @@ function exactHash(value: string, label: string): string {
     throw new TypeError(`Invalid ${label}`);
   }
   return value;
+}
+
+function scopeLaneOutcome(
+  status: import("../persistence/run-database-types.js").WorkflowScopeRecord["status"],
+): "success" | "failure" | "cancelled" {
+  if (status === "completed") return "success";
+  if (status === "failed") return "failure";
+  if (status === "cancelled") return "cancelled";
+  throw new Error("Active scope has no terminal lane outcome");
 }
 
 function record(input: unknown): Record<string, unknown> {

@@ -36,7 +36,7 @@ import {
 } from "../runtime/privileged-physical-broker.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
-import { PROPOSAL_HANDOFF_POLICY_HASH } from "./handoff-contract.js";
+import { PROPOSAL_PHYSICAL_POLICY_HASH } from "./settlement-contract.js";
 import {
   WorkflowCompositeProposalObjectStore,
   openWorkflowAuxiliaryProposalRoots,
@@ -77,7 +77,7 @@ export function createWorkflowProposalLiveApply(
   transitionId: string,
   now?: () => Date,
 ): ProposalLiveApplyService {
-  const state = context.database.readProposalTransition(transitionId);
+  const state = context.database.readProposalSettlement(transitionId);
   const finalObjectId = state?.settlement?.acceptedObjectId;
   const finalReceipt = finalObjectId
     ? state.objectReceipts.find(entry => entry.objectId === finalObjectId)
@@ -240,7 +240,7 @@ export async function openWorkflowAncestorProposalProject(input: {
         objectId: source.objectId,
         receiptHash: source.receiptHash,
         authorityHash,
-        policyHash: PROPOSAL_HANDOFF_POLICY_HASH,
+        policyHash: PROPOSAL_PHYSICAL_POLICY_HASH,
       }),
       readOnly: true as const,
     };

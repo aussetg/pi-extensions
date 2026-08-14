@@ -296,7 +296,7 @@ describe("runtime workspace checkpoints", () => {
   });
 
   it("stores no proposal transition in the physical checkpoint table", () => {
-    expect(WORKFLOW_RUN_DATABASE_FORMAT_VERSION).toBe(7);
+    expect(WORKFLOW_RUN_DATABASE_FORMAT_VERSION).toBe(10);
     const table = WORKFLOW_RUN_DATABASE_SQL.match(
       /CREATE TABLE physical_workspace_checkpoints \(([\s\S]*?)\n\) STRICT;/u,
     )?.[1];
@@ -315,6 +315,17 @@ describe("runtime workspace checkpoints", () => {
     expect(imports).toContain("source_checkpoint_hash TEXT NOT NULL");
     expect(imports).toContain("source_roots_json TEXT NOT NULL");
     expect(imports).toContain("CHECK (run_id <> source_run_id)");
+  });
+
+  it("binds terminal lane outcomes into join-evidence edges", () => {
+    const edges = WORKFLOW_RUN_DATABASE_SQL.match(
+      /CREATE TABLE workspace_edges \(([\s\S]*?)\n\) STRICT;/u,
+    )?.[1];
+    expect(edges).toContain("lane_terminal_key TEXT");
+    expect(edges).toContain(
+      "lane_outcome IN ('success', 'failure', 'cancelled')",
+    );
+    expect(edges).toContain("kind = 'join-evidence'");
   });
 
   it("remints primary and auxiliary replay roots into target storage", async () => {
@@ -377,7 +388,7 @@ describe("runtime workspace checkpoints", () => {
         state: "active" as const,
         authorityHash: workspace.authorityHash,
         lineageHash: HASH,
-        mutationHead: HASH,
+        generationAnchorHash: HASH,
         createdAt: workspace.createdAt,
         updatedAt: workspace.updatedAt,
         recordHash: HASH,
@@ -495,7 +506,7 @@ describe("runtime workspace checkpoints", () => {
         objectId: targetObjectId,
         roots: mutable,
         lineageHash: HASH,
-        mutationHead: HASH,
+        generationAnchorHash: HASH,
         signal: new AbortController().signal,
       });
       const sourceRoots = [".", "vendor"].map((semanticPath, ordinal) => {
@@ -730,6 +741,8 @@ describe("runtime workspace checkpoints", () => {
       "kind != 'agent' OR status != 'completed' OR checkpoint_id IS NOT NULL",
     );
     expect(handoffs).toContain("checkpoint_id TEXT NOT NULL");
+    expect(handoffs).toContain("evidence_boundary_hash TEXT NOT NULL");
+    expect(handoffs).not.toContain("evidence_index_hash");
   });
 
   it("inspects immutable Q and S without proposal transition authority", async () => {
@@ -950,7 +963,7 @@ describe("universal root workspace authority", () => {
     expect(opened).toMatchObject({
       objectId: identity.objectId,
       lineageHash: identity.lineageHash,
-      mutationHead: workspace.bindingHash,
+      generationAnchorHash: workspace.bindingHash,
       roots: [{
         semanticPath: ".",
         objectParent: "/storage/trees",
@@ -975,7 +988,7 @@ describe("universal root workspace authority", () => {
       storageName: string;
       authorityHash: string;
       lineageHash: string;
-      mutationHead: string;
+      generationAnchorHash: string;
       roots: unknown[];
     }>();
     let records = 0;
@@ -992,12 +1005,17 @@ describe("universal root workspace authority", () => {
       recordScopeWorkspace: (
         value: Omit<WorkflowScopeWorkspaceRecord, "runId" | "recordHash"> & {
           lineageHash: string;
-          mutationHead: string;
+          generationAnchorHash: string;
           roots: unknown[];
         },
       ) => {
         records++;
-        const { lineageHash, mutationHead, roots, ...workspace } = value;
+        const {
+          lineageHash,
+          generationAnchorHash,
+          roots,
+          ...workspace
+        } = value;
         const body = { ...workspace, runId: RUN_ID };
         const next = {
           ...body,
@@ -1019,7 +1037,7 @@ describe("universal root workspace authority", () => {
           storageName: value.objectId,
           authorityHash: value.authorityHash,
           lineageHash,
-          mutationHead,
+          generationAnchorHash,
           roots,
         });
         return durable;
@@ -1038,7 +1056,7 @@ describe("universal root workspace authority", () => {
         inspection: workspaceInspection,
       }],
       lineageHash: HASH,
-      mutationHead: `sha256:${"b".repeat(64)}`,
+      generationAnchorHash: `sha256:${"b".repeat(64)}`,
       signal: new AbortController().signal,
     };
     const options = {
@@ -1150,7 +1168,7 @@ describe("universal root workspace authority", () => {
           inspection: workspaceInspection,
         }],
         lineageHash: HASH,
-        mutationHead: HASH,
+        generationAnchorHash: HASH,
         agentViews: {},
       },
     });
@@ -1207,13 +1225,13 @@ describe("universal root workspace authority", () => {
       recordScopeWorkspace: (
         value: Omit<WorkflowScopeWorkspaceRecord, "runId" | "recordHash"> & {
           lineageHash: string;
-          mutationHead: string;
+          generationAnchorHash: string;
           roots: unknown[];
         },
       ) => {
         const {
           lineageHash: _lineageHash,
-          mutationHead: _mutationHead,
+          generationAnchorHash: _generationAnchorHash,
           roots: _roots,
           ...workspace
         } = value;
@@ -1277,7 +1295,7 @@ describe("universal root workspace authority", () => {
         inspection: workspaceInspection,
       }],
       lineageHash: HASH,
-      mutationHead: `sha256:${"b".repeat(64)}`,
+      generationAnchorHash: `sha256:${"b".repeat(64)}`,
       signal: new AbortController().signal,
     });
 

@@ -10,12 +10,6 @@ export const WORKFLOW_DESCRIPTOR_KINDS = Object.freeze([
   "command-task",
 ] as const);
 
-export const WORKFLOW_PRODUCT_KINDS = Object.freeze([
-  "artifact",
-  "agent-result",
-  "command-result",
-] as const);
-
 export const WORKFLOW_REFERENCE_KINDS = Object.freeze([
   "launch-snapshot",
 ] as const);
@@ -25,8 +19,6 @@ export const WORKFLOW_RESOURCE_KINDS = Object.freeze([
 ] as const);
 
 export type WorkflowDescriptorKind = (typeof WORKFLOW_DESCRIPTOR_KINDS)[number];
-export type WorkflowProductKind =
-  (typeof WORKFLOW_PRODUCT_KINDS)[number];
 export type WorkflowReferenceKind =
   (typeof WORKFLOW_REFERENCE_KINDS)[number];
 export type WorkflowResourceKind = (typeof WORKFLOW_RESOURCE_KINDS)[number];
@@ -35,12 +27,6 @@ export interface WorkflowDescriptorIdentity {
   kind: WorkflowDescriptorKind;
   sourceSite: string;
   definitionHash: string;
-}
-
-export interface WorkflowProductIdentity {
-  kind: WorkflowProductKind;
-  authorityId: string;
-  authorityHash: string;
 }
 
 export interface WorkflowResourceIdentity {
@@ -66,17 +52,6 @@ export const WORKFLOW_DESCRIPTOR_IDENTITY_SCHEMA = deepFreezeJson({
     kind: { enum: [...WORKFLOW_DESCRIPTOR_KINDS] },
     sourceSite: { type: "string", pattern: ID_PATTERN },
     definitionHash: { type: "string", pattern: HASH_PATTERN },
-  },
-} as unknown as JsonValue) as JsonSchema;
-
-export const WORKFLOW_PRODUCT_IDENTITY_SCHEMA = deepFreezeJson({
-  type: "object",
-  additionalProperties: false,
-  required: ["kind", "authorityId", "authorityHash"],
-  properties: {
-    kind: { enum: [...WORKFLOW_PRODUCT_KINDS] },
-    authorityId: { type: "string", pattern: ID_PATTERN },
-    authorityHash: { type: "string", pattern: HASH_PATTERN },
   },
 } as unknown as JsonValue) as JsonSchema;
 
@@ -156,17 +131,15 @@ export const WORKFLOW_RUNTIME_API_DESCRIPTOR = deepFreezeJson({
     "settleExperiment",
   ],
   synchronousOperations: [],
-  productKinds: [...WORKFLOW_PRODUCT_KINDS],
   referenceKinds: [...WORKFLOW_REFERENCE_KINDS],
   resourceKinds: [...WORKFLOW_RESOURCE_KINDS],
   authorityIdentitySchemas: {
     descriptor: WORKFLOW_DESCRIPTOR_IDENTITY_SCHEMA,
-    product: WORKFLOW_PRODUCT_IDENTITY_SCHEMA,
     reference: WORKFLOW_REFERENCE_IDENTITY_SCHEMA,
     resource: WORKFLOW_RESOURCE_IDENTITY_SCHEMA,
   },
   authorityTransport: {
-    products: "explicit-branded-wire-variant",
+    effectResults: "plain-canonical-json",
     resourceResolution: "trusted-registry-at-launch",
   },
   operationIdentity: {

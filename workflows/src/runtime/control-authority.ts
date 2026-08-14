@@ -1,21 +1,19 @@
 import type {
   WorkflowDescriptorIdentity,
-  WorkflowProductIdentity,
   WorkflowReferenceIdentity,
 } from "../definition/workflow-language.js";
 import {
   WORKFLOW_DESCRIPTOR_KINDS,
-  WORKFLOW_PRODUCT_KINDS,
   WORKFLOW_REFERENCE_KINDS,
 } from "../definition/workflow-language.js";
 import type { WorkflowDescriptor } from "../definition/workflow-types.js";
 import { stableHash } from "../utils/hashes.js";
 
-export type WorkflowControlAuthorityFamily = "descriptor" | "product" | "reference";
+export type WorkflowControlAuthorityFamily = "descriptor" | "reference";
 
 export interface WorkflowControlAuthorityDescription {
   family: WorkflowControlAuthorityFamily;
-  identity: WorkflowDescriptorIdentity | WorkflowProductIdentity | WorkflowReferenceIdentity;
+  identity: WorkflowDescriptorIdentity | WorkflowReferenceIdentity;
   fields: Readonly<Record<string, unknown>>;
   privateAuthority?: unknown;
 }
@@ -63,15 +61,6 @@ export class WorkflowControlAuthorityRegistry {
       return existing.value;
     }
     return this.#create("descriptor", descriptor.identity, {}, descriptor);
-  }
-
-  product(
-    identity: WorkflowProductIdentity,
-    fields: Readonly<Record<string, unknown>> = {},
-    privateAuthority?: unknown,
-  ): object {
-    assertProductIdentity(identity);
-    return this.#create("product", identity, fields, privateAuthority);
   }
 
   reference(
@@ -174,15 +163,6 @@ export function assertDescriptorIdentity(value: WorkflowDescriptorIdentity): voi
   }
 }
 
-export function assertProductIdentity(value: WorkflowProductIdentity): void {
-  if (!plainRecord(value) || !WORKFLOW_PRODUCT_KINDS.includes(value.kind as never)
-    || typeof value.authorityId !== "string" || !AUTHORITY_ID.test(value.authorityId)
-    || typeof value.authorityHash !== "string" || !HASH.test(value.authorityHash)
-    || !exactKeys(value, ["kind", "authorityId", "authorityHash"])) {
-    throw new TypeError("Workflow product identity is invalid");
-  }
-}
-
 export function assertReferenceIdentity(value: WorkflowReferenceIdentity): void {
   if (!plainRecord(value) || !WORKFLOW_REFERENCE_KINDS.includes(value.kind as never)
     || typeof value.authorityId !== "string" || !AUTHORITY_ID.test(value.authorityId)
@@ -207,7 +187,7 @@ function authorityKey(
 ): string {
   const id = family === "descriptor"
     ? (identity as WorkflowDescriptorIdentity).sourceSite
-    : (identity as WorkflowProductIdentity | WorkflowReferenceIdentity).authorityId;
+    : (identity as WorkflowReferenceIdentity).authorityId;
   return `${family}:${id}`;
 }
 

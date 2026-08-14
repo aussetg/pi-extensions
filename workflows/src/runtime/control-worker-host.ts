@@ -3,7 +3,6 @@ import { fileURLToPath } from "node:url";
 import {
   WORKFLOW_RUNTIME_API_HASH,
   type WorkflowDescriptorIdentity,
-  type WorkflowProductIdentity,
   type WorkflowReferenceIdentity,
 } from "../definition/workflow-language.js";
 import type { ParsedWorkflow, WorkflowDescriptor } from "../definition/workflow-types.js";
@@ -16,7 +15,6 @@ import {
 import {
   parseWorkflowControlProcessMessage,
   parseWorkflowDescriptorIdentity,
-  parseWorkflowProductIdentity,
   parseWorkflowReferenceIdentity,
   sameWorkflowWireIdentity,
   WORKFLOW_ASYNC_FLOW_METHODS,
@@ -435,15 +433,13 @@ class WorkflowControlProcessBridge<TContext> {
         this.referenceValues.set(id, value);
         return value;
       }
-      if (wire.type === "product-ref" || wire.type === "reference-ref") {
+      if (wire.type === "reference-ref") {
         assertExactKeys(wire, ["type", "id", "identity"], `${wire.type} wire value`);
         const id = requireId(wire.id, `${wire.type} transport`);
-        const identity = wire.type === "product-ref"
-          ? parseWorkflowProductIdentity(wire.identity)
-          : parseWorkflowReferenceIdentity(wire.identity);
+        const identity = parseWorkflowReferenceIdentity(wire.identity);
         const existing = this.referenceValues.get(id);
         if (!existing) throw new WorkflowControlExecutionError(`Unknown workflow authority reference ${id}`);
-        this.assertReference(existing, wire.type === "product-ref" ? "product" : "reference", identity);
+        this.assertReference(existing, "reference", identity);
         return existing;
       }
       if (wire.type === "callback") {
@@ -613,19 +609,12 @@ function encodeWire(
         consumeWire(counter, depth + 1, name);
         return [name, visit(field, depth + 1)] as [string, WorkflowWireValue];
       });
-      return description.family === "product"
-        ? {
-            type: "product",
-            id,
-            identity: structuredClone(description.identity) as WorkflowProductIdentity,
-            fields,
-          }
-        : {
-            type: "reference",
-            id,
-            identity: structuredClone(description.identity) as WorkflowReferenceIdentity,
-            fields,
-          };
+      return {
+        type: "reference",
+        id,
+        identity: structuredClone(description.identity) as WorkflowReferenceIdentity,
+        fields,
+      };
     }
     if (ancestors.has(current)) throw new WorkflowControlExecutionError("Cyclic workflow control values are unavailable");
     ancestors.add(current);

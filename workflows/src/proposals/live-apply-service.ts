@@ -4,8 +4,8 @@ import type {
 import type {
   ProposalPathState,
   ProposalPublicationManifestEntry,
-  ProposalTransitionState,
-} from "./handoff-types.js";
+  ProposalSettlementState,
+} from "./settlement-types.js";
 import {
   PROPOSAL_LIVE_APPLY_POLICY_HASH,
   type ProposalLiveApplyConflict,
@@ -70,7 +70,7 @@ export class ProposalLiveApplyService {
     transitionId: string,
     signal: AbortSignal,
   ): Promise<WorkflowProposalLiveApplicationRecord> {
-    const state = this.options.database.readProposalTransition(transitionId);
+    const state = this.options.database.readProposalSettlement(transitionId);
     const authority = acceptedAuthority(
       this.options.database,
       state,
@@ -284,7 +284,7 @@ export class ProposalLiveApplyAuthorityError extends Error {
 
 function acceptedAuthority(
   database: WorkflowProposalDatabase,
-  state: ProposalTransitionState | undefined,
+  state: ProposalSettlementState | undefined,
   transitionId: string,
 ) {
   if (

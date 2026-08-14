@@ -2,7 +2,7 @@ import { deepFreezeJson } from "../definition/canonical-json.js";
 import type { JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
-import { PROPOSAL_HANDOFF_POLICY_HASH } from "./handoff-contract.js";
+import { PROPOSAL_PHYSICAL_POLICY_HASH } from "./settlement-contract.js";
 import { PROPOSAL_SETTLEMENT_POLICY_HASH } from "./settlement-policy.js";
 
 const APPLICATION_ID = /^live_apply_[a-f0-9]{32}$/u;
@@ -31,17 +31,17 @@ export const PROPOSAL_LIVE_APPLY_LIMITS = deepFreezeJson({
 /**
  * Accepted lineage and host publication remain separate authorities.
  * A conflict is terminal for automatic publication and pauses the next
- * mutation epoch until exact reconciliation.
+ * settlement until exact reconciliation.
  */
 export const PROPOSAL_LIVE_APPLY_POLICY = deepFreezeJson({
   format: "pi-workflow-proposal-live-apply-policy",
   formatVersion: 1,
   policyHashes: {
-    handoff: PROPOSAL_HANDOFF_POLICY_HASH,
+    physical: PROPOSAL_PHYSICAL_POLICY_HASH,
     settlement: PROPOSAL_SETTLEMENT_POLICY_HASH,
   },
   lane: {
-    mutationEpochsPerProject: 1,
+    openSettlementsPerProject: 1,
     readOnlyWorkConcurrent: true,
     acceptedButUnappliedBlocksMutation: true,
   },

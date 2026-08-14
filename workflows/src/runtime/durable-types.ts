@@ -94,7 +94,7 @@ export interface WorkspaceRef {
   workspaceId: string;
   objectId: string;
   authorityHash: string;
-  mutationHead: string;
+  generationAnchorHash: string;
   lineageHash?: string;
   writeScopeHash?: string;
 }
@@ -119,9 +119,6 @@ export interface AgentProgress {
   currentTool?: string;
   toolCount: number;
   retries: number;
-  workspaceChanged: boolean;
-  workspaceChangeCount: number;
-  recentWorkspaceChanges: string[];
   resources?: ResourceMeasurement;
   updatedAt: string;
 }

@@ -4,7 +4,7 @@ import {
   isGitAuthorityProposalPath,
   isWorkflowInternalProposalPath,
   assertProposalPath,
-} from "../proposals/handoff-contract.js";
+} from "../proposals/settlement-contract.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
 

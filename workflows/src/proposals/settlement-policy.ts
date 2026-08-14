@@ -2,9 +2,9 @@ import { deepFreezeJson } from "../definition/canonical-json.js";
 import type { JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 import {
-  PROPOSAL_HANDOFF_LIMITS,
-  PROPOSAL_HANDOFF_POLICY_HASH,
-} from "./handoff-contract.js";
+  PROPOSAL_PHYSICAL_LIMITS,
+  PROPOSAL_PHYSICAL_POLICY_HASH,
+} from "./settlement-contract.js";
 import { PROPOSAL_SELECTION_POLICY_HASH } from "./selection-policy.js";
 import { PROPOSAL_PROJECTION_POLICY_HASH } from "./projection-policy.js";
 import { PROPOSAL_VERIFICATION_POLICY_HASH } from "./verification-policy.js";
@@ -13,9 +13,9 @@ import { WORKFLOW_STORAGE_POLICY } from "../workspaces/storage-policy.js";
 export const PROPOSAL_SETTLEMENT_LIMITS = deepFreezeJson({
   maximumObjectsPerStore: 4_096,
   maximumAccountingEntriesPerObject:
-    PROPOSAL_HANDOFF_LIMITS.path.maximumCandidatePaths,
+    PROPOSAL_PHYSICAL_LIMITS.path.maximumCuratedPaths,
   maximumAccountingLogicalBytesPerObject:
-    PROPOSAL_HANDOFF_LIMITS.retention.maximumRetainedBytesPerProject,
+    PROPOSAL_PHYSICAL_LIMITS.retention.maximumRetainedBytesPerProject,
   minimumFreeBytesForSettlement:
     WORKFLOW_STORAGE_POLICY.filesystem.emergencyReserveBytes,
   maximumRetentionRows: 1_024,
@@ -36,7 +36,7 @@ export const PROPOSAL_SETTLEMENT_POLICY = deepFreezeJson({
   format: "pi-workflow-proposal-settlement-policy",
   formatVersion: 1,
   policyHashes: {
-    handoff: PROPOSAL_HANDOFF_POLICY_HASH,
+    physical: PROPOSAL_PHYSICAL_POLICY_HASH,
     selection: PROPOSAL_SELECTION_POLICY_HASH,
     projection: PROPOSAL_PROJECTION_POLICY_HASH,
     verification: PROPOSAL_VERIFICATION_POLICY_HASH,
@@ -56,7 +56,7 @@ export const PROPOSAL_SETTLEMENT_POLICY = deepFreezeJson({
   },
   recovery: {
     source: "sqlite-snapshot-plus-exact-managed-object-scan",
-    everyTransition: true,
+    everySettlement: true,
     everyManagedObject: true,
     repeatedObservation: "content-addressed-idempotent",
     identityMismatch: "unresolved-never-accepted",
@@ -73,8 +73,8 @@ export const PROPOSAL_SETTLEMENT_POLICY = deepFreezeJson({
     terminalEvidence:
       "canonical-state-hashes-selected-path-state-and-physical-receipts",
     maximumTerminalEvidenceBytes:
-      PROPOSAL_HANDOFF_LIMITS.stream.maximumRetainedEvidenceBytes,
-    onLimit: PROPOSAL_HANDOFF_LIMITS.retention.onLimit,
+      PROPOSAL_PHYSICAL_LIMITS.stream.maximumRetainedEvidenceBytes,
+    onLimit: PROPOSAL_PHYSICAL_LIMITS.retention.onLimit,
   },
   storage: {
     observation: "statfs-managed-object-store",

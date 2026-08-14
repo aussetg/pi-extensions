@@ -12,9 +12,14 @@ import {
   type WorkflowProposalRunContext,
 } from "../proposals/run-context.js";
 import {
-  isProposalNativeWorkflow,
-} from "../proposals/workflow-kinds.js";
-import { sha256, stableHash } from "../utils/hashes.js";
+  workflowProposalAuthority,
+  workflowUsesPrivilegedWorkspace,
+  type WorkflowProposalAuthority,
+} from "../proposals/workflow-authority.js";
+import {
+  readWorkflowInvocationSnapshot,
+} from "../persistence/workflow-invocation.js";
+import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
 import {
   assertExactWorkflowRunId,
@@ -51,11 +56,12 @@ export interface WorkflowPrivilegedLaunchPolicy {
 
 export interface WorkflowPrivilegedRunBinding {
   format: "pi-workflow-privileged-run-binding";
-  formatVersion: 1;
+  formatVersion: 2;
   productionAdmission: false;
   testAdmission: WorkflowPrivilegedTestAdmission;
   runId: string;
   workflowId: string;
+  proposalAuthority: Exclude<WorkflowProposalAuthority, "ordinary">;
   runDirectory: string;
   databaseDevice: string;
   databaseInode: string;
@@ -290,7 +296,11 @@ export async function prepareWorkflowPrivilegedStorageRun(
 export function workflowOrdinaryStorageAuthorityIsAdmitted(input: {
   run: Pick<
     WorkflowRunRecord,
-    "runId" | "status" | "projectBindingHash" | "storagePolicyHash"
+    | "runId"
+    | "status"
+    | "projectBindingHash"
+    | "storagePolicyHash"
+    | "capabilities"
   > & { workflow: Pick<WorkflowRunRecord["workflow"], "id"> };
   projectBinding: WorkflowProjectBindingRecord;
   quotaCount: number;
@@ -307,7 +317,7 @@ export function workflowOrdinaryStorageAuthorityIsAdmitted(input: {
   >>;
 }): boolean {
   return input.run.runId === input.projectBinding.runId
-    && !isProposalNativeWorkflow(input.run.workflow.id)
+    && !workflowUsesPrivilegedWorkspace(input.run.capabilities)
     && input.projectBinding.bootstrapFormat
       === "pi-workflow-btrfs-project"
     && input.projectBinding.bindingHash
@@ -455,7 +465,7 @@ export async function prepareWorkflowPrivilegedRun(
     const storedProjectBinding = reader.readProjectBinding();
     if (
       run.runId !== runId
-      || !isProposalNativeWorkflow(run.workflow.id)
+      || !workflowUsesPrivilegedWorkspace(run.capabilities)
       || !storedProjectBinding
       || storedProjectBinding.runId !== runId
       || storedProjectBinding.bootstrapFormat
@@ -481,8 +491,11 @@ export async function prepareWorkflowPrivilegedRun(
   }
   options.onStage?.("database-validation");
   let proposalContext: WorkflowProposalRunContext;
+  let invocation: Awaited<
+    ReturnType<typeof readPrivilegedProposalInvocation>
+  >;
   try {
-    const [invocation, context] = await Promise.all([
+    const [reviewedInvocation, context] = await Promise.all([
       readPrivilegedProposalInvocation(
         runDirectory,
         release,
@@ -490,9 +503,13 @@ export async function prepareWorkflowPrivilegedRun(
       readCanonicalProposalContext(runDirectory),
     ]);
     if (
-      invocation.workflowId !== run.workflow.id
-      || invocation.snapshotHash !== run.workflow.snapshotHash
-      || invocation.definitionHash !== run.workflow.definitionHash
+      reviewedInvocation.workflowId !== run.workflow.id
+      || reviewedInvocation.snapshotHash !== run.workflow.snapshotHash
+      || reviewedInvocation.definitionHash !== run.workflow.definitionHash
+      || stableJson(reviewedInvocation.capabilities)
+        !== stableJson(run.capabilities)
+      || reviewedInvocation.proposalAuthority
+        !== workflowProposalAuthority(run.capabilities)
       || context.databasePath !== path.join(
         runDirectory,
         "proposal.sqlite",
@@ -512,6 +529,7 @@ export async function prepareWorkflowPrivilegedRun(
       assertRealStorageDirectory(context.evidenceRoot, policy),
       assertControlledProposalDatabase(context.databasePath, policy),
     ]);
+    invocation = reviewedInvocation;
     proposalContext = context;
   } catch (error) {
     throw new WorkflowPrivilegedRunBindingError(
@@ -527,11 +545,12 @@ export async function prepareWorkflowPrivilegedRun(
   );
   const semantic = {
     format: "pi-workflow-privileged-run-binding" as const,
-    formatVersion: 1 as const,
+    formatVersion: 2 as const,
     productionAdmission: false as const,
     testAdmission: policy.admission,
     runId,
     workflowId: run.workflow.id,
+    proposalAuthority: invocation.proposalAuthority,
     runDirectory,
     databaseDevice: String(databaseStatus.dev),
     databaseInode: String(databaseStatus.ino),
@@ -589,84 +608,55 @@ export async function prepareWorkflowPrivilegedRun(
   };
 }
 
-async function readPrivilegedProposalInvocation(
+export async function readPrivilegedProposalInvocation(
   runDirectory: string,
   release: VerifiedWorkflowRelease,
 ): Promise<{
   workflowId: string;
   snapshotHash: string;
   definitionHash: string;
+  capabilities: string[];
+  proposalAuthority: Exclude<WorkflowProposalAuthority, "ordinary">;
 }> {
-  const contextRoot = path.join(runDirectory, "context");
-  const [persistedSource, source, executableSource] = await Promise.all([
-    readBoundedRegular(
-      path.join(contextRoot, "invocation.json"),
-      2 * 1024 * 1024,
-    ),
-    readBoundedRegular(
-      path.join(runDirectory, "source.flow.ts"),
-      512 * 1024,
-    ),
-    readBoundedRegular(
-      path.join(contextRoot, "executable.js"),
-      2 * 1024 * 1024,
-    ),
-  ]);
-  const parsed = JSON.parse(persistedSource);
-  if (
-    !parsed
-    || typeof parsed !== "object"
-    || Array.isArray(parsed)
-    || `${stableJson(parsed)}\n` !== persistedSource
-  ) {
-    throw new Error("Proposal invocation record is not canonical");
-  }
-  const persisted = parsed as Record<string, unknown>;
-  const authority = release.proposalAuthority.workflows.find(entry =>
-    entry.workflowId === persisted.workflowId);
-  const {
-    snapshotHash,
-    ...snapshotBody
-  } = persisted;
-  if (
-    !authority
-    || persisted.namespace !== "builtin"
-    || persisted.name !== authority.workflowId.slice("builtin:".length)
-    || persisted.sourceHash !== authority.sourceHash
-    || persisted.executableSourceHash !== authority.executableSourceHash
-    || persisted.definitionHash !== authority.definitionHash
-    || sha256(source) !== authority.sourceHash
-    || sha256(executableSource) !== authority.executableSourceHash
-    || typeof snapshotHash !== "string"
-    || !HASH.test(snapshotHash)
-    || stableHash(snapshotBody) !== snapshotHash
-  ) {
+  const snapshot = await readWorkflowInvocationSnapshot(runDirectory);
+  const proposalAuthority = workflowProposalAuthority(
+    snapshot.review.capabilities,
+  );
+  if (proposalAuthority === "ordinary") {
     throw new Error(
-      "Proposal invocation differs from its installed built-in authority",
+      "Proposal invocation lacks reviewed workspace authority",
     );
   }
-  return {
-    workflowId: authority.workflowId,
-    snapshotHash,
-    definitionHash: authority.definitionHash,
-  };
-}
-
-async function readBoundedRegular(
-  target: string,
-  maximumBytes: number,
-): Promise<string> {
-  const status = await fs.promises.lstat(target);
-  if (
-    !status.isFile()
-    || status.isSymbolicLink()
-    || status.nlink !== 1
-    || status.size < 1
-    || status.size > maximumBytes
+  const authority = release.proposalAuthority.workflows.find(entry =>
+    entry.workflowId === snapshot.workflowId);
+  if (snapshot.namespace === "builtin") {
+    if (
+      !authority
+      || snapshot.name
+        !== authority.workflowId.slice("builtin:".length)
+      || snapshot.sourceHash !== authority.sourceHash
+      || snapshot.executableSourceHash
+        !== authority.executableSourceHash
+      || snapshot.definitionHash !== authority.definitionHash
+      || proposalAuthority !== authority.proposalAuthority
+    ) {
+      throw new Error(
+        "Proposal invocation differs from its sealed built-in review",
+      );
+    }
+  } else if (
+    snapshot.namespace !== "user"
+    && snapshot.namespace !== "project"
   ) {
-    throw new Error(`Privileged launch record is unsafe: ${target}`);
+    throw new Error("Proposal invocation has an invalid reviewed namespace");
   }
-  return await fs.promises.readFile(target, "utf8");
+  return {
+    workflowId: snapshot.workflowId,
+    snapshotHash: snapshot.snapshotHash,
+    definitionHash: snapshot.definitionHash,
+    capabilities: [...snapshot.review.capabilities].sort(),
+    proposalAuthority,
+  };
 }
 
 function exactPreverifiedRelease(
@@ -727,8 +717,11 @@ async function assertWorkflowPrivilegedRunBinding(
     }
     await assertSemanticCoordinatorCredentials();
   }
-  if (!isProposalNativeWorkflow(run.workflow.id)) {
-    throw new Error("Proposal boundary received a non-proposal workflow");
+  const proposalAuthority = workflowProposalAuthority(run.capabilities);
+  if (proposalAuthority === "ordinary") {
+    throw new Error(
+      "Proposal boundary received a workflow without workspace authority",
+    );
   }
   const policy = workflowPrivilegedLaunchPolicyFromEnvironment();
   const runDirectory = path.resolve(runDirectoryInput);
@@ -749,6 +742,7 @@ async function assertWorkflowPrivilegedRunBinding(
   if (
     binding.runDirectory !== runDirectory
     || binding.workflowId !== run.workflow.id
+    || binding.proposalAuthority !== proposalAuthority
     || binding.invocationSnapshotHash !== run.workflow.snapshotHash
     || binding.projectBindingHash !== run.projectBindingHash
     || !workflowPrivilegedBindingReleaseIsAdmitted(
@@ -818,6 +812,7 @@ export function normalizeWorkflowPrivilegedRunBinding(
     "formatVersion",
     "invocationSnapshotHash",
     "productionAdmission",
+    "proposalAuthority",
     "projectBindingHash",
     "proposalContextHash",
     "releaseHash",
@@ -829,13 +824,19 @@ export function normalizeWorkflowPrivilegedRunBinding(
   if (
     Object.keys(value).sort().join(",") !== keys.sort().join(",")
     || value.format !== "pi-workflow-privileged-run-binding"
-    || value.formatVersion !== 1
+    || value.formatVersion !== 2
     || value.productionAdmission !== false
     || (value.testAdmission !== "guest"
       && value.testAdmission !== "disposable-host")
     || typeof value.runId !== "string"
     || typeof value.workflowId !== "string"
-    || !isProposalNativeWorkflow(value.workflowId)
+    || !/^(?:builtin|user|project):[a-z][a-z0-9_-]{0,63}$/u.test(
+      value.workflowId,
+    )
+    || (
+      value.proposalAuthority !== "workspace"
+      && value.proposalAuthority !== "settlement"
+    )
     || typeof value.runDirectory !== "string"
     || path.basename(value.runDirectory) !== value.runId
     || !/^(?:0|[1-9][0-9]*)$/u.test(String(value.databaseDevice))
@@ -860,6 +861,7 @@ export function normalizeWorkflowPrivilegedRunBinding(
     testAdmission: value.testAdmission,
     runId: value.runId,
     workflowId: value.workflowId,
+    proposalAuthority: value.proposalAuthority,
     runDirectory: path.resolve(value.runDirectory),
     databaseDevice: value.databaseDevice as string,
     databaseInode: value.databaseInode as string,

@@ -1,11 +1,9 @@
 import type {
   WorkflowDescriptorIdentity,
-  WorkflowProductIdentity,
   WorkflowReferenceIdentity,
 } from "../definition/workflow-language.js";
 import {
   assertDescriptorIdentity,
-  assertProductIdentity,
   assertReferenceIdentity,
 } from "./control-authority.js";
 
@@ -34,13 +32,6 @@ export type WorkflowWireValue =
   | { type: "callback"; id: string }
   | { type: "source-site"; sourceSite: string }
   | { type: "descriptor-ref"; id: string; identity: WorkflowDescriptorIdentity }
-  | {
-      type: "product";
-      id: string;
-      identity: WorkflowProductIdentity;
-      fields: Array<[string, WorkflowWireValue]>;
-    }
-  | { type: "product-ref"; id: string; identity: WorkflowProductIdentity }
   | {
       type: "reference";
       id: string;
@@ -156,15 +147,6 @@ export function parseWorkflowDescriptorIdentity(value: unknown): WorkflowDescrip
     return structuredClone(value) as WorkflowDescriptorIdentity;
   } catch {
     throw new WorkflowControlProtocolError("Workflow descriptor wire identity is invalid");
-  }
-}
-
-export function parseWorkflowProductIdentity(value: unknown): WorkflowProductIdentity {
-  try {
-    assertProductIdentity(value as WorkflowProductIdentity);
-    return structuredClone(value) as WorkflowProductIdentity;
-  } catch {
-    throw new WorkflowControlProtocolError("Workflow product wire identity is invalid");
   }
 }
 

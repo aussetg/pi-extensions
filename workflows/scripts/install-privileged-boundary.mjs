@@ -3,6 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
+import {
+  retainedPrivilegedRunBindingReleaseHash,
+} from "./privileged-run-binding-retention.mjs";
 
 const FIXED_RELEASE_ROOT = "/usr/lib/pi-workflows/releases";
 const FIXED_LAUNCHER_ROOT = "/usr/lib/pi-workflows/launcher";
@@ -20,30 +23,11 @@ const FIXED_LAUNCHER_FILES = Object.freeze([
   "workflow-proposal-publisher-runner-worker",
   "workflow-systemd-manager-worker",
 ]);
-const RETIRED_LAUNCHER_FILES = Object.freeze([
-  "workflow-writer-launcher",
-  "workflow-writer-launcher-worker",
-]);
-const RETIRED_RELEASE_PATHS = Object.freeze([
-  "native/proposal-writer.json",
-  "native/workflow-writer-launcher",
-  "native/workflow-writer-launcher-worker",
-  "src/agents/proposal-curation-tools.js",
-  "src/agents/writer-supervisor-entry.js",
-  "src/proposals/curation-contract.js",
-  "src/proposals/curation.js",
-  "src/systemd/proposal-writer-lifecycle.js",
-  "src/systemd/proposal-writer-native.js",
-  "src/systemd/proposal-writer.js",
-]);
 const FIXED_SYSTEMD_FILES = Object.freeze([
   "pi-workflow-physical-broker.socket",
   "pi-workflow-physical-broker.service",
   "pi-workflow-privileged-launch.socket",
   "pi-workflow-privileged-launch.service",
-]);
-const RETIRED_SYSTEMD_FILES = Object.freeze([
-  "pi-workflow-privileged-launch@.service",
 ]);
 const FIXED_WORKER_MOUNT_TARGETS = [
   "/workspace",
@@ -103,14 +87,12 @@ await removeStaleRegularInstallFiles(
 await prepareExactFileProjection({
   root: FIXED_LAUNCHER_ROOT,
   expected: FIXED_LAUNCHER_FILES,
-  retired: RETIRED_LAUNCHER_FILES,
   managed: name => name.startsWith("workflow-"),
   label: "launcher",
 });
 await prepareExactFileProjection({
   root: FIXED_SYSTEMD_ROOT,
   expected: FIXED_SYSTEMD_FILES,
-  retired: RETIRED_SYSTEMD_FILES,
   managed: name => name.startsWith("pi-workflow-"),
   label: "systemd",
 });
@@ -199,17 +181,6 @@ await command("/usr/bin/systemctl", [
   "pi-workflow-privileged-launch.socket",
   "pi-workflow-privileged-launch.service",
 ], true);
-await command("/usr/bin/systemctl", [
-  "disable",
-  "pi-workflow-privileged-launch@.service",
-], true);
-await fs.promises.rm(
-  path.join(
-    FIXED_SYSTEMD_ROOT,
-    "pi-workflow-privileged-launch@.service",
-  ),
-  { force: true },
-);
 await command("/usr/bin/systemctl", ["daemon-reload"]);
 await command("/usr/bin/systemctl", [
   "reset-failed",
@@ -292,23 +263,15 @@ async function installNodeCompileCache(releaseRoot, releaseName, userHome) {
 
 async function ensureHelperIdentity() {
   const expectedName = "pi-workflow-helper";
-  const allowedNames = new Set([expectedName, "pi-workflow-writer"]);
   const group = await command("/usr/bin/getent", ["group", "2000"], true);
   if (group.code === 0) {
     const fields = group.stdout.trim().split(":");
     if (
-      !allowedNames.has(fields[0])
+      fields[0] !== expectedName
       || fields[2] !== "2000"
       || (fields[3] ?? "") !== ""
     ) {
       throw new Error("Dedicated collector/publisher group 2000 is invalid");
-    }
-    if (fields[0] !== expectedName) {
-      await command("/usr/bin/groupmod", [
-        "--new-name",
-        expectedName,
-        fields[0],
-      ]);
     }
   } else {
     await command("/usr/bin/groupadd", [
@@ -322,20 +285,13 @@ async function ensureHelperIdentity() {
   if (passwd.code === 0) {
     const fields = passwd.stdout.trim().split(":");
     if (
-      !allowedNames.has(fields[0])
+      fields[0] !== expectedName
       || fields[2] !== "2000"
       || fields[3] !== "2000"
       || fields[5] !== "/nonexistent"
       || fields[6] !== "/usr/bin/nologin"
     ) {
       throw new Error("Dedicated collector/publisher user 2000 is invalid");
-    }
-    if (fields[0] !== expectedName) {
-      await command("/usr/bin/usermod", [
-        "--login",
-        expectedName,
-        fields[0],
-      ]);
     }
   } else {
     await command("/usr/bin/useradd", [
@@ -506,12 +462,10 @@ function assertReleaseOmitsRetiredArchitecture(manifest) {
   if (!Array.isArray(manifest?.files)) {
     throw new Error("Release manifest lacks its exact file inventory");
   }
-  const retired = new Set(RETIRED_RELEASE_PATHS);
   for (const entry of manifest.files) {
     if (
       typeof entry?.path !== "string"
       || entry.path.split("/").includes("node_modules")
-      || retired.has(entry.path)
       || /(?:^|[/_.-])(?:writer|receiver|curation)(?:$|[/_.-])/u.test(
         entry.path,
       )
@@ -560,64 +514,14 @@ async function retireObsoleteReleases(current) {
       throw new Error(`Privileged run binding is unsafe: ${target}`);
     }
     const binding = JSON.parse(await fs.promises.readFile(target, "utf8"));
-    if (
-      binding?.format !== "pi-workflow-privileged-run-binding"
-      || binding.formatVersion !== 1
-      || binding.productionAdmission !== false
-      || (binding.testAdmission !== "guest"
-        && binding.testAdmission !== "disposable-host")
-      || !/^flow_[a-f0-9]{32}$/u.test(binding.runId)
-      || binding.runId !== entry.slice(0, -".json".length)
-      || typeof binding.workflowId !== "string"
-      || ![
-        "builtin:coding",
-        "builtin:execute-plan",
-        "builtin:goal",
-        "builtin:optimize",
-        "builtin:package-audit",
-        "builtin:research",
-      ].includes(binding.workflowId)
-      || !path.isAbsolute(binding.runDirectory)
-      || path.resolve(binding.runDirectory) !== binding.runDirectory
-      || path.basename(binding.runDirectory) !== binding.runId
-      || !/^(?:0|[1-9][0-9]*)$/u.test(binding.databaseDevice)
-      || !/^[1-9][0-9]*$/u.test(binding.databaseInode)
-      || ![
-        binding.invocationSnapshotHash,
-        binding.projectBindingHash,
-        binding.proposalContextHash,
-      ].every(value =>
-        typeof value === "string"
-        && /^sha256:[a-f0-9]{64}$/u.test(value))
-      || typeof binding.releaseHash !== "string"
-      || !/^sha256:[a-f0-9]{64}$/u.test(binding.releaseHash)
-      || typeof binding.boundAt !== "string"
-      || new Date(binding.boundAt).toISOString() !== binding.boundAt
-      || typeof binding.bindingHash !== "string"
-      || binding.bindingHash !== `sha256:${
-        crypto.createHash("sha256")
-          .update(stableJson({
-            format: binding.format,
-            formatVersion: binding.formatVersion,
-            productionAdmission: binding.productionAdmission,
-            testAdmission: binding.testAdmission,
-            runId: binding.runId,
-            workflowId: binding.workflowId,
-            runDirectory: binding.runDirectory,
-            databaseDevice: binding.databaseDevice,
-            databaseInode: binding.databaseInode,
-            invocationSnapshotHash: binding.invocationSnapshotHash,
-            projectBindingHash: binding.projectBindingHash,
-            proposalContextHash: binding.proposalContextHash,
-            releaseHash: binding.releaseHash,
-            boundAt: binding.boundAt,
-          }))
-          .digest("hex")
-      }`
-    ) {
+    const bindingReleaseHash = retainedPrivilegedRunBindingReleaseHash(
+      binding,
+      entry.slice(0, -".json".length),
+    );
+    if (!bindingReleaseHash) {
       throw new Error(`Privileged run binding is invalid: ${target}`);
     }
-    active.add(binding.releaseHash.slice("sha256:".length));
+    active.add(bindingReleaseHash.slice("sha256:".length));
   }
   const processTable = await command("/usr/bin/ps", [
     "-eo",
@@ -687,7 +591,6 @@ async function removeStaleRegularInstallFiles(root, names, label) {
 
 async function prepareExactFileProjection(input) {
   const expected = new Set(input.expected);
-  const retired = new Set(input.retired);
   for (const entry of await fs.promises.readdir(input.root, {
     withFileTypes: true,
   })) {
@@ -707,11 +610,8 @@ async function prepareExactFileProjection(input) {
     }
     const staging = /^(.*)\.install-[0-9]+$/u.exec(entry.name);
     if (
-      retired.has(entry.name)
-      || (
-        staging
-        && (expected.has(staging[1]) || retired.has(staging[1]))
-      )
+      staging
+      && expected.has(staging[1])
     ) {
       await fs.promises.rm(target);
       continue;

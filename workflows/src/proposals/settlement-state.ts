@@ -5,7 +5,7 @@ import {
 import type { JsonObject, JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 import {
-  PROPOSAL_HANDOFF_POLICY_HASH,
+  PROPOSAL_PHYSICAL_POLICY_HASH,
   PROPOSAL_PROCESS_ROLES,
   PROPOSAL_STATE_RECORD_HASH_DOMAINS,
   assertProposalStatusTransition,
@@ -15,7 +15,7 @@ import {
   createProposalStatusTransition,
   deriveProposalObjectBinding,
   isGitAuthorityProposalPath,
-  normalizeProposalCommandAttempt,
+  normalizeProposalSettlementAttempt,
   normalizeProposalFailure,
   normalizeProposalFinalInspection,
   normalizeProposalObservedInventory,
@@ -28,16 +28,16 @@ import {
   normalizeProposalSelection,
   normalizeProposalSettlement,
   normalizeProposalStatusTransition,
-  normalizeProposalTransitionReservation,
+  normalizeProposalSettlementReservation,
   normalizeProposalVerificationResult,
-} from "./handoff-contract.js";
+} from "./settlement-contract.js";
 import {
   PROPOSAL_FAILURE_CLASSES,
-  PROPOSAL_HANDOFF_FORMAT_VERSION,
-  PROPOSAL_TRANSITION_STATUSES,
-  type AnyProposalTransitionCommand,
-  type ProposalCommandAttempt,
-  type ProposalCommandAttemptResult,
+  PROPOSAL_SETTLEMENT_FORMAT_VERSION,
+  PROPOSAL_SETTLEMENT_STATUSES,
+  type AnyProposalSettlementCommand,
+  type ProposalSettlementCommandAttempt,
+  type ProposalSettlementCommandResult,
   type ProposalCommittedCommand,
   type ProposalFailureClass,
   type ProposalFailureRecord,
@@ -53,11 +53,11 @@ import {
   type ProposalRecoveryRecord,
   type ProposalSelectionObjectBindings,
   type ProposalSelection,
-  type ProposalTransitionReservation,
-  type ProposalTransitionState,
-  type ProposalTransitionStatus,
+  type ProposalSettlementReservation,
+  type ProposalSettlementState,
+  type ProposalSettlementStatus,
   type ProposalVerificationResult,
-} from "./handoff-types.js";
+} from "./settlement-types.js";
 import { createFixedProposalSelection } from "./selection-policy.js";
 
 const STATE_LIMITS = Object.freeze({
@@ -74,9 +74,9 @@ const ATTEMPT_ID = /^attempt_[a-f0-9]{32}$/u;
  * A reduction never mutates its input. Rejected deliveries append only audit
  * evidence; they leave the semantic revision and lifecycle facts unchanged.
  */
-export interface ProposalReductionResult {
-  state: ProposalTransitionState;
-  attempt: ProposalCommandAttemptResult;
+export interface ProposalSettlementReduction {
+  state: ProposalSettlementState;
+  attempt: ProposalSettlementCommandResult;
   replayedAttempt: boolean;
 }
 
@@ -90,11 +90,11 @@ class ProposalReducerRejection extends Error {
   }
 }
 
-export function createProposalTransitionState(
-  input: ProposalTransitionReservation,
-): ProposalTransitionState {
-  const reservation = normalizeProposalTransitionReservation(input);
-  if (reservation.policyHash !== PROPOSAL_HANDOFF_POLICY_HASH) {
+export function createProposalSettlementState(
+  input: ProposalSettlementReservation,
+): ProposalSettlementState {
+  const reservation = normalizeProposalSettlementReservation(input);
+  if (reservation.policyHash !== PROPOSAL_PHYSICAL_POLICY_HASH) {
     throw new TypeError("Proposal reservation uses another policy");
   }
   const initial = createProposalStatusTransition({
@@ -106,8 +106,8 @@ export function createProposalTransitionState(
     transitionedAt: reservation.reservedAt,
   });
   return sealState({
-    format: "pi-workflow-proposal-state-machine",
-    formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
+    format: "pi-workflow-proposal-settlement-state",
+    formatVersion: PROPOSAL_SETTLEMENT_FORMAT_VERSION,
     reservation,
     status: "preparing",
     revision: 0,
@@ -129,12 +129,12 @@ export function createProposalTransitionState(
   });
 }
 
-export function reduceProposalTransition(
-  inputState: ProposalTransitionState,
-  inputAttempt: ProposalCommandAttempt,
-): ProposalReductionResult {
-  const state = normalizeProposalTransitionState(inputState);
-  const delivery = normalizeProposalCommandAttempt(inputAttempt);
+export function reduceProposalSettlement(
+  inputState: ProposalSettlementState,
+  inputAttempt: ProposalSettlementCommandAttempt,
+): ProposalSettlementReduction {
+  const state = normalizeProposalSettlementState(inputState);
+  const delivery = normalizeProposalSettlementAttempt(inputAttempt);
   const command = delivery.command;
 
   const replayed = state.attempts.find(
@@ -201,7 +201,7 @@ export function reduceProposalTransition(
   }
   if (
     command.policyHash !== state.reservation.policyHash
-    || command.policyHash !== PROPOSAL_HANDOFF_POLICY_HASH
+    || command.policyHash !== PROPOSAL_PHYSICAL_POLICY_HASH
   ) {
     return rejectAttempt(
       state,
@@ -267,11 +267,11 @@ export function reduceProposalTransition(
 }
 
 function applyCommand(
-  state: ProposalTransitionState,
-  command: AnyProposalTransitionCommand,
-  delivery: ProposalCommandAttempt,
+  state: ProposalSettlementState,
+  command: AnyProposalSettlementCommand,
+  delivery: ProposalSettlementCommandAttempt,
   nextRevision: number,
-): Omit<ProposalTransitionState, "stateHash" | "revision"> {
+): Omit<ProposalSettlementState, "stateHash" | "revision"> {
   if (state.status === "accepted" || state.status === "rejected") {
     reject("invalid-transition", `Proposal transition is already ${state.status}`);
   }
@@ -334,11 +334,11 @@ function applyCommand(
 }
 
 function recordObject(
-  state: Omit<ProposalTransitionState, "stateHash" | "revision">,
+  state: Omit<ProposalSettlementState, "stateHash" | "revision">,
   input: ProposalPhysicalObjectReceipt,
-  command: AnyProposalTransitionCommand,
+  command: AnyProposalSettlementCommand,
   nextRevision: number,
-): Omit<ProposalTransitionState, "stateHash" | "revision"> {
+): Omit<ProposalSettlementState, "stateHash" | "revision"> {
   const binding = allBindings(state).find(
     entry => entry.objectId === input.objectId,
   );
@@ -368,7 +368,7 @@ function recordObject(
     const current = currentSelectionObjects(state);
     if (
       !current
-      || ![current.candidateObject.objectId, current.finalObject.objectId]
+      || ![current.curatedObject.objectId, current.finalObject.objectId]
         .includes(receipt.objectId)
     ) {
       reject("stale-selection", "Object receipt belongs to a stale selection");
@@ -387,12 +387,12 @@ function recordObject(
 }
 
 function recordInventory(
-  state: Omit<ProposalTransitionState, "stateHash" | "revision">,
+  state: Omit<ProposalSettlementState, "stateHash" | "revision">,
   inventoryInput: unknown,
   protectedInput: unknown,
-  command: AnyProposalTransitionCommand,
+  command: AnyProposalSettlementCommand,
   nextRevision: number,
-): Omit<ProposalTransitionState, "stateHash" | "revision"> {
+): Omit<ProposalSettlementState, "stateHash" | "revision"> {
   requireStatus(state.status, ["proposal-ready"], "observed inventory");
   if (state.inventory || state.protectedSet) {
     reject("duplicate-delivery-conflict", "Proposal inventory already exists");
@@ -432,7 +432,7 @@ function recordInventory(
     protectedSet,
     createdAt: command.issuedAt,
   });
-  const candidateObject = deriveProposalObjectBinding({
+  const curatedObject = deriveProposalObjectBinding({
     transitionId: state.reservation.transitionId,
     role: "C",
     selectionId: selection.selectionId,
@@ -443,7 +443,7 @@ function recordInventory(
     transitionId: state.reservation.transitionId,
     role: "F",
     selectionId: selection.selectionId,
-    sourceObjectId: candidateObject.objectId,
+    sourceObjectId: curatedObject.objectId,
     policyHash: state.reservation.policyHash,
   });
   return transitionStatus({
@@ -453,26 +453,26 @@ function recordInventory(
     selection,
     selectionObjects: {
       selectionId: selection.selectionId,
-      candidateObject,
+      curatedObject,
       finalObject,
     },
   }, "projecting", command, nextRevision);
 }
 
 function recordPublication(
-  state: Omit<ProposalTransitionState, "stateHash" | "revision">,
+  state: Omit<ProposalSettlementState, "stateHash" | "revision">,
   manifestInput: ProposalPublicationManifest,
   receiptInput: ProposalPublicationReceipt,
-): Omit<ProposalTransitionState, "stateHash" | "revision"> {
+): Omit<ProposalSettlementState, "stateHash" | "revision"> {
   requireStatus(state.status, ["projecting"], "proposal publication");
   const selection = requiredCurrentSelection(state);
   const objects = requiredCurrentSelectionObjects(state);
   if (!state.inventory || !state.protectedSet) {
     reject("incomplete-inventory", "Publication requires complete O/H");
   }
-  const candidateReceipt = receiptFor(state, objects.candidateObject.objectId);
-  if (!candidateReceipt || candidateReceipt.role !== "C") {
-    reject("publisher-failure", "Publication candidate C is not receipted");
+  const curatedReceipt = receiptFor(state, objects.curatedObject.objectId);
+  if (!curatedReceipt || curatedReceipt.role !== "C") {
+    reject("publisher-failure", "Curated snapshot C is not receipted");
   }
   if (currentPublication(state)) {
     reject("duplicate-delivery-conflict", "Selection is already published");
@@ -481,7 +481,7 @@ function recordPublication(
     selection,
     inventory: state.inventory,
     protectedSet: state.protectedSet,
-    candidateObject: objects.candidateObject,
+    curatedObject: objects.curatedObject,
     finalObject: objects.finalObject,
   });
   if (
@@ -491,7 +491,7 @@ function recordPublication(
     reject("policy-mismatch", "Publication manifest uses another policy or Q");
   }
   const receipt = normalizeProposalPublicationReceipt(receiptInput, manifest);
-  if (receipt.candidateAuthorityHash !== candidateReceipt.authorityHash) {
+  if (receipt.curatedAuthorityHash !== curatedReceipt.authorityHash) {
     reject("publisher-failure", "Publisher receipt names another C authority");
   }
   if (manifest.createdAt > receipt.completedAt) {
@@ -505,9 +505,9 @@ function recordPublication(
 }
 
 function recordFinalInspection(
-  state: Omit<ProposalTransitionState, "stateHash" | "revision">,
+  state: Omit<ProposalSettlementState, "stateHash" | "revision">,
   input: ProposalFinalInspection,
-): Omit<ProposalTransitionState, "stateHash" | "revision"> {
+): Omit<ProposalSettlementState, "stateHash" | "revision"> {
   requireStatus(state.status, ["projecting"], "final inspection");
   const selection = requiredCurrentSelection(state);
   const objects = requiredCurrentSelectionObjects(state);
@@ -538,9 +538,9 @@ function recordFinalInspection(
 }
 
 function recordVerification(
-  state: Omit<ProposalTransitionState, "stateHash" | "revision">,
+  state: Omit<ProposalSettlementState, "stateHash" | "revision">,
   input: ProposalVerificationResult,
-): Omit<ProposalTransitionState, "stateHash" | "revision"> {
+): Omit<ProposalSettlementState, "stateHash" | "revision"> {
   requireStatus(state.status, ["projecting"], "clean verification");
   const selection = requiredCurrentSelection(state);
   const objects = requiredCurrentSelectionObjects(state);
@@ -568,9 +568,9 @@ function recordVerification(
 }
 
 function recordProcessAbsence(
-  state: Omit<ProposalTransitionState, "stateHash" | "revision">,
+  state: Omit<ProposalSettlementState, "stateHash" | "revision">,
   input: ProposalProcessAbsenceEvidence,
-): Omit<ProposalTransitionState, "stateHash" | "revision"> {
+): Omit<ProposalSettlementState, "stateHash" | "revision"> {
   requireStatus(state.status, ["projecting"], "process-absence evidence");
   const selection = requiredCurrentSelection(state);
   const objects = requiredCurrentSelectionObjects(state);
@@ -595,21 +595,21 @@ function recordProcessAbsence(
 }
 
 function markPhysicalReady(
-  state: Omit<ProposalTransitionState, "stateHash" | "revision">,
-  command: AnyProposalTransitionCommand,
+  state: Omit<ProposalSettlementState, "stateHash" | "revision">,
+  command: AnyProposalSettlementCommand,
   nextRevision: number,
-): Omit<ProposalTransitionState, "stateHash" | "revision"> {
+): Omit<ProposalSettlementState, "stateHash" | "revision"> {
   requireStatus(state.status, ["projecting"], "physical-ready transition");
   assertCurrentPhysicalEvidence(state);
   return transitionStatus(state, "physical-ready", command, nextRevision);
 }
 
 function settle(
-  state: Omit<ProposalTransitionState, "stateHash" | "revision">,
+  state: Omit<ProposalSettlementState, "stateHash" | "revision">,
   settledAt: string,
-  command: AnyProposalTransitionCommand,
+  command: AnyProposalSettlementCommand,
   nextRevision: number,
-): Omit<ProposalTransitionState, "stateHash" | "revision"> {
+): Omit<ProposalSettlementState, "stateHash" | "revision"> {
   requireStatus(state.status, ["physical-ready"], "proposal settlement");
   if (state.settlement) {
     reject("duplicate-delivery-conflict", "Proposal is already settled");
@@ -650,12 +650,12 @@ function settle(
 }
 
 function rejectTransition(
-  state: Omit<ProposalTransitionState, "stateHash" | "revision">,
+  state: Omit<ProposalSettlementState, "stateHash" | "revision">,
   input: ProposalFailureRecord,
-  command: AnyProposalTransitionCommand,
-  delivery: ProposalCommandAttempt,
+  command: AnyProposalSettlementCommand,
+  delivery: ProposalSettlementCommandAttempt,
   nextRevision: number,
-): Omit<ProposalTransitionState, "stateHash" | "revision"> {
+): Omit<ProposalSettlementState, "stateHash" | "revision"> {
   const failure = normalizeProposalFailure(input);
   if (
     failure.transitionId !== state.reservation.transitionId
@@ -675,7 +675,7 @@ function rejectTransition(
 }
 
 function assertCurrentPhysicalEvidence(
-  state: Omit<ProposalTransitionState, "stateHash" | "revision">,
+  state: Omit<ProposalSettlementState, "stateHash" | "revision">,
 ): void {
   requiredCurrentSelection(state);
   requiredCurrentSelectionObjects(state);
@@ -687,7 +687,7 @@ function assertCurrentPhysicalEvidence(
 }
 
 function requiredFinalReceipt(
-  state: Omit<ProposalTransitionState, "stateHash" | "revision">,
+  state: Omit<ProposalSettlementState, "stateHash" | "revision">,
 ): ProposalPhysicalObjectReceipt {
   const objects = requiredCurrentSelectionObjects(state);
   const receipt = receiptFor(state, objects.finalObject.objectId);
@@ -698,7 +698,7 @@ function requiredFinalReceipt(
 }
 
 function requiredPassingInspection(
-  state: Omit<ProposalTransitionState, "stateHash" | "revision">,
+  state: Omit<ProposalSettlementState, "stateHash" | "revision">,
 ): ProposalFinalInspection {
   const inspection = currentFinalInspection(state);
   if (
@@ -714,7 +714,7 @@ function requiredPassingInspection(
 }
 
 function requiredPassingVerification(
-  state: Omit<ProposalTransitionState, "stateHash" | "revision">,
+  state: Omit<ProposalSettlementState, "stateHash" | "revision">,
 ): ProposalVerificationResult {
   const verification = currentVerification(state);
   if (!verification || verification.outcome !== "passed") {
@@ -724,7 +724,7 @@ function requiredPassingVerification(
 }
 
 function requiredCompleteProcessAbsence(
-  state: Omit<ProposalTransitionState, "stateHash" | "revision">,
+  state: Omit<ProposalSettlementState, "stateHash" | "revision">,
 ): ProposalProcessAbsenceEvidence {
   const evidence = currentProcessAbsence(state);
   if (
@@ -793,12 +793,12 @@ function requiredProtectionReasons(
 }
 
 function transitionStatus<T extends Omit<
-  ProposalTransitionState,
+  ProposalSettlementState,
   "stateHash" | "revision"
 >>(
   state: T,
-  to: ProposalTransitionStatus,
-  command: AnyProposalTransitionCommand,
+  to: ProposalSettlementStatus,
+  command: AnyProposalSettlementCommand,
   nextRevision: number,
 ): T {
   if (state.status === to) return state;
@@ -819,8 +819,8 @@ function transitionStatus<T extends Omit<
 }
 
 function requireStatus(
-  status: ProposalTransitionStatus,
-  expected: readonly ProposalTransitionStatus[],
+  status: ProposalSettlementStatus,
+  expected: readonly ProposalSettlementStatus[],
   operation: string,
 ): void {
   if (!expected.includes(status)) {
@@ -839,13 +839,13 @@ function reject(
 }
 
 function currentSelection(
-  state: Pick<ProposalTransitionState, "selection">,
+  state: Pick<ProposalSettlementState, "selection">,
 ): ProposalSelection | undefined {
   return state.selection ?? undefined;
 }
 
 function requiredCurrentSelection(
-  state: Pick<ProposalTransitionState, "selection">,
+  state: Pick<ProposalSettlementState, "selection">,
 ): ProposalSelection {
   const selection = currentSelection(state);
   if (!selection) reject("stale-selection", "Proposal has no current selection");
@@ -853,7 +853,7 @@ function requiredCurrentSelection(
 }
 
 function currentSelectionObjects(
-  state: Pick<ProposalTransitionState, "selectionObjects" | "selection">,
+  state: Pick<ProposalSettlementState, "selectionObjects" | "selection">,
 ): ProposalSelectionObjectBindings | undefined {
   const selection = currentSelection(state);
   return selection && state.selectionObjects?.selectionId
@@ -863,7 +863,7 @@ function currentSelectionObjects(
 }
 
 function requiredCurrentSelectionObjects(
-  state: Pick<ProposalTransitionState, "selectionObjects" | "selection">,
+  state: Pick<ProposalSettlementState, "selectionObjects" | "selection">,
 ): ProposalSelectionObjectBindings {
   const objects = currentSelectionObjects(state);
   if (!objects) {
@@ -874,7 +874,7 @@ function requiredCurrentSelectionObjects(
 
 function currentPublication(
   state: Pick<
-    ProposalTransitionState,
+    ProposalSettlementState,
     "selection" | "publicationManifests" | "publicationReceipts"
   >,
 ): { manifest: ProposalPublicationManifest; receipt: ProposalPublicationReceipt } | undefined {
@@ -892,7 +892,7 @@ function currentPublication(
 
 function requiredCurrentPublication(
   state: Pick<
-    ProposalTransitionState,
+    ProposalSettlementState,
     "selection" | "publicationManifests" | "publicationReceipts"
   >,
 ): { manifest: ProposalPublicationManifest; receipt: ProposalPublicationReceipt } {
@@ -904,7 +904,7 @@ function requiredCurrentPublication(
 }
 
 function currentFinalInspection(
-  state: Pick<ProposalTransitionState, "selection" | "finalInspections">,
+  state: Pick<ProposalSettlementState, "selection" | "finalInspections">,
 ): ProposalFinalInspection | undefined {
   const selection = currentSelection(state);
   return selection
@@ -915,7 +915,7 @@ function currentFinalInspection(
 }
 
 function currentVerification(
-  state: Pick<ProposalTransitionState, "selection" | "verifications">,
+  state: Pick<ProposalSettlementState, "selection" | "verifications">,
 ): ProposalVerificationResult | undefined {
   const selection = currentSelection(state);
   return selection
@@ -927,7 +927,7 @@ function currentVerification(
 
 function currentProcessAbsence(
   state: Pick<
-    ProposalTransitionState,
+    ProposalSettlementState,
     "selection" | "processAbsenceEvidence"
   >,
 ): ProposalProcessAbsenceEvidence | undefined {
@@ -940,7 +940,7 @@ function currentProcessAbsence(
 }
 
 function receiptFor(
-  state: Pick<ProposalTransitionState, "objectReceipts">,
+  state: Pick<ProposalSettlementState, "objectReceipts">,
   objectId: string,
 ): ProposalPhysicalObjectReceipt | undefined {
   return state.objectReceipts.find(entry => entry.objectId === objectId);
@@ -948,7 +948,7 @@ function receiptFor(
 
 function allBindings(
   state: Pick<
-    ProposalTransitionState,
+    ProposalSettlementState,
     "reservation" | "selectionObjects"
   >,
 ): ProposalPhysicalObjectBinding[] {
@@ -957,7 +957,7 @@ function allBindings(
     state.reservation.proposalObject,
     ...(state.selectionObjects
       ? [
-          state.selectionObjects.candidateObject,
+          state.selectionObjects.curatedObject,
           state.selectionObjects.finalObject,
         ]
       : []),
@@ -965,11 +965,11 @@ function allBindings(
 }
 
 function rejectAttempt(
-  state: ProposalTransitionState,
-  delivery: ProposalCommandAttempt,
+  state: ProposalSettlementState,
+  delivery: ProposalSettlementCommandAttempt,
   failureClass: ProposalFailureClass,
   summary: string,
-): ProposalReductionResult {
+): ProposalSettlementReduction {
   const result = createAttemptResult({
     delivery,
     observedRevision: state.revision,
@@ -1015,16 +1015,16 @@ function retryableFailure(failureClass: ProposalFailureClass): boolean {
 }
 
 function createAttemptResult(input: {
-  delivery: ProposalCommandAttempt;
+  delivery: ProposalSettlementCommandAttempt;
   observedRevision: number;
   resultRevision: number;
-  outcome: ProposalCommandAttemptResult["outcome"];
+  outcome: ProposalSettlementCommandResult["outcome"];
   failureClass: ProposalFailureClass | null;
-  status: ProposalTransitionStatus;
-}): ProposalCommandAttemptResult {
+  status: ProposalSettlementStatus;
+}): ProposalSettlementCommandResult {
   const body = {
-    format: "pi-workflow-proposal-command-attempt-result" as const,
-    formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
+    format: "pi-workflow-proposal-settlement-command-result" as const,
+    formatVersion: PROPOSAL_SETTLEMENT_FORMAT_VERSION,
     attemptId: input.delivery.attemptId,
     commandId: input.delivery.command.commandId,
     commandHash: input.delivery.command.commandHash,
@@ -1038,29 +1038,29 @@ function createAttemptResult(input: {
   return deepFreezeJson({
     ...body,
     resultHash: stateRecordHash("command-attempt-result", body),
-  } as unknown as JsonValue) as unknown as ProposalCommandAttemptResult;
+  } as unknown as JsonValue) as unknown as ProposalSettlementCommandResult;
 }
 
 function stateBody(
-  state: ProposalTransitionState,
-): Omit<ProposalTransitionState, "stateHash" | "revision"> {
+  state: ProposalSettlementState,
+): Omit<ProposalSettlementState, "stateHash" | "revision"> {
   const { stateHash: _stateHash, revision: _revision, ...body } = state;
   return structuredClone(body);
 }
 
 function sealState(
-  input: Omit<ProposalTransitionState, "stateHash">,
-): ProposalTransitionState {
+  input: Omit<ProposalSettlementState, "stateHash">,
+): ProposalSettlementState {
   const body = canonicalJsonObject(input, STATE_LIMITS);
   return deepFreezeJson({
     ...body,
     stateHash: stateRecordHash("transition-state", body),
-  }) as unknown as ProposalTransitionState;
+  }) as unknown as ProposalSettlementState;
 }
 
-export function normalizeProposalTransitionState(
+export function normalizeProposalSettlementState(
   input: unknown,
-): ProposalTransitionState {
+): ProposalSettlementState {
   const value = canonicalJsonObject(input, STATE_LIMITS);
   exactKeys(value, [
     "format", "formatVersion", "reservation", "status", "revision",
@@ -1071,13 +1071,13 @@ export function normalizeProposalTransitionState(
     "attempts", "stateHash",
   ], "proposal transition state");
   if (
-    value.format !== "pi-workflow-proposal-state-machine"
-    || value.formatVersion !== PROPOSAL_HANDOFF_FORMAT_VERSION
+    value.format !== "pi-workflow-proposal-settlement-state"
+    || value.formatVersion !== PROPOSAL_SETTLEMENT_FORMAT_VERSION
   ) {
     throw new TypeError("Proposal state machine uses another format");
   }
-  const reservation = normalizeProposalTransitionReservation(value.reservation);
-  if (reservation.policyHash !== PROPOSAL_HANDOFF_POLICY_HASH) {
+  const reservation = normalizeProposalSettlementReservation(value.reservation);
+  if (reservation.policyHash !== PROPOSAL_PHYSICAL_POLICY_HASH) {
     throw new TypeError("Proposal state machine uses another policy");
   }
   if (!isStatus(value.status)) {
@@ -1092,7 +1092,7 @@ export function normalizeProposalTransitionState(
   if (transitions.length === 0) {
     throw new TypeError("Proposal state has no initial transition");
   }
-  let status: ProposalTransitionStatus | null = null;
+  let status: ProposalSettlementStatus | null = null;
   let priorRevision = -1;
   for (const transition of transitions) {
     if (
@@ -1116,7 +1116,7 @@ export function normalizeProposalTransitionState(
     reservation.writableObject,
     reservation.proposalObject,
     ...(selectionObjects
-      ? [selectionObjects.candidateObject, selectionObjects.finalObject]
+      ? [selectionObjects.curatedObject, selectionObjects.finalObject]
       : []),
   ];
   const bindingById = new Map(bindings.map(entry => [entry.objectId, entry]));
@@ -1239,7 +1239,7 @@ export function normalizeProposalTransitionState(
     settlement,
     committedCommands,
     attempts,
-  } as unknown as JsonValue) as unknown as ProposalTransitionState;
+  } as unknown as JsonValue) as unknown as ProposalSettlementState;
   if (result.status === "accepted") assertAcceptedProposalState(result);
   if ((result.status === "accepted") !== Boolean(result.settlement)) {
     throw new TypeError("Proposal accepted status and settlement differ");
@@ -1248,7 +1248,7 @@ export function normalizeProposalTransitionState(
 }
 
 export function assertAcceptedProposalState(
-  state: ProposalTransitionState,
+  state: ProposalSettlementState,
 ): void {
   if (state.status !== "accepted") {
     throw new TypeError("Proposal transition is not accepted");
@@ -1281,12 +1281,12 @@ export function assertAcceptedProposalState(
 }
 
 export function classifyProposalRecovery(input: {
-  state: ProposalTransitionState | null;
+  state: ProposalSettlementState | null;
   physicalObjects: ProposalPhysicalObservation[];
   classifiedAt: string;
 }): ProposalRecoveryRecord {
   const state = input.state
-    ? normalizeProposalTransitionState(input.state)
+    ? normalizeProposalSettlementState(input.state)
     : null;
   const observations = normalizePhysicalObservations(input.physicalObjects);
   const physicalInventoryHash = stateRecordHash(
@@ -1362,7 +1362,7 @@ export function classifyProposalRecovery(input: {
         || receipt.role === "F"
         || receipt.role === "W" && state.status === "preparing"
         || receipt.role === "C"
-          && receipt.objectId === currentObjects?.candidateObject.objectId
+          && receipt.objectId === currentObjects?.curatedObject.objectId
           && state.status === "projecting"
           && !finalExists;
       if (mustExist) unresolved = true;
@@ -1412,12 +1412,12 @@ export function classifyProposalRecovery(input: {
 
 function normalizeSelectionObjectBindings(
   input: unknown,
-  reservation: ProposalTransitionReservation,
+  reservation: ProposalSettlementReservation,
 ): ProposalSelectionObjectBindings | null {
   if (input === null) return null;
   const value = canonicalJsonObject(input, STATE_LIMITS);
     exactKeys(value, [
-      "selectionId", "candidateObject", "finalObject",
+      "selectionId", "curatedObject", "finalObject",
     ], "proposal selection object bindings");
     if (
       typeof value.selectionId !== "string"
@@ -1425,29 +1425,29 @@ function normalizeSelectionObjectBindings(
     ) {
       throw new TypeError("Invalid selection object binding id");
     }
-    const candidateObject = normalizeProposalPhysicalObjectBinding(
-      value.candidateObject,
+    const curatedObject = normalizeProposalPhysicalObjectBinding(
+      value.curatedObject,
     );
     const finalObject = normalizeProposalPhysicalObjectBinding(
       value.finalObject,
     );
     if (
-      candidateObject.transitionId !== reservation.transitionId
-      || candidateObject.role !== "C"
-      || candidateObject.selectionId !== value.selectionId
-      || candidateObject.sourceObjectId !== reservation.source.objectId
+      curatedObject.transitionId !== reservation.transitionId
+      || curatedObject.role !== "C"
+      || curatedObject.selectionId !== value.selectionId
+      || curatedObject.sourceObjectId !== reservation.source.objectId
       || finalObject.transitionId !== reservation.transitionId
       || finalObject.role !== "F"
       || finalObject.selectionId !== value.selectionId
-      || finalObject.sourceObjectId !== candidateObject.objectId
-      || candidateObject.policyHash !== reservation.policyHash
+      || finalObject.sourceObjectId !== curatedObject.objectId
+      || curatedObject.policyHash !== reservation.policyHash
       || finalObject.policyHash !== reservation.policyHash
     ) {
       throw new TypeError("Selection C/F reservation is inconsistent");
     }
   return deepFreezeJson({
     selectionId: value.selectionId,
-    candidateObject,
+    curatedObject,
     finalObject,
   } as unknown as JsonValue) as unknown as ProposalSelectionObjectBindings;
 }
@@ -1475,7 +1475,7 @@ function normalizeCommittedCommands(
 
 function normalizeAttemptResults(
   input: unknown,
-): ProposalCommandAttemptResult[] {
+): ProposalSettlementCommandResult[] {
   if (!Array.isArray(input)) {
     throw new TypeError("Proposal command attempts must be an array");
   }
@@ -1487,8 +1487,8 @@ function normalizeAttemptResults(
       "status", "recordedAt", "resultHash",
     ], "proposal command attempt result");
     if (
-      value.format !== "pi-workflow-proposal-command-attempt-result"
-      || value.formatVersion !== PROPOSAL_HANDOFF_FORMAT_VERSION
+      value.format !== "pi-workflow-proposal-settlement-command-result"
+      || value.formatVersion !== PROPOSAL_SETTLEMENT_FORMAT_VERSION
     ) {
       throw new TypeError("Proposal command attempt result uses another format");
     }
@@ -1524,7 +1524,7 @@ function normalizeAttemptResults(
     if (resultHash !== stateRecordHash("command-attempt-result", body)) {
       throw new TypeError("Proposal command attempt result hash changed");
     }
-    return deepFreezeJson(value) as unknown as ProposalCommandAttemptResult;
+    return deepFreezeJson(value) as unknown as ProposalSettlementCommandResult;
   });
 }
 
@@ -1569,7 +1569,7 @@ function normalizePhysicalObservations(
 }
 
 function recoveryForStatus(
-  status: ProposalTransitionStatus,
+  status: ProposalSettlementStatus,
 ): ProposalRecoveryRecord["classification"] {
   switch (status) {
     case "preparing":
@@ -1679,9 +1679,9 @@ function assertPositiveInteger(
   }
 }
 
-function isStatus(value: unknown): value is ProposalTransitionStatus {
+function isStatus(value: unknown): value is ProposalSettlementStatus {
   return typeof value === "string"
-    && PROPOSAL_TRANSITION_STATUSES.includes(
-      value as ProposalTransitionStatus,
+    && PROPOSAL_SETTLEMENT_STATUSES.includes(
+      value as ProposalSettlementStatus,
     );
 }

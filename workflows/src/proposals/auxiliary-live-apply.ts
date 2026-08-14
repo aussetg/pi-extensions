@@ -1,7 +1,7 @@
 import type {
   ProposalPathState,
   ProposalPublicationManifestEntry,
-} from "./handoff-types.js";
+} from "./settlement-types.js";
 import type { ProposalLiveApplyBackend } from "./live-apply-service.js";
 
 export interface WorkflowAuxiliaryLiveApplyRoute {

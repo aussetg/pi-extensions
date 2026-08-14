@@ -1,9 +1,9 @@
 import type { JsonObject } from "../types.js";
 
 /** Durable JSON shapes for the host-settled proposal lifecycle. */
-export const PROPOSAL_HANDOFF_FORMAT_VERSION = 3 as const;
+export const PROPOSAL_SETTLEMENT_FORMAT_VERSION = 3 as const;
 
-export const PROPOSAL_TRANSITION_STATUSES = Object.freeze([
+export const PROPOSAL_SETTLEMENT_STATUSES = Object.freeze([
   "preparing",
   "proposal-ready",
   "projecting",
@@ -12,8 +12,8 @@ export const PROPOSAL_TRANSITION_STATUSES = Object.freeze([
   "rejected",
 ] as const);
 
-export type ProposalTransitionStatus =
-  (typeof PROPOSAL_TRANSITION_STATUSES)[number];
+export type ProposalSettlementStatus =
+  (typeof PROPOSAL_SETTLEMENT_STATUSES)[number];
 
 export const PROPOSAL_OBJECT_ROLES = Object.freeze([
   "Q",
@@ -112,7 +112,7 @@ export interface ProposalSourceCheckpointReference {
 
 export interface ProposalPhysicalObjectBinding {
   format: "pi-workflow-proposal-object-binding";
-  formatVersion: typeof PROPOSAL_HANDOFF_FORMAT_VERSION;
+  formatVersion: typeof PROPOSAL_SETTLEMENT_FORMAT_VERSION;
   transitionId: string;
   objectId: string;
   storageName: string;
@@ -136,7 +136,7 @@ export interface ProposalPhysicalAuthority {
 
 export interface ProposalPhysicalObjectReceipt {
   format: "pi-workflow-proposal-object-receipt";
-  formatVersion: typeof PROPOSAL_HANDOFF_FORMAT_VERSION;
+  formatVersion: typeof PROPOSAL_SETTLEMENT_FORMAT_VERSION;
   transitionId: string;
   objectId: string;
   role: Exclude<ProposalObjectRole, "Q">;
@@ -149,9 +149,9 @@ export interface ProposalPhysicalObjectReceipt {
   receiptHash: string;
 }
 
-export interface ProposalTransitionReservation {
-  format: "pi-workflow-proposal-transition";
-  formatVersion: typeof PROPOSAL_HANDOFF_FORMAT_VERSION;
+export interface ProposalSettlementReservation {
+  format: "pi-workflow-proposal-settlement-reservation";
+  formatVersion: typeof PROPOSAL_SETTLEMENT_FORMAT_VERSION;
   transitionId: string;
   projectId: string;
   source: ProposalSourceCheckpointReference;
@@ -219,7 +219,7 @@ export interface ProposalObservedChange {
 
 export interface ProposalObservedInventory {
   format: "pi-workflow-proposal-observed-inventory";
-  formatVersion: typeof PROPOSAL_HANDOFF_FORMAT_VERSION;
+  formatVersion: typeof PROPOSAL_SETTLEMENT_FORMAT_VERSION;
   transitionId: string;
   sourceObjectId: string;
   proposalObjectId: string;
@@ -242,7 +242,7 @@ export interface ProposalProtectedChange {
 
 export interface ProposalProtectedSet {
   format: "pi-workflow-proposal-protected-set";
-  formatVersion: typeof PROPOSAL_HANDOFF_FORMAT_VERSION;
+  formatVersion: typeof PROPOSAL_SETTLEMENT_FORMAT_VERSION;
   transitionId: string;
   inventoryHash: string;
   entries: ProposalProtectedChange[];
@@ -252,7 +252,7 @@ export interface ProposalProtectedSet {
 
 export interface ProposalSelection {
   format: "pi-workflow-proposal-selection";
-  formatVersion: typeof PROPOSAL_HANDOFF_FORMAT_VERSION;
+  formatVersion: typeof PROPOSAL_SETTLEMENT_FORMAT_VERSION;
   transitionId: string;
   proposalObjectId: string;
   inventoryHash: string;
@@ -273,12 +273,12 @@ export interface ProposalPublicationManifestEntry {
 
 export interface ProposalPublicationManifest {
   format: "pi-workflow-proposal-publication-manifest";
-  formatVersion: typeof PROPOSAL_HANDOFF_FORMAT_VERSION;
+  formatVersion: typeof PROPOSAL_SETTLEMENT_FORMAT_VERSION;
   transitionId: string;
   selectionId: string;
   sourceObjectId: string;
   proposalObjectId: string;
-  candidateBindingHash: string;
+  curatedBindingHash: string;
   finalBindingHash: string;
   policyHash: string;
   entries: ProposalPublicationManifestEntry[];
@@ -299,13 +299,13 @@ export interface ProposalPublicationEntryReceipt {
 
 export interface ProposalPublicationReceipt {
   format: "pi-workflow-proposal-publication-receipt";
-  formatVersion: typeof PROPOSAL_HANDOFF_FORMAT_VERSION;
+  formatVersion: typeof PROPOSAL_SETTLEMENT_FORMAT_VERSION;
   publicationAttemptId: string;
   transitionId: string;
   selectionId: string;
   manifestHash: string;
   publisherExecutableHash: string;
-  candidateAuthorityHash: string;
+  curatedAuthorityHash: string;
   entries: ProposalPublicationEntryReceipt[];
   synchronized: true;
   publisherAbsent: true;
@@ -316,7 +316,7 @@ export interface ProposalPublicationReceipt {
 
 export interface ProposalFinalInspection {
   format: "pi-workflow-proposal-final-inspection";
-  formatVersion: typeof PROPOSAL_HANDOFF_FORMAT_VERSION;
+  formatVersion: typeof PROPOSAL_SETTLEMENT_FORMAT_VERSION;
   inspectionId: string;
   transitionId: string;
   selectionId: string;
@@ -346,7 +346,7 @@ export interface ProposalVerificationCheck {
 
 export interface ProposalVerificationResult {
   format: "pi-workflow-proposal-verification";
-  formatVersion: typeof PROPOSAL_HANDOFF_FORMAT_VERSION;
+  formatVersion: typeof PROPOSAL_SETTLEMENT_FORMAT_VERSION;
   verificationId: string;
   transitionId: string;
   selectionId: string;
@@ -373,7 +373,7 @@ export interface ProposalProcessAbsenceEntry {
 
 export interface ProposalProcessAbsenceEvidence {
   format: "pi-workflow-proposal-process-absence";
-  formatVersion: typeof PROPOSAL_HANDOFF_FORMAT_VERSION;
+  formatVersion: typeof PROPOSAL_SETTLEMENT_FORMAT_VERSION;
   transitionId: string;
   selectionId: string;
   finalObjectId: string;
@@ -386,7 +386,7 @@ export interface ProposalProcessAbsenceEvidence {
 
 export interface ProposalFailureRecord {
   format: "pi-workflow-proposal-failure";
-  formatVersion: typeof PROPOSAL_HANDOFF_FORMAT_VERSION;
+  formatVersion: typeof PROPOSAL_SETTLEMENT_FORMAT_VERSION;
   failureId: string;
   transitionId: string;
   attemptId: string;
@@ -400,7 +400,7 @@ export interface ProposalFailureRecord {
 
 export interface ProposalSettlementRecord {
   format: "pi-workflow-proposal-settlement";
-  formatVersion: typeof PROPOSAL_HANDOFF_FORMAT_VERSION;
+  formatVersion: typeof PROPOSAL_SETTLEMENT_FORMAT_VERSION;
   settlementId: string;
   transitionId: string;
   projectId: string;
@@ -432,33 +432,33 @@ export interface ProposalPhysicalObservation {
 
 export interface ProposalRecoveryRecord {
   format: "pi-workflow-proposal-recovery";
-  formatVersion: typeof PROPOSAL_HANDOFF_FORMAT_VERSION;
+  formatVersion: typeof PROPOSAL_SETTLEMENT_FORMAT_VERSION;
   transitionId: string | null;
-  semanticStatus: ProposalTransitionStatus | null;
+  semanticStatus: ProposalSettlementStatus | null;
   semanticRevision: number | null;
   stateHash: string | null;
   physicalInventoryHash: string;
   objectIds: string[];
   classification: ProposalRecoveryClassification;
   failureClass: ProposalFailureClass | null;
-  resumeStatus: ProposalTransitionStatus | null;
+  resumeStatus: ProposalSettlementStatus | null;
   classifiedAt: string;
   recoveryHash: string;
 }
 
 export interface ProposalStatusTransitionRecord {
-  format: "pi-workflow-proposal-status-transition";
-  formatVersion: typeof PROPOSAL_HANDOFF_FORMAT_VERSION;
+  format: "pi-workflow-proposal-settlement-status";
+  formatVersion: typeof PROPOSAL_SETTLEMENT_FORMAT_VERSION;
   transitionId: string;
-  from: ProposalTransitionStatus | null;
-  to: ProposalTransitionStatus;
+  from: ProposalSettlementStatus | null;
+  to: ProposalSettlementStatus;
   causeId: string;
   semanticRevision: number;
   transitionedAt: string;
   transitionHash: string;
 }
 
-export interface ProposalCommandPayloads {
+export interface ProposalSettlementCommandPayloads {
   "record-object": { receipt: ProposalPhysicalObjectReceipt };
   "record-inventory": {
     inventory: ProposalObservedInventory;
@@ -476,39 +476,39 @@ export interface ProposalCommandPayloads {
   reject: { failure: ProposalFailureRecord };
 }
 
-export type ProposalCommandKind = keyof ProposalCommandPayloads;
+export type ProposalSettlementCommandKind = keyof ProposalSettlementCommandPayloads;
 
-export type ProposalTransitionCommand<
-  K extends ProposalCommandKind = ProposalCommandKind,
+export type ProposalSettlementCommand<
+  K extends ProposalSettlementCommandKind = ProposalSettlementCommandKind,
 > = {
-  format: "pi-workflow-proposal-command";
-  formatVersion: typeof PROPOSAL_HANDOFF_FORMAT_VERSION;
+  format: "pi-workflow-proposal-settlement-command";
+  formatVersion: typeof PROPOSAL_SETTLEMENT_FORMAT_VERSION;
   commandId: string;
   transitionId: string;
   expectedRevision: number;
   policyHash: string;
   kind: K;
-  payload: ProposalCommandPayloads[K];
+  payload: ProposalSettlementCommandPayloads[K];
   issuedAt: string;
   commandHash: string;
 };
 
-export type AnyProposalTransitionCommand = {
-  [K in ProposalCommandKind]: ProposalTransitionCommand<K>;
-}[ProposalCommandKind];
+export type AnyProposalSettlementCommand = {
+  [K in ProposalSettlementCommandKind]: ProposalSettlementCommand<K>;
+}[ProposalSettlementCommandKind];
 
-export interface ProposalCommandAttempt {
-  format: "pi-workflow-proposal-command-attempt";
-  formatVersion: typeof PROPOSAL_HANDOFF_FORMAT_VERSION;
+export interface ProposalSettlementCommandAttempt {
+  format: "pi-workflow-proposal-settlement-command-attempt";
+  formatVersion: typeof PROPOSAL_SETTLEMENT_FORMAT_VERSION;
   attemptId: string;
-  command: AnyProposalTransitionCommand;
+  command: AnyProposalSettlementCommand;
   attemptedAt: string;
   attemptHash: string;
 }
 
-export interface ProposalCommandAttemptResult {
-  format: "pi-workflow-proposal-command-attempt-result";
-  formatVersion: typeof PROPOSAL_HANDOFF_FORMAT_VERSION;
+export interface ProposalSettlementCommandResult {
+  format: "pi-workflow-proposal-settlement-command-result";
+  formatVersion: typeof PROPOSAL_SETTLEMENT_FORMAT_VERSION;
   attemptId: string;
   commandId: string;
   commandHash: string;
@@ -516,7 +516,7 @@ export interface ProposalCommandAttemptResult {
   resultRevision: number;
   outcome: "applied" | "duplicate" | "rejected";
   failureClass: ProposalFailureClass | null;
-  status: ProposalTransitionStatus;
+  status: ProposalSettlementStatus;
   recordedAt: string;
   resultHash: string;
 }
@@ -529,15 +529,15 @@ export interface ProposalCommittedCommand {
 
 export interface ProposalSelectionObjectBindings {
   selectionId: string;
-  candidateObject: ProposalPhysicalObjectBinding;
+  curatedObject: ProposalPhysicalObjectBinding;
   finalObject: ProposalPhysicalObjectBinding;
 }
 
-export interface ProposalTransitionState {
-  format: "pi-workflow-proposal-state-machine";
-  formatVersion: typeof PROPOSAL_HANDOFF_FORMAT_VERSION;
-  reservation: ProposalTransitionReservation;
-  status: ProposalTransitionStatus;
+export interface ProposalSettlementState {
+  format: "pi-workflow-proposal-settlement-state";
+  formatVersion: typeof PROPOSAL_SETTLEMENT_FORMAT_VERSION;
+  reservation: ProposalSettlementReservation;
+  status: ProposalSettlementStatus;
   revision: number;
   transitions: ProposalStatusTransitionRecord[];
   objectReceipts: ProposalPhysicalObjectReceipt[];
@@ -553,6 +553,6 @@ export interface ProposalTransitionState {
   failures: ProposalFailureRecord[];
   settlement: ProposalSettlementRecord | null;
   committedCommands: ProposalCommittedCommand[];
-  attempts: ProposalCommandAttemptResult[];
+  attempts: ProposalSettlementCommandResult[];
   stateHash: string;
 }

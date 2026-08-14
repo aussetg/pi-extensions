@@ -27,9 +27,9 @@
 #define PUBLISHER_UID 2000U
 #define PUBLISHER_GID 2000U
 #define PROPOSAL_PATH "/proposal"
-#define CANDIDATE_PATH "/candidate"
+#define CURATED_PATH "/curated"
 #define PROPOSAL_AUTHORITY_PATH "/proposal-authority"
-#define CANDIDATE_AUTHORITY_PATH "/candidate-authority"
+#define CURATED_AUTHORITY_PATH "/curated-authority"
 #define MAXIMUM_ENTRIES 10000U
 #define MAXIMUM_PLAN_BYTES (16U * 1024U * 1024U)
 #define MAXIMUM_FILE_BYTES (UINT64_C(512) * 1024U * 1024U)
@@ -1306,10 +1306,10 @@ static int sync_parent(int parent)
 	return fsync(parent) < 0 ? errno : 0;
 }
 
-static int remove_before(int candidate, struct plan_entry *entry)
+static int remove_before(int curated, struct plan_entry *entry)
 {
 	char *leaf = NULL;
-	const int parent = open_parent(candidate, entry->path, &leaf);
+	const int parent = open_parent(curated, entry->path, &leaf);
 	if (parent < 0)
 		return errno;
 	const int flags = entry->before.kind == STATE_DIRECTORY
@@ -1322,10 +1322,10 @@ static int remove_before(int candidate, struct plan_entry *entry)
 	return result != 0 ? result : close_error;
 }
 
-static int create_directory(int candidate, struct plan_entry *entry)
+static int create_directory(int curated, struct plan_entry *entry)
 {
 	char *leaf = NULL;
-	const int parent = open_parent(candidate, entry->path, &leaf);
+	const int parent = open_parent(curated, entry->path, &leaf);
 	if (parent < 0)
 		return errno;
 	int result = mkdirat(parent, leaf, 0700) < 0 ? errno : 0;
@@ -1348,14 +1348,14 @@ static int create_directory(int candidate, struct plan_entry *entry)
 }
 
 static int copy_regular_file(
-	int proposal, int candidate, struct plan_entry *entry, size_t ordinal)
+	int proposal, int curated, struct plan_entry *entry, size_t ordinal)
 {
 	const int source = open_semantic_path(
 		proposal, entry->path, O_RDONLY);
 	if (source < 0)
 		return errno;
 	char *leaf = NULL;
-	const int parent = open_parent(candidate, entry->path, &leaf);
+	const int parent = open_parent(curated, entry->path, &leaf);
 	if (parent < 0) {
 		const int error = errno;
 		close(source);
@@ -1455,7 +1455,7 @@ static int copy_regular_file(
 }
 
 static int copy_symlink(
-	int proposal, int candidate, struct plan_entry *entry, size_t ordinal)
+	int proposal, int curated, struct plan_entry *entry, size_t ordinal)
 {
 	const int source = open_semantic_path(
 		proposal, entry->path, O_PATH);
@@ -1474,7 +1474,7 @@ static int copy_symlink(
 		target[target_length] = '\0';
 	char *leaf = NULL;
 	const int parent = !result
-		? open_parent(candidate, entry->path, &leaf) : -1;
+		? open_parent(curated, entry->path, &leaf) : -1;
 	if (!result && parent < 0)
 		result = errno;
 	char temporary[96];
@@ -1513,10 +1513,10 @@ static int copy_symlink(
 	return result;
 }
 
-static int set_directory_mode(int candidate, struct plan_entry *entry)
+static int set_directory_mode(int curated, struct plan_entry *entry)
 {
 	const int directory = open_semantic_path(
-		candidate, entry->path, O_RDONLY | O_DIRECTORY);
+		curated, entry->path, O_RDONLY | O_DIRECTORY);
 	if (directory < 0)
 		return errno;
 	int result = fchmod(directory, entry->after.mode) < 0 ? errno : 0;
@@ -1527,14 +1527,14 @@ static int set_directory_mode(int candidate, struct plan_entry *entry)
 }
 
 static int publish_entries(
-	int proposal, int candidate,
+	int proposal, int curated,
 	struct plan_entry *entries, size_t count)
 {
 	for (size_t index = 0; index < count; index++) {
-		failure_action = "preflight-candidate";
+		failure_action = "preflight-curated";
 		failure_entry = index;
 		int result = inspect_state(
-			candidate, entries[index].path,
+			curated, entries[index].path,
 			&entries[index].result);
 		if (!result && !same_expected(
 		    &entries[index].result, &entries[index].before))
@@ -1566,7 +1566,7 @@ static int publish_entries(
 		     entry->before.kind != entry->after.kind)) {
 			failure_action = "remove";
 			failure_entry = (size_t)(entry - entries);
-			const int result = remove_before(candidate, entry);
+			const int result = remove_before(curated, entry);
 			if (result) {
 				free(ordered);
 				return result;
@@ -1580,7 +1580,7 @@ static int publish_entries(
 		    entry->before.kind != STATE_DIRECTORY) {
 			failure_action = "create-directory";
 			failure_entry = (size_t)(entry - entries);
-			const int result = create_directory(candidate, entry);
+			const int result = create_directory(curated, entry);
 			if (result) {
 				free(ordered);
 				return result;
@@ -1594,11 +1594,11 @@ static int publish_entries(
 		if (entry->after.kind == STATE_FILE) {
 			failure_action = "copy-file";
 			result = copy_regular_file(
-				proposal, candidate, entry, index);
+				proposal, curated, entry, index);
 		} else if (entry->after.kind == STATE_SYMLINK) {
 			failure_action = "copy-symlink";
 			result = copy_symlink(
-				proposal, candidate, entry, index);
+				proposal, curated, entry, index);
 		}
 		if (result) {
 			free(ordered);
@@ -1612,7 +1612,7 @@ static int publish_entries(
 			failure_action = "directory-mode";
 			failure_entry = (size_t)(entry - entries);
 			const int result =
-				set_directory_mode(candidate, entry);
+				set_directory_mode(curated, entry);
 			if (result) {
 				free(ordered);
 				return result;
@@ -1625,7 +1625,7 @@ static int publish_entries(
 		failure_action = "verify";
 		failure_entry = index;
 		const int result = inspect_state(
-			candidate, entries[index].path,
+			curated, entries[index].path,
 			&entries[index].result);
 		if (result)
 			return result;
@@ -1677,9 +1677,9 @@ static int write_receipt(
 	const char *transition, const char *selection,
 	const char *attempt, const char *manifest, const char *policy,
 	const char *plan_sha256, const char *proposal_object,
-	const char *candidate_object,
+	const char *curated_object,
 	const struct physical_authority *proposal_authority,
-	const struct physical_authority *candidate_authority,
+	const struct physical_authority *curated_authority,
 	const struct plan_entry *entries, size_t count,
 	uint64_t aggregate)
 {
@@ -1691,14 +1691,14 @@ static int write_receipt(
 		"\"selectionId\":\"%s\",\"publicationAttemptId\":\"%s\","
 		"\"manifestHash\":\"%s\",\"projectionPolicyHash\":\"%s\","
 		"\"planSha256\":\"%s\",\"proposalObjectId\":\"%s\","
-		"\"candidateObjectId\":\"%s\","
+		"\"curatedObjectId\":\"%s\","
 		"\"proposalSubvolumeId\":\"%" PRIu64 "\","
-		"\"candidateSubvolumeId\":\"%" PRIu64 "\","
+		"\"curatedSubvolumeId\":\"%" PRIu64 "\","
 		"\"publisherNamespacePid\":\"%ld\",\"entries\":[",
 		transition, selection, attempt, manifest, policy,
-		plan_sha256, proposal_object, candidate_object,
+		plan_sha256, proposal_object, curated_object,
 		(uint64_t)proposal_authority->subvolume.treeid,
-		(uint64_t)candidate_authority->subvolume.treeid,
+		(uint64_t)curated_authority->subvolume.treeid,
 		(long)getpid());
 	if (prefix_length < 1 ||
 	    (size_t)prefix_length >= sizeof(prefix))
@@ -1905,12 +1905,12 @@ int main(int argc, char **argv)
 		send_failure(errno);
 		return 1;
 	}
-	failure_stage = "candidate-authority";
-	struct physical_authority candidate_authority;
-	const int candidate_physical = inspect_physical(
-		CANDIDATE_AUTHORITY_PATH, false, &argv[14],
-		&candidate_authority);
-	if (candidate_physical < 0) {
+	failure_stage = "curated-authority";
+	struct physical_authority curated_authority;
+	const int curated_physical = inspect_physical(
+		CURATED_AUTHORITY_PATH, false, &argv[14],
+		&curated_authority);
+	if (curated_physical < 0) {
 		error = errno;
 		close(proposal_physical);
 		send_failure(error);
@@ -1918,14 +1918,14 @@ int main(int argc, char **argv)
 	}
 	if (memcmp(
 	    proposal_authority.filesystem_uuid,
-	    candidate_authority.filesystem_uuid,
+	    curated_authority.filesystem_uuid,
 	    BTRFS_FSID_SIZE) != 0 ||
 	    memcmp(
 		    proposal_authority.metadata_uuid,
-		    candidate_authority.metadata_uuid,
+		    curated_authority.metadata_uuid,
 		    BTRFS_FSID_SIZE) != 0) {
 		close(proposal_physical);
-		close(candidate_physical);
+		close(curated_physical);
 		send_failure(EXDEV);
 		return 1;
 	}
@@ -1935,18 +1935,18 @@ int main(int argc, char **argv)
 	if (proposal < 0) {
 		error = errno;
 		close(proposal_physical);
-		close(candidate_physical);
+		close(curated_physical);
 		send_failure(error);
 		return 1;
 	}
-	failure_stage = "candidate-project-view";
-	const int candidate = open_semantic_root(
-		CANDIDATE_PATH, &candidate_authority, false);
-	if (candidate < 0) {
+	failure_stage = "curated-project-view";
+	const int curated = open_semantic_root(
+		CURATED_PATH, &curated_authority, false);
+	if (curated < 0) {
 		error = errno;
 		close(proposal);
 		close(proposal_physical);
-		close(candidate_physical);
+		close(curated_physical);
 		send_failure(error);
 		return 1;
 	}
@@ -1958,29 +1958,29 @@ int main(int argc, char **argv)
 		"\"proposalDevice\":\"%" PRIu64 "\","
 		"\"proposalInode\":\"%" PRIu64 "\","
 		"\"proposalMountId\":\"%" PRIu64 "\","
-		"\"candidateDevice\":\"%" PRIu64 "\","
-		"\"candidateInode\":\"%" PRIu64 "\","
-		"\"candidateMountId\":\"%" PRIu64 "\","
+		"\"curatedDevice\":\"%" PRIu64 "\","
+		"\"curatedInode\":\"%" PRIu64 "\","
+		"\"curatedMountId\":\"%" PRIu64 "\","
 		"\"credentials\":\"all-five-empty\","
 		"\"rootIsolation\":\"private-empty-root\","
 		"\"proposalReadOnly\":true,"
-		"\"candidateReadOnly\":false,"
+		"\"curatedReadOnly\":false,"
 		"\"projectionPolicyHash\":\"%s\"}\n",
 		argv[1], argv[2], (long)getpid(),
 		proposal_authority.device,
 		proposal_authority.inode,
 		proposal_authority.mount_id,
-		candidate_authority.device,
-		candidate_authority.inode,
-		candidate_authority.mount_id,
+		curated_authority.device,
+		curated_authority.inode,
+		curated_authority.mount_id,
 		argv[5]);
 	if (ready_length < 1 ||
 	    (size_t)ready_length >= sizeof(ready) ||
 	    send_packet(ready) != 0) {
 		close(proposal);
-		close(candidate);
+		close(curated);
 		close(proposal_physical);
-		close(candidate_physical);
+		close(curated_physical);
 		return 1;
 	}
 	failure_stage = "release";
@@ -1997,33 +1997,33 @@ int main(int argc, char **argv)
 	if (!error) {
 		failure_stage = "publication";
 		error = publish_entries(
-			proposal, candidate, entries, count);
+			proposal, curated, entries, count);
 	}
 	if (!error) {
 		failure_stage = "receipt";
 		error = write_receipt(
 			argv[1], argv[2], argv[3], argv[4], argv[5],
 			argv[6], argv[7], argv[8],
-			&proposal_authority, &candidate_authority,
+			&proposal_authority, &curated_authority,
 			entries, count, aggregate);
 	}
 	for (size_t index = 0; index < count; index++)
 		free(entries[index].path);
 	free(entries);
 	const int proposal_close_error = close(proposal) < 0 ? errno : 0;
-	const int candidate_close_error = close(candidate) < 0 ? errno : 0;
+	const int curated_close_error = close(curated) < 0 ? errno : 0;
 	const int proposal_physical_close_error =
 		close(proposal_physical) < 0 ? errno : 0;
-	const int candidate_physical_close_error =
-		close(candidate_physical) < 0 ? errno : 0;
+	const int curated_physical_close_error =
+		close(curated_physical) < 0 ? errno : 0;
 	if (!error && proposal_close_error)
 		error = proposal_close_error;
-	if (!error && candidate_close_error)
-		error = candidate_close_error;
+	if (!error && curated_close_error)
+		error = curated_close_error;
 	if (!error && proposal_physical_close_error)
 		error = proposal_physical_close_error;
-	if (!error && candidate_physical_close_error)
-		error = candidate_physical_close_error;
+	if (!error && curated_physical_close_error)
+		error = curated_physical_close_error;
 	if (error) {
 		send_failure(error);
 		return 1;

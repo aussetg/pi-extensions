@@ -23,7 +23,7 @@ import {
 } from "../persistence/run-database.js";
 import type { WorkflowInvocationSnapshot } from "../persistence/workflow-invocation.js";
 import type { JsonSchema, JsonValue } from "../types.js";
-import { WorkflowEffectProductFactory } from "../artifacts/products.js";
+import { WorkflowArtifactStore } from "../artifacts/store.js";
 import { WorkflowLaunchAuthority } from "./launch-authority.js";
 import {
   WorkflowAgentEffectAdapter,
@@ -46,7 +46,7 @@ export interface WorkflowExecutableRuntimeOptions {
   invocation: WorkflowInvocationSnapshot;
   database: WorkflowRunDatabase;
   authority: WorkflowControlAuthorityRegistry;
-  products: WorkflowEffectProductFactory;
+  artifacts: WorkflowArtifactStore;
   launchAuthority: WorkflowLaunchAuthority;
   resources: WorkflowStaticEffectResources;
   agent?: WorkflowAgentEffectExecutor;
@@ -86,7 +86,8 @@ export class WorkflowExecutableRuntime {
       || options.invocation.sourceHash !== options.workflow.sourceHash
       || options.invocation.definitionHash !== options.resources.definitionHash
       || options.database.readRun().staticResourcesHash !== options.resources.hash
-      || options.products.authority !== options.authority
+      || options.artifacts.database !== options.database
+      || options.artifacts.runId !== options.database.readRun().runId
       || options.launchAuthority.authority !== options.authority) {
       throw new Error("Workflow executable runtime authority differs from its run");
     }
@@ -98,10 +99,7 @@ export class WorkflowExecutableRuntime {
     this.activePresentation = undefined;
     const adapters = this.adapters();
     const engine = new WorkflowSemanticEngine(this.options.database, adapters, {
-      structuralValues: new WorkflowStructuralValueCodec(
-        this.options.authority,
-        this.options.products,
-      ),
+      structuralValues: new WorkflowStructuralValueCodec(),
       ...(this.options.replay ? { replay: this.options.replay } : {}),
       ...(this.options.signal ? { signal: this.options.signal } : {}),
       ...(this.options.operationAdmissionLimit !== undefined
@@ -429,7 +427,7 @@ export class WorkflowExecutableRuntime {
   private adapters() {
     const common = {
       database: this.options.database,
-      products: this.options.products,
+      artifacts: this.options.artifacts,
       launchAuthority: this.options.launchAuthority,
       workflow: this.options.workflow,
       resources: this.options.resources,

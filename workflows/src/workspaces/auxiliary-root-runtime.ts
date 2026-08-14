@@ -3,11 +3,11 @@ import path from "node:path";
 import {
   normalizeProposalPhysicalObjectBinding,
   normalizeProposalPhysicalObjectReceipt,
-} from "../proposals/handoff-contract.js";
+} from "../proposals/settlement-contract.js";
 import type {
   ProposalPhysicalObjectBinding,
   ProposalPhysicalObjectReceipt,
-} from "../proposals/handoff-types.js";
+} from "../proposals/settlement-types.js";
 import type {
   WorkflowPrivilegedAuxiliarySourceSnapshot,
 } from "../runtime/privileged-physical-broker.js";

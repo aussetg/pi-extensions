@@ -3,8 +3,8 @@ import { DEFINITION_LIMITS } from "../definition/limits.js";
 import type { JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 import {
-  PROPOSAL_HANDOFF_POLICY_HASH,
-} from "./handoff-contract.js";
+  PROPOSAL_PHYSICAL_POLICY_HASH,
+} from "./settlement-contract.js";
 import { PROPOSAL_SELECTION_POLICY_HASH } from "./selection-policy.js";
 import { PROPOSAL_PROJECTION_POLICY_HASH } from "./projection-policy.js";
 
@@ -34,7 +34,7 @@ export const PROPOSAL_VERIFICATION_LIMITS = deepFreezeJson({
 export const PROPOSAL_VERIFICATION_POLICY = deepFreezeJson({
   format: "pi-workflow-proposal-verification-policy",
   formatVersion: PROPOSAL_VERIFICATION_FORMAT_VERSION,
-  handoffPolicyHash: PROPOSAL_HANDOFF_POLICY_HASH,
+  physicalPolicyHash: PROPOSAL_PHYSICAL_POLICY_HASH,
   selectionPolicyHash: PROPOSAL_SELECTION_POLICY_HASH,
   projectionPolicyHash: PROPOSAL_PROJECTION_POLICY_HASH,
   source: {
@@ -78,7 +78,7 @@ export const PROPOSAL_VERIFICATION_POLICY = deepFreezeJson({
   },
   retention: {
     immutableProposalRetained: true,
-    candidateAndFinalBoundToFixedSelection: true,
+    curatedAndFinalBoundToFixedSelection: true,
     failedVerificationsRetainedByVerificationIdentity: true,
   },
   limits: PROPOSAL_VERIFICATION_LIMITS,

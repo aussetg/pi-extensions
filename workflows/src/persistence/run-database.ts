@@ -85,16 +85,16 @@ import {
   WORKFLOW_RUN_DATABASE_SQL,
 } from "./run-database-schema.js";
 import {
-  PROPOSAL_HANDOFF_FORMAT_VERSION,
-  PROPOSAL_HANDOFF_LIMITS,
-  PROPOSAL_HANDOFF_POLICY_HASH,
+  PROPOSAL_SETTLEMENT_FORMAT_VERSION,
+  PROPOSAL_PHYSICAL_LIMITS,
+  PROPOSAL_PHYSICAL_POLICY_HASH,
   assertProposalPath,
-  normalizeProposalCommandAttempt,
+  normalizeProposalSettlementAttempt,
   normalizeProposalObservedInventory,
   normalizeProposalProtectedSet,
   normalizeProposalRecoveryRecord,
-  normalizeProposalTransitionReservation,
-} from "../proposals/handoff-contract.js";
+  normalizeProposalSettlementReservation,
+} from "../proposals/settlement-contract.js";
 import {
   PROPOSAL_SELECTION_POLICY_HASH,
 } from "../proposals/selection-policy.js";
@@ -125,21 +125,21 @@ import {
 } from "../proposals/live-apply.js";
 import {
   classifyProposalRecovery,
-  createProposalTransitionState,
-  normalizeProposalTransitionState,
-  reduceProposalTransition,
-} from "../proposals/handoff-state-machine.js";
+  createProposalSettlementState,
+  normalizeProposalSettlementState,
+  reduceProposalSettlement,
+} from "../proposals/settlement-state.js";
 import type {
-  ProposalCommandAttempt,
-  ProposalCommandAttemptResult,
+  ProposalSettlementCommandAttempt,
+  ProposalSettlementCommandResult,
   ProposalObservedInventory,
   ProposalPhysicalObjectBinding,
   ProposalPhysicalObservation,
   ProposalProtectedSet,
   ProposalRecoveryRecord,
-  ProposalTransitionReservation,
-  ProposalTransitionState,
-} from "../proposals/handoff-types.js";
+  ProposalSettlementReservation,
+  ProposalSettlementState,
+} from "../proposals/settlement-types.js";
 import type {
   ClaimWorkflowOperationInput,
   CompleteWorkflowCallInput,
@@ -197,8 +197,8 @@ import type {
   WorkflowManagedProjectRecord,
   WorkflowProposalArtifactRecord,
   WorkflowProposalArtifactOrphanRecord,
-  WorkflowProposalCommandApplication,
-  WorkflowProposalCommandInput,
+  WorkflowProposalSettlementMutation,
+  WorkflowProposalSettlementMutationInput,
   WorkflowProposalDatabaseSnapshot,
   WorkflowProposalInventoryArtifactInput,
   WorkflowProposalInventoryArtifacts,
@@ -208,7 +208,7 @@ import type {
   WorkflowProposalSettlementInput,
   WorkflowProposalStartupObservation,
   WorkflowProposalStartupReconciliation,
-  WorkflowProposalTransitionSummary,
+  WorkflowProposalSettlementSummary,
   WorkflowProposalLiveApplicationInput,
   WorkflowProposalLiveApplicationUpdate,
 } from "./run-database-types.js";
@@ -1585,7 +1585,11 @@ export class WorkflowRunDatabaseReader implements Disposable {
         }
         if (call.replay && (call.replay.sourceRunId === runId
           || call.replay.sourceCallKey !== call.callKey
-          || call.replayPolicy === "never")) {
+          || (
+            call.outcome === "success"
+              ? call.replayPolicy === "never"
+              : call.replayPolicy !== "never"
+          ))) {
           throw corrupt(`Workflow scope ${scope.path} has invalid replay evidence at cursor ${index}`);
         }
         if (!call.replay && call.completionAuthority !== "structural-join") {
@@ -2058,6 +2062,17 @@ export class WorkflowRunDatabaseReader implements Disposable {
             ? source.scopeId === edge.childScopeId
             : source.scopeId === edge.parentScopeId
         );
+      const laneMetadataIsValid = edge.kind === "join-evidence"
+        ? Boolean(
+            edge.laneTerminalKey
+            && edge.laneOutcome
+            && child
+            && child.status !== "active"
+            && child.terminalKey === edge.laneTerminalKey
+            && laneOutcome(child.status) === edge.laneOutcome,
+          )
+        : edge.laneTerminalKey === undefined
+          && edge.laneOutcome === undefined;
       const laneTerminalEdge = edge.kind === "sequential"
         && operation
         && (operation.kind === "parallel" || operation.kind === "map")
@@ -2088,6 +2103,7 @@ export class WorkflowRunDatabaseReader implements Disposable {
         || Boolean(edge.targetCheckpointId) !== Boolean(target)
         || !shapeIsValid
         || !referencesAreValid
+        || !laneMetadataIsValid
         || edgeHash !== stableHash({
           format: "pi-workflow-workspace-edge",
           ...body,
@@ -2101,7 +2117,7 @@ export class WorkflowRunDatabaseReader implements Disposable {
           : undefined;
         if (
           !child
-          || child.status !== "completed"
+          || child.status === "active"
           || !childWorkspace
           || childWorkspace.currentCheckpointId
             !== edge.sourceCheckpointId
@@ -2114,7 +2130,7 @@ export class WorkflowRunDatabaseReader implements Disposable {
       if (edge.kind === "join") {
         const childIds = new Set(
           this.listChildScopes(edge.operationId)
-            .filter(scope => scope.status === "completed")
+            .filter(scope => scope.status !== "active")
             .map(scope => scope.scopeId),
         );
         const evidenceIds = new Set(edges
@@ -2184,7 +2200,7 @@ export class WorkflowRunDatabaseReader implements Disposable {
           [handoff.instructionHash, "instruction"],
           [handoff.outputSchemaHash, "output schema"],
           [handoff.finishSchemaHash, "finish schema"],
-          [handoff.evidenceIndexHash, "evidence index"],
+          [handoff.evidenceBoundaryHash, "evidence boundary"],
           [handoff.outputHash, "output"],
           [handoff.handoffHash, "handoff"],
           [handoff.recordHash, "record"],
@@ -2223,6 +2239,22 @@ export class WorkflowRunDatabaseReader implements Disposable {
           `Agent handoff ${handoff.operationId} changed authority`,
         );
       }
+      const evidence = readAgentEvidenceBoundaryIdentity(
+        this.databasePath,
+        handoff.operationId,
+      );
+      if (
+        evidence.hash !== handoff.evidenceBoundaryHash
+        || evidence.instructionHash !== handoff.instructionHash
+        || evidence.outputSchemaHash !== handoff.outputSchemaHash
+        || evidence.finishSchemaHash !== handoff.finishSchemaHash
+        || evidence.outputHash !== handoff.outputHash
+        || evidence.handoffHash !== handoff.handoffHash
+      ) {
+        throw corrupt(
+          `Agent evidence boundary ${handoff.operationId} changed authority`,
+        );
+      }
     }
   }
 
@@ -2251,7 +2283,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       [input.instructionHash, "instruction hash"],
       [input.outputSchemaHash, "output schema hash"],
       [input.finishSchemaHash, "finish schema hash"],
-      [input.evidenceIndexHash, "evidence index hash"],
+      [input.evidenceBoundaryHash, "evidence boundary hash"],
     ] as const) {
       assertHash(value, `agent handoff ${label}`);
     }
@@ -2274,7 +2306,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       instructionHash: input.instructionHash,
       outputSchemaHash: input.outputSchemaHash,
       finishSchemaHash: input.finishSchemaHash,
-      evidenceIndexHash: input.evidenceIndexHash,
+      evidenceBoundaryHash: input.evidenceBoundaryHash,
       checkpointId: input.checkpointId,
       output: structuredClone(input.output),
       outputHash,
@@ -2282,6 +2314,20 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       handoffHash,
       committedAt: input.committedAt,
     };
+    const evidence = readAgentEvidenceBoundaryIdentity(
+      this.databasePath,
+      input.operationId,
+    );
+    if (
+      evidence.hash !== input.evidenceBoundaryHash
+      || evidence.instructionHash !== input.instructionHash
+      || evidence.outputSchemaHash !== input.outputSchemaHash
+      || evidence.finishSchemaHash !== input.finishSchemaHash
+      || evidence.outputHash !== outputHash
+      || evidence.handoffHash !== handoffHash
+    ) {
+      throw state("Agent handoff differs from its evidence boundary");
+    }
     const record: WorkflowAgentHandoffRecord = {
       ...body,
       recordHash: stableHash({
@@ -2331,7 +2377,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
           INSERT INTO agent_handoffs(
             operation_id, run_id, attempt_id, execution_id, tool_call_id,
             instruction_hash, output_schema_hash, finish_schema_hash,
-            evidence_index_hash, checkpoint_id,
+            evidence_boundary_hash, checkpoint_id,
             output_json, output_hash, handoff, handoff_hash, committed_at,
             record_hash
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -2344,7 +2390,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
           record.instructionHash,
           record.outputSchemaHash,
           record.finishSchemaHash,
-          record.evidenceIndexHash,
+          record.evidenceBoundaryHash,
           record.checkpointId,
           json(record.output),
           record.outputHash,
@@ -2731,7 +2777,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
     "runId" | "recordHash"
   > & {
     lineageHash: string;
-    mutationHead: string;
+    generationAnchorHash: string;
     roots: Array<Omit<
       WorkflowWorkspaceGenerationRootRecord,
       "generationId" | "ordinal" | "rootHash"
@@ -2754,7 +2800,10 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
     }
     assertHash(input.authorityHash, "scope workspace authority hash");
     assertHash(input.lineageHash, "scope workspace lineage hash");
-    assertHash(input.mutationHead, "scope workspace mutation head");
+    assertHash(
+      input.generationAnchorHash,
+      "scope workspace generation anchor hash",
+    );
     assertIsoDate(input.createdAt, "scope workspace creation time");
     assertIsoDate(input.updatedAt, "scope workspace update time");
     if (!["mutable", "dormant", "retired"].includes(input.state)) {
@@ -2763,7 +2812,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
     const run = this.readRun();
     const {
       lineageHash,
-      mutationHead,
+      generationAnchorHash,
       roots,
       ...workspaceInput
     } = input;
@@ -2827,7 +2876,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         state: "active",
         authorityHash: record.authorityHash,
         lineageHash,
-        mutationHead,
+        generationAnchorHash,
         createdAt: record.createdAt,
         updatedAt: record.updatedAt,
         roots,
@@ -2895,7 +2944,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
     state: WorkflowWorkspaceGenerationRecord["state"];
     authorityHash: string;
     lineageHash: string;
-    mutationHead: string;
+    generationAnchorHash: string;
     createdAt: string;
     updatedAt: string;
     roots: Array<Omit<
@@ -2923,7 +2972,10 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
     for (const [value, label] of [
       [input.authorityHash, "workspace generation authority hash"],
       [input.lineageHash, "workspace generation lineage hash"],
-      [input.mutationHead, "workspace generation mutation head"],
+      [
+        input.generationAnchorHash,
+        "workspace generation anchor hash",
+      ],
     ] as const) {
       assertHash(value, label);
     }
@@ -2975,7 +3027,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       state: input.state,
       authorityHash: input.authorityHash,
       lineageHash: input.lineageHash,
-      mutationHead: input.mutationHead,
+      generationAnchorHash: input.generationAnchorHash,
       createdAt: input.createdAt,
       updatedAt: input.updatedAt,
     };
@@ -2998,7 +3050,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       INSERT INTO workspace_generations(
         generation_id, run_id, scope_id, object_id, storage_name,
         source_checkpoint_id, state, authority_hash, lineage_hash,
-        mutation_head, created_at, updated_at, record_hash
+        generation_anchor_hash, created_at, updated_at, record_hash
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       record.generationId,
@@ -3010,7 +3062,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       record.state,
       record.authorityHash,
       record.lineageHash,
-      record.mutationHead,
+      record.generationAnchorHash,
       record.createdAt,
       record.updatedAt,
       record.recordHash,
@@ -3370,7 +3422,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
     replacementId: string;
     authorityHash: string;
     lineageHash: string;
-    mutationHead: string;
+    generationAnchorHash: string;
     at: string;
     oldRoots: Array<Omit<
       WorkflowWorkspaceGenerationRootRecord,
@@ -3485,7 +3537,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         state: "staged",
         authorityHash: input.authorityHash,
         lineageHash: input.lineageHash,
-        mutationHead: input.mutationHead,
+        generationAnchorHash: input.generationAnchorHash,
         createdAt: replacement.createdAt,
         updatedAt: input.at,
         roots: input.roots,
@@ -4083,6 +4135,37 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
     ]) {
       if (value) assertIdentifier(value, "workspace edge reference");
     }
+    if (input.kind === "join-evidence") {
+      if (
+        !input.childScopeId
+        || !input.sourceCheckpointId
+        || input.targetCheckpointId
+        || !input.laneTerminalKey
+        || !input.laneOutcome
+      ) {
+        throw new TypeError(
+          "Workspace join-evidence edge requires one terminal lane",
+        );
+      }
+      assertHash(
+        input.laneTerminalKey,
+        "workspace join-evidence terminal key",
+      );
+      if (
+        !new Set(["success", "failure", "cancelled"]).has(
+          input.laneOutcome,
+        )
+      ) {
+        throw new TypeError("Workspace join-evidence outcome is invalid");
+      }
+    } else if (
+      input.laneTerminalKey !== undefined
+      || input.laneOutcome !== undefined
+    ) {
+      throw new TypeError(
+        "Only workspace join-evidence edges bind lane outcomes",
+      );
+    }
     assertIsoDate(input.createdAt, "workspace edge time");
     const run = this.readRun();
     const body = { ...input, runId: run.runId };
@@ -4107,8 +4190,8 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       INSERT INTO workspace_edges(
         edge_id, run_id, kind, operation_id, parent_scope_id,
         child_scope_id, source_checkpoint_id, target_checkpoint_id,
-        created_at, edge_hash
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        lane_terminal_key, lane_outcome, created_at, edge_hash
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       record.edgeId,
       record.runId,
@@ -4118,6 +4201,8 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       record.childScopeId ?? null,
       record.sourceCheckpointId ?? null,
       record.targetCheckpointId ?? null,
+      record.laneTerminalKey ?? null,
+      record.laneOutcome ?? null,
       record.createdAt,
       record.edgeHash,
     );
@@ -5546,13 +5631,16 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         throw state(`Operation ${operation.path} previous call key differs from its scope chain`);
       }
       if (input.outcome === "failure" && input.replayPolicy !== "never") {
-        throw state("Failed calls must execute fresh during cross-run replay");
+        throw state("Failed calls require a never replay policy");
       }
       if (input.replay && (
-        input.outcome !== "success"
-        || input.replayPolicy === "never"
-        || input.replay.sourceRunId === run.runId
+        input.replay.sourceRunId === run.runId
         || input.replay.sourceCallKey !== input.callKey
+        || (
+          input.outcome === "success"
+            ? input.replayPolicy === "never"
+            : input.replayPolicy !== "never"
+        )
       )) {
         throw state("Cross-run replay evidence does not retain an eligible source call key");
       }
@@ -6221,7 +6309,7 @@ export interface CreateWorkflowProposalDatabaseOptions
 
 export interface RegisterWorkflowManagedProjectInput {
   projectId: string;
-  initialSource: ProposalTransitionReservation["source"];
+  initialSource: ProposalSettlementReservation["source"];
   registeredAt: string;
 }
 
@@ -6345,7 +6433,7 @@ export class WorkflowProposalDatabase implements Disposable {
         `).run(
           WORKFLOW_PROPOSAL_DATABASE_FORMAT,
           WORKFLOW_PROPOSAL_DATABASE_FORMAT_VERSION,
-          PROPOSAL_HANDOFF_POLICY_HASH,
+          PROPOSAL_PHYSICAL_POLICY_HASH,
           PROPOSAL_SELECTION_POLICY_HASH,
           PROPOSAL_SETTLEMENT_POLICY_HASH,
           PROPOSAL_LIVE_APPLY_POLICY_HASH,
@@ -6425,7 +6513,7 @@ export class WorkflowProposalDatabase implements Disposable {
       || requiredNumber(result, "checkpointed") !== 0
     ) {
       throw new WorkflowProposalDatabaseStateError(
-        "Proposal database could not checkpoint for handoff",
+        "Proposal database could not checkpoint settlement state",
       );
     }
   }
@@ -6510,17 +6598,17 @@ export class WorkflowProposalDatabase implements Disposable {
     `).all(projectId) as SqlRow[]).map(acceptedLineageFromProposalRow);
   }
 
-  reserveProposalTransition(
-    input: ProposalTransitionReservation,
-  ): ProposalTransitionState {
+  reserveProposalSettlement(
+    input: ProposalSettlementReservation,
+  ): ProposalSettlementState {
     this.assertOpen();
-    const reservation = normalizeProposalTransitionReservation(input);
-    if (reservation.policyHash !== PROPOSAL_HANDOFF_POLICY_HASH) {
+    const reservation = normalizeProposalSettlementReservation(input);
+    if (reservation.policyHash !== PROPOSAL_PHYSICAL_POLICY_HASH) {
       throw proposalState("Proposal reservation uses another policy");
     }
-    const initial = createProposalTransitionState(reservation);
+    const initial = createProposalSettlementState(reservation);
     return this.proposalTransaction(() => {
-      const existing = this.readProposalTransition(reservation.transitionId);
+      const existing = this.readProposalSettlement(reservation.transitionId);
       if (existing) {
         if (stableJson(existing.reservation) !== stableJson(reservation)) {
           throw proposalState(
@@ -6539,7 +6627,7 @@ export class WorkflowProposalDatabase implements Disposable {
       assertReservationSourceIsCurrent(reservation, accepted);
       this.assertProposalMutationLane(accepted);
       const active = this.proposalDatabase.prepare(`
-        SELECT transition_id, status FROM proposal_transitions
+        SELECT transition_id, status FROM proposal_settlement_states
         WHERE project_id = ? AND status IN (
           'preparing', 'proposal-ready', 'projecting', 'physical-ready'
         ) LIMIT 1
@@ -6556,7 +6644,7 @@ export class WorkflowProposalDatabase implements Disposable {
         reservation.reservedAt,
       );
       this.proposalDatabase.prepare(`
-        INSERT INTO proposal_transitions(
+        INSERT INTO proposal_settlement_states(
           transition_id, project_id, status, semantic_revision, policy_hash,
           reservation_hash, reservation_json, state_hash,
           reserved_at, updated_at
@@ -6597,42 +6685,42 @@ export class WorkflowProposalDatabase implements Disposable {
     });
   }
 
-  readProposalTransition(
+  readProposalSettlement(
     transitionId: string,
-  ): ProposalTransitionState | undefined {
+  ): ProposalSettlementState | undefined {
     this.assertOpen();
     assertProposalDatabaseTransitionId(transitionId);
     const row = this.proposalDatabase.prepare(
-      "SELECT * FROM proposal_transitions WHERE transition_id = ?",
+      "SELECT * FROM proposal_settlement_states WHERE transition_id = ?",
     ).get(transitionId) as SqlRow | undefined;
     return row ? this.proposalStateFromRow(row) : undefined;
   }
 
-  listProposalTransitions(options: {
+  listProposalSettlements(options: {
     projectId?: string;
     limit?: number;
-  } = {}): ProposalTransitionState[] {
+  } = {}): ProposalSettlementState[] {
     this.assertOpen();
     const limit = proposalPageLimit(options.limit);
     if (options.projectId) {
       assertProposalDatabaseProjectId(options.projectId);
       return (this.proposalDatabase.prepare(`
-        SELECT * FROM proposal_transitions
+        SELECT * FROM proposal_settlement_states
         WHERE project_id = ?
         ORDER BY reserved_at, transition_id LIMIT ?
       `).all(options.projectId, limit) as SqlRow[])
         .map(row => this.proposalStateFromRow(row));
     }
     return (this.proposalDatabase.prepare(`
-      SELECT * FROM proposal_transitions
+      SELECT * FROM proposal_settlement_states
       ORDER BY reserved_at, transition_id LIMIT ?
     `).all(limit) as SqlRow[]).map(row => this.proposalStateFromRow(row));
   }
 
-  readProposalTransitionSummary(
+  readProposalSettlementSummary(
     transitionId: string,
-  ): WorkflowProposalTransitionSummary | undefined {
-    const state = this.readProposalTransition(transitionId);
+  ): WorkflowProposalSettlementSummary | undefined {
+    const state = this.readProposalSettlement(transitionId);
     if (!state) return undefined;
     return {
       reservation: state.reservation,
@@ -6676,18 +6764,18 @@ export class WorkflowProposalDatabase implements Disposable {
     });
   }
 
-  applyProposalCommand(
-    input: WorkflowProposalCommandInput,
-  ): WorkflowProposalCommandApplication {
+  applyProposalSettlementCommand(
+    input: WorkflowProposalSettlementMutationInput,
+  ): WorkflowProposalSettlementMutation {
     this.assertOpen();
-    const attempt = normalizeProposalCommandAttempt(input.attempt);
+    const attempt = normalizeProposalSettlementAttempt(input.attempt);
     if (attempt.command.kind === "settle") {
       throw proposalState(
         "Proposal settlement requires the atomic settlement boundary",
       );
     }
     return this.proposalTransaction(() => {
-      const current = this.readProposalTransition(
+      const current = this.readProposalSettlement(
         attempt.command.transitionId,
       );
       if (!current) {
@@ -6695,7 +6783,7 @@ export class WorkflowProposalDatabase implements Disposable {
           `Unknown proposal transition ${attempt.command.transitionId}`,
         );
       }
-      const reduced = reduceProposalTransition(current, attempt);
+      const reduced = reduceProposalSettlement(current, attempt);
       if (
         reduced.attempt.outcome === "applied"
         && !reduced.replayedAttempt
@@ -6727,11 +6815,11 @@ export class WorkflowProposalDatabase implements Disposable {
     });
   }
 
-  settleProposalTransition(
+  commitProposalSettlement(
     input: WorkflowProposalSettlementInput,
   ): WorkflowProposalSettlementApplication {
     this.assertOpen();
-    const attempt = normalizeProposalCommandAttempt(input.attempt);
+    const attempt = normalizeProposalSettlementAttempt(input.attempt);
     if (attempt.command.kind !== "settle") {
       throw new TypeError("Atomic proposal settlement requires a settle command");
     }
@@ -6747,7 +6835,7 @@ export class WorkflowProposalDatabase implements Disposable {
       );
     }
     return this.proposalTransaction(() => {
-      const current = this.readProposalTransition(
+      const current = this.readProposalSettlement(
         attempt.command.transitionId,
       );
       if (!current) {
@@ -6781,7 +6869,7 @@ export class WorkflowProposalDatabase implements Disposable {
         current.reservation.transitionId,
       );
       if (existing) {
-        const prior = this.listProposalCommandAttempts(
+        const prior = this.listProposalSettlementCommands(
           current.reservation.transitionId,
           { kind: "settle", limit: 1_024 },
         ).find(entry =>
@@ -6820,7 +6908,7 @@ export class WorkflowProposalDatabase implements Disposable {
       if (!acceptedBefore) {
         throw proposalCorrupt("Proposal settlement lost prior accepted lineage");
       }
-      const reduced = reduceProposalTransition(current, attempt);
+      const reduced = reduceProposalSettlement(current, attempt);
       if (
         reduced.replayedAttempt
         || reduced.attempt.outcome !== "applied"
@@ -6882,7 +6970,7 @@ export class WorkflowProposalDatabase implements Disposable {
         `Successful proposal settlement ${transitionId} differs from its index`,
       );
     }
-    const state = this.readProposalTransition(transitionId);
+    const state = this.readProposalSettlement(transitionId);
     if (
       !state
       || state.status !== "accepted"
@@ -6909,7 +6997,7 @@ export class WorkflowProposalDatabase implements Disposable {
   ): WorkflowProposalLiveApplicationRecord {
     this.assertOpen();
     assertProposalDatabaseTransitionId(input.transitionId);
-    const state = this.readProposalTransition(input.transitionId);
+    const state = this.readProposalSettlement(input.transitionId);
     if (!state || state.status !== "accepted" || !state.settlement) {
       throw proposalState(
         "Live application requires one accepted proposal transition",
@@ -7166,7 +7254,7 @@ export class WorkflowProposalDatabase implements Disposable {
     assertProposalDatabaseTransitionId(transitionId);
     const transition = this.proposalDatabase.prepare(`
       SELECT inventory_artifact_digest
-      FROM proposal_transitions WHERE transition_id = ?
+      FROM proposal_settlement_states WHERE transition_id = ?
     `).get(transitionId) as SqlRow | undefined;
     if (!transition) {
       throw proposalState(`Unknown proposal transition ${transitionId}`);
@@ -7222,26 +7310,27 @@ export class WorkflowProposalDatabase implements Disposable {
     };
   }
 
-  listProposalCommandAttempts(
+  listProposalSettlementCommands(
     transitionId: string,
-    options: { kind?: ProposalCommandAttempt["command"]["kind"]; limit?: number } = {},
-  ): Array<{ attempt: ProposalCommandAttempt; result: ProposalCommandAttemptResult }> {
+    options: { kind?: ProposalSettlementCommandAttempt["command"]["kind"]; limit?: number } = {},
+  ): Array<{ attempt: ProposalSettlementCommandAttempt; result: ProposalSettlementCommandResult }> {
     this.assertOpen();
     assertProposalDatabaseTransitionId(transitionId);
     if (!this.proposalDatabase.prepare(`
-      SELECT 1 AS value FROM proposal_transitions WHERE transition_id = ?
+      SELECT 1 AS value FROM proposal_settlement_states
+      WHERE transition_id = ?
     `).get(transitionId)) {
       throw proposalState(`Unknown proposal transition ${transitionId}`);
     }
     const limit = proposalPageLimit(options.limit);
     const rows = options.kind
       ? this.proposalDatabase.prepare(`
-          SELECT * FROM proposal_command_attempts
+          SELECT * FROM proposal_settlement_commands
           WHERE transition_id = ? AND kind = ?
           ORDER BY ordinal LIMIT ?
         `).all(transitionId, options.kind, limit)
       : this.proposalDatabase.prepare(`
-          SELECT * FROM proposal_command_attempts
+          SELECT * FROM proposal_settlement_commands
           WHERE transition_id = ? ORDER BY ordinal LIMIT ?
         `).all(transitionId, limit);
     return (rows as SqlRow[]).map(proposalCommandAttemptFromRow);
@@ -7260,7 +7349,7 @@ export class WorkflowProposalDatabase implements Disposable {
         }
         return lineage;
       }),
-      transitions: this.readAllProposalTransitions(),
+      settlements: this.readAllProposalSettlements(),
       liveApplications: this.listProposalLiveApplications(),
     };
   }
@@ -7271,7 +7360,7 @@ export class WorkflowProposalDatabase implements Disposable {
   ): WorkflowProposalStartupReconciliation {
     this.assertOpen();
     assertIsoDate(classifiedAt, "proposal startup reconciliation time");
-    const states = this.readAllProposalTransitions();
+    const states = this.readAllProposalSettlements();
     const acceptedLineages = this.listManagedProjects().map(project => {
       const lineage = this.readAcceptedLineage(project.projectId);
       if (!lineage) {
@@ -7284,9 +7373,9 @@ export class WorkflowProposalDatabase implements Disposable {
     const stateById = new Map(
       states.map(state => [state.reservation.transitionId, state]),
     );
-    const groups = new Map<string, WorkflowProposalStartupObservation["transitions"][number]>();
+    const groups = new Map<string, WorkflowProposalStartupObservation["settlements"][number]>();
     const seenObjectIds = new Set<string>();
-    for (const group of observation.transitions) {
+    for (const group of observation.settlements) {
       assertProposalDatabaseTransitionId(group.transitionId);
       if (groups.has(group.transitionId)) {
         throw new TypeError(
@@ -7636,7 +7725,7 @@ export class WorkflowProposalDatabase implements Disposable {
         const current = history[revision]!;
         const transitionId = current.sourceTransitionId;
         const transition = transitionId
-          ? this.readProposalTransition(transitionId)
+          ? this.readProposalSettlement(transitionId)
           : undefined;
         const settlement = transition?.settlement;
         if (!transitionId || !settlement) {
@@ -7662,7 +7751,7 @@ export class WorkflowProposalDatabase implements Disposable {
         }
       }
     }
-    for (const state of this.readAllProposalTransitions()) {
+    for (const state of this.readAllProposalSettlements()) {
       if (state.status === "accepted") {
         const accepted = this.readAcceptedLineage(
           state.reservation.projectId,
@@ -7694,10 +7783,10 @@ export class WorkflowProposalDatabase implements Disposable {
     }
   }
 
-  private proposalStateFromRow(row: SqlRow): ProposalTransitionState {
+  private proposalStateFromRow(row: SqlRow): ProposalSettlementState {
     const transitionId = requiredString(row, "transition_id");
     try {
-      const reservation = normalizeProposalTransitionReservation(
+      const reservation = normalizeProposalSettlementReservation(
         parseProposalRowJson(
           row,
           "reservation_json",
@@ -7756,14 +7845,14 @@ export class WorkflowProposalDatabase implements Disposable {
         SELECT * FROM proposal_settlements WHERE transition_id = ?
       `).get(transitionId) as SqlRow | undefined;
       const attempts = (this.proposalDatabase.prepare(`
-        SELECT * FROM proposal_command_attempts
+        SELECT * FROM proposal_settlement_commands
         WHERE transition_id = ? ORDER BY ordinal
       `).all(transitionId) as SqlRow[]).map(
         attemptRow => proposalCommandAttemptFromRow(attemptRow).result,
       );
-      const state = normalizeProposalTransitionState({
-        format: "pi-workflow-proposal-state-machine",
-        formatVersion: PROPOSAL_HANDOFF_FORMAT_VERSION,
+      const state = normalizeProposalSettlementState({
+        format: "pi-workflow-proposal-settlement-state",
+        formatVersion: PROPOSAL_SETTLEMENT_FORMAT_VERSION,
         reservation,
         status: requiredString(row, "status"),
         revision: requiredNumber(row, "semantic_revision"),
@@ -7815,18 +7904,18 @@ export class WorkflowProposalDatabase implements Disposable {
     }
   }
 
-  private readAllProposalTransitions(): ProposalTransitionState[] {
+  private readAllProposalSettlements(): ProposalSettlementState[] {
     return (this.proposalDatabase.prepare(`
-      SELECT * FROM proposal_transitions
+      SELECT * FROM proposal_settlement_states
       ORDER BY reserved_at, transition_id
     `).all() as SqlRow[]).map(row => this.proposalStateFromRow(row));
   }
 
   private persistProposalReduction(
-    previous: ProposalTransitionState,
-    next: ProposalTransitionState,
-    attempt: ProposalCommandAttempt,
-    result: ProposalCommandAttemptResult,
+    previous: ProposalSettlementState,
+    next: ProposalSettlementState,
+    attempt: ProposalSettlementCommandAttempt,
+    result: ProposalSettlementCommandResult,
     inventoryArtifacts: WorkflowProposalInventoryArtifacts | undefined,
   ): void {
     const transitionId = previous.reservation.transitionId;
@@ -7879,7 +7968,7 @@ export class WorkflowProposalDatabase implements Disposable {
       const objects = next.selectionObjects;
       insertProposalObjectBinding(
         this.proposalDatabase,
-        objects.candidateObject,
+        objects.curatedObject,
         selection.createdAt,
       );
       insertProposalObjectBinding(
@@ -7969,7 +8058,7 @@ export class WorkflowProposalDatabase implements Disposable {
     }
     const ordinal = previous.attempts.length;
     this.proposalDatabase.prepare(`
-      INSERT INTO proposal_command_attempts(
+      INSERT INTO proposal_settlement_commands(
         attempt_id, transition_id, ordinal, command_id, command_hash, kind,
         attempt_json, result_json, outcome, failure_class,
         observed_revision, result_revision, attempted_at
@@ -7993,7 +8082,7 @@ export class WorkflowProposalDatabase implements Disposable {
 
     const currentHead = this.proposalDatabase.prepare(`
       SELECT inventory_artifact_digest, protected_artifact_digest
-      FROM proposal_transitions WHERE transition_id = ?
+      FROM proposal_settlement_states WHERE transition_id = ?
     `).get(transitionId) as SqlRow;
     const inventoryDigest = next.inventory
       ? inventoryArtifacts?.inventory.digest
@@ -8012,7 +8101,7 @@ export class WorkflowProposalDatabase implements Disposable {
       );
     }
     assertOneProposalChange(this.proposalDatabase.prepare(`
-      UPDATE proposal_transitions
+      UPDATE proposal_settlement_states
       SET status = ?, semantic_revision = ?, state_hash = ?,
         inventory_artifact_digest = ?, protected_artifact_digest = ?,
         updated_at = ?
@@ -8033,7 +8122,7 @@ export class WorkflowProposalDatabase implements Disposable {
       this.advanceAcceptedLineage(next);
       this.fault("after-lineage-advance");
     }
-    const stored = this.readProposalTransition(transitionId);
+    const stored = this.readProposalSettlement(transitionId);
     if (!stored || stableJson(stored) !== stableJson(next)) {
       throw proposalCorrupt(
         `Proposal transition ${transitionId} did not persist exact reducer output`,
@@ -8152,8 +8241,8 @@ export class WorkflowProposalDatabase implements Disposable {
   }
 
   private createWorkflowSettlementRecord(input: {
-    previous: ProposalTransitionState;
-    accepted: ProposalTransitionState;
+    previous: ProposalSettlementState;
+    accepted: ProposalSettlementState;
     acceptedBefore: WorkflowAcceptedLineageRecord;
   }): WorkflowProposalWorkflowSettlementRecord {
     const { previous, accepted } = input;
@@ -8179,7 +8268,7 @@ export class WorkflowProposalDatabase implements Disposable {
       : undefined;
     const artifactRow = this.proposalDatabase.prepare(`
       SELECT inventory_artifact_digest, protected_artifact_digest
-      FROM proposal_transitions WHERE transition_id = ?
+      FROM proposal_settlement_states WHERE transition_id = ?
     `).get(accepted.reservation.transitionId) as SqlRow | undefined;
     if (
       !settlement
@@ -8348,7 +8437,7 @@ export class WorkflowProposalDatabase implements Disposable {
       );
     }
     const projectTransitions = new Set(
-      this.listProposalTransitions({ projectId, limit: 1_024 }).map(
+      this.listProposalSettlements({ projectId, limit: 1_024 }).map(
         state => state.reservation.transitionId,
       ),
     );
@@ -8379,22 +8468,22 @@ export class WorkflowProposalDatabase implements Disposable {
       0n,
     );
     const maximumAgeMilliseconds =
-      PROPOSAL_HANDOFF_LIMITS.retention.maximumAgeDays * 86_400_000;
+      PROPOSAL_PHYSICAL_LIMITS.retention.maximumAgeDays * 86_400_000;
     const atMilliseconds = Date.parse(at);
     const tooOld = retained.some(entry =>
       atMilliseconds - Date.parse(entry.createdAt)
         > maximumAgeMilliseconds);
     if (
       proposalCount
-        >= PROPOSAL_HANDOFF_LIMITS.retention.maximumProposalsPerProject
+        >= PROPOSAL_PHYSICAL_LIMITS.retention.maximumProposalsPerProject
       || rejectedFinalCount
-        >= PROPOSAL_HANDOFF_LIMITS.retention
+        >= PROPOSAL_PHYSICAL_LIMITS.retention
           .maximumRejectedFinalsPerProject
       || orphanCount
-        >= PROPOSAL_HANDOFF_LIMITS.retention.maximumOrphansPerProject
+        >= PROPOSAL_PHYSICAL_LIMITS.retention.maximumOrphansPerProject
       || retainedBytes
         >= BigInt(
-          PROPOSAL_HANDOFF_LIMITS.retention.maximumRetainedBytesPerProject,
+          PROPOSAL_PHYSICAL_LIMITS.retention.maximumRetainedBytesPerProject,
         )
       || tooOld
     ) {
@@ -8404,7 +8493,7 @@ export class WorkflowProposalDatabase implements Disposable {
     }
   }
 
-  private advanceAcceptedLineage(state: ProposalTransitionState): void {
+  private advanceAcceptedLineage(state: ProposalSettlementState): void {
     const settlement = state.settlement;
     if (!settlement || state.status !== "accepted") {
       throw proposalCorrupt("Accepted-lineage advance lacks settlement");
@@ -8645,7 +8734,7 @@ export class WorkflowProposalDatabase implements Disposable {
     });
   }
 
-  private assertStoredObjectBindings(state: ProposalTransitionState): void {
+  private assertStoredObjectBindings(state: ProposalSettlementState): void {
     const expected = proposalStateBindings(state);
     const rows = this.proposalDatabase.prepare(`
       SELECT * FROM proposal_object_bindings
@@ -8866,7 +8955,7 @@ export class WorkflowProposalDatabase implements Disposable {
       ).get() as SqlRow | undefined;
     } catch (error) {
       throw new WorkflowProposalDatabaseFormatError(
-        "Refusing database without the proposal-handoff format; rebuild it",
+        "Refusing database without the proposal-settlement format; rebuild it",
         { cause: error },
       );
     }
@@ -8875,7 +8964,7 @@ export class WorkflowProposalDatabase implements Disposable {
       || requiredString(row, "format") !== WORKFLOW_PROPOSAL_DATABASE_FORMAT
       || requiredNumber(row, "format_version")
         !== WORKFLOW_PROPOSAL_DATABASE_FORMAT_VERSION
-      || requiredString(row, "policy_hash") !== PROPOSAL_HANDOFF_POLICY_HASH
+      || requiredString(row, "policy_hash") !== PROPOSAL_PHYSICAL_POLICY_HASH
       || requiredString(row, "selection_policy_hash")
         !== PROPOSAL_SELECTION_POLICY_HASH
       || requiredString(row, "settlement_policy_hash")
@@ -8973,8 +9062,8 @@ function assertProposalDatabasePath(value: string): void {
 }
 
 function normalizeProposalDatabaseSource(
-  input: ProposalTransitionReservation["source"],
-): ProposalTransitionReservation["source"] {
+  input: ProposalSettlementReservation["source"],
+): ProposalSettlementReservation["source"] {
   const value = canonicalJsonValue(input as unknown as JsonValue, {
     maxBytes: 8 * 1024,
     maxDepth: 4,
@@ -9010,12 +9099,12 @@ function normalizeProposalDatabaseSource(
   assertHash(value.acceptedLineageHash, "managed Q lineage hash");
   return deepFreezeJson(
     value as unknown as JsonValue,
-  ) as unknown as ProposalTransitionReservation["source"];
+  ) as unknown as ProposalSettlementReservation["source"];
 }
 
 function createManagedProjectRecord(input: {
   projectId: string;
-  initialSource: ProposalTransitionReservation["source"];
+  initialSource: ProposalSettlementReservation["source"];
   registeredAt: string;
 }): WorkflowManagedProjectRecord {
   const body = {
@@ -9023,7 +9112,7 @@ function createManagedProjectRecord(input: {
     formatVersion: 1 as const,
     projectId: input.projectId,
     initialSource: input.initialSource,
-    policyHash: PROPOSAL_HANDOFF_POLICY_HASH,
+    policyHash: PROPOSAL_PHYSICAL_POLICY_HASH,
     registeredAt: input.registeredAt,
   };
   return deepFreezeJson({
@@ -9056,7 +9145,7 @@ function normalizeManagedProjectRecord(
     || value.formatVersion !== 1
     || typeof value.projectId !== "string"
     || typeof value.registeredAt !== "string"
-    || value.policyHash !== PROPOSAL_HANDOFF_POLICY_HASH
+    || value.policyHash !== PROPOSAL_PHYSICAL_POLICY_HASH
   ) {
     throw proposalCorrupt("Managed project record has another format");
   }
@@ -9065,7 +9154,7 @@ function normalizeManagedProjectRecord(
   const expected = createManagedProjectRecord({
     projectId: value.projectId,
     initialSource: normalizeProposalDatabaseSource(
-      value.initialSource as ProposalTransitionReservation["source"],
+      value.initialSource as ProposalSettlementReservation["source"],
     ),
     registeredAt: value.registeredAt,
   });
@@ -9138,7 +9227,7 @@ function createAcceptedLineageRecord(input: {
     acceptedAuthorityHash: input.acceptedAuthorityHash,
     sourceTransitionId: input.sourceTransitionId,
     settlementHash: input.settlementHash,
-    policyHash: PROPOSAL_HANDOFF_POLICY_HASH,
+    policyHash: PROPOSAL_PHYSICAL_POLICY_HASH,
   });
   return sealAcceptedLineageRecord({
     format: "pi-workflow-accepted-lineage",
@@ -9150,7 +9239,7 @@ function createAcceptedLineageRecord(input: {
     acceptedAuthorityHash: input.acceptedAuthorityHash,
     lineageHash,
     sourceTransitionId: input.sourceTransitionId,
-    policyHash: PROPOSAL_HANDOFF_POLICY_HASH,
+    policyHash: PROPOSAL_PHYSICAL_POLICY_HASH,
     acceptedAt: input.acceptedAt,
   });
 }
@@ -9192,7 +9281,7 @@ function normalizeAcceptedLineageRecord(
     ].sort().join(",")
     || value.format !== "pi-workflow-accepted-lineage"
     || value.formatVersion !== 1
-    || value.policyHash !== PROPOSAL_HANDOFF_POLICY_HASH
+    || value.policyHash !== PROPOSAL_PHYSICAL_POLICY_HASH
   ) {
     throw proposalCorrupt("Accepted lineage record has another format");
   }
@@ -9307,7 +9396,7 @@ function insertAcceptedLineage(
 }
 
 function assertReservationSourceIsCurrent(
-  reservation: ProposalTransitionReservation,
+  reservation: ProposalSettlementReservation,
   accepted: WorkflowAcceptedLineageRecord,
 ): void {
   if (
@@ -9417,14 +9506,14 @@ function proposalStateRecordIdentity(
 }
 
 function proposalStateBindings(
-  state: ProposalTransitionState,
+  state: ProposalSettlementState,
 ): ProposalPhysicalObjectBinding[] {
   return [
     state.reservation.writableObject,
     state.reservation.proposalObject,
     ...(state.selectionObjects
       ? [
-          state.selectionObjects.candidateObject,
+          state.selectionObjects.curatedObject,
           state.selectionObjects.finalObject,
         ]
       : []),
@@ -9432,8 +9521,8 @@ function proposalStateBindings(
 }
 
 function assertProposalStateAppendOnly(
-  previous: ProposalTransitionState,
-  next: ProposalTransitionState,
+  previous: ProposalSettlementState,
+  next: ProposalSettlementState,
 ): void {
   if (
     proposalJson(previous.reservation) !== proposalJson(next.reservation)
@@ -9644,10 +9733,10 @@ function proposalInventoryIndexFromRow(
 }
 
 function proposalCommandAttemptFromRow(row: SqlRow): {
-  attempt: ProposalCommandAttempt;
-  result: ProposalCommandAttemptResult;
+  attempt: ProposalSettlementCommandAttempt;
+  result: ProposalSettlementCommandResult;
 } {
-  const attempt = normalizeProposalCommandAttempt(parseProposalRowJson(
+  const attempt = normalizeProposalSettlementAttempt(parseProposalRowJson(
     row,
     "attempt_json",
     "proposal command attempt",
@@ -9656,7 +9745,7 @@ function proposalCommandAttemptFromRow(row: SqlRow): {
     row,
     "result_json",
     "proposal command result",
-  ) as unknown as ProposalCommandAttemptResult;
+  ) as unknown as ProposalSettlementCommandResult;
   if (
     attempt.attemptId !== requiredString(row, "attempt_id")
     || attempt.command.transitionId !== requiredString(row, "transition_id")
@@ -9768,7 +9857,7 @@ function proposalRetentionFromRow(
 }
 
 function createProposalRetentionRecords(input: {
-  states: ProposalTransitionState[];
+  states: ProposalSettlementState[];
   recoveries: ProposalRecoveryRecord[];
   acceptedLineages: WorkflowAcceptedLineageRecord[];
   acceptedRecoveries: WorkflowProposalAcceptedObjectRecovery[];
@@ -9776,7 +9865,7 @@ function createProposalRetentionRecords(input: {
     string,
     WorkflowProposalAcceptedObjectObservation
   >;
-  groups: Map<string, WorkflowProposalStartupObservation["transitions"][number]>;
+  groups: Map<string, WorkflowProposalStartupObservation["settlements"][number]>;
   orphanedObjects: ProposalPhysicalObservation[];
   accountingByObject: Map<string, WorkflowProposalPhysicalAccounting>;
   classifiedAt: string;
@@ -9945,7 +10034,7 @@ function createProposalRetentionRecord(input: {
 }
 
 function proposalObjectCreatedAt(
-  state: ProposalTransitionState,
+  state: ProposalSettlementState,
   objectId: string,
 ): string {
   return state.objectReceipts.find(entry =>
@@ -10769,7 +10858,7 @@ function agentHandoffFromRow(row: SqlRow): WorkflowAgentHandoffRecord {
     instructionHash: requiredString(row, "instruction_hash"),
     outputSchemaHash: requiredString(row, "output_schema_hash"),
     finishSchemaHash: requiredString(row, "finish_schema_hash"),
-    evidenceIndexHash: requiredString(row, "evidence_index_hash"),
+    evidenceBoundaryHash: requiredString(row, "evidence_boundary_hash"),
     checkpointId: requiredString(row, "checkpoint_id"),
     output: jsonColumnRequired<JsonObject>(row, "output_json"),
     outputHash: requiredString(row, "output_hash"),
@@ -10874,7 +10963,10 @@ function workspaceGenerationFromRow(
       WorkflowWorkspaceGenerationRecord["state"],
     authorityHash: requiredString(row, "authority_hash"),
     lineageHash: requiredString(row, "lineage_hash"),
-    mutationHead: requiredString(row, "mutation_head"),
+    generationAnchorHash: requiredString(
+      row,
+      "generation_anchor_hash",
+    ),
     createdAt: requiredString(row, "created_at"),
     updatedAt: requiredString(row, "updated_at"),
     recordHash: requiredString(row, "record_hash"),
@@ -11068,6 +11160,22 @@ function workspaceEdgeFromRow(row: SqlRow): WorkflowWorkspaceEdgeRecord {
             row,
             "target_checkpoint_id",
           )!,
+        }
+      : {}),
+    ...(optionalString(row, "lane_terminal_key")
+      ? {
+          laneTerminalKey: optionalString(
+            row,
+            "lane_terminal_key",
+          )!,
+        }
+      : {}),
+    ...(optionalString(row, "lane_outcome")
+      ? {
+          laneOutcome: optionalString(
+            row,
+            "lane_outcome",
+          ) as WorkflowWorkspaceEdgeRecord["laneOutcome"],
         }
       : {}),
     createdAt: requiredString(row, "created_at"),
@@ -11740,22 +11848,6 @@ function assertAgentProgress(value: AgentProgress): void {
   }
   assertNonNegativeInteger(value.toolCount, "workflow agent tool count");
   assertNonNegativeInteger(value.retries, "workflow agent retry count");
-  assertNonNegativeInteger(
-    value.workspaceChangeCount,
-    "workflow agent workspace change count",
-  );
-  if (!Array.isArray(value.recentWorkspaceChanges)
-    || value.recentWorkspaceChanges.length
-      > AGENT_PROGRESS_LIMITS.recentWorkspacePaths) {
-    throw new TypeError("Invalid workflow agent workspace change list");
-  }
-  for (const pathValue of value.recentWorkspaceChanges) {
-    assertText(
-      pathValue,
-      "workflow agent workspace path",
-      AGENT_PROGRESS_LIMITS.workspacePathScalars,
-    );
-  }
   if (value.resources) {
     canonicalJsonValue(value.resources as unknown as JsonValue, jsonLimits());
   }
@@ -12714,6 +12806,180 @@ function parseCanonicalJson<T extends JsonValue>(source: string, label: string):
   const canonical = canonicalJsonValue(parsed, jsonLimits());
   if (stableJson(canonical) !== source) throw corrupt(`Workflow column ${label} is not canonical JSON`);
   return deepFreezeJson(canonical) as T;
+}
+
+function readAgentEvidenceBoundaryIdentity(
+  databasePath: string,
+  operationId: string,
+): {
+  hash: string;
+  instructionHash: string;
+  outputSchemaHash: string;
+  finishSchemaHash: string;
+  outputHash: string;
+  handoffHash: string;
+} {
+  const target = path.join(
+    path.dirname(path.resolve(databasePath)),
+    "evidence",
+    "agents",
+    operationId,
+    "boundary.json",
+  );
+  let status: fs.Stats;
+  let source: string;
+  try {
+    status = fs.lstatSync(target);
+    if (
+      !status.isFile()
+      || status.isSymbolicLink()
+      || status.size < 2
+      || status.size > 16 * 1024 * 1024
+    ) {
+      throw new Error("unsafe file");
+    }
+    source = fs.readFileSync(target, "utf8");
+  } catch (error) {
+    throw corrupt(
+      `Agent evidence boundary ${operationId} is unavailable: ${
+        errorMessage(error)
+      }`,
+    );
+  }
+  let value: Record<string, unknown>;
+  try {
+    value = JSON.parse(source) as Record<string, unknown>;
+  } catch {
+    throw corrupt(`Agent evidence boundary ${operationId} is invalid JSON`);
+  }
+  const { hash, ...body } = value;
+  const fields = [
+    "instructionHash",
+    "outputSchemaHash",
+    "finishSchemaHash",
+    "outputHash",
+    "handoffHash",
+  ] as const;
+  const files = body.files;
+  if (
+    source !== `${stableJson(value)}\n`
+    || body.format !== "pi-workflow-agent-evidence-boundary"
+    || body.formatVersion !== 1
+    || typeof hash !== "string"
+    || !/^sha256:[a-f0-9]{64}$/u.test(hash)
+    || hash !== stableHash(body)
+    || !Array.isArray(files)
+    || files.length < 11
+    || files.length > 2_048
+    || fields.some(field =>
+      typeof body[field] !== "string"
+      || !/^sha256:[a-f0-9]{64}$/u.test(body[field] as string))
+  ) {
+    throw corrupt(`Agent evidence boundary ${operationId} is invalid`);
+  }
+  const evidenceRoot = path.dirname(target);
+  let previousPath = "";
+  let totalBytes = 0;
+  let noteBytes = 0;
+  const evidencePaths = new Set<string>();
+  for (const entry of files) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw corrupt(`Agent evidence boundary ${operationId} has invalid files`);
+    }
+    const file = entry as Record<string, unknown>;
+    if (
+      Object.keys(file).sort().join(",") !== "bytes,hash,path"
+      || typeof file.path !== "string"
+      || !file.path
+      || path.isAbsolute(file.path)
+      || file.path.split("/").some(component =>
+        !component || component === "." || component === "..")
+      || file.path <= previousPath
+      || file.path === "boundary.json"
+      || file.path === "incoming"
+      || file.path.startsWith("incoming/")
+      || typeof file.bytes !== "number"
+      || !Number.isSafeInteger(file.bytes)
+      || file.bytes < 0
+      || file.bytes > (
+        file.path.startsWith("current/notes/")
+          ? 16 * 1024 * 1024
+          : 64 * 1024 * 1024
+      )
+      || typeof file.hash !== "string"
+      || !/^sha256:[a-f0-9]{64}$/u.test(file.hash)
+    ) {
+      throw corrupt(`Agent evidence boundary ${operationId} has invalid files`);
+    }
+    previousPath = file.path;
+    evidencePaths.add(file.path);
+    totalBytes += file.bytes;
+    if (file.path.startsWith("current/notes/")) {
+      noteBytes += file.bytes;
+    }
+    if (
+      totalBytes > 192 * 1024 * 1024
+      || noteBytes > 64 * 1024 * 1024
+    ) {
+      throw corrupt(
+        `Agent evidence boundary ${operationId} exceeds its byte bound`,
+      );
+    }
+    const filePath = path.resolve(evidenceRoot, ...file.path.split("/"));
+    if (!filePath.startsWith(`${evidenceRoot}${path.sep}`)) {
+      throw corrupt(`Agent evidence boundary ${operationId} escapes storage`);
+    }
+    let fileStatus: fs.Stats;
+    let bytes: Buffer;
+    try {
+      fileStatus = fs.lstatSync(filePath);
+      bytes = fs.readFileSync(filePath);
+    } catch (error) {
+      throw corrupt(
+        `Agent evidence boundary ${operationId} lost ${file.path}: ${
+          errorMessage(error)
+        }`,
+      );
+    }
+    if (
+      !fileStatus.isFile()
+      || fileStatus.isSymbolicLink()
+      || fileStatus.size !== file.bytes
+      || bytes.length !== file.bytes
+      || sha256(bytes) !== file.hash
+    ) {
+      throw corrupt(
+        `Agent evidence boundary ${operationId} changed ${file.path}`,
+      );
+    }
+  }
+  for (const required of [
+    "activities.json",
+    "artifacts/index.json",
+    "checkpoint.json",
+    "current/instruction.md",
+    "current/invocation.json",
+    "handoff.md",
+    "index.json",
+    "resources.json",
+    "result.json",
+    "tools/index.json",
+    "transcript.jsonl",
+  ]) {
+    if (!evidencePaths.has(required)) {
+      throw corrupt(
+        `Agent evidence boundary ${operationId} omits ${required}`,
+      );
+    }
+  }
+  return {
+    hash,
+    instructionHash: body.instructionHash as string,
+    outputSchemaHash: body.outputSchemaHash as string,
+    finishSchemaHash: body.finishSchemaHash as string,
+    outputHash: body.outputHash as string,
+    handoffHash: body.handoffHash as string,
+  };
 }
 
 function jsonLimits() {

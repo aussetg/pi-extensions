@@ -50,7 +50,7 @@ export interface WorkflowProposalPublisherNativeOptions {
 }
 
 interface PublisherViewReceipt {
-  role: "proposal" | "candidate";
+  role: "proposal" | "curated";
   sourceMountId: string;
   viewMountId: string;
   device: string;
@@ -68,13 +68,13 @@ interface PublisherReady {
   proposalDevice: string;
   proposalInode: string;
   proposalMountId: string;
-  candidateDevice: string;
-  candidateInode: string;
-  candidateMountId: string;
+  curatedDevice: string;
+  curatedInode: string;
+  curatedMountId: string;
   credentials: "all-five-empty";
   rootIsolation: "private-empty-root";
   proposalReadOnly: true;
-  candidateReadOnly: false;
+  curatedReadOnly: false;
   projectionPolicyHash: string;
 }
 
@@ -102,7 +102,7 @@ implements ProposalPublisher {
       receipt: Parameters<ProposalPublisher["publish"]>[0]["proposal"]["receipt"];
       path: string;
     };
-    candidate: WorkflowProposalBtrfsObject;
+    curated: WorkflowProposalBtrfsObject;
     auxiliaryRoots?: Parameters<ProposalPublisher["publish"]>[0][
       "auxiliaryRoots"
     ];
@@ -116,8 +116,8 @@ implements ProposalPublisher {
     if (
       input.plan.projectionPolicyHash !== PROPOSAL_PROJECTION_POLICY_HASH
       || input.plan.proposalObjectId !== input.proposal.binding.objectId
-      || input.plan.candidateBindingHash
-        !== input.candidate.binding.bindingHash
+      || input.plan.curatedBindingHash
+        !== input.curated.binding.bindingHash
       || input.proposal.receipt.bindingHash
         !== input.proposal.binding.bindingHash
       || !/^publication_[a-f0-9]{32}$/u.test(
@@ -133,11 +133,11 @@ implements ProposalPublisher {
     ]);
     const objectParent = path.dirname(input.proposal.path);
     if (
-      path.dirname(input.candidate.path) !== objectParent
+      path.dirname(input.curated.path) !== objectParent
       || path.basename(input.proposal.path)
         !== input.proposal.binding.objectId
-      || path.basename(input.candidate.path)
-        !== input.candidate.objectId
+      || path.basename(input.curated.path)
+        !== input.curated.objectId
     ) {
       throw new Error("Publisher objects do not share one exact parent");
     }
@@ -168,7 +168,7 @@ implements ProposalPublisher {
         throw error;
       });
     let proposalView: PublisherViewReceipt | undefined;
-    let candidateView: PublisherViewReceipt | undefined;
+    let curatedView: PublisherViewReceipt | undefined;
     let runnerProcess: ChildProcessWithoutNullStreams | undefined;
     let runnerSettlement:
       | Promise<{ code: number | null; signal: NodeJS.Signals | null }>
@@ -190,19 +190,19 @@ implements ProposalPublisher {
         projectRelative: input.projectRelative ?? ".",
         signal: input.signal,
       });
-      candidateView = await this.createView({
+      curatedView = await this.createView({
         idmap,
-        role: "candidate",
+        role: "curated",
         objectParent,
-        objectId: input.candidate.objectId,
-        authority: input.candidate.authority,
+        objectId: input.curated.objectId,
+        authority: input.curated.authority,
         expectedReadOnly: false,
         projectRelative: input.projectRelative ?? ".",
         signal: input.signal,
       });
       for (const root of input.auxiliaryRoots ?? []) {
         const proposal = root.proposal;
-        const candidate = root.candidate;
+        const curated = root.curated;
         const semanticPath = input.projectRelative === "."
           || input.projectRelative === undefined
           ? root.semanticPath
@@ -223,15 +223,15 @@ implements ProposalPublisher {
         });
         await graftWorkflowProjectView({
           helperPath: idmap.path,
-          role: "candidate",
-          targetRoot: path.join(this.viewParent, "candidate"),
-          targetMountId: candidateView.viewMountId,
+          role: "curated",
+          targetRoot: path.join(this.viewParent, "curated"),
+          targetMountId: curatedView.viewMountId,
           source: {
             semanticPath,
-            objectParent: path.dirname(candidate.path),
-            objectId: candidate.objectId,
+            objectParent: path.dirname(curated.path),
+            objectId: curated.objectId,
             projectRelative: root.projectRelative,
-            inspection: candidate.inspection,
+            inspection: curated.inspection,
           },
           ...(input.signal ? { signal: input.signal } : {}),
         });
@@ -243,7 +243,7 @@ implements ProposalPublisher {
       runnerProcess = spawn(runner.path, [
         unit,
         path.join(this.viewParent, "proposal"),
-        path.join(this.viewParent, "candidate"),
+        path.join(this.viewParent, "curated"),
         publisher.path,
         input.plan.transitionId,
         input.plan.selectionId,
@@ -252,15 +252,15 @@ implements ProposalPublisher {
         PROPOSAL_PROJECTION_POLICY_HASH,
         input.plan.wireSha256,
         input.proposal.binding.objectId,
-        input.candidate.objectId,
+        input.curated.objectId,
         ...publisherAuthorityArguments(input.proposal.receipt.authority),
-        ...publisherAuthorityArguments(input.candidate.authority),
+        ...publisherAuthorityArguments(input.curated.authority),
         proposalView.viewMountId,
         proposalView.device,
         proposalView.inode,
-        candidateView.viewMountId,
-        candidateView.device,
-        candidateView.inode,
+        curatedView.viewMountId,
+        curatedView.device,
+        curatedView.inode,
         String(planStatus.dev),
         String(planStatus.ino),
         String(receiptStatus.dev),
@@ -289,7 +289,7 @@ implements ProposalPublisher {
       const first = await lines.next();
       const ready = parseReady(first, input.plan, {
         proposal: proposalView,
-        candidate: candidateView,
+        curated: curatedView,
       });
       const systemdState = await this.systemd.inspect(unit);
       if (
@@ -378,7 +378,7 @@ implements ProposalPublisher {
         {
           plan: input.plan,
           publicationAttemptId: input.publicationAttemptId,
-          candidate: input.candidate,
+          curated: input.curated,
         },
       );
       if (
@@ -408,12 +408,12 @@ implements ProposalPublisher {
       }
       const detachedMountEvidence = {
         proposal: structuredClone(proposalView),
-        candidate: structuredClone(candidateView),
+        curated: structuredClone(curatedView),
       };
       await this.detachView(idmap, proposalView);
       proposalView = undefined;
-      await this.detachView(idmap, candidateView);
-      candidateView = undefined;
+      await this.detachView(idmap, curatedView);
+      curatedView = undefined;
       const boundaryBody = {
         format: "pi-workflow-publisher-boundary-evidence" as const,
         formatVersion: 1 as const,
@@ -425,8 +425,8 @@ implements ProposalPublisher {
         publisherExecutableHash: publisher.sha256,
         runnerExecutableHash: runner.sha256,
         idmapExecutableHash: idmap.sha256,
-        candidateAuthorityHash:
-          proposalPhysicalAuthorityHash(input.candidate.authority),
+        curatedAuthorityHash:
+          proposalPhysicalAuthorityHash(input.curated.authority),
         planHash: input.plan.planHash,
         planSha256: input.plan.wireSha256,
         nativeReceiptHash: sha256(nativeBytes),
@@ -436,7 +436,7 @@ implements ProposalPublisher {
           detached: detachedMountEvidence,
           namespace: {
             proposal: readyMount(ready, "proposal"),
-            candidate: readyMount(ready, "candidate"),
+            curated: readyMount(ready, "curated"),
           },
           rootIsolation: ready.rootIsolation,
         }),
@@ -476,8 +476,8 @@ implements ProposalPublisher {
         await this.detachView(idmap, proposalView)
           .catch(() => undefined);
       }
-      if (candidateView) {
-        await this.detachView(idmap, candidateView)
+      if (curatedView) {
+        await this.detachView(idmap, curatedView)
           .catch(() => undefined);
       }
       if (!privateRootRemoved) {
@@ -490,7 +490,7 @@ implements ProposalPublisher {
   private async prepareViewParent(): Promise<void> {
     await ensureRootDirectory(this.viewParent, 0o711);
     await ensureRootDirectory(path.join(this.viewParent, "proposal"), 0o700);
-    await ensureRootDirectory(path.join(this.viewParent, "candidate"), 0o700);
+    await ensureRootDirectory(path.join(this.viewParent, "curated"), 0o700);
   }
 
   private async createView(input: {
@@ -647,15 +647,15 @@ function parseReady(
   plan: ProposalProjectionPlan,
   views: {
     proposal: PublisherViewReceipt;
-    candidate: PublisherViewReceipt;
+    curated: PublisherViewReceipt;
   },
 ): PublisherReady {
   const value = parseControlLine(result, "publisher readiness");
   const expected = [
-    "candidateDevice",
-    "candidateInode",
-    "candidateMountId",
-    "candidateReadOnly",
+    "curatedDevice",
+    "curatedInode",
+    "curatedMountId",
+    "curatedReadOnly",
     "credentials",
     "event",
     "namespacePid",
@@ -677,12 +677,12 @@ function parseReady(
     || value.credentials !== "all-five-empty"
     || value.rootIsolation !== "private-empty-root"
     || value.proposalReadOnly !== true
-    || value.candidateReadOnly !== false
+    || value.curatedReadOnly !== false
     || value.projectionPolicyHash !== PROPOSAL_PROJECTION_POLICY_HASH
     || value.proposalDevice !== views.proposal.device
     || value.proposalInode !== views.proposal.inode
-    || value.candidateDevice !== views.candidate.device
-    || value.candidateInode !== views.candidate.inode
+    || value.curatedDevice !== views.curated.device
+    || value.curatedInode !== views.curated.inode
   ) {
     throw new Error(
       `Publisher readiness changed mount or policy authority: ${
@@ -692,7 +692,7 @@ function parseReady(
   }
   for (const field of [
     "proposalMountId",
-    "candidateMountId",
+    "curatedMountId",
   ] as const) {
     decimal(value[field], `publisher ${field}`);
   }
@@ -701,7 +701,7 @@ function parseReady(
 
 function readyMount(
   ready: PublisherReady,
-  role: "proposal" | "candidate",
+  role: "proposal" | "curated",
 ): Record<string, string | boolean> {
   return role === "proposal"
     ? {
@@ -713,10 +713,10 @@ function readyMount(
       }
     : {
         role,
-        device: ready.candidateDevice,
-        inode: ready.candidateInode,
-        mountId: ready.candidateMountId,
-        readOnly: ready.candidateReadOnly,
+        device: ready.curatedDevice,
+        inode: ready.curatedInode,
+        mountId: ready.curatedMountId,
+        readOnly: ready.curatedReadOnly,
       };
 }
 
@@ -878,9 +878,9 @@ async function createPrivatePublisherRoot(target: string): Promise<void> {
       path.join(target, "proposal-authority"),
       0o755,
     );
-    await ensureRootDirectory(path.join(target, "candidate"), 0o755);
+    await ensureRootDirectory(path.join(target, "curated"), 0o755);
     await ensureRootDirectory(
-      path.join(target, "candidate-authority"),
+      path.join(target, "curated-authority"),
       0o755,
     );
     await ensureRootDirectory(path.join(target, "empty"), 0o755);

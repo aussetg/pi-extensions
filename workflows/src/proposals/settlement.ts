@@ -3,8 +3,8 @@ import type { JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
 import {
-  PROPOSAL_HANDOFF_POLICY_HASH,
-} from "./handoff-contract.js";
+  PROPOSAL_PHYSICAL_POLICY_HASH,
+} from "./settlement-contract.js";
 import { PROPOSAL_SELECTION_POLICY_HASH } from "./selection-policy.js";
 import { PROPOSAL_PROJECTION_POLICY_HASH } from "./projection-policy.js";
 import {
@@ -58,7 +58,7 @@ export interface WorkflowProposalAcceptedObjectRecovery {
 }
 
 export interface WorkflowProposalSettlementPolicyHashes {
-  handoff: string;
+  physical: string;
   selection: string;
   projection: string;
   verification: string;
@@ -466,7 +466,7 @@ export function normalizeWorkflowProposalWorkflowSettlement(
 
 function currentSettlementPolicyHashes(): WorkflowProposalSettlementPolicyHashes {
   return {
-    handoff: PROPOSAL_HANDOFF_POLICY_HASH,
+    physical: PROPOSAL_PHYSICAL_POLICY_HASH,
     selection: PROPOSAL_SELECTION_POLICY_HASH,
     projection: PROPOSAL_PROJECTION_POLICY_HASH,
     verification: PROPOSAL_VERIFICATION_POLICY_HASH,

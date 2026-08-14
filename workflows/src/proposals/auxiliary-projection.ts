@@ -1,6 +1,6 @@
 import type {
   ProposalPathState,
-} from "./handoff-types.js";
+} from "./settlement-types.js";
 import {
   BtrfsProposalProjectionInspector,
   projectionObjectView,

@@ -57,12 +57,12 @@ import {
   normalizeProposalObservedInventory,
   normalizeProposalProtectedSet,
   PROPOSAL_PROCESS_ROLES,
-} from "./handoff-contract.js";
+} from "./settlement-contract.js";
 import type {
   ProposalObservedInventory,
   ProposalProtectedSet,
-  ProposalTransitionState,
-} from "./handoff-types.js";
+  ProposalSettlementState,
+} from "./settlement-types.js";
 import {
   BtrfsProposalProjectionInspector,
   type ProposalPublisher,
@@ -158,7 +158,7 @@ implements ProposalCodingPhysicalBoundary {
   }
 
   async prepareMutation(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     signal: AbortSignal;
   }): Promise<void> {
     input.signal.throwIfAborted();
@@ -189,7 +189,7 @@ implements ProposalCodingPhysicalBoundary {
   }
 
   async prepareWorkspace(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     writable: WorkflowProposalBtrfsObject;
     signal: AbortSignal;
   }): Promise<ProposalCodingWorkspaceRuntime> {
@@ -204,7 +204,7 @@ implements ProposalCodingPhysicalBoundary {
   }
 
   async createWorkspace(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     source: WorkflowProposalBtrfsSourceObject;
     signal: AbortSignal;
   }): Promise<WorkflowProposalBtrfsObject> {
@@ -225,7 +225,7 @@ implements ProposalCodingPhysicalBoundary {
   }
 
   async workspaceForScope(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     writable: WorkflowProposalBtrfsObject;
     scopeId: string;
     signal: AbortSignal;
@@ -241,7 +241,7 @@ implements ProposalCodingPhysicalBoundary {
   }
 
   async forkScopes(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     writable: WorkflowProposalBtrfsObject;
     operationId: string;
     parentScopeId: string;
@@ -259,14 +259,18 @@ implements ProposalCodingPhysicalBoundary {
 
   async joinScopes(input: {
     operationId: string;
-    childScopeIds: string[];
+    lanes: Array<{
+      scopeId: string;
+      outcome: "success" | "failure" | "cancelled";
+      terminalKey: string;
+    }>;
     signal: AbortSignal;
   }): Promise<void> {
     await this.workspaceGraph.join(input);
   }
 
   async recoverWorkspaceGraph(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     writable: WorkflowProposalBtrfsObject;
     signal: AbortSignal;
   }): Promise<void> {
@@ -275,7 +279,7 @@ implements ProposalCodingPhysicalBoundary {
   }
 
   async checkpointAgent(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     operationId: string;
     scopeId: string;
     signal: AbortSignal;
@@ -288,7 +292,7 @@ implements ProposalCodingPhysicalBoundary {
   }
 
   async checkpointExperiment(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     operationId: string;
     signal: AbortSignal;
   }): Promise<WorkflowWorkspaceCheckpoint> {
@@ -301,7 +305,7 @@ implements ProposalCodingPhysicalBoundary {
 
   async restoreExperimentCheckpoint(
     value: unknown,
-    _state: ProposalTransitionState,
+    _state: ProposalSettlementState,
     signal: AbortSignal,
   ): Promise<WorkflowWorkspaceCheckpoint> {
     return await this.workspaceGraph.restoreCheckpoint(value, signal);
@@ -309,7 +313,7 @@ implements ProposalCodingPhysicalBoundary {
 
   async experimentCheckpointView(
     checkpointValue: WorkflowWorkspaceCheckpoint,
-    state: ProposalTransitionState,
+    state: ProposalSettlementState,
     signal: AbortSignal,
   ): Promise<{ root: string; cwd: string }> {
     await this.restoreExperimentCheckpoint(
@@ -324,7 +328,7 @@ implements ProposalCodingPhysicalBoundary {
   }
 
   async restoreExperiment(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     reference: WorkflowWorkspaceCheckpoint;
     candidate: WorkflowWorkspaceCheckpoint;
     writePaths: readonly string[];
@@ -366,7 +370,7 @@ implements ProposalCodingPhysicalBoundary {
   }
 
   async capture(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     writable: WorkflowProposalBtrfsObject;
     signal: AbortSignal;
   }) {
@@ -389,7 +393,7 @@ implements ProposalCodingPhysicalBoundary {
   }
 
   async inventory(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     proposal: WorkflowProposalBtrfsObject;
     signal: AbortSignal;
   }) {
@@ -459,7 +463,7 @@ implements ProposalCodingPhysicalBoundary {
   }
 
   private async collectInventoryRoot(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     source: {
       objectId: string;
       path: string;
@@ -610,7 +614,7 @@ implements ProposalCodingPhysicalBoundary {
   }
 
   async projectAndVerify(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     signal: AbortSignal;
   }): Promise<{ review: ProposalSettlementReview }> {
     let state = this.state(input.state.reservation.transitionId);
@@ -811,7 +815,7 @@ implements ProposalCodingPhysicalBoundary {
   }
 
   async settleAndApply(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     signal: AbortSignal;
   }): Promise<ProposalCodingApplicationResult> {
     const selection = input.state.selection;
@@ -947,12 +951,12 @@ implements ProposalCodingPhysicalBoundary {
       objectId: writableObject.objectId,
       roots,
       lineageHash: lineage.lineageHash,
-      mutationHead: writableObject.binding.bindingHash,
+      generationAnchorHash: writableObject.binding.bindingHash,
     };
   }
 
   private async currentProposalWorkspace(input: {
-    state: ProposalTransitionState;
+    state: ProposalSettlementState;
     writable: WorkflowProposalBtrfsObject;
     signal: AbortSignal;
   }): Promise<WorkflowProposalBtrfsObject> {
@@ -1021,7 +1025,7 @@ implements ProposalCodingPhysicalBoundary {
   }
 
   private async proposalWritableFromState(
-    state: ProposalTransitionState,
+    state: ProposalSettlementState,
     signal: AbortSignal,
   ): Promise<WorkflowProposalBtrfsObject> {
     const binding = state.reservation.writableObject;
@@ -1073,7 +1077,7 @@ implements ProposalCodingPhysicalBoundary {
   }
 
   private async restoreProjection(
-    state: ProposalTransitionState,
+    state: ProposalSettlementState,
     selectionId: string,
   ): Promise<ProjectionRuntime | undefined> {
     const selectionObjects = state.selectionObjects?.selectionId === selectionId
@@ -1113,8 +1117,8 @@ implements ProposalCodingPhysicalBoundary {
     return result;
   }
 
-  private state(transitionId: string): ProposalTransitionState {
-    const state = this.options.project.database.readProposalTransition(
+  private state(transitionId: string): ProposalSettlementState {
+    const state = this.options.project.database.readProposalSettlement(
       transitionId,
     );
     if (!state) throw new Error("Proposal transition disappeared");
@@ -1236,7 +1240,7 @@ implements ProposalCodingPhysicalBoundary {
   }
 
   private async retireMutableObjects(
-    state: ProposalTransitionState,
+    state: ProposalSettlementState,
     signal: AbortSignal,
   ): Promise<void> {
     const physical = await (
@@ -1246,7 +1250,7 @@ implements ProposalCodingPhysicalBoundary {
     );
     const selection = state.selectionObjects;
     const objectIds = [
-      selection?.candidateObject.objectId,
+      selection?.curatedObject.objectId,
     ].filter((value): value is string => Boolean(value));
     for (const objectId of objectIds) {
       const objects = this.options.project.storage.objects;
@@ -1307,17 +1311,17 @@ class WorkflowAuxiliaryProposalPublisher implements ProposalPublisher {
         root,
         input.proposal.binding.objectId,
       );
-      const candidate = this.objects.auxiliaryObject(
+      const curated = this.objects.auxiliaryObject(
         root,
-        input.candidate.objectId,
+        input.curated.objectId,
       );
       if (
         !proposal
         || proposal.role !== "P"
         || !proposal.readOnly
-        || !candidate
-        || candidate.role !== "C"
-        || candidate.readOnly
+        || !curated
+        || curated.role !== "C"
+        || curated.readOnly
       ) {
         throw new Error(
           `Auxiliary root ${root.semanticPath} lacks exact P/C authority`,
@@ -1327,7 +1331,7 @@ class WorkflowAuxiliaryProposalPublisher implements ProposalPublisher {
         semanticPath: root.semanticPath,
         projectRelative: root.projectRelative,
         proposal,
-        candidate,
+        curated,
       };
     });
     return await this.delegate.publish({
@@ -1414,8 +1418,8 @@ function prefixedAuxiliaryPath(prefix: string, semanticPath: string): string {
 
 function objectFromPhysical(
   project: WorkflowProposalProjectContext,
-  binding: ProposalTransitionState["reservation"]["proposalObject"],
-  receipt: ProposalTransitionState["objectReceipts"][number],
+  binding: ProposalSettlementState["reservation"]["proposalObject"],
+  receipt: ProposalSettlementState["objectReceipts"][number],
   inspection: WorkflowProposalBtrfsObject["inspection"],
   snapshotIoctlErrno: number,
 ): WorkflowProposalBtrfsObject {
@@ -1610,7 +1614,7 @@ async function storageDirectory(target: string): Promise<string> {
 }
 
 async function removePublisherViews(target: string): Promise<void> {
-  for (const name of ["candidate", "proposal"]) {
+  for (const name of ["curated", "proposal"]) {
     await fs.promises.rmdir(path.join(target, name));
   }
   await fs.promises.rmdir(target);

@@ -211,9 +211,6 @@ function activitySummary(type: string, payload: JsonObject): string {
   }
   if (type === "result-log") return `Result · ${text("message") ?? "logged"}`;
   if (type === "artifact-published") return `Artifact published${text("name") ? ` · ${text("name")}` : ""}`;
-  if (type === "workspace-change") {
-    return `Workspace changed · ${Array.isArray(payload.changedPaths) ? payload.changedPaths.length : 0} paths`;
-  }
   if (type === "provider-retry") return `Provider retry${text("message") ? ` · ${text("message")}` : ""}`;
   if (type === "infrastructure-retry") {
     return `Infrastructure recovery ${payload.failure ?? "?"} · retry in ${payload.delayMs ?? 0}ms`;

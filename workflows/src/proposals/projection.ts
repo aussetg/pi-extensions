@@ -15,7 +15,7 @@ import {
   type WorkflowProposalBtrfsSourceObject,
 } from "../workspaces/btrfs-object-store.js";
 import {
-  PROPOSAL_HANDOFF_POLICY_HASH,
+  PROPOSAL_PHYSICAL_POLICY_HASH,
   assertProposalPath,
   createProposalFinalInspection,
   createProposalPublicationManifest,
@@ -38,7 +38,7 @@ import {
   type ProposalPublicationManifest,
   type ProposalPublicationReceipt,
   type ProposalSelection,
-} from "./handoff-contract.js";
+} from "./settlement-contract.js";
 import { proposalPathStateFromBtrfs } from "./inventory.js";
 import {
   PROPOSAL_PROJECTION_POLICY_HASH,
@@ -67,10 +67,10 @@ export interface ProposalProjectionPlan {
   selectionId: string;
   sourceObjectId: string;
   proposalObjectId: string;
-  candidateBindingHash: string;
+  curatedBindingHash: string;
   finalBindingHash: string;
   manifestHash: string;
-  handoffPolicyHash: string;
+  physicalPolicyHash: string;
   projectionPolicyHash: string;
   entries: ProposalProjectionPlanEntry[];
   aggregateBytes: number;
@@ -103,9 +103,9 @@ export interface ProposalNativePublicationReceipt {
   projectionPolicyHash: string;
   planSha256: string;
   proposalObjectId: string;
-  candidateObjectId: string;
+  curatedObjectId: string;
   proposalSubvolumeId: string;
-  candidateSubvolumeId: string;
+  curatedSubvolumeId: string;
   publisherNamespacePid: string;
   entries: ProposalNativePublicationEntry[];
   aggregateBytesCopied: number;
@@ -125,7 +125,7 @@ export interface ProposalPublisherBoundaryEvidence {
   publisherExecutableHash: string;
   runnerExecutableHash: string;
   idmapExecutableHash: string;
-  candidateAuthorityHash: string;
+  curatedAuthorityHash: string;
   planHash: string;
   planSha256: string;
   nativeReceiptHash: string;
@@ -156,12 +156,12 @@ export interface ProposalPublisher {
       receipt: ProposalPhysicalObjectReceipt;
       path: string;
     };
-    candidate: WorkflowProposalBtrfsObject;
+    curated: WorkflowProposalBtrfsObject;
     auxiliaryRoots?: Array<{
       semanticPath: string;
       projectRelative: string;
       proposal: WorkflowProposalBtrfsObject;
-      candidate: WorkflowProposalBtrfsObject;
+      curated: WorkflowProposalBtrfsObject;
     }>;
     projectRelative?: string;
     evidenceDirectory: string;
@@ -179,7 +179,7 @@ export interface ProposalFinalInspectionEvidence {
   publicationReceiptHash: string;
   sourceObjectId: string;
   proposalObjectId: string;
-  candidateObjectId: string;
+  curatedObjectId: string;
   finalObjectId: string;
   selected: Array<{
     path: string;
@@ -250,13 +250,13 @@ export interface ProposalProjectionInspector {
 /**
  * Builds the exact native publisher plan from fixed host selection. This
  * function independently checks structural closure, selected-state support,
- * and all handoff bindings.
+ * and all physical-policy bindings.
  */
 export function createProposalProjectionPlan(input: {
   selection: ProposalSelection;
   inventory: ProposalObservedInventory;
   protectedSet: ProposalProtectedSet;
-  candidateObject: ProposalPhysicalObjectBinding;
+  curatedObject: ProposalPhysicalObjectBinding;
   finalObject: ProposalPhysicalObjectBinding;
   sourceObjectId: string;
   createdAt: string;
@@ -274,15 +274,15 @@ export function createProposalProjectionPlan(input: {
     inventory,
     protectedSet,
   });
-  const candidate = normalizeProposalPhysicalObjectBinding(
-    input.candidateObject,
+  const curated = normalizeProposalPhysicalObjectBinding(
+    input.curatedObject,
   );
   const final = normalizeProposalPhysicalObjectBinding(input.finalObject);
   const manifest = createProposalPublicationManifest({
     selection,
     inventory,
     protectedSet,
-    candidateObject: candidate,
+    curatedObject: curated,
     finalObject: final,
     sourceObjectId: input.sourceObjectId,
     createdAt: input.createdAt,
@@ -348,10 +348,10 @@ export function createProposalProjectionPlan(input: {
     selectionId: selection.selectionId,
     sourceObjectId: manifest.sourceObjectId,
     proposalObjectId: manifest.proposalObjectId,
-    candidateBindingHash: manifest.candidateBindingHash,
+    curatedBindingHash: manifest.curatedBindingHash,
     finalBindingHash: manifest.finalBindingHash,
     manifestHash: manifest.manifestHash,
-    handoffPolicyHash: PROPOSAL_HANDOFF_POLICY_HASH,
+    physicalPolicyHash: PROPOSAL_PHYSICAL_POLICY_HASH,
     projectionPolicyHash: PROPOSAL_PROJECTION_POLICY_HASH,
     entries,
     aggregateBytes,
@@ -419,7 +419,7 @@ export function normalizeNativePublicationReceipt(
   binding: {
     plan: ProposalProjectionPlan;
     publicationAttemptId: string;
-    candidate: {
+    curated: {
       objectId: string;
       authority: { subvolumeId: string };
     };
@@ -428,8 +428,8 @@ export function normalizeNativePublicationReceipt(
   const value = exactRecord(input, "native publication receipt");
   exactKeys(value, [
     "aggregateBytesCopied",
-    "candidateObjectId",
-    "candidateSubvolumeId",
+    "curatedObjectId",
+    "curatedSubvolumeId",
     "complete",
     "entries",
     "format",
@@ -457,9 +457,9 @@ export function normalizeNativePublicationReceipt(
     || value.projectionPolicyHash !== PROPOSAL_PROJECTION_POLICY_HASH
     || value.planSha256 !== plan.wireSha256
     || value.proposalObjectId !== plan.proposalObjectId
-    || value.candidateObjectId !== binding.candidate.objectId
-    || value.candidateSubvolumeId
-      !== binding.candidate.authority.subvolumeId
+    || value.curatedObjectId !== binding.curated.objectId
+    || value.curatedSubvolumeId
+      !== binding.curated.authority.subvolumeId
     || value.synchronized !== true
     || value.complete !== true
     || value.productionAdmission !== false
@@ -543,7 +543,7 @@ export function publicationReceiptFromExecution(input: {
   publicationAttemptId: string;
   manifest: ProposalPublicationManifest;
   plan: ProposalProjectionPlan;
-  candidate: WorkflowProposalBtrfsObject;
+  curated: WorkflowProposalBtrfsObject;
   execution: ProposalPublisherExecution;
   completedAt: string;
 }): ProposalPublicationReceipt {
@@ -552,7 +552,7 @@ export function publicationReceiptFromExecution(input: {
     input.execution.boundaryEvidence,
     {
       plan: input.plan,
-      candidateAuthorityHash: input.candidate.authorityHash,
+      curatedAuthorityHash: input.curated.authorityHash,
     },
   );
   const native = normalizeNativePublicationReceipt(
@@ -560,7 +560,7 @@ export function publicationReceiptFromExecution(input: {
     {
       plan: input.plan,
       publicationAttemptId: input.publicationAttemptId,
-      candidate: input.candidate,
+      curated: input.curated,
     },
   );
   const entries: Array<
@@ -579,8 +579,8 @@ export function publicationReceiptFromExecution(input: {
     manifest,
     publisherExecutableHash:
       boundary.publisherExecutableHash,
-    candidateAuthorityHash:
-      boundary.candidateAuthorityHash,
+    curatedAuthorityHash:
+      boundary.curatedAuthorityHash,
     entries,
     processEvidenceHash:
       boundary.evidenceHash,
@@ -592,12 +592,12 @@ export function normalizePublisherBoundaryEvidence(
   input: unknown,
   binding?: {
     plan: ProposalProjectionPlan;
-    candidateAuthorityHash: string;
+    curatedAuthorityHash: string;
   },
 ): ProposalPublisherBoundaryEvidence {
   const value = exactRecord(input, "publisher boundary evidence");
   exactKeys(value, [
-    "candidateAuthorityHash",
+    "curatedAuthorityHash",
     "checkedAt",
     "credentialsHash",
     "evidenceHash",
@@ -667,7 +667,7 @@ export function normalizePublisherBoundaryEvidence(
     "publisherExecutableHash",
     "runnerExecutableHash",
     "idmapExecutableHash",
-    "candidateAuthorityHash",
+    "curatedAuthorityHash",
     "planHash",
     "planSha256",
     "nativeReceiptHash",
@@ -694,7 +694,7 @@ export function normalizePublisherBoundaryEvidence(
     || value.selectionId !== binding.plan.selectionId
     || value.planHash !== binding.plan.planHash
     || value.planSha256 !== binding.plan.wireSha256
-    || value.candidateAuthorityHash !== binding.candidateAuthorityHash
+    || value.curatedAuthorityHash !== binding.curatedAuthorityHash
     || value.unit !== projectionUnitName(binding.plan)
   )) {
     throw new ProposalProjectionError(
@@ -810,7 +810,7 @@ export async function inspectProposalProjection(input: {
   boundaryEvidence: ProposalPublisherBoundaryEvidence;
   source: ProposalProjectionObjectView;
   proposal: ProposalProjectionObjectView;
-  candidate: ProposalProjectionObjectView;
+  curated: ProposalProjectionObjectView;
   final: ProposalProjectionObjectView;
   evidencePath: string;
   inspectedAt: string;
@@ -821,7 +821,7 @@ export async function inspectProposalProjection(input: {
     input.boundaryEvidence,
     {
       plan: input.plan,
-      candidateAuthorityHash: input.candidate.receipt.authorityHash,
+      curatedAuthorityHash: input.curated.receipt.authorityHash,
     },
   );
   const manifest = input.plan.entries;
@@ -929,17 +929,17 @@ export async function inspectProposalProjection(input: {
   const sourceRootHash = rootSemanticHash(sourceRoot);
   const finalRootHash = rootSemanticHash(finalRoot);
   const globalTopologySupported = input.final.receipt.readOnly
-    && !input.candidate.receipt.readOnly
+    && !input.curated.receipt.readOnly
     && childSubvolumeCount === 0
     && sourceRootHash === finalRootHash
-    && exactSnapshotLineage(input.source, input.candidate, input.final);
+    && exactSnapshotLineage(input.source, input.curated, input.final);
   const unselectedProposalStateAbsent =
     boundary.writesConfinedToManifest
     && boundary.publisherAbsent
-    && boundary.candidateAuthorityHash
-      === input.publicationReceipt.candidateAuthorityHash
+    && boundary.curatedAuthorityHash
+      === input.publicationReceipt.curatedAuthorityHash
     && boundary.planHash === input.plan.planHash
-    && exactSnapshotLineage(input.source, input.candidate, input.final);
+    && exactSnapshotLineage(input.source, input.curated, input.final);
   const evidenceBody = {
     format: "pi-workflow-projection-final-evidence" as const,
     formatVersion: 1 as const,
@@ -949,7 +949,7 @@ export async function inspectProposalProjection(input: {
     publicationReceiptHash: input.publicationReceipt.receiptHash,
     sourceObjectId: input.source.objectId,
     proposalObjectId: input.proposal.objectId,
-    candidateObjectId: input.candidate.objectId,
+    curatedObjectId: input.curated.objectId,
     finalObjectId: input.final.objectId,
     selected,
     requiredPaths: required,
@@ -986,7 +986,7 @@ export async function inspectProposalProjection(input: {
       finalObjectReceiptHash: input.final.receipt.receiptHash,
       manifestHash: input.plan.manifestHash,
       publicationReceiptHash: input.publicationReceipt.receiptHash,
-      policyHash: PROPOSAL_HANDOFF_POLICY_HASH,
+      policyHash: PROPOSAL_PHYSICAL_POLICY_HASH,
       inspectorExecutableHash: input.inspector.executableHash,
       outcome: passes ? "passed" : "failed",
       selectedStatesMatch,
@@ -1300,11 +1300,11 @@ function objectAuthority(
 
 function exactSnapshotLineage(
   source: ProposalProjectionObjectView,
-  candidate: ProposalProjectionObjectView,
+  curated: ProposalProjectionObjectView,
   final: ProposalProjectionObjectView,
 ): boolean {
   const q = source.receipt.authority;
-  const c = candidate.receipt.authority;
+  const c = curated.receipt.authority;
   const f = final.receipt.authority;
   return q.filesystemUuid === c.filesystemUuid
     && q.filesystemUuid === f.filesystemUuid

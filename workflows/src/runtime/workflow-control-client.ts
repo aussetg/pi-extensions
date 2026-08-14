@@ -23,8 +23,8 @@ import type {
   BtrfsSubvolumeInspection,
 } from "../workspaces/btrfs-native.js";
 import {
-  isProposalNativeWorkflow,
-} from "../proposals/workflow-kinds.js";
+  workflowUsesPrivilegedWorkspace,
+} from "../proposals/workflow-authority.js";
 import {
   deleteWorkflowPrivilegedEvidence,
 } from "./privileged-launch-client.js";
@@ -119,7 +119,9 @@ export class WorkflowControlClient {
     const reader = WorkflowRunDatabaseReader.open(entry.paths.database);
     const proposalNative = (() => {
       try {
-        return isProposalNativeWorkflow(reader.readRun().workflow.id);
+        return workflowUsesPrivilegedWorkspace(
+          reader.readRun().capabilities,
+        );
       } finally {
         reader.close();
       }

@@ -14,6 +14,7 @@ import type {
 import {
   resolveWorkflowReplayBoundary,
 } from "../src/runtime/replay-boundary.js";
+import { workflowCausalResultHash } from "../src/runtime/causal-identity.js";
 
 const AT = "2026-08-01T12:00:00.000Z";
 const RUN_ID = id("flow", "1");
@@ -237,7 +238,7 @@ describe("workflow replay boundary", () => {
     )).toThrow("lacks its terminal checkpoint closure");
   });
 
-  it("rejects a structural boundary with a non-successful lane", () => {
+  it("binds a failed lane as terminal observational evidence", () => {
     const source = fixture();
     const join = source.addStructure({ digit: "3" });
     const lane = source.addScope({
@@ -248,7 +249,7 @@ describe("workflow replay boundary", () => {
       siblingOrdinal: 0,
       laneKey: "a",
     });
-    source.addOperation({
+    const failed = source.addFailedOperation({
       scopeId: lane.scopeId,
       cursor: 0,
       ordinal: 1,
@@ -266,10 +267,26 @@ describe("workflow replay boundary", () => {
       laneOutcome: "failure",
     });
 
-    expect(() => resolveWorkflowReplayBoundary(
+    const boundary = resolveWorkflowReplayBoundary(
       source.reader(),
       join.checkpoint.checkpointId,
-    )).toThrow("non-successful lane");
+    );
+    expect(boundary.operationIds).toContain(
+      join.operation.operationId,
+    );
+    expect(boundary.operations).toContainEqual(
+      expect.objectContaining({
+        operationId: failed.operation.operationId,
+        outcome: "failure",
+        replayPolicy: "never",
+      }),
+    );
+    expect(boundary.checkpoints).toContainEqual(
+      expect.objectContaining({
+        checkpointId: terminal.checkpointId,
+        kind: "lane",
+      }),
+    );
   });
 });
 
@@ -341,6 +358,55 @@ function fixture() {
       checkpoints.set(checkpointId, checkpoint);
       return { operation, call, checkpoint };
     },
+    addFailedOperation(input: {
+      scopeId: string;
+      cursor: number;
+      ordinal: number;
+      digit: string;
+    }) {
+      const operationId = id("operation", input.digit);
+      const failure = {
+        category: "agent",
+        code: "worker-failed",
+        summary: "worker failed",
+        retryable: false,
+      };
+      const completed = operationRecord({
+        operationId,
+        scopeId: input.scopeId,
+        cursor: input.cursor,
+        ordinal: input.ordinal,
+        kind: "agent",
+        checkpointId: id("checkpoint", input.digit),
+      });
+      const {
+        result: _result,
+        checkpointId: _checkpointId,
+        ...operationBody
+      } = completed;
+      const operation: WorkflowOperationRecord = {
+        ...operationBody,
+        status: "failed",
+        failure,
+      };
+      const successfulCall = callRecord(
+        completed,
+        id("checkpoint", input.digit),
+      );
+      const {
+        checkpointId: _callCheckpointId,
+        ...callBody
+      } = successfulCall;
+      const call: WorkflowOperationBoundaryRecord = {
+        ...callBody,
+        outcome: "failure",
+        replayPolicy: "never",
+        resultHash: workflowCausalResultHash(failure),
+      };
+      operations.set(operationId, operation);
+      calls.set(operationId, call);
+      return { operation, call };
+    },
     addStructure(input: {
       digit: string;
       cursor?: number;
@@ -395,8 +461,9 @@ function fixture() {
         terminal: WorkflowPhysicalWorkspaceCheckpointRecord;
       }>;
       omitJoinEvidence?: boolean;
-      laneOutcome?: "success" | "failure";
+      laneOutcome?: "success" | "failure" | "cancelled";
     }) {
+      const laneOutcome = input.laneOutcome ?? "success";
       joins.set(input.structure.operationId, {
         operationId: input.structure.operationId,
         runId: RUN_ID,
@@ -412,7 +479,7 @@ function fixture() {
           laneKey: lane.scope.laneKey!,
           scopeId: lane.scope.scopeId,
           terminalKey: hash(String(ordinal + 3)),
-          outcome: input.laneOutcome ?? "success",
+          outcome: laneOutcome,
         })),
         committedAt: AT,
       });
@@ -424,6 +491,26 @@ function fixture() {
         sourceCheckpointId: input.fork.checkpointId,
       }));
       for (const [index, lane] of input.lanes.entries()) {
+        const terminalKey = hash(String(index + 3));
+        scopes.set(lane.scope.scopeId, {
+          ...lane.scope,
+          status: laneOutcome === "success"
+            ? "completed"
+            : laneOutcome === "failure"
+              ? "failed"
+              : "cancelled",
+          terminalKey,
+          ...(laneOutcome === "success"
+            ? {}
+            : {
+                failure: {
+                  category: "structure",
+                  code: laneOutcome,
+                  summary: `lane ${laneOutcome}`,
+                  retryable: false,
+                },
+              }),
+        });
         workspaces.set(lane.scope.scopeId, workspaceRecord({
           scopeId: lane.scope.scopeId,
           digit: String(index + 1),
@@ -446,6 +533,8 @@ function fixture() {
             parentScopeId: input.structure.scopeId,
             childScopeId: lane.scope.scopeId,
             sourceCheckpointId: lane.terminal.checkpointId,
+            laneTerminalKey: terminalKey,
+            laneOutcome,
           }));
         }
       }
@@ -595,6 +684,8 @@ function edgeRecord(input: {
   parentScopeId: string;
   childScopeId?: string;
   sourceCheckpointId: string;
+  laneTerminalKey?: string;
+  laneOutcome?: "success" | "failure" | "cancelled";
 }): WorkflowWorkspaceEdgeRecord {
   return {
     edgeId: id("edge", input.digit),
@@ -604,6 +695,10 @@ function edgeRecord(input: {
     parentScopeId: input.parentScopeId,
     ...(input.childScopeId ? { childScopeId: input.childScopeId } : {}),
     sourceCheckpointId: input.sourceCheckpointId,
+    ...(input.laneTerminalKey
+      ? { laneTerminalKey: input.laneTerminalKey }
+      : {}),
+    ...(input.laneOutcome ? { laneOutcome: input.laneOutcome } : {}),
     createdAt: AT,
     edgeHash: hash("b"),
   };

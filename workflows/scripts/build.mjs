@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { isBuiltin } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build as esbuild } from "esbuild";
 import ts from "typescript";
@@ -765,7 +766,7 @@ try {
         helperSourceSha256: await sha256File(idmapSource),
         helperSha256: await sha256File(idmapHelper),
         proposal: "storage-1000-to-publisher-2000-read-only",
-        candidate: "storage-1000-to-publisher-2000-read-write",
+        curated: "storage-1000-to-publisher-2000-read-write",
       },
       runner: {
         sourceSha256: await sha256File(publisherRunnerSource),
@@ -775,7 +776,7 @@ try {
         workerSha256: await sha256File(publisherRunnerWorker),
         manager: "system",
         proposalMount: "/proposal",
-        candidateMount: "/candidate",
+        curatedMount: "/curated",
       },
       publisher: {
         sourceSha256: await sha256File(publisherSource),
@@ -946,19 +947,11 @@ async function bundlePrivilegedRuntime(releaseRoot) {
         treeShaking: true,
         charset: "utf8",
         logLevel: "warning",
-        metafile: entryName === "src/runtime/privileged-launcher-entry",
+        metafile: true,
         define: {
           "globalThis.PI_WORKFLOW_SEALED_PROPOSAL_RUNTIME": "true",
         },
-        plugins: [{
-          name: "proposal-coordinator-ordinary-runtime-external",
-          setup(build) {
-            build.onResolve({
-              filter:
-                /^\.\.\/(persistence\/workflow-invocation|definition\/workflow-frontend)\.js(?:\?v=[a-f0-9]{32})?$/,
-            }, args => ({ path: args.path, external: true }));
-          },
-        }, sealedExtensionVirtualModulesPlugin(
+        plugins: [sealedExtensionVirtualModulesPlugin(
           entryName === "src/agents/agent-worker-entry",
         )],
         banner: {
@@ -972,6 +965,7 @@ async function bundlePrivilegedRuntime(releaseRoot) {
           ].join(""),
         },
       });
+      assertClosedRuntimeBundle(bundled.metafile, entryName);
       if (entryName === "src/runtime/privileged-launcher-entry") {
         assertClosedPrivilegedLauncherBundle(bundled.metafile);
       }
@@ -1086,6 +1080,32 @@ async function bundlePrivilegedRuntime(releaseRoot) {
     };
   } finally {
     await fs.promises.rm(output, { recursive: true, force: true });
+  }
+}
+
+function assertClosedRuntimeBundle(metafile, entryName) {
+  if (!metafile || typeof metafile !== "object") {
+    throw new Error(`Runtime bundle ${entryName} lacks dependency evidence`);
+  }
+  const optionalPackageProbes = new Set([
+    "bufferutil",
+    "source-map-support",
+    "supports-color",
+    "utf-8-validate",
+  ]);
+  const external = Object.values(metafile.outputs).flatMap(output =>
+    output.imports.filter(entry =>
+      entry.external
+      && !isBuiltin(entry.path)
+      && !optionalPackageProbes.has(entry.path)
+    ).map(entry => entry.path)
+  );
+  if (external.length > 0) {
+    throw new Error(
+      `Runtime bundle ${entryName} has external dependencies: ${
+        [...new Set(external)].sort().slice(0, 8).join(", ")
+      }`,
+    );
   }
 }
 
@@ -1373,12 +1393,12 @@ async function proposalWorkflowAuthority(releaseRoot) {
     "structured-workflows.js",
   )).href);
   const {
-    PROPOSAL_NATIVE_WORKFLOW_IDS,
+    workflowProposalAuthority,
   } = await import(pathToFileURL(path.join(
     releaseRoot,
     "src",
     "proposals",
-    "workflow-kinds.js",
+    "workflow-authority.js",
   )).href);
   const emptyUserRoot = path.join(releaseRoot, ".empty-workflows");
   await fs.promises.mkdir(emptyUserRoot);
@@ -1393,19 +1413,24 @@ async function proposalWorkflowAuthority(releaseRoot) {
   if (registry.listInvalid().length !== 0) {
     throw new Error("Proposal workflow release authority has invalid built-ins");
   }
-  const workflows = PROPOSAL_NATIVE_WORKFLOW_IDS.map(workflowId => {
-    const definition = registry.resolve(workflowId);
-    return {
-      workflowId,
-      sourceHash: definition.sourceHash,
-      executableSourceHash:
-        definition.parsed.transform.executableSourceHash,
-      definitionHash: definition.definitionHash,
-    };
-  });
+  const workflows = registry.list().flatMap(definition => {
+    const proposalAuthority = workflowProposalAuthority(
+      definition.parsed.review.capabilities,
+    );
+    return proposalAuthority === "ordinary"
+      ? []
+      : [{
+          workflowId: definition.id,
+          proposalAuthority,
+          sourceHash: definition.sourceHash,
+          executableSourceHash:
+            definition.parsed.transform.executableSourceHash,
+          definitionHash: definition.definitionHash,
+        }];
+  }).sort((left, right) => left.workflowId.localeCompare(right.workflowId));
   const body = {
     format: "pi-workflow-proposal-release-authority",
-    formatVersion: 1,
+    formatVersion: 2,
     workflows,
   };
   return {
