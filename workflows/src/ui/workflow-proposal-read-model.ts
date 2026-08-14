@@ -31,6 +31,16 @@ export interface WorkflowProposalUiProjection {
   facts: Array<{ label: string; value: string }>;
 }
 
+export function workflowProposalUiDatabasePath(
+  canonicalProjectRoot: string,
+  agentDir = getAgentDir(),
+): string {
+  return workflowProposalDatabasePath(
+    workflowManagedHostProjectId(path.resolve(canonicalProjectRoot)),
+    agentDir,
+  );
+}
+
 /** Read bounded proposal state without treating a normal run DB as authority. */
 export function readWorkflowProposalUi(
   canonicalProjectRoot: string,
@@ -38,7 +48,7 @@ export function readWorkflowProposalUi(
 ): WorkflowProposalUiProjection[] {
   const root = path.resolve(canonicalProjectRoot);
   const projectId = workflowManagedHostProjectId(root);
-  const databasePath = workflowProposalDatabasePath(projectId, agentDir);
+  const databasePath = workflowProposalUiDatabasePath(root, agentDir);
   try {
     const stat = fs.lstatSync(databasePath);
     if (!stat.isFile() || stat.isSymbolicLink()) {

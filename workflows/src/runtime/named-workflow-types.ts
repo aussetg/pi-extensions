@@ -17,6 +17,15 @@ export interface WorkflowRunSummary {
   endedAt?: string;
 }
 
+/** Minimal run state needed by the ambient TUI status. */
+export interface WorkflowAmbientRun {
+  runId: string;
+  status: Exclude<WorkflowRunSummary["status"], "corrupt">;
+  revision: number;
+  updatedAt: string;
+  requiresAttention: boolean;
+}
+
 export interface WorkflowNamedResult {
   runId: string;
   status: Exclude<WorkflowRunSummary["status"], "corrupt">;

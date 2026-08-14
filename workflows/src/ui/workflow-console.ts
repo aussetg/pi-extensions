@@ -43,13 +43,42 @@ export interface WorkflowConsoleAttention {
   facts?: readonly { label: string; value: string }[];
 }
 
+/** Cheap, database-only data used by the run list and action routing. */
+export interface WorkflowConsoleRunSummary {
+  runId: string;
+  shortRunId: string;
+  workflowId: string;
+  workflowName: string;
+  title?: string;
+  revision: number;
+  /** Process-local monotonic token for any observed SQLite commit. */
+  databaseVersion: number;
+  status: WorkflowRunProjection["status"];
+  summary: string;
+  requiresAttention: boolean;
+  createdAt: string;
+  startedAt?: string;
+  updatedAt: string;
+  endedAt?: string;
+}
+
 /** Persistence-independent input for the console component. */
 export interface WorkflowConsoleSnapshot {
   projectLabel: string;
   observedAt: string;
-  runs: readonly WorkflowRunProjection[];
+  runs: readonly WorkflowConsoleRunSummary[];
   definitions: readonly WorkflowDefinitionReviewProjection[];
   attention: readonly WorkflowConsoleAttention[];
+}
+
+/** Stable navigation state retained while authoritative dialogs own the TUI. */
+export interface WorkflowConsoleViewState {
+  section: WorkflowConsoleSection;
+  focus: "list" | "detail";
+  narrowDetail: boolean;
+  selectedKeys: Readonly<Partial<Record<WorkflowConsoleSection, string>>>;
+  selectedAttentionRunId?: string;
+  detailOffset: number;
 }
 
 export type WorkflowConsoleAction =
@@ -61,9 +90,11 @@ export interface WorkflowConsoleOptions {
   snapshot: WorkflowConsoleSnapshot;
   theme: WorkflowConsoleTheme;
   viewportRows?: number;
+  initialState?: WorkflowConsoleViewState;
   onAction?: (action: WorkflowConsoleAction) => void;
   onChange?: () => void;
   onClose?: () => void;
+  onRunSelection?: (run: WorkflowConsoleRunSummary) => void;
 }
 
 interface ConsoleState {
@@ -74,6 +105,27 @@ interface ConsoleState {
   detailOffset: number;
 }
 
+type RunDetailState =
+  | { state: "idle" }
+  | {
+      state: "loading";
+      runId: string;
+      revision: number;
+      databaseVersion: number;
+    }
+  | {
+      state: "ready";
+      projection: WorkflowRunProjection;
+      databaseVersion: number;
+    }
+  | {
+      state: "error";
+      runId: string;
+      revision: number;
+      databaseVersion: number;
+      message: string;
+    };
+
 /** Keyboard-driven, deterministic master/detail shell. */
 export class WorkflowConsoleComponent implements Component {
   private snapshot: WorkflowConsoleSnapshot;
@@ -81,7 +133,9 @@ export class WorkflowConsoleComponent implements Component {
   private readonly onAction?: (action: WorkflowConsoleAction) => void;
   private readonly onChange?: () => void;
   private readonly onClose?: () => void;
+  private readonly onRunSelection?: (run: WorkflowConsoleRunSummary) => void;
   private viewportRows: number;
+  private runDetail: RunDetailState = { state: "idle" };
   private state: ConsoleState = {
     section: "runs",
     focus: "list",
@@ -103,11 +157,14 @@ export class WorkflowConsoleComponent implements Component {
     this.onAction = options.onAction;
     this.onChange = options.onChange;
     this.onClose = options.onClose;
-    this.selectFirstAttentionWhenUseful();
+    this.onRunSelection = options.onRunSelection;
+    if (options.initialState) this.restoreViewState(options.initialState);
+    else this.selectFirstAttentionWhenUseful();
   }
 
   setSnapshot(snapshot: WorkflowConsoleSnapshot): void {
     const previousSection = this.state.section;
+    const previousRun = this.selectedRun();
     const attentionRunId = this.state.section === "attention"
       ? this.selectedAttention()?.runId
       : undefined;
@@ -147,6 +204,89 @@ export class WorkflowConsoleComponent implements Component {
       || this.selectedKey(previousSection) !== selectedKey) {
       this.state.detailOffset = 0;
     }
+    const selectedRun = this.selectedRun();
+    this.changed(
+      this.state.section === "runs"
+      && (
+        previousSection !== "runs"
+        || previousRun?.runId !== selectedRun?.runId
+        || previousRun?.revision !== selectedRun?.revision
+        || previousRun?.databaseVersion !== selectedRun?.databaseVersion
+      ),
+    );
+  }
+
+  captureViewState(): WorkflowConsoleViewState {
+    const selectedKeys: Partial<Record<WorkflowConsoleSection, string>> = {};
+    for (const section of sections()) {
+      const key = this.selectedKey(section);
+      if (key !== undefined) selectedKeys[section] = key;
+    }
+    const selectedAttentionRunId = this.selectedAttention()?.runId;
+    return {
+      section: this.state.section,
+      focus: this.state.focus,
+      narrowDetail: this.state.narrowDetail,
+      selectedKeys,
+      ...(selectedAttentionRunId ? { selectedAttentionRunId } : {}),
+      detailOffset: this.state.detailOffset,
+    };
+  }
+
+  selectedRunForDetail(): WorkflowConsoleRunSummary | undefined {
+    return this.state.section === "runs" ? this.selectedRun() : undefined;
+  }
+
+  setRunDetailLoading(
+    runId: string,
+    revision: number,
+    databaseVersion: number,
+  ): void {
+    const selected = this.selectedRunForDetail();
+    if (!selected
+      || selected.runId !== runId
+      || selected.revision !== revision
+      || selected.databaseVersion !== databaseVersion) return;
+    this.runDetail = {
+      state: "loading",
+      runId,
+      revision,
+      databaseVersion,
+    };
+    this.changed();
+  }
+
+  setRunDetail(
+    projection: WorkflowRunProjection,
+    databaseVersion: number,
+  ): void {
+    const selected = this.selectedRunForDetail();
+    if (!selected
+      || selected.runId !== projection.runId
+      || projection.revision < selected.revision
+      || selected.databaseVersion !== databaseVersion) return;
+    this.runDetail = { state: "ready", projection, databaseVersion };
+    this.changed();
+  }
+
+  setRunDetailError(
+    runId: string,
+    revision: number,
+    databaseVersion: number,
+    message: string,
+  ): void {
+    const selected = this.selectedRunForDetail();
+    if (!selected
+      || selected.runId !== runId
+      || selected.revision !== revision
+      || selected.databaseVersion !== databaseVersion) return;
+    this.runDetail = {
+      state: "error",
+      runId,
+      revision,
+      databaseVersion,
+      message: clean(message, 2_000),
+    };
     this.changed();
   }
 
@@ -422,7 +562,23 @@ export class WorkflowConsoleComponent implements Component {
   private renderDetail(width: number): string[] {
     if (this.state.section === "runs") {
       const run = this.selectedRun();
-      return run ? this.renderRunDetail(run, width) : [this.theme.fg("dim", "No run selected.")];
+      if (!run) return [this.theme.fg("dim", "No run selected.")];
+      if (this.runDetail.state === "ready"
+        && this.runDetail.projection.runId === run.runId
+        && this.runDetail.projection.revision >= run.revision
+        && this.runDetail.databaseVersion === run.databaseVersion) {
+        return this.renderRunDetail(this.runDetail.projection, width);
+      }
+      if (this.runDetail.state === "error"
+        && this.runDetail.runId === run.runId
+        && this.runDetail.revision === run.revision
+        && this.runDetail.databaseVersion === run.databaseVersion) {
+        return [
+          this.theme.fg("error", "Unable to load run details."),
+          this.theme.fg("muted", this.runDetail.message),
+        ];
+      }
+      return [this.theme.fg("dim", "Loading run details…")];
     }
     if (this.state.section === "library") {
       const definition = this.selectedDefinition();
@@ -687,6 +843,39 @@ export class WorkflowConsoleComponent implements Component {
     this.state.section = "attention";
   }
 
+  private restoreViewState(viewState: WorkflowConsoleViewState): void {
+    this.state.section = viewState.section;
+    this.state.focus = viewState.focus;
+    this.state.narrowDetail = viewState.narrowDetail;
+    this.state.detailOffset = Number.isSafeInteger(viewState.detailOffset)
+      && viewState.detailOffset >= 0
+      ? viewState.detailOffset
+      : 0;
+    for (const section of sections()) {
+      const key = viewState.selectedKeys[section];
+      const index = key === undefined ? -1 : this.itemKeys(section).indexOf(key);
+      this.state.selected[section] = Math.max(0, index);
+    }
+
+    if (this.state.section === "attention"
+      && this.snapshot.attention.length === 0
+      && this.snapshot.runs.length > 0) {
+      this.state.section = "runs";
+      const runIndex = viewState.selectedAttentionRunId
+        ? this.snapshot.runs.findIndex(run =>
+            run.runId === viewState.selectedAttentionRunId)
+        : -1;
+      if (runIndex >= 0) this.state.selected.runs = runIndex;
+    }
+    if (this.itemCount(this.state.section) === 0) {
+      const fallback = sections().find(section => this.itemCount(section) > 0);
+      if (fallback) this.state.section = fallback;
+      this.state.focus = "list";
+      this.state.narrowDetail = false;
+      this.state.detailOffset = 0;
+    }
+  }
+
   private backOrClose(): void {
     if (this.detailHasFocus()) {
       this.backToList();
@@ -708,7 +897,7 @@ export class WorkflowConsoleComponent implements Component {
     this.state.focus = "list";
     this.state.narrowDetail = false;
     this.state.detailOffset = 0;
-    this.changed();
+    this.changed(section === "runs");
   }
 
   private cycleSection(direction: -1 | 1): void {
@@ -729,7 +918,7 @@ export class WorkflowConsoleComponent implements Component {
     if (next === current) return;
     this.state.selected[this.state.section] = next;
     this.state.detailOffset = 0;
-    this.changed();
+    this.changed(this.state.section === "runs");
   }
 
   private movePage(direction: -1 | 1): void {
@@ -744,7 +933,7 @@ export class WorkflowConsoleComponent implements Component {
     if (next === current) return;
     this.state.selected[this.state.section] = next;
     this.state.detailOffset = 0;
-    this.changed();
+    this.changed(this.state.section === "runs");
   }
 
   private moveToBoundary(boundary: "start" | "end"): void {
@@ -764,7 +953,7 @@ export class WorkflowConsoleComponent implements Component {
     if (next === this.state.selected[this.state.section]) return;
     this.state.selected[this.state.section] = next;
     this.state.detailOffset = 0;
-    this.changed();
+    this.changed(this.state.section === "runs");
   }
 
   private scrollDetail(delta: number): void {
@@ -832,7 +1021,7 @@ export class WorkflowConsoleComponent implements Component {
     return width >= WIDE_LAYOUT_COLUMNS;
   }
 
-  private selectedRun(): WorkflowRunProjection | undefined {
+  private selectedRun(): WorkflowConsoleRunSummary | undefined {
     return this.snapshot.runs[this.state.selected.runs];
   }
 
@@ -860,9 +1049,13 @@ export class WorkflowConsoleComponent implements Component {
     return this.snapshot.attention.map(attention => attention.id);
   }
 
-  private changed(): void {
+  private changed(runSelectionChanged = false): void {
     this.invalidate();
     this.onChange?.();
+    if (runSelectionChanged) {
+      const run = this.selectedRunForDetail();
+      if (run) this.onRunSelection?.(run);
+    }
   }
 }
 
@@ -967,34 +1160,14 @@ function fitHints(hints: readonly string[], width: number): string {
   return truncateToWidth(result, width);
 }
 
-function runTitle(run: WorkflowRunProjection): string {
+function runTitle(
+  run: WorkflowConsoleRunSummary | WorkflowRunProjection,
+): string {
   return workflowDisplayName(run);
 }
 
-function runSummary(run: WorkflowRunProjection): string {
-  const attention = run.attention[0]?.summary;
-  if (attention) return clean(attention, 512);
-  const current = currentOperation(run);
-  if (current) {
-    const attempt = run.observability.attempts.find(value =>
-      value.operationId === current.operationId && value.agent
-      && ["running", "waiting"].includes(value.status));
-    if (attempt?.agent) {
-      const activity = attempt.agent.progress.message
-        ?? attempt.agent.progress.currentTool;
-      if (activity) return `${operationLabel(current)} · ${clean(activity, 256)}`;
-    }
-    const structural = run.structures.find(structure => structure.operationId === current.operationId);
-    if (structural?.lanes.length) {
-      const settled = structural.lanes.filter(lane => lane.outcome !== "active").length;
-      return `${operationLabel(current)} · ${settled}/${structural.lanes.length}`;
-    }
-    return operationLabel(current);
-  }
-  if (run.status === "completed") return "Completed";
-  if (run.status === "failed") return "Failed";
-  if (run.status === "stopped") return "Stopped";
-  return humanizeWorkflowName(run.status);
+function runSummary(run: WorkflowConsoleRunSummary): string {
+  return clean(run.summary, 512);
 }
 
 function coordinatorHealthLines(
@@ -1163,9 +1336,11 @@ function statusColor(
   return "dim";
 }
 
-function attentionColor(run: WorkflowRunProjection): "warning" | "error" | "muted" {
+function attentionColor(
+  run: WorkflowConsoleRunSummary,
+): "warning" | "error" | "muted" {
   if (run.status === "failed") return "error";
-  if (run.attention.length || run.status === "waiting") return "warning";
+  if (run.requiresAttention) return "warning";
   return "muted";
 }
 

@@ -1,8 +1,7 @@
-import type { WorkflowRunProjection } from "../projection/types.js";
+import type { WorkflowAmbientRun } from "../runtime/named-workflow-types.js";
 import {
   emphasize,
   paint,
-  workflowRunSignal,
   type WorkflowPresentationTheme,
 } from "./workflow-run-presentation.js";
 
@@ -17,7 +16,7 @@ const REMOVE_FROM_AMBIENT = new Set(["completed", "stopped"]);
 /** Compact footer state for detached active runs and human attention. */
 export class FlowUiController {
   private context?: FlowUiContextLike;
-  private readonly active = new Map<string, WorkflowRunProjection>();
+  private readonly active = new Map<string, WorkflowAmbientRun>();
   private readonly toolOwned = new Set<string>();
   private identity?: string;
 
@@ -33,12 +32,12 @@ export class FlowUiController {
     this.render();
   }
 
-  updateRunCandidate(runId: string, projection: WorkflowRunProjection): void {
-    if (REMOVE_FROM_AMBIENT.has(projection.status)) {
-      this.active.delete(runId);
-      this.toolOwned.delete(runId);
+  updateRunCandidate(run: WorkflowAmbientRun): void {
+    if (REMOVE_FROM_AMBIENT.has(run.status)) {
+      this.active.delete(run.runId);
+      this.toolOwned.delete(run.runId);
     }
-    else this.active.set(runId, structuredClone(projection));
+    else this.active.set(run.runId, structuredClone(run));
     this.render();
   }
 
@@ -86,16 +85,14 @@ export class FlowUiController {
 
 /** Human attention first (oldest first), then newest active work. */
 export function selectWorkflowAmbientRuns(
-  runs: readonly WorkflowRunProjection[],
-): WorkflowRunProjection[] {
+  runs: readonly WorkflowAmbientRun[],
+): WorkflowAmbientRun[] {
   return [...runs].sort((left, right) => {
-    const leftSignal = workflowRunSignal(left, observedAt(left));
-    const rightSignal = workflowRunSignal(right, observedAt(right));
-    if (leftSignal.requiresAttention !== rightSignal.requiresAttention) {
-      return leftSignal.requiresAttention ? -1 : 1;
+    if (left.requiresAttention !== right.requiresAttention) {
+      return left.requiresAttention ? -1 : 1;
     }
-    if (leftSignal.requiresAttention) {
-      return leftSignal.attentionAt - rightSignal.attentionAt
+    if (left.requiresAttention) {
+      return observedAt(left) - observedAt(right)
         || left.runId.localeCompare(right.runId);
     }
     return observedAt(right) - observedAt(left)
@@ -104,20 +101,19 @@ export function selectWorkflowAmbientRuns(
 }
 
 export function renderWorkflowAmbientStatus(
-  runs: readonly WorkflowRunProjection[],
+  runs: readonly WorkflowAmbientRun[],
   theme?: WorkflowPresentationTheme,
 ): string | undefined {
   if (!runs.length) return undefined;
-  const signals = runs.map(run => workflowRunSignal(run, observedAt(run)));
-  const attention = signals.filter(signal => signal.requiresAttention).length;
-  const active = signals.length - attention;
+  const attention = runs.filter(run => run.requiresAttention).length;
+  const active = runs.length - attention;
   const parts = [emphasize(theme, "workflow")];
   if (active) parts.push(paint(theme, "accent", `●${active}`));
   if (attention) parts.push(paint(theme, "warning", `!${attention}`));
   return parts.join(" ");
 }
 
-function observedAt(run: WorkflowRunProjection): number {
+function observedAt(run: WorkflowAmbientRun): number {
   const value = Date.parse(run.updatedAt);
   return Number.isFinite(value) ? value : Date.now();
 }

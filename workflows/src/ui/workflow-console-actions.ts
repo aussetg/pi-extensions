@@ -15,6 +15,7 @@ import type { JsonObject, JsonSchema, JsonValue } from "../types.js";
 import type {
   WorkflowConsoleAction,
   WorkflowConsoleAttention,
+  WorkflowConsoleRunSummary,
   WorkflowConsoleSnapshot,
 } from "./workflow-console.js";
 
@@ -36,8 +37,11 @@ export interface WorkflowConsoleActionDispatcherOptions {
    * intent through it before touching an authoritative service.
    */
   readSnapshot: () => Promise<WorkflowConsoleSnapshot>;
-  /** Receives a best-effort refresh after a committed action. */
-  onSnapshot?: (snapshot: WorkflowConsoleSnapshot) => void | Promise<void>;
+  /** Reads one full, project-scoped run only when an action needs evidence. */
+  readRunDetail: (
+    runId: string,
+    shortRunId: string,
+  ) => Promise<WorkflowRunProjection>;
 }
 
 /**
@@ -51,14 +55,17 @@ export class WorkflowConsoleActionDispatcher {
   private readonly workflows: WorkflowNamedClient;
   private readonly context: ExtensionContext;
   private readonly readSnapshot: () => Promise<WorkflowConsoleSnapshot>;
-  private readonly onSnapshot?: (snapshot: WorkflowConsoleSnapshot) => void | Promise<void>;
+  private readonly readRunDetail: (
+    runId: string,
+    shortRunId: string,
+  ) => Promise<WorkflowRunProjection>;
   private busy = false;
 
   constructor(options: WorkflowConsoleActionDispatcherOptions) {
     this.workflows = options.workflows;
     this.context = options.context;
     this.readSnapshot = options.readSnapshot;
-    this.onSnapshot = options.onSnapshot;
+    this.readRunDetail = options.readRunDetail;
   }
 
   async dispatch(action: WorkflowConsoleAction): Promise<WorkflowConsoleActionOutcome> {
@@ -80,7 +87,6 @@ export class WorkflowConsoleActionDispatcher {
       const outcome = await this.route(action, snapshot);
       if (outcome.status === "committed") {
         this.notify(outcome.message, "info");
-        await this.refreshAfterCommit();
       } else if (outcome.status === "unchanged") {
         this.notify(outcome.message, "warning");
       }
@@ -180,7 +186,7 @@ export class WorkflowConsoleActionDispatcher {
   }
 
   private async stop(
-    run: WorkflowRunProjection,
+    run: WorkflowConsoleRunSummary,
   ): Promise<WorkflowConsoleActionOutcome> {
     if (terminal(run.status)) {
       throw new Error(`Workflow run is already ${run.status}`);
@@ -200,7 +206,7 @@ export class WorkflowConsoleActionDispatcher {
   }
 
   private async replay(
-    run: WorkflowRunProjection,
+    run: WorkflowConsoleRunSummary,
   ): Promise<WorkflowConsoleActionOutcome> {
     if (!terminal(run.status)) {
       throw new Error(`Workflow run is ${run.status}, not terminal`);
@@ -217,7 +223,11 @@ export class WorkflowConsoleActionDispatcher {
     }
     let checkpointId: string | undefined;
     if (choice === REPLAY_REUSE) {
-      const boundaries = run.operations
+      const detail = await this.readRunDetail(run.runId, run.shortRunId);
+      if (!terminal(detail.status)) {
+        throw new Error(`Workflow run is ${detail.status}, not terminal`);
+      }
+      const boundaries = detail.operations
         .filter(operation =>
           operation.scopeKind === "root"
           && operation.status === "completed"
@@ -279,7 +289,7 @@ export class WorkflowConsoleActionDispatcher {
 
   private async reviewAsk(
     attention: WorkflowConsoleAttention,
-    run: WorkflowRunProjection,
+    run: WorkflowConsoleRunSummary,
   ): Promise<WorkflowConsoleActionOutcome> {
     const prepared = await this.freshChallenge(attention, run, "ask");
     const responseSchema = plainObject(prepared.request.responseSchema);
@@ -311,7 +321,7 @@ export class WorkflowConsoleActionDispatcher {
 
   private async reviewBlocked(
     attention: WorkflowConsoleAttention,
-    run: WorkflowRunProjection,
+    run: WorkflowConsoleRunSummary,
   ): Promise<WorkflowConsoleActionOutcome> {
     if (terminal(run.status)) {
       return {
@@ -332,7 +342,7 @@ export class WorkflowConsoleActionDispatcher {
 
   private async freshChallenge(
     attention: WorkflowConsoleAttention,
-    run: WorkflowRunProjection,
+    run: WorkflowConsoleRunSummary,
     kind: "ask",
   ): Promise<WorkflowHumanChallenge> {
     const prepared = await this.workflows.humanChallenge(
@@ -348,18 +358,6 @@ export class WorkflowConsoleActionDispatcher {
       throw new Error("Workflow interaction changed before review");
     }
     return prepared;
-  }
-
-  private async refreshAfterCommit(): Promise<void> {
-    try {
-      const snapshot = await this.readSnapshot();
-      await this.onSnapshot?.(snapshot);
-    } catch (error) {
-      this.notify(
-        `Workflow action committed; console refresh failed: ${safeError(error)}`,
-        "warning",
-      );
-    }
   }
 
   private notify(
@@ -495,7 +493,7 @@ function firstSchema(value: JsonValue | undefined): JsonSchema | undefined {
 function requireRun(
   snapshot: WorkflowConsoleSnapshot,
   runId: string,
-): WorkflowRunProjection {
+): WorkflowConsoleRunSummary {
   const run = snapshot.runs.find(candidate => candidate.runId === runId);
   if (!run) {
     throw new Error("Workflow run is no longer available in this project console");
@@ -538,7 +536,7 @@ function committedSummary(
   };
 }
 
-function terminal(status: WorkflowRunProjection["status"]): boolean {
+function terminal(status: WorkflowConsoleRunSummary["status"]): boolean {
   return status === "completed"
     || status === "failed"
     || status === "stopped";

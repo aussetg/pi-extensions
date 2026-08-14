@@ -123,6 +123,8 @@ export interface WorkflowInvocationFilesystemPaths {
 
 const SNAPSHOT_JSON_BYTES = 8 * 1024 * 1024;
 const EXECUTABLE_BYTES = 2 * 1024 * 1024;
+const VALIDATED_SNAPSHOT_CACHE_MAX_ENTRIES = 512;
+const validatedSnapshotHashes = new Set<string>();
 
 export function createWorkflowInvocationSnapshot(
   ref: WorkflowDefinitionRef,
@@ -214,7 +216,7 @@ async function writeSnapshot(
   deferredDurability = false,
 ): Promise<void> {
   assertWorkflowInvocationSnapshot(snapshot);
-  if (validateSource) validateSnapshotAgainstSource(snapshot);
+  if (validateSource) validateSnapshotAgainstSourceCached(snapshot);
   const paths = workflowInvocationFilesystemPaths(runDirInput);
   const parent = path.dirname(paths.root);
   await fs.promises.mkdir(parent, { recursive: true });
@@ -294,7 +296,7 @@ export async function readWorkflowInvocationSnapshot(
     resources,
   } as WorkflowInvocationSnapshot;
   assertWorkflowInvocationSnapshot(snapshot);
-  validateSnapshotAgainstSource(snapshot);
+  validateSnapshotAgainstSourceCached(snapshot);
   return deepFreezeJson(snapshot as unknown as JsonValue) as unknown as WorkflowInvocationSnapshot;
 }
 
@@ -611,6 +613,27 @@ function validateSnapshotAgainstSource(snapshot: WorkflowInvocationSnapshot): vo
   );
   if (stableHash(expectedResources) !== stableHash(snapshot.resources)) {
     throw new Error("Workflow invocation resources differ from source review and input");
+  }
+}
+
+/**
+ * Skip the TypeScript frontend only after this exact content-addressed
+ * invocation passed it. Callers still reconstruct the files and run all cheap
+ * shape and hash checks before consulting this bounded process-local cache.
+ */
+function validateSnapshotAgainstSourceCached(
+  snapshot: WorkflowInvocationSnapshot,
+): void {
+  if (validatedSnapshotHashes.delete(snapshot.snapshotHash)) {
+    validatedSnapshotHashes.add(snapshot.snapshotHash);
+    return;
+  }
+  validateSnapshotAgainstSource(snapshot);
+  validatedSnapshotHashes.add(snapshot.snapshotHash);
+  while (validatedSnapshotHashes.size > VALIDATED_SNAPSHOT_CACHE_MAX_ENTRIES) {
+    const oldest = validatedSnapshotHashes.values().next().value;
+    if (oldest === undefined) break;
+    validatedSnapshotHashes.delete(oldest);
   }
 }
 

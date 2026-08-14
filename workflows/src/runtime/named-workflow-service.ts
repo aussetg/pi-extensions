@@ -27,6 +27,7 @@ import {
   type WorkflowCoordinatorRuntime,
 } from "./coordinator-service.js";
 import type {
+  WorkflowAmbientRun,
   WorkflowNamedClient,
   WorkflowNamedReplayInput,
   WorkflowNamedResult,
@@ -60,7 +61,7 @@ export class WorkflowNamedService implements WorkflowNamedClient {
   private readonly commandExecutorDescriptor = sandboxedCommandExecutorDescriptor();
   private readonly measurementEnvironmentDescriptor: MeasurementEnvironmentDescriptor = new HostMeasurementEnvironmentProvider().describe();
   private context?: ExtensionContext;
-  private readonly listeners = new Set<(projection: WorkflowRunProjection) => void>();
+  private readonly ambientListeners = new Set<(run: WorkflowAmbientRun) => void>();
   private readonly watchers = new Map<string, NodeJS.Timeout>();
   private readonly notified = new Set<string>();
 
@@ -83,8 +84,9 @@ export class WorkflowNamedService implements WorkflowNamedClient {
     this.context = ctx;
   }
   detachContext(): void { for (const timer of this.watchers.values()) clearTimeout(timer); this.watchers.clear(); this.context = undefined; }
-  subscribeProjection(listener: (projection: WorkflowRunProjection) => void): () => void {
-    this.listeners.add(listener); return () => this.listeners.delete(listener);
+  subscribeAmbientRun(listener: (run: WorkflowAmbientRun) => void): () => void {
+    this.ambientListeners.add(listener);
+    return () => this.ambientListeners.delete(listener);
   }
 
   async refreshDefinitions(ctx: ExtensionContext): Promise<void> {
@@ -238,7 +240,10 @@ export class WorkflowNamedService implements WorkflowNamedClient {
         || boundProject !== currentProject) continue;
       try { await assertReplayProject(entry.paths.database, ctx.cwd); } catch { continue; }
       const value = { entry, run: entry.run, binding };
-      if (!TERMINAL.has(entry.run.status)) this.watch(value, binding);
+      if (!TERMINAL.has(entry.run.status)) {
+        this.publishAmbientRun(entry.run, binding);
+        this.watch(value, binding);
+      }
       else if (binding.mode === "async") {
         this.notify(summary(entry.run, await this.shortId(entry.runId)));
       }
@@ -323,7 +328,7 @@ export class WorkflowNamedService implements WorkflowNamedClient {
           onStarted,
           summary(run, await this.shortId(run.runId)),
         );
-        await this.emit(entry);
+        this.publishAmbientRun(run);
         return { entry, run, binding };
       } finally {
         reader.close();
@@ -347,7 +352,7 @@ export class WorkflowNamedService implements WorkflowNamedClient {
     signal?: AbortSignal,
     onUpdate?: (summary: WorkflowRunSummary) => void | Promise<void>,
   ) {
-    let revision = -1;
+    let revision = launched.run.revision;
     let lastPresentation = Number.NEGATIVE_INFINITY;
     for (;;) {
       if (signal?.aborted) throw signal.reason ?? new Error("Workflow wait was cancelled");
@@ -356,7 +361,7 @@ export class WorkflowNamedService implements WorkflowNamedClient {
       const revisionChanged = run.revision !== revision;
       if (revisionChanged) {
         revision = run.revision;
-        await this.emit({ ...launched.entry, run });
+        this.publishAmbientRun(run);
       }
       const now = Date.now();
       if (onUpdate && (
@@ -412,13 +417,17 @@ export class WorkflowNamedService implements WorkflowNamedClient {
   ): void {
     if (!binding.sessionId || this.watchers.has(value.run.runId) || this.notified.has(value.run.runId)) return;
     let lastCoordinatorProbe = 0;
+    let revision = value.run.revision;
     const poll = async () => {
       this.watchers.delete(value.run.runId);
       if (!this.matchesBinding(binding)) return;
       try {
         const reader = WorkflowRunDatabaseReader.open(value.entry.paths.database);
         const run = (() => { try { return reader.readRun(); } finally { reader.close(); } })();
-        await this.emit({ ...value.entry, run }, binding);
+        if (run.revision !== revision) {
+          revision = run.revision;
+          this.publishAmbientRun(run, binding);
+        }
         if (TERMINAL.has(run.status)) {
           const terminal = summary(run, await this.shortId(run.runId));
           if (this.matchesBinding(binding)) this.notify(terminal);
@@ -465,19 +474,20 @@ export class WorkflowNamedService implements WorkflowNamedClient {
     this.context.ui.notify(content, run.status === "failed" ? "error" : "info");
   }
 
-  private async emit(
-    entry: WorkflowRunCatalogEntry & { run: ReturnType<WorkflowRunDatabaseReader["readRun"]> },
+  private publishAmbientRun(
+    run: WorkflowRunRecord,
     binding?: WorkflowLaunchBinding,
-  ): Promise<void> {
-    if (!this.listeners.size) return;
-    try {
-      const snapshot = await readWorkflowInvocationSnapshot(entry.paths.root);
-      const reader = WorkflowRunDatabaseReader.open(entry.paths.database);
-      const projection = (() => { try { return readWorkflowRunProjection(reader, snapshot, { shortRunId: entry.runId.slice(5, 13) }); }
-        finally { reader.close(); } })();
-      if (binding && !this.matchesBinding(binding)) return;
-      for (const listener of this.listeners) listener(structuredClone(projection));
-    } catch { /* projections never alter execution */ }
+  ): void {
+    if (!this.ambientListeners.size
+      || (binding && !this.matchesBinding(binding))) return;
+    const candidate = workflowAmbientRun(run);
+    for (const listener of this.ambientListeners) {
+      try {
+        listener(structuredClone(candidate));
+      } catch {
+        // Presentation listeners cannot alter workflow execution.
+      }
+    }
   }
 
   private assertPrimary(ctx: ExtensionContext): void {
@@ -510,6 +520,21 @@ function summary(run: ReturnType<WorkflowRunDatabaseReader["readRun"]>, shortRun
     ...(run.reason ? { reason: structuredClone(run.reason) } : {}),
     ...(run.currentOperationId ? { currentOperationId: run.currentOperationId } : {}),
     createdAt: run.createdAt, updatedAt: run.updatedAt, ...(run.endedAt ? { endedAt: run.endedAt } : {}),
+  };
+}
+
+export function workflowAmbientRun(
+  run: Pick<WorkflowRunRecord, "runId" | "status" | "revision" | "reason" | "updatedAt">,
+): WorkflowAmbientRun {
+  return {
+    runId: run.runId,
+    status: run.status,
+    revision: run.revision,
+    updatedAt: run.updatedAt,
+    requiresAttention: run.reason !== undefined
+      || run.status === "waiting"
+      || run.status === "paused"
+      || run.status === "failed",
   };
 }
 

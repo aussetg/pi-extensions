@@ -12,6 +12,8 @@ import {
   WorkflowRunDatabaseReader,
 } from "../persistence/run-database.js";
 import type {
+  WorkflowHumanInteractionRecord,
+  WorkflowOperationRecord,
   WorkflowRunRecord,
   WorkflowRunStatus,
 } from "../persistence/run-database-types.js";
@@ -25,7 +27,6 @@ import {
 } from "../projection/run-projection.js";
 import type {
   WorkflowDefinitionReviewProjection,
-  WorkflowHumanInteractionProjection,
   WorkflowRunProjection,
 } from "../projection/types.js";
 import type {
@@ -37,6 +38,7 @@ import { sanitizeRenderedLine } from "../utils/truncate.js";
 import { mapWithBoundedConcurrency } from "../schedules/bounded-concurrency.js";
 import type {
   WorkflowConsoleAttention,
+  WorkflowConsoleRunSummary,
   WorkflowConsoleSnapshot,
 } from "./workflow-console.js";
 import {
@@ -45,6 +47,7 @@ import {
 } from "./workflow-run-presentation.js";
 import {
   readWorkflowProposalUi,
+  workflowProposalUiDatabasePath,
   workflowProposalAttention,
 } from "./workflow-proposal-read-model.js";
 
@@ -59,7 +62,6 @@ export const WORKFLOW_CONSOLE_READ_LIMITS = Object.freeze({
   issues: 32,
   snapshotBytes: 6 * 1024 * 1024,
   projectReads: 8,
-  runReads: 4,
 } as const);
 
 export interface WorkflowConsoleReadLimits {
@@ -72,7 +74,6 @@ export interface WorkflowConsoleReadLimits {
   attentionBytes: number;
   issues: number;
   projectReads: number;
-  runReads: number;
 }
 
 export interface WorkflowConsoleDefinitionSource {
@@ -145,6 +146,30 @@ interface ProjectScopeResult {
   unavailable: boolean;
 }
 
+interface RunDatabaseTracker {
+  databasePath: string;
+  databaseVersion: number;
+  recordFingerprint: string;
+  revision: number;
+  reader?: WorkflowRunDatabaseReader;
+  sqliteDataVersion?: number;
+  unavailable: boolean;
+}
+
+interface CachedRunPresentation {
+  databaseVersion: number;
+  shortRunId: string;
+  title?: string;
+  summary: WorkflowConsoleRunSummary;
+  attention: readonly WorkflowConsoleAttention[];
+  attentionIssue?: string;
+}
+
+interface WorkflowConsoleChangeWatch {
+  watcher: fs.FSWatcher;
+  names?: ReadonlySet<string>;
+}
+
 /**
  * Detached, project-scoped adapter from durable evidence to the console shell.
  *
@@ -156,6 +181,12 @@ export class WorkflowConsoleReadModel {
   private readonly catalog: WorkflowRunCatalog;
   private readonly now: () => Date;
   private readonly limits: WorkflowConsoleReadLimits;
+  private readonly runDatabases = new Map<string, RunDatabaseTracker>();
+  private readonly runPresentations = new Map<string, CachedRunPresentation>();
+  private readonly changeListeners = new Set<() => void>();
+  private readonly changeWatches =
+    new Map<string, WorkflowConsoleChangeWatch>();
+  private closed = false;
 
   constructor(options: WorkflowConsoleReadModelOptions) {
     this.registry = options.registry;
@@ -165,9 +196,17 @@ export class WorkflowConsoleReadModel {
   }
 
   async read(request: WorkflowConsoleReadRequest): Promise<WorkflowConsoleReadSnapshot> {
+    this.assertOpen();
     const canonicalProjectRoot = await canonicalDirectory(request.projectRoot);
     const observedAt = timestamp(this.now);
     const issues: WorkflowConsoleReadIssue[] = [];
+    const registryDefinitions = this.registry.list();
+    const definitionTitles = new Map(
+      registryDefinitions.map(ref => [
+        definitionIdentity(ref.id, ref.definitionHash),
+        ref.title,
+      ]),
+    );
     const entries = await this.catalog.list();
     const scannedEntries = entries.slice(0, this.limits.catalogEntries);
     const shortIds = workflowShortRunIds(entries.map(entry => entry.runId));
@@ -181,57 +220,90 @@ export class WorkflowConsoleReadModel {
       .sort(compareRunEntries);
     const catalogUnavailable = scopedResults.filter(result => result.unavailable).length;
 
-    const runs: WorkflowRunProjection[] = [];
+    const runs: WorkflowConsoleRunSummary[] = [];
+    const runAttention: WorkflowConsoleAttention[] = [];
     let runBytes = 0;
     let unreadableRuns = 0;
-    for (let offset = 0;
-      offset < scopedEntries.length && runs.length < this.limits.runs;
-      offset += this.limits.runReads) {
-      const batch = scopedEntries.slice(offset, offset + this.limits.runReads);
-      const projected = await Promise.all(batch.map(async entry => {
-        try {
-          return {
-            entry,
-            projection: await readRunProjection(
-              entry,
-              shortIds.get(entry.runId) ?? entry.runId.slice(5, 13),
-            ),
+    for (const entry of scopedEntries) {
+      if (runs.length >= this.limits.runs) break;
+      try {
+        const shortRunId =
+          shortIds.get(entry.runId) ?? entry.runId.slice(5, 13);
+        const title = definitionTitles.get(definitionIdentity(
+          entry.run.workflow.id,
+          entry.run.workflow.definitionHash,
+        ));
+        const databaseVersion = this.observeRunDatabase(entry);
+        let cached = this.runPresentations.get(entry.runId);
+        if (
+          !cached
+          || cached.databaseVersion !== databaseVersion
+          || cached.shortRunId !== shortRunId
+          || cached.title !== title
+        ) {
+          const summary = projectRunSummary(
+            entry.run,
+            shortRunId,
+            title,
+            databaseVersion,
+          );
+          let attention: readonly WorkflowConsoleAttention[];
+          let attentionIssue: string | undefined;
+          try {
+            attention = readRunAttention(entry, summary);
+          } catch (error) {
+            attentionIssue = errorText(error);
+            attention = summary.status === "waiting"
+              ? [blockedRunAttention(summary)]
+              : [];
+          }
+          cached = {
+            databaseVersion,
+            shortRunId,
+            ...(title ? { title } : {}),
+            summary,
+            attention,
+            ...(attentionIssue ? { attentionIssue } : {}),
           };
-        } catch (error) {
-          return { entry, error };
+          this.runPresentations.set(entry.runId, cached);
         }
-      }));
-      for (const result of projected) {
-        if ("error" in result) {
-          unreadableRuns++;
+        const projection = cached.summary;
+        if (cached.attentionIssue) {
           pushIssue(issues, this.limits.issues, {
             source: "run",
-            reference: result.entry.runId,
-            summary: errorText(result.error),
+            reference: entry.runId,
+            summary: cached.attentionIssue,
           });
-          continue;
         }
-        const itemBytes = jsonBytes(result.projection);
+        const itemBytes = jsonBytes(projection);
         if (runBytes + itemBytes > this.limits.runBytes) {
           pushIssue(issues, this.limits.issues, {
             source: "run",
-            reference: result.entry.runId,
-            summary: "Run projection exceeds the remaining console read budget",
+            reference: entry.runId,
+            summary: "Run summary exceeds the remaining console read budget",
           });
           continue;
         }
-        runs.push(result.projection);
+        runs.push(projection);
         runBytes += itemBytes;
-        if (runs.length >= this.limits.runs) break;
+        runAttention.push(...cached.attention);
+      } catch (error) {
+        unreadableRuns++;
+        pushIssue(issues, this.limits.issues, {
+          source: "run",
+          reference: entry.runId,
+          summary: errorText(error),
+        });
       }
     }
+    this.pruneRunCaches(new Set(runs.map(run => run.runId)));
 
     const definitionRoot = path.join(
       canonicalProjectRoot,
       PROJECT_CONFIG_DIR_NAME,
       "workflows",
     );
-    const refs = this.registry.list().filter(ref =>
+    const refs = registryDefinitions.filter(ref =>
       definitionInProjectView(
         ref.namespace,
         ref.path,
@@ -301,7 +373,7 @@ export class WorkflowConsoleReadModel {
       });
     }
     const availableAttention = [
-      ...runs.flatMap(attentionFromRun),
+      ...runAttention,
       ...proposalAttention,
     ].sort(compareAttention);
     const attention: WorkflowConsoleAttention[] = [];
@@ -364,8 +436,215 @@ export class WorkflowConsoleReadModel {
     if (jsonBytes(snapshot) > WORKFLOW_CONSOLE_READ_LIMITS.snapshotBytes) {
       throw new Error("Workflow console snapshot exceeds its hard byte limit");
     }
+    this.reconcileChangeWatches(
+      workflowProposalUiDatabasePath(canonicalProjectRoot),
+    );
     return snapshot;
   }
+
+  /** Reconstruct one authority-bound run only when its detail pane needs it. */
+  async readRunDetail(
+    request: WorkflowConsoleReadRequest,
+    runId: string,
+    shortRunId = runId.slice(5, 13),
+  ): Promise<WorkflowRunProjection> {
+    this.assertOpen();
+    const canonicalProjectRoot = await canonicalDirectory(request.projectRoot);
+    const resolved = await this.catalog.resolve(runId);
+    const scoped = await scopeCatalogEntry(resolved, canonicalProjectRoot);
+    if (!scoped.entry || scoped.entry.runId !== runId) {
+      throw new Error("Workflow run is no longer available in this project console");
+    }
+    return await readRunProjection(
+      scoped.entry,
+      boundedLine(shortRunId, 64),
+    );
+  }
+
+  /**
+   * Subscribe to Linux filesystem wake edges for catalog and SQLite changes.
+   * Durable reads remain authoritative; these edges only replace hot polling.
+   */
+  subscribeChanges(listener: () => void): () => void {
+    this.assertOpen();
+    this.changeListeners.add(listener);
+    return () => {
+      this.changeListeners.delete(listener);
+    };
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    for (const change of this.changeWatches.values()) {
+      change.watcher.close();
+    }
+    this.changeWatches.clear();
+    this.changeListeners.clear();
+    for (const tracker of this.runDatabases.values()) {
+      tracker.reader?.close();
+    }
+    this.runDatabases.clear();
+    this.runPresentations.clear();
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
+  }
+
+  private observeRunDatabase(entry: ScopedCatalogEntry): number {
+    const existing = this.runDatabases.get(entry.runId);
+    if (!existing || existing.databasePath !== entry.paths.database) {
+      existing?.reader?.close();
+      const tracker: RunDatabaseTracker = {
+        databasePath: entry.paths.database,
+        databaseVersion: (existing?.databaseVersion ?? 0) + 1,
+        recordFingerprint: JSON.stringify(entry.run),
+        revision: entry.run.revision,
+        unavailable: false,
+      };
+      try {
+        tracker.reader = WorkflowRunDatabaseReader.open(entry.paths.database);
+        tracker.sqliteDataVersion = tracker.reader.dataVersion();
+      } catch {
+        tracker.reader?.close();
+        tracker.reader = undefined;
+        tracker.unavailable = true;
+      }
+      this.runDatabases.set(entry.runId, tracker);
+      return tracker.databaseVersion;
+    }
+
+    const recordFingerprint = JSON.stringify(entry.run);
+    let changed = existing.revision !== entry.run.revision
+      || existing.recordFingerprint !== recordFingerprint;
+    existing.recordFingerprint = recordFingerprint;
+    existing.revision = entry.run.revision;
+    if (existing.reader) {
+      try {
+        const dataVersion = existing.reader.dataVersion();
+        if (dataVersion !== existing.sqliteDataVersion) changed = true;
+        existing.sqliteDataVersion = dataVersion;
+      } catch {
+        existing.reader.close();
+        existing.reader = undefined;
+        existing.sqliteDataVersion = undefined;
+        existing.unavailable = true;
+        changed = true;
+      }
+    } else {
+      try {
+        existing.reader = WorkflowRunDatabaseReader.open(entry.paths.database);
+        existing.sqliteDataVersion = existing.reader.dataVersion();
+        if (existing.unavailable) changed = true;
+        existing.unavailable = false;
+      } catch {
+        existing.reader?.close();
+        existing.reader = undefined;
+        existing.sqliteDataVersion = undefined;
+      }
+    }
+    if (changed) existing.databaseVersion++;
+    return existing.databaseVersion;
+  }
+
+  private pruneRunCaches(retained: ReadonlySet<string>): void {
+    for (const [runId, tracker] of this.runDatabases) {
+      if (retained.has(runId)) continue;
+      tracker.reader?.close();
+      this.runDatabases.delete(runId);
+    }
+    for (const runId of this.runPresentations.keys()) {
+      if (!retained.has(runId)) this.runPresentations.delete(runId);
+    }
+  }
+
+  private reconcileChangeWatches(proposalDatabasePath: string): void {
+    const desired = new Map<
+      string,
+      { names?: ReadonlySet<string> }
+    >();
+    desired.set(this.catalog.root, {});
+    for (const tracker of this.runDatabases.values()) {
+      addDatabaseWatch(desired, tracker.databasePath);
+    }
+    addDatabaseWatch(desired, proposalDatabasePath);
+
+    for (const [directory, change] of this.changeWatches) {
+      const next = desired.get(directory);
+      if (next) {
+        change.names = next.names;
+        continue;
+      }
+      change.watcher.close();
+      this.changeWatches.delete(directory);
+    }
+    for (const [directory, target] of desired) {
+      if (this.changeWatches.has(directory)) continue;
+      try {
+        const watcher = fs.watch(
+          directory,
+          { persistent: false, encoding: "utf8" },
+          (_event, filename) => {
+            const current = this.changeWatches.get(directory);
+            if (!current) return;
+            if (filename !== null
+              && current.names
+              && !current.names.has(filename)) return;
+            this.emitChange();
+          },
+        );
+        const change: WorkflowConsoleChangeWatch = {
+          watcher,
+          ...(target.names ? { names: target.names } : {}),
+        };
+        this.changeWatches.set(directory, change);
+        watcher.on("error", () => {
+          if (this.changeWatches.get(directory) !== change) return;
+          change.watcher.close();
+          this.changeWatches.delete(directory);
+        });
+      } catch {
+        // The adaptive heartbeat retries missing or temporarily unsafe paths.
+      }
+    }
+  }
+
+  private emitChange(): void {
+    for (const listener of this.changeListeners) {
+      try {
+        listener();
+      } catch {
+        // Presentation listeners cannot affect durable workflow state.
+      }
+    }
+  }
+
+  private assertOpen(): void {
+    if (this.closed) throw new Error("Workflow console reader is closed");
+  }
+}
+
+function addDatabaseWatch(
+  desired: Map<string, { names?: ReadonlySet<string> }>,
+  databasePath: string,
+): void {
+  const resolved = path.resolve(databasePath);
+  const directory = path.dirname(resolved);
+  const basename = path.basename(resolved);
+  const names = new Set([
+    basename,
+    `${basename}-wal`,
+    `${basename}-shm`,
+  ]);
+  const existing = desired.get(directory);
+  if (!existing?.names) {
+    desired.set(directory, { names });
+    return;
+  }
+  desired.set(directory, {
+    names: new Set([...existing.names, ...names]),
+  });
 }
 
 async function readRunProjection(
@@ -409,34 +688,60 @@ async function readScheduledRunProjectRoot(databasePath: string): Promise<string
   }
 }
 
-function attentionFromRun(run: WorkflowRunProjection): WorkflowConsoleAttention[] {
-  const waiting = run.humanInteractions.filter(interaction =>
-    interaction.status === "waiting");
-  if (waiting.length) {
-    return waiting.map(interaction => interactionAttention(run, interaction));
+function projectRunSummary(
+  run: WorkflowRunRecord,
+  shortRunId: string,
+  title: string | undefined,
+  databaseVersion: number,
+): WorkflowConsoleRunSummary {
+  return {
+    runId: run.runId,
+    shortRunId,
+    workflowId: run.workflow.id,
+    workflowName: run.workflow.name,
+    ...(title ? { title: boundedLine(title, 192) } : {}),
+    revision: run.revision,
+    databaseVersion,
+    status: run.status,
+    summary: runReasonSummary(run.reason) ?? humanizeWorkflowName(run.status),
+    requiresAttention: run.status === "waiting"
+      || run.status === "paused"
+      || run.status === "failed"
+      || run.reason !== undefined,
+    createdAt: run.createdAt,
+    ...(run.startedAt ? { startedAt: run.startedAt } : {}),
+    updatedAt: run.updatedAt,
+    ...(run.endedAt ? { endedAt: run.endedAt } : {}),
+  };
+}
+
+function readRunAttention(
+  entry: ScopedCatalogEntry,
+  run: WorkflowConsoleRunSummary,
+): WorkflowConsoleAttention[] {
+  if (run.status === "waiting") {
+    const reader = WorkflowRunDatabaseReader.open(entry.paths.database);
+    try {
+      const waiting = reader.listWaitingHumanInteractions();
+      if (waiting.length) {
+        return waiting.map(interaction => interactionAttention(
+          run,
+          interaction,
+          reader.readOperation(interaction.operationId),
+        ));
+      }
+    } finally {
+      reader.close();
+    }
+    return [blockedRunAttention(run)];
   }
   if (run.status === "failed") {
-    const operation = [...run.operations].reverse().find(value =>
-      value.status === "failed");
     return [{
       id: `run-failure:${run.runId}`,
       kind: "failure",
       title: `${runLabel(run)} failed`,
-      summary: failureSummary(run, operation?.failure),
+      summary: run.summary,
       createdAt: run.endedAt ?? run.updatedAt,
-      workflowId: run.workflowId,
-      runId: run.runId,
-      shortRunId: run.shortRunId,
-      ...(operation ? { operationTitle: operationLabel(operation) } : {}),
-    }];
-  }
-  if (run.status === "waiting") {
-    return [{
-      id: `run-blocked:${run.runId}`,
-      kind: "blocked",
-      title: `${runLabel(run)} is waiting`,
-      summary: run.attention[0]?.summary ?? "Workflow is waiting without a readable human interaction",
-      createdAt: run.updatedAt,
       workflowId: run.workflowId,
       runId: run.runId,
       shortRunId: run.shortRunId,
@@ -446,30 +751,23 @@ function attentionFromRun(run: WorkflowRunProjection): WorkflowConsoleAttention[
 }
 
 function interactionAttention(
-  run: WorkflowRunProjection,
-  interaction: WorkflowHumanInteractionProjection,
+  run: WorkflowConsoleRunSummary,
+  interaction: WorkflowHumanInteractionRecord,
+  operation: WorkflowOperationRecord | undefined,
 ): WorkflowConsoleAttention {
-  const operation = run.operations.find(value =>
-    value.operationId === interaction.operationId);
   const request = interaction.request;
   const requestTitle = stringField(request, "title");
   const title =
     requestTitle ?? operation?.title ?? `${runLabel(run)} needs input`;
   const summary = stringField(request, "prompt")
-    ?? run.attention.find(item =>
-      item.operationId === interaction.operationId)?.summary
-    ?? "Workflow is waiting for a human response";
+    ?? run.summary;
   return {
-    id: interaction.interactionId
-      ?? interaction.responseId
-      ?? `interaction:${run.runId}:${interaction.operationId}`,
+    id: interaction.interactionId,
     kind: interaction.kind,
     title: boundedLine(title, 192),
     summary: boundedLine(summary, 2_000),
-    createdAt: interaction.requestedAt ?? operation?.updatedAt ?? run.updatedAt,
-    ...(interaction.interactionId
-      ? { interactionId: interaction.interactionId }
-      : {}),
+    createdAt: interaction.requestedAt,
+    interactionId: interaction.interactionId,
     workflowId: run.workflowId,
     runId: run.runId,
     shortRunId: run.shortRunId,
@@ -477,17 +775,25 @@ function interactionAttention(
   };
 }
 
-function failureSummary(
-  run: WorkflowRunProjection,
-  failure: JsonObject | undefined,
-): string {
-  const projected = run.attention[0]?.summary;
-  if (projected) return boundedLine(projected, 2_000);
-  const detail = stringField(failure, "summary")
-    ?? stringField(failure, "message");
-  return detail
-    ? boundedLine(detail, 2_000)
-    : "Workflow failed without a readable summary";
+function blockedRunAttention(
+  run: WorkflowConsoleRunSummary,
+): WorkflowConsoleAttention {
+  return {
+    id: `run-blocked:${run.runId}`,
+    kind: "blocked",
+    title: `${runLabel(run)} is waiting`,
+    summary: run.summary,
+    createdAt: run.updatedAt,
+    workflowId: run.workflowId,
+    runId: run.runId,
+    shortRunId: run.shortRunId,
+  };
+}
+
+function runReasonSummary(reason: JsonObject | undefined): string | undefined {
+  return stringField(reason, "summary")
+    ?? stringField(reason, "message")
+    ?? stringField(reason, "code");
 }
 
 function compareRunEntries(
@@ -612,11 +918,6 @@ function normalizeLimits(
       input?.projectReads,
       WORKFLOW_CONSOLE_READ_LIMITS.projectReads,
     ),
-    runReads: positiveLoweredLimit(
-      "run reads",
-      input?.runReads,
-      WORKFLOW_CONSOLE_READ_LIMITS.runReads,
-    ),
   };
 }
 
@@ -664,19 +965,22 @@ function errorText(error: unknown): string {
   );
 }
 
-function runLabel(run: WorkflowRunProjection): string {
+function runLabel(run: WorkflowConsoleRunSummary): string {
   return workflowDisplayName(run);
 }
 
 function operationLabel(
-  operation: WorkflowRunProjection["operations"][number],
+  operation: WorkflowOperationRecord,
 ): string {
   return boundedLine(
     operation.title
-      ?? operation.descriptor?.binding
       ?? humanizeWorkflowName(operation.kind),
     512,
   );
+}
+
+function definitionIdentity(workflowId: string, definitionHash: string): string {
+  return `${workflowId}\0${definitionHash}`;
 }
 
 function stringField(

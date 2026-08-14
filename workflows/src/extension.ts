@@ -43,7 +43,7 @@ export async function createWorkflowExtension(
   const drafts = new WorkflowDraftService(pi, {
     executorDescriptor: workflows.agentExecutorDescriptor,
   });
-  workflows.subscribeProjection((projection) => ui.updateRunCandidate(projection.runId, projection));
+  workflows.subscribeAmbientRun(run => ui.updateRunCandidate(run));
 
   registerWorkflowDraftTool(pi, drafts);
   registerFlowCommand(pi, { workflows, drafts });
