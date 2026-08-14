@@ -15,7 +15,7 @@ import {
   visualizeShellControlChars,
 } from "./bash-model-output.ts";
 import { ansiEscapePattern, stripAnsiEscapes } from "./shell-ansi.ts";
-import { effectiveBashTimeoutSeconds } from "./bash-timeout.ts";
+import { explicitBashTimeoutSeconds } from "./bash-timeout.ts";
 import {
   isRecord,
   isToolError,
@@ -334,18 +334,14 @@ export function renderBashResult(
   const component = context?.lastComponent instanceof BashResultComponent
     ? context.lastComponent
     : new BashResultComponent();
-  const timing = bashTimingForContext(context);
+  const timeout = explicitBashTimeoutSeconds(context?.args);
+  const timing = timeout === undefined ? undefined : bashTimingForContext(context);
   component.update(
     result,
     options,
     theme,
     context,
-    bashStatusText(
-      options.isPartial,
-      timing,
-      effectiveBashTimeoutSeconds(context?.args),
-      theme,
-    ),
+    bashStatusText(options.isPartial, timing, timeout, theme),
     timing?.active === true,
   );
   return component;
@@ -405,9 +401,7 @@ class BashResultComponent implements Component {
       bodyLines.push(warning);
     }
 
-    if (this.statusText) {
-      bodyLines.push(rightAlignedBashStatusLine(this.statusText, contentWidth));
-    }
+    if (this.statusText) appendBashStatus(bodyLines, this.statusText, contentWidth);
 
     if (bodyLines.length === 0) return this.rememberRender(safeWidth, []);
 
@@ -758,6 +752,24 @@ function rightAlignedBashStatusLine(status: string, width: number): string {
     : truncateToWidth(status, width, "...");
   const leftPadding = Math.max(0, width - safeVisibleWidth(fittedStatus));
   return `${" ".repeat(leftPadding)}${fittedStatus}`;
+}
+
+function appendBashStatus(lines: string[], status: string, width: number): void {
+  const fittedStatus = safeVisibleWidth(status) <= width
+    ? status
+    : truncateToWidth(status, width, "...");
+  const lastIndex = lines.length - 1;
+  const lastLine = lines[lastIndex];
+  const gap = lastLine === undefined
+    ? 0
+    : width - safeVisibleWidth(lastLine) - safeVisibleWidth(fittedStatus);
+
+  if (lastLine !== undefined && gap > 0) {
+    lines[lastIndex] = `${lastLine}${" ".repeat(gap)}${fittedStatus}`;
+    return;
+  }
+
+  lines.push(rightAlignedBashStatusLine(fittedStatus, width));
 }
 
 function shellInputPreview(command: string, expanded: boolean): { text: string; collapsed: boolean; omittedLines: number; omittedChars: number } {
