@@ -20,8 +20,10 @@ const {
   rememberToolExecutionStart,
   renderBashCall,
   renderBashResult,
+  restoreBashCoalescingGroupsFromMessages,
   startBashCoalescingRun,
   syncBashCoalescingAssistantMessage,
+  withRecordedBashDuration,
 } = await import("../src/rich-tools/bash-render.ts");
 import {
   resetSharedSyntaxServiceForTests,
@@ -220,6 +222,74 @@ test("coalesced exploratory Bash calls omit timeout and running-time metadata", 
   rememberToolExecutionEnd("bash", secondId, false);
   endBashCoalescingRun();
   clearBashCoalescingState();
+});
+
+test("Bash durations survive session restore and old calls omit stale timeout metadata", () => {
+  clearBashCoalescingState();
+
+  restoreBashCoalescingGroupsFromMessages([
+    {
+      role: "assistant",
+      content: [{
+        type: "toolCall",
+        id: "bash-restored-duration",
+        name: "bash",
+        arguments: { command: "sleep 1" },
+      }],
+    },
+    {
+      role: "toolResult",
+      toolCallId: "bash-restored-duration",
+      toolName: "bash",
+      details: { durationMs: 1234 },
+    },
+    {
+      role: "assistant",
+      content: [{
+        type: "toolCall",
+        id: "bash-restored-old",
+        name: "bash",
+        arguments: { command: "sleep 2" },
+      }],
+    },
+    {
+      role: "toolResult",
+      toolCallId: "bash-restored-old",
+      toolName: "bash",
+      details: { exitCode: 0 },
+    },
+  ]);
+
+  const restored = renderBashCall(
+    { command: "sleep 1" },
+    theme,
+    callContext({
+      isPartial: false,
+      toolCallId: "bash-restored-duration",
+    }),
+  ).render(80).join("\n");
+  assert.match(restored, /Ran sleep 1\s+\(Took 1\.2s\)/);
+
+  const old = renderBashCall(
+    { command: "sleep 2" },
+    theme,
+    callContext({
+      isPartial: false,
+      toolCallId: "bash-restored-old",
+    }),
+  ).render(80).join("\n");
+  assert.match(old, /Ran sleep 2/);
+  assert.doesNotMatch(old, /timeout|Took/);
+});
+
+test("Bash duration is added to persisted result details", () => {
+  clearBashCoalescingState();
+  rememberToolExecutionStart("bash", "bash-persist-duration", { command: "sleep 1" });
+
+  const details = withRecordedBashDuration("bash-persist-duration", { exitCode: 0 });
+  assert.equal(details.exitCode, 0);
+  assert.equal(typeof details.durationMs, "number");
+  assert.ok(details.durationMs >= 0);
 });
 
 test("streamed Bash calls reuse one incremental syntax document", () => {

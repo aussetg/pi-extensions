@@ -19,6 +19,7 @@ import {
   restoreBashCoalescingGroupsFromMessages,
   startBashCoalescingRun,
   syncBashCoalescingAssistantMessage,
+  withRecordedBashDuration,
 } from "./bash-render.ts";
 import { captureWriteSnapshot } from "./payloads.ts";
 import {
@@ -146,13 +147,18 @@ function registerBashAnsiSanitizer(pi: ExtensionAPI): void {
   pi.on?.("tool_result", async (event: unknown) => {
     if (!isToolResultEvent(event, "bash")) return;
 
-    const details = withInferredSuccessfulBashExitCode(event.details, event.isError);
+    const details = withRecordedBashDuration(
+      event.toolCallId,
+      withInferredSuccessfulBashExitCode(event.details, event.isError),
+    );
     const rawText = firstTextContent(event.content);
     if (rawText === undefined) {
       rememberBashAnsiOutput(event.toolCallId, undefined);
       await cleanShellFullOutputFile(details);
       const modelText = bashModelContextText("", details);
-      if (modelText.length === 0) return;
+      if (modelText.length === 0) {
+        return details === event.details ? undefined : { details };
+      }
       return {
         content: replaceFirstTextContent(event.content, modelText),
         details,

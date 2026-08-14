@@ -21,7 +21,7 @@ One Pi extension for rich model-facing tools and richer built-in tool rendering:
 - `bash`: squashes binary-looking output lines and visualizes terminal control characters instead of letting them leak into the TUI/model context.
 - `bash`: appends the structured `exitCode` to model-visible output, while keeping the TUI view compact.
 - `bash`: runs tool commands through `/bin/bash -c`, regardless of the user's login shell.
-- `bash`: defaults commands to a 300-second timeout while preserving explicit timeouts; normal Bash rows show a compact live `runtime / timeout` status that becomes `Took …` when done.
+- `bash`: defaults commands to a 300-second timeout while preserving explicit timeouts; normal Bash rows show a compact live `runtime / timeout` status that becomes a persisted `Took …` when done.
 - `bash`: uses PTY/color capture only for recognized read/list/search commands; unknown commands run in plain non-interactive mode to avoid unbounded TTY spinner/control output.
 
 - Collapsed views follow Pi's built-in 10-line preview behavior; `read` counts rendered terminal lines, and expanding the tool row shows the full rendered content.

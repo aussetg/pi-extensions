@@ -88,6 +88,7 @@ type BashCallRecord = {
   isError: boolean;
   startedAt?: number;
   endedAt?: number;
+  durationMs?: number;
 };
 
 type BashCallGroup = {
@@ -214,6 +215,8 @@ export function restoreBashCoalescingGroupsFromMessages(messages: unknown[]): vo
       if (record) {
         record.done = true;
         record.isError ||= message.isError === true;
+        const durationMs = bashDurationMs(message.details);
+        if (durationMs !== undefined) record.durationMs = durationMs;
       }
     }
   }
@@ -241,6 +244,7 @@ export function rememberToolExecutionStart(toolName: string, toolCallId: string,
     existing.done = false;
     existing.startedAt = startedAt;
     existing.endedAt = undefined;
+    existing.durationMs = undefined;
     if (!summary.exploratory) {
       if (existing.groupId) removeBashRecordFromGroup(existing.toolCallId, bashCallGroupById.get(existing.groupId));
       existing.groupId = undefined;
@@ -256,6 +260,7 @@ export function rememberToolExecutionStart(toolName: string, toolCallId: string,
     const record = upsertBashCallRecord(toolCallId, args, summary, undefined, bashCoalescingGeneration);
     record.startedAt = startedAt;
     record.endedAt = undefined;
+    record.durationMs = undefined;
     closeActiveBashGroup();
     return;
   }
@@ -267,6 +272,7 @@ export function rememberToolExecutionStart(toolName: string, toolCallId: string,
   const record = upsertBashCallRecord(toolCallId, args, summary, targetGroup.id, bashCoalescingGeneration);
   record.startedAt = startedAt;
   record.endedAt = undefined;
+  record.durationMs = undefined;
   if (!targetGroup.ids.includes(toolCallId)) targetGroup.ids.push(toolCallId);
   targetGroup.invalidate?.();
   trimBashCoalescingState();
@@ -279,8 +285,23 @@ export function rememberToolExecutionEnd(toolName: string, toolCallId: string, i
   record.done = true;
   record.isError ||= isError;
   record.endedAt = Date.now();
+  if (record.startedAt !== undefined && record.durationMs === undefined) {
+    record.durationMs = Math.max(0, record.endedAt - record.startedAt);
+  }
   const group = record.groupId ? bashCallGroupById.get(record.groupId) : undefined;
   group?.invalidate?.();
+}
+
+export function withRecordedBashDuration(toolCallId: string, details: unknown): unknown {
+  const record = bashCallRecordById.get(toolCallId);
+  if (!record || record.startedAt === undefined) return details;
+
+  record.endedAt ??= Date.now();
+  record.durationMs ??= Math.max(0, record.endedAt - record.startedAt);
+  return {
+    ...(isRecord(details) ? details : {}),
+    durationMs: record.durationMs,
+  };
 }
 
 export function renderBashCall(args: unknown, theme: ThemeLike, context?: ShellContextLike): Component {
@@ -699,7 +720,7 @@ function wrapPlainCommandCallLine(
   const prefix = `${theme.fg("muted", "•")} ${theme.fg("toolTitle", theme.bold(status))} `;
   const preview = shellInputPreview(line.command, context?.expanded === true);
   const highlightedLines = highlightBashCommand(preview.text, theme, line.documentId).split("\n");
-  const statusText = bashStatusText(line.timing, line.timeout, theme);
+  const statusText = bashStatusText(line.active, line.timing, line.timeout, theme);
   const visualLines = rightAlignBashStatus(
     highlightedLines.flatMap((commandLine, index) =>
       wrapStyledLine(`${index === 0 ? prefix : ""}${commandLine}`, width)
@@ -948,6 +969,7 @@ function upsertBashCallRecord(
     isError: isError ?? previous?.isError ?? false,
     startedAt: previous?.startedAt,
     endedAt: previous?.endedAt,
+    durationMs: previous?.durationMs,
   };
   bashCallRecordById.set(toolCallId, record);
   return record;
@@ -1238,22 +1260,29 @@ function bashTimingForContext(context?: ShellContextLike): BashTiming | undefine
     : undefined;
   if (!record) return undefined;
 
-  if (record.startedAt === undefined) return undefined;
+  if (record.startedAt === undefined) {
+    return record.durationMs === undefined
+      ? undefined
+      : { active: false, durationMs: record.durationMs };
+  }
   const end = Math.max(record.startedAt, record.endedAt ?? Date.now());
 
   return {
     active: record.endedAt === undefined && !record.done,
-    durationMs: end - record.startedAt,
+    durationMs: record.durationMs ?? end - record.startedAt,
   };
 }
 
 function bashStatusText(
+  active: boolean,
   timing: BashTiming | undefined,
   timeout: number | undefined,
   theme: ThemeLike,
 ): string {
   if (!timing) {
-    return timeout === undefined ? "" : theme.fg("muted", `(timeout ${timeout}s)`);
+    return !active || timeout === undefined
+      ? ""
+      : theme.fg("muted", `(timeout ${timeout}s)`);
   }
 
   const duration = formatBashDuration(timing.durationMs);
@@ -1264,6 +1293,14 @@ function bashStatusText(
 
 function formatBashDuration(durationMs: number): string {
   return `${(durationMs / 1000).toFixed(1)}s`;
+}
+
+function bashDurationMs(details: unknown): number | undefined {
+  if (!isRecord(details)) return undefined;
+  const durationMs = details.durationMs;
+  return typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0
+    ? durationMs
+    : undefined;
 }
 
 function shouldDelayBashCallRendering(args: unknown, context?: ShellContextLike): boolean {
