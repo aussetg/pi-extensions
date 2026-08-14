@@ -153,17 +153,21 @@ test("normal Bash calls replace the timeout with live/final running time", () =>
 
   let call = renderBashCall(args, theme, context);
   const runningRows = call.render(80);
-  assert.match(runningRows.join("\n"), /Running sleep 1\s+\(0\.0s \/ 300s\)/);
-  const runningLine = plainAnsi(runningRows.find((line) => line.includes("Running")) ?? "");
-  assert.equal(runningLine.lastIndexOf(")"), 78);
+  assert.match(runningRows.join("\n"), /Running sleep 1/);
+  assert.doesNotMatch(runningRows.join("\n"), /300s|Took/);
 
-  const result = renderBashResult(
+  let result = renderBashResult(
     { content: [] },
     { expanded: false, isPartial: true },
     theme,
     context,
   );
-  assert.deepEqual(result.render(80), []);
+  const runningResultRows = result.render(80);
+  assert.match(runningResultRows.join("\n"), /\(0\.0s \/ 300s\)/);
+  const runningStatusLine = plainAnsi(
+    runningResultRows.find((line) => line.includes("/ 300s")) ?? "",
+  );
+  assert.equal(runningStatusLine.lastIndexOf(")"), 78);
 
   rememberToolExecutionEnd("bash", toolCallId, false);
   call = renderBashCall(
@@ -172,15 +176,38 @@ test("normal Bash calls replace the timeout with live/final running time", () =>
     { ...context, isPartial: false, lastComponent: call },
   );
   const settled = call.render(80).join("\n");
-  assert.match(settled, /Ran sleep 1\s+\(Took \d+\.\ds\)/);
-  assert.doesNotMatch(settled, /300s|timeout|\//);
+  assert.match(settled, /Ran sleep 1/);
+  assert.doesNotMatch(settled, /300s|timeout|Took|\//);
 
-  const explicit = renderBashCall(
-    { command: "sleep 1", timeout: 45 },
+  result = renderBashResult(
+    { content: [{ type: "text", text: "done" }] },
+    { expanded: false, isPartial: false },
     theme,
-    callContext({ toolCallId: "bash-explicit-timeout-render" }),
+    { ...context, isPartial: false, lastComponent: result },
   );
-  assert.match(explicit.render(80).join("\n"), /Running sleep 1\s+\(0\.0s \/ 45s\)/);
+  const settledResultRows = result.render(80);
+  const outputIndex = settledResultRows.findIndex((line) => line.includes("done"));
+  const statusIndex = settledResultRows.findIndex((line) => line.includes("Took"));
+  assert.ok(outputIndex >= 0);
+  assert.ok(statusIndex > outputIndex);
+  assert.match(settledResultRows[statusIndex], /\(Took \d+\.\ds\)/);
+
+  const explicitId = "bash-explicit-timeout-render";
+  const explicitArgs = { command: "sleep 1", timeout: 45 };
+  const explicitContext = callContext({
+    args: explicitArgs,
+    toolCallId: explicitId,
+  });
+  rememberToolExecutionStart("bash", explicitId, explicitArgs);
+  renderBashCall(explicitArgs, theme, explicitContext);
+  const explicitResult = renderBashResult(
+    { content: [] },
+    { expanded: false, isPartial: true },
+    theme,
+    explicitContext,
+  );
+  assert.match(explicitResult.render(80).join("\n"), /\(0\.0s \/ 45s\)/);
+  rememberToolExecutionEnd("bash", explicitId, false);
 });
 
 test("coalesced exploratory Bash calls omit timeout and running-time metadata", () => {
@@ -260,26 +287,45 @@ test("Bash durations survive session restore and old calls omit stale timeout me
     },
   ]);
 
-  const restored = renderBashCall(
+  const restoredContext = callContext({
+    args: { command: "sleep 1" },
+    isPartial: false,
+    toolCallId: "bash-restored-duration",
+  });
+  const restoredCall = renderBashCall(
     { command: "sleep 1" },
     theme,
-    callContext({
-      isPartial: false,
-      toolCallId: "bash-restored-duration",
-    }),
+    restoredContext,
   ).render(80).join("\n");
-  assert.match(restored, /Ran sleep 1\s+\(Took 1\.2s\)/);
+  assert.match(restoredCall, /Ran sleep 1/);
+  assert.doesNotMatch(restoredCall, /Took/);
+  const restoredResult = renderBashResult(
+    { content: [] },
+    { expanded: false, isPartial: false },
+    theme,
+    restoredContext,
+  ).render(80).join("\n");
+  assert.match(restoredResult, /\(Took 1\.2s\)/);
 
-  const old = renderBashCall(
+  const oldContext = callContext({
+    args: { command: "sleep 2" },
+    isPartial: false,
+    toolCallId: "bash-restored-old",
+  });
+  const oldCall = renderBashCall(
     { command: "sleep 2" },
     theme,
-    callContext({
-      isPartial: false,
-      toolCallId: "bash-restored-old",
-    }),
+    oldContext,
   ).render(80).join("\n");
-  assert.match(old, /Ran sleep 2/);
-  assert.doesNotMatch(old, /timeout|Took/);
+  assert.match(oldCall, /Ran sleep 2/);
+  assert.doesNotMatch(oldCall, /timeout|Took/);
+  const oldResult = renderBashResult(
+    { content: [] },
+    { expanded: false, isPartial: false },
+    theme,
+    oldContext,
+  );
+  assert.deepEqual(oldResult.render(80), []);
 });
 
 test("Bash duration is added to persisted result details", () => {
