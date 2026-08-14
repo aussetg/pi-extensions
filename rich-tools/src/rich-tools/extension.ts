@@ -1,4 +1,6 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync } from "node:fs";
+import path from "node:path";
 import {
   createBashTool,
   createEditToolDefinition,
@@ -6,7 +8,14 @@ import {
   createWriteToolDefinition,
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
-import { parseShellCommand } from "../shell-intent.ts";
+import { conservativeShellAnalysis } from "../shell-analysis/analyze.ts";
+import { canUseColorPty } from "../shell-analysis/policy.ts";
+import {
+  cachedShellAnalysis,
+  requestShellAnalysis,
+  shellAnalysisEnvironmentsMatch,
+} from "../shell-analysis/service.ts";
+import type { ShellAnalysis } from "../shell-analysis/types.ts";
 import {
   beginBashCoalescingAssistantMessage,
   clearBashCoalescingState,
@@ -44,6 +53,7 @@ import { isRecord, type ShellContextLike, type ThemeLike, type ToolResultLike } 
 
 type RenderOptions = { expanded: boolean; isPartial: boolean };
 const DEFAULT_BASH = "/bin/bash";
+const preparedBashExecution = new AsyncLocalStorage<PreparedBashExecution>();
 
 export function registerRichToolRenderers(pi: ExtensionAPI): void {
   registerDelegatingBuiltInToolOverrides(pi);
@@ -61,7 +71,7 @@ function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
 
   const bash = createBashTool(cwd, {
     spawnHook(context: BashSpawnContextLike): BashSpawnContextLike {
-      const useColorPty = shouldUseColorPty(context.command);
+      const useColorPty = shouldUseColorPty(context);
       return {
         ...context,
         command: useColorPty ? colorPtyCommand(context.command) : bashShellCommand(context.command),
@@ -75,12 +85,19 @@ function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
     description:
       `${bash.description} Commands time out after ${DEFAULT_BASH_TIMEOUT_SECONDS} seconds when timeout is omitted.`,
     parameters: bashParametersWithDefaultTimeout(bash.parameters),
-    execute(toolCallId: unknown, params: unknown, ...rest: unknown[]) {
-      return executeBash.call(
-        bash,
-        toolCallId,
-        withDefaultBashTimeout(params),
-        ...rest,
+    async execute(toolCallId: unknown, params: unknown, ...rest: unknown[]) {
+      const prepared = await prepareBashExecution(
+        params,
+        cwd,
+        asAbortSignal(rest[0]),
+      );
+      return preparedBashExecution.run(prepared, () =>
+        executeBash.call(
+          bash,
+          toolCallId,
+          withDefaultBashTimeout(params),
+          ...rest,
+        )
       );
     },
     renderShell: "self",
@@ -183,7 +200,10 @@ function registerBashAnsiSanitizer(pi: ExtensionAPI): void {
 function registerBashCoalescing(pi: ExtensionAPI): void {
   pi.on?.("session_start", (_event: unknown, ctx: unknown) => {
     clearBashCoalescingState();
-    restoreBashCoalescingGroupsFromMessages(sessionMessages(ctx));
+    return restoreBashCoalescingGroupsFromMessages(
+      sessionMessages(ctx),
+      contextCwd(ctx),
+    );
   });
 
   pi.on?.("agent_start", () => {
@@ -198,17 +218,34 @@ function registerBashCoalescing(pi: ExtensionAPI): void {
     if (isAssistantMessageEvent(event)) beginBashCoalescingAssistantMessage();
   });
 
-  pi.on?.("message_update", (event: unknown) => {
-    if (isAssistantMessageEvent(event)) syncBashCoalescingAssistantMessage(event.message);
+  pi.on?.("message_update", (event: unknown, ctx: unknown) => {
+    if (isAssistantMessageEvent(event)) {
+      return syncBashCoalescingAssistantMessage(
+        event.message,
+        false,
+        contextCwd(ctx),
+      );
+    }
   });
 
-  pi.on?.("message_end", (event: unknown) => {
-    if (isAssistantMessageEvent(event)) syncBashCoalescingAssistantMessage(event.message, true);
+  pi.on?.("message_end", (event: unknown, ctx: unknown) => {
+    if (isAssistantMessageEvent(event)) {
+      return syncBashCoalescingAssistantMessage(
+        event.message,
+        true,
+        contextCwd(ctx),
+      );
+    }
   });
 
-  pi.on?.("tool_execution_start", (event: unknown) => {
+  pi.on?.("tool_execution_start", (event: unknown, ctx: unknown) => {
     if (!isToolExecutionStartEvent(event)) return;
-    rememberToolExecutionStart(event.toolName, event.toolCallId, event.args);
+    return rememberToolExecutionStart(
+      event.toolName,
+      event.toolCallId,
+      event.args,
+      contextCwd(ctx),
+    );
   });
 
   pi.on?.("tool_execution_end", (event: unknown) => {
@@ -233,6 +270,10 @@ function sessionMessages(ctx: unknown): unknown[] {
   const branch = getBranch.call(manager);
   if (!Array.isArray(branch)) return [];
   return branch.flatMap((entry) => (isRecord(entry) && entry.type === "message" && "message" in entry ? [entry.message] : []));
+}
+
+function contextCwd(ctx: unknown): string | undefined {
+  return isRecord(ctx) && typeof ctx.cwd === "string" ? ctx.cwd : undefined;
 }
 
 type ToolRendererRegistration = {
@@ -262,6 +303,13 @@ type BashSpawnContextLike = {
   command: string;
   cwd: string;
   env: Record<string, string | undefined>;
+};
+
+type PreparedBashExecution = {
+  command: string;
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  analysis: ShellAnalysis;
 };
 
 function withDefaultBashTimeout(params: unknown): unknown {
@@ -294,14 +342,91 @@ function colorPtyCommand(command: string): string {
   return `/usr/bin/script -qefc ${shellSingleQuote(forcedBashCommand)} /dev/null`;
 }
 
-function shouldUseColorPty(command: string): boolean {
+function shouldUseColorPty(context: BashSpawnContextLike): boolean {
   const mode = process.env.PI_RICH_TOOLS_COLOR_PTY;
   if (process.env.PI_RICH_TOOLS_DISABLE_COLOR_PTY === "1" || mode === "never") return false;
   if (mode === "always") return existsSync("/usr/bin/script");
   if (!existsSync("/usr/bin/script")) return false;
 
-  const parsed = parseShellCommand(command);
-  return parsed.length > 0 && parsed.every((item) => item.type === "read" || item.type === "list_files" || item.type === "search");
+  const prepared = preparedBashExecution.getStore();
+  const analysis = prepared &&
+      prepared.command === context.command &&
+      prepared.cwd === path.resolve(context.cwd) &&
+      shellAnalysisEnvironmentsMatch(context.command, prepared.env, context.env)
+    ? prepared.analysis
+    : cachedShellAnalysis(context.command, {
+      cwd: context.cwd,
+      env: context.env,
+    });
+  if (!analysis) return false;
+  return canUseColorPty(analysis);
+}
+
+async function prepareBashExecution(
+  params: unknown,
+  cwd: string,
+  signal?: AbortSignal,
+): Promise<PreparedBashExecution> {
+  const command = isRecord(params) && typeof params.command === "string"
+    ? params.command
+    : "";
+  const resolvedCwd = path.resolve(cwd);
+  const env = { ...process.env };
+  const analysis = await requestShellAnalysisUntilAbort(
+    command,
+    { cwd: resolvedCwd, env },
+    signal,
+  );
+  return { command, cwd: resolvedCwd, env, analysis };
+}
+
+function requestShellAnalysisUntilAbort(
+  command: string,
+  options: {
+    cwd: string;
+    env: NodeJS.ProcessEnv;
+  },
+  signal: AbortSignal | undefined,
+): Promise<ShellAnalysis> {
+  if (signal?.aborted) {
+    return Promise.resolve(conservativeShellAnalysis(command));
+  }
+
+  const request = requestShellAnalysis(command, options);
+  if (!signal) return request;
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (analysis: ShellAnalysis) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      resolve(analysis);
+    };
+    const onAbort = () => finish(conservativeShellAnalysis(command));
+
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+
+    // Analysis requests may be shared by renderers or another execution. Let
+    // the worker finish and populate its cache even when this caller aborts.
+    void request.then(
+      finish,
+      () => finish(conservativeShellAnalysis(command)),
+    );
+  });
+}
+
+function asAbortSignal(value: unknown): AbortSignal | undefined {
+  if (
+    !isRecord(value) ||
+    typeof value.aborted !== "boolean" ||
+    typeof value.addEventListener !== "function" ||
+    typeof value.removeEventListener !== "function"
+  ) {
+    return undefined;
+  }
+  return value as unknown as AbortSignal;
 }
 
 function colorShellEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {

@@ -15,14 +15,14 @@ One Pi extension for rich model-facing tools and richer built-in tool rendering:
 - `write`: Pierre create/update diff preview.
 - `edit`: Pierre diff preview from the built-in numbered diff.
 - `write` / `edit` / `apply_patch`: renders `code-feedback` directly on the settled edit surface beneath the preview.
-- `bash`: classifies read/list/search shell commands and renders them as `Exploring` / `Explored` instead of generic runs.
+- `bash`: uses provenance-aware shell analysis to render exact supported reads, lists, searches, source ranges, result limits, and nested `&&` / `||` exit-status branches as `Exploring` / `Explored`.
 - `bash`: visually coalesces adjacent exploratory bash calls into one UI block, including resumed session history, without changing stored tool history or model context.
 - `bash`: captures TTY colors for the live UI through a PTY, then strips ANSI/PTY artifacts from tool results and full-output logs before they can reach model context.
 - `bash`: squashes binary-looking output lines and visualizes terminal control characters instead of letting them leak into the TUI/model context.
 - `bash`: appends the structured `exitCode` to model-visible output, while keeping the TUI view compact.
 - `bash`: runs tool commands through `/bin/bash -c`, regardless of the user's login shell.
 - `bash`: defaults commands to a 300-second timeout while preserving explicit timeouts; when a timeout is explicitly passed, normal Bash command rows reserve a visual gap for a right-aligned live `runtime / timeout` status that becomes a persisted `Took …` when done.
-- `bash`: uses PTY/color capture only for recognized read/list/search commands; unknown commands run in plain non-interactive mode to avoid unbounded TTY spinner/control output.
+- `bash`: uses PTY/color capture only for complete, exact, read-only shell analyses; uncertain or side-effecting commands run in plain non-interactive mode to avoid unbounded TTY spinner/control output.
 
 - Collapsed views follow Pi's built-in 10-line preview behavior; `read` counts rendered terminal lines, and expanding the tool row shows the full rendered content.
 
@@ -51,6 +51,14 @@ Performance notes:
   tokenization, and grammar loading never run in Pi's render process. Set
   `PI_PIERRE_HIGHLIGHT_WORKER_TIMEOUT_MS` to change the 5-second request timeout or
   `PI_PIERRE_HIGHLIGHT_NODE` to choose the worker's Node executable.
+- Shell analysis runs in one persistent Node worker. Streaming extension handlers await the
+  worker without blocking Pi's event loop, while renderers consume only settled cached analyses
+  and retain their last stable frame. The worker batches session restoration, deduplicates
+  requests, and fails conservatively to plain rendering without output suppression or a color
+  PTY. Set `PI_RICH_TOOLS_SHELL_ANALYSIS_NODE` to choose its Node executable or
+  `PI_RICH_TOOLS_SHELL_ANALYSIS_WORKER_TIMEOUT_MS` to change its 5-second timeout.
+  `shellAnalysisServiceStats()` reports worker restarts, timeouts, crashes, and non-cacheable
+  transport fallback batches/jobs alongside normal activity and cache counters.
 
 ## Kagi authentication
 

@@ -1,4 +1,10 @@
-import { existsSync, readdirSync, rmSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  rmSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -20,6 +26,44 @@ function keepLinuxX64Prebuild(packageName) {
   for (const entry of readdirSync(prebuilds)) {
     if (entry !== "linux-x64") rm(join(prebuilds, entry));
   }
+}
+
+function ensureTreeSitterBunPrebuild() {
+  const target = join(
+    nodeModules,
+    "tree-sitter",
+    "prebuilds",
+    "linux-x64",
+    "tree-sitter.node",
+  );
+  if (existsSync(target)) return;
+
+  const candidates = [
+    join(
+      nodeModules,
+      "tree-sitter",
+      "build",
+      "Release",
+      "tree_sitter_runtime_binding.node",
+    ),
+    join(
+      nodeModules,
+      "tree-sitter",
+      "build",
+      "Release",
+      "obj.target",
+      "tree_sitter_runtime_binding.node",
+    ),
+  ];
+  const source = candidates.find(existsSync);
+  if (!source) {
+    throw new Error(
+      "tree-sitter did not install the native runtime required by Pi's embedded Bun",
+    );
+  }
+
+  mkdirSync(dirname(target), { recursive: true });
+  copyFileSync(source, target);
 }
 
 const nativePackages = [
@@ -45,6 +89,8 @@ const nativePackages = [
   "tree-sitter-rust",
   "tree-sitter-typescript",
 ];
+
+ensureTreeSitterBunPrebuild();
 
 for (const packageName of nativePackages) {
   keepLinuxX64Prebuild(packageName);

@@ -22,6 +22,11 @@ registerHooks({
   },
 });
 
+const {
+  useSynchronousShellAnalysisForTests,
+} = await import("../src/shell-analysis/service.ts");
+useSynchronousShellAnalysisForTests();
+
 const { registerRichToolRenderers } = await import("../src/rich-tools/extension.ts");
 const { clearBashCoalescingState } = await import("../src/rich-tools/bash-render.ts");
 const { registerViewImageTool } = await import("../src/view-image-tool.ts");
@@ -93,6 +98,13 @@ test("Bash defaults to a 300-second timeout without overriding explicit timeouts
   ]);
   assert.deepEqual(params, { command: "sleep 1" });
 
+  const compoundCommand = "printf '%s\\n' \"$HOME\" && cat -- ./input";
+  const compound = await bash.execute(
+    "bash-command-verbatim",
+    { command: compoundCommand },
+  );
+  assert.equal(compound.details.executeArgs[1].command, compoundCommand);
+
   const explicit = await bash.execute(
     "bash-explicit-timeout",
     { command: "sleep 1", timeout: 45 },
@@ -101,6 +113,109 @@ test("Bash defaults to a 300-second timeout without overriding explicit timeouts
     "bash-explicit-timeout",
     { command: "sleep 1", timeout: 45 },
   ]);
+});
+
+test("uncertain and side-effecting commands never receive a color PTY", () => {
+  const tools = new Map();
+  registerRichToolRenderers({
+    registerTool(definition) {
+      tools.set(definition.name, definition);
+    },
+    on() {},
+  });
+
+  const bash = tools.get("bash");
+  assert.ok(bash, "Bash renderer was not registered");
+  assert.equal(typeof bash.spawnHook, "function");
+
+  const commands = [
+    'eval "$COMMAND"',
+    "source some_script.sh",
+    "company-cat --section authentication config.yaml",
+    'grep "$PATTERN" "$FILE"',
+    "cat <(generate_filename)",
+    "cat input > output",
+    "sed -i 's/a/b/' file",
+    "rg foo | tee hits.txt",
+    "find . -delete",
+  ];
+
+  for (const command of commands) {
+    const spawned = bash.spawnHook({
+      command,
+      cwd: process.cwd(),
+      env: { TERM: "xterm-256color" },
+    });
+    assert.equal(spawned.env.TERM, "dumb", command);
+    assert.equal(spawned.env.FORCE_COLOR, "0", command);
+    assert.doesNotMatch(spawned.command, /\/usr\/bin\/script/, command);
+    assert.match(spawned.command, /^\/bin\/bash -c /, command);
+  }
+});
+
+test("complete exact read-only analysis enables color PTY capture", () => {
+  const tools = new Map();
+  registerRichToolRenderers({
+    registerTool(definition) {
+      tools.set(definition.name, definition);
+    },
+    on() {},
+  });
+
+  const bash = tools.get("bash");
+  assert.ok(bash, "Bash renderer was not registered");
+
+  const spawned = bash.spawnHook({
+    command: 'cat "$TARGET"',
+    cwd: "/workspace",
+    env: {
+      TARGET: "input",
+      TERM: "xterm-256color",
+    },
+  });
+
+  assert.equal(spawned.env.TERM, "xterm-256color");
+  assert.equal(spawned.env.FORCE_COLOR, "3");
+  assert.match(spawned.command, /^\/usr\/bin\/script -qefc /);
+  assert.match(spawned.command, /\/bin\/bash -c/);
+});
+
+test("Bash result interception preserves model-visible text apart from the existing exit footer", async () => {
+  const handlers = new Map();
+  registerRichToolRenderers({
+    registerTool() {},
+    on(event, handler) {
+      const registered = handlers.get(event) ?? [];
+      registered.push(handler);
+      handlers.set(event, registered);
+    },
+  });
+
+  const toolResultHandlers = handlers.get("tool_result") ?? [];
+  assert.equal(toolResultHandlers.length, 1);
+
+  const trailingContent = { type: "text", text: "second content block" };
+  const transformed = await toolResultHandlers[0]({
+    toolName: "bash",
+    toolCallId: "bash-model-output-contract",
+    content: [
+      { type: "text", text: "plain command output" },
+      trailingContent,
+    ],
+    details: { exitCode: 7 },
+    isError: true,
+  });
+
+  assert.deepEqual(transformed, {
+    content: [
+      {
+        type: "text",
+        text: "plain command output\n\nCommand exited with code 7",
+      },
+      trailingContent,
+    ],
+    details: { exitCode: 7 },
+  });
 });
 
 test("view_image renders its image inside the self-painted tool shell", (t) => {

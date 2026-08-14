@@ -13,6 +13,11 @@ registerHooks({
 });
 
 const {
+  useSynchronousShellAnalysisForTests,
+} = await import("../src/shell-analysis/service.ts");
+useSynchronousShellAnalysisForTests();
+
+const {
   beginBashCoalescingAssistantMessage,
   clearBashCoalescingState,
   endBashCoalescingRun,
@@ -42,6 +47,14 @@ const theme = {
   getFgAnsi: () => "",
   getBgAnsi: (color) => `\x1b[${backgroundCodes[color] ?? 40}m`,
   bold: (text) => text,
+};
+
+const coordinateTheme = {
+  ...theme,
+  fg: (color, text) =>
+    color === "dim"
+      ? `\x1b[2m${text}\x1b[22m`
+      : text,
 };
 
 const syntaxCodes = {
@@ -281,6 +294,217 @@ test("coalesced exploratory Bash calls omit timeout and running-time metadata", 
   clearBashCoalescingState();
 });
 
+test("Bash exploration renders provenance, conditional actions, and result coordinates", () => {
+  clearBashCoalescingState();
+
+  const pipeline = renderBashCall(
+    { command: "sed -n '20,100p' /workspace/file | rg -F needle | head -n 10" },
+    theme,
+    callContext({
+      cwd: "/workspace",
+      toolCallId: "bash-provenance-summary",
+    }),
+  ).render(120).join("\n");
+
+  assert.match(pipeline, /Exploring/);
+  assert.match(pipeline, /Search "needle" in file:20–100/);
+  assert.match(pipeline, /first 10 results/);
+  assert.doesNotMatch(pipeline, /Read file/);
+
+  const conditional = renderBashCall(
+    { command: "cat primary || cat fallback" },
+    theme,
+    callContext({
+      cwd: "/workspace",
+      toolCallId: "bash-conditional-summary",
+    }),
+  ).render(120).join("\n");
+
+  assert.match(conditional, /Read primary/);
+  assert.match(conditional, /On non-zero exit/);
+  assert.match(conditional, /Read fallback/);
+  assert.doesNotMatch(conditional, /May read/);
+
+  const statusOnly = plainAnsi(renderBashCall(
+    { command: "false || sed -n '20,22p' fallback" },
+    theme,
+    callContext({
+      cwd: "/workspace",
+      toolCallId: "bash-status-only-conditional-summary",
+    }),
+  ).render(120).join("\n"));
+
+  assert.match(
+    statusOnly,
+    /└─ On non-zero exit of `false`[\s\S]*└─ Read fallback:20–22/,
+  );
+
+  const successful = plainAnsi(renderBashCall(
+    { command: "cat primary && rg needle fallback" },
+    theme,
+    callContext({
+      cwd: "/workspace",
+      toolCallId: "bash-success-conditional-summary",
+    }),
+  ).render(120).join("\n"));
+
+  assert.match(
+    successful,
+    /└─ Read primary[\s\S]*└─ On successful exit[\s\S]*└─ Search "needle" in fallback/,
+  );
+});
+
+test("Bash exploration visually separates source coordinates from file names", () => {
+  clearBashCoalescingState();
+
+  for (const [toolCallId, command] of [
+    ["bash-styled-read-coordinates", "sed -n '14,30p' /workspace/file"],
+    ["bash-styled-search-coordinates", "sed -n '14,30p' /workspace/file | rg needle"],
+  ]) {
+    const rendered = renderBashCall(
+      { command },
+      coordinateTheme,
+      callContext({
+        cwd: "/workspace",
+        toolCallId,
+      }),
+    ).render(120).join("\n");
+
+    assert.match(rendered, /file\x1b\[2m:14–30\x1b\[22m/, command);
+    assert.doesNotMatch(rendered, /\x1b\[2mfile/, command);
+  }
+});
+
+test("coalescing keeps status-only branches independent from prior Bash calls", () => {
+  clearBashCoalescingState();
+  startBashCoalescingRun();
+
+  rememberToolExecutionStart("bash", "bash-independent-list", {
+    command: "find src -type f",
+  });
+  rememberToolExecutionStart("bash", "bash-independent-branch", {
+    command: "false || cat fallback",
+  });
+
+  const rendered = plainAnsi(renderBashCall(
+    { command: "find src -type f" },
+    theme,
+    callContext({
+      cwd: "/workspace",
+      toolCallId: "bash-independent-list",
+    }),
+  ).render(120).join("\n"));
+
+  assert.match(
+    rendered,
+    /├─ List src \(type: file\)[\s\S]*└─ On non-zero exit of `false`[\s\S]*   └─ Read fallback/,
+  );
+
+  endBashCoalescingRun();
+  clearBashCoalescingState();
+});
+
+test("coalesced Bash exploration merges compatible source ranges", () => {
+  clearBashCoalescingState();
+  startBashCoalescingRun();
+
+  const calls = [
+    ["bash-range-first", "sed -n '1,10p' file"],
+    ["bash-range-second", "sed -n '11,20p' file"],
+    ["bash-range-third", "sed -n '50,60p' file"],
+  ];
+  for (const [toolCallId, command] of calls) {
+    rememberToolExecutionStart("bash", toolCallId, { command });
+  }
+
+  const [leaderId, leaderCommand] = calls[0];
+  const leader = renderBashCall(
+    { command: leaderCommand },
+    theme,
+    callContext({
+      cwd: "/workspace",
+      toolCallId: leaderId,
+    }),
+  );
+  const rendered = leader.render(120).join("\n");
+
+  assert.match(rendered, /Read file:1–20,50–60/);
+  assert.equal((rendered.match(/Read file/g) ?? []).length, 1);
+
+  endBashCoalescingRun();
+  clearBashCoalescingState();
+});
+
+test("Bash exploration resolves relative paths from analyzed cd state", () => {
+  clearBashCoalescingState();
+
+  const rendered = renderBashCall(
+    { command: "cd src; sed -n '1,5p' file.ts" },
+    theme,
+    callContext({
+      cwd: "/workspace",
+      toolCallId: "bash-cd-summary",
+    }),
+  ).render(120).join("\n");
+
+  assert.match(rendered, /Read src\/file\.ts:1–5/);
+});
+
+test("Bash exploration renders pattern-file roles, lists, and destroyed mappings", () => {
+  clearBashCoalescingState();
+
+  const rendered = renderBashCall(
+    {
+      command: [
+        "grep -f patterns a b",
+        "find src -type f",
+        "sort file",
+      ].join("; "),
+    },
+    theme,
+    callContext({
+      cwd: "/workspace",
+      toolCallId: "bash-event-kinds-summary",
+    }),
+  ).render(160).join("\n");
+
+  assert.match(rendered, /Read patterns \(search patterns\)/);
+  assert.match(rendered, /Search patterns from patterns in a, b/);
+  assert.match(rendered, /List src \(type: file\)/);
+  assert.match(rendered, /Read file \(all lines; line mapping destroyed\)/);
+});
+
+test("uncertain and side-effecting Bash calls keep their output visible", () => {
+  const commands = [
+    'eval "$COMMAND"',
+    "source some_script.sh",
+    "company-cat --section authentication config.yaml",
+    'grep "$PATTERN" "$FILE"',
+    "cat <(generate_filename)",
+    "cat input > output",
+    "sed -i 's/a/b/' file",
+    "rg foo | tee hits.txt",
+    "find . -delete",
+  ];
+
+  for (const [index, command] of commands.entries()) {
+    clearBashCoalescingState();
+    const marker = `visible-output-${index}`;
+    const result = renderBashResult(
+      { content: [{ type: "text", text: marker }], details: { exitCode: 0 } },
+      { expanded: false, isPartial: false },
+      theme,
+      callContext({
+        args: { command },
+        isPartial: false,
+        toolCallId: `bash-visible-uncertain-${index}`,
+      }),
+    );
+
+    assert.match(result.render(100).join("\n"), new RegExp(marker), command);
+  }
+});
+
 test("explicit Bash durations survive session restore and old calls omit stale timeout metadata", () => {
   clearBashCoalescingState();
 
@@ -397,12 +621,12 @@ test("streamed exploratory calls keep their last stable frame while syntax is in
     executionStarted: false,
     toolCallId: "bash-streamed-exploration",
   });
-  const call = renderBashCall({ command: "rg -n" }, theme, context);
+  const call = renderBashCall({ command: "rg -n needle" }, theme, context);
   const stableRows = call.render(80);
   assert.ok(stableRows.length > 0);
 
   const incomplete = renderBashCall(
-    { command: "rg -n \"" },
+    { command: "rg -n needle \"" },
     theme,
     { ...context, lastComponent: call },
   );
@@ -410,7 +634,7 @@ test("streamed exploratory calls keep their last stable frame while syntax is in
   assert.deepEqual(incomplete.render(80), stableRows);
 
   const complete = renderBashCall(
-    { command: "rg -n \"needle\"" },
+    { command: "rg -n needle \"src\"" },
     theme,
     { ...context, lastComponent: incomplete },
   );

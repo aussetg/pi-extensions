@@ -5,15 +5,18 @@ import { reloadPierreRendererConfig } from "./pierre/config.ts";
 import { resetPierreRendererState } from "./pierre/reset.ts";
 import { registerRichToolRenderers } from "./rich-tools/extension.ts";
 import { resetRichToolPayloadState } from "./rich-tools/payloads.ts";
+import { resetShellAnalysisService } from "./shell-analysis/service.ts";
 import { registerToolProfileTools } from "./tool-profiles.ts";
 
 export function registerRichToolsExtension(pi: ExtensionAPI): void {
   resetRichToolsState();
+  resetShellAnalysisService();
   pi.on("session_start", async () => {
     resetRichToolsState();
   });
   pi.on("session_shutdown", async () => {
     resetRichToolsState();
+    resetShellAnalysisService();
   });
 
   registerKagiWebTools(pi);

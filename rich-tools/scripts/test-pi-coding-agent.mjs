@@ -28,7 +28,7 @@ function builtInToolDefinition(name, options = {}) {
   };
 }
 
-export function createBashTool(_cwd, options = {}) {
+export function createBashTool(cwd, options = {}) {
   return {
     ...builtInToolDefinition("bash", options),
     description: "Execute a bash command. Optionally provide a timeout in seconds.",
@@ -44,7 +44,20 @@ export function createBashTool(_cwd, options = {}) {
       required: ["command"],
     },
     async execute(...args) {
-      return { content: [], details: { executeArgs: args } };
+      const params = args[1];
+      const context = args[4];
+      const spawnContext = options.spawnHook?.({
+        command: params?.command ?? "",
+        cwd: context?.cwd ?? cwd,
+        env: { ...(context?.spawnEnv ?? process.env) },
+      });
+      return {
+        content: [],
+        details: {
+          executeArgs: args,
+          spawnContext,
+        },
+      };
     },
   };
 }

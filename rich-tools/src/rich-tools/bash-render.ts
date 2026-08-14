@@ -13,7 +13,36 @@ import {
   treeSitterColumnToStringIndex,
   type TreeSitterCapture,
 } from "../pierre/syntax-service.ts";
-import { parseShellCommand, type ParsedShellCommand } from "../shell-intent.ts";
+import { conservativeShellAnalysis } from "../shell-analysis/analyze.ts";
+import {
+  cachedShellAnalysis,
+  requestShellAnalyses,
+} from "../shell-analysis/service.ts";
+import {
+  normalizeShellEvents,
+  shellEventCwd,
+} from "../shell-analysis/normalize.ts";
+import {
+  canCoalesceShellAnalysis,
+  canSummarizeShellAnalysis,
+  canSuppressShellOutput,
+} from "../shell-analysis/policy.ts";
+import type {
+  DynamicShellValue,
+  LineRange,
+  ListEvent,
+  ListFilters,
+  ReadEvent,
+  ResultRecordSelection,
+  SearchEvent,
+  SearchFilters,
+  SearchPattern,
+  SearchScope,
+  ShellAnalysis,
+  ShellControlFlowNode,
+  ShellEvent,
+  ShellPath,
+} from "../shell-analysis/types.ts";
 import {
   binaryBashLineNotice,
   cleanShellPtyArtifacts,
@@ -37,8 +66,8 @@ type RenderOptions = { expanded: boolean; isPartial: boolean };
 type BashCallLine = string | TreeCallLine | PlainCommandCallLine;
 type TreeCallLine = {
   type: "tree";
-  branch: "├─ " | "└─ ";
-  continuation: "│  " | "   ";
+  branch: string;
+  continuation: string;
   body: string;
   backgroundColor?: string;
 };
@@ -89,8 +118,10 @@ type BashCallRecord = {
   toolCallId: string;
   args: unknown;
   command: string;
-  parsed: ParsedShellCommand[];
-  exploratory: boolean;
+  analysis: ShellAnalysis;
+  analysisCwd: string;
+  summarizable: boolean;
+  coalescible: boolean;
   groupId?: string;
   generation: number;
   done: boolean;
@@ -110,8 +141,10 @@ type BashCallGroup = {
 
 type BashSummary = {
   command: string;
-  parsed: ParsedShellCommand[];
-  exploratory: boolean;
+  analysis: ShellAnalysis;
+  analysisCwd: string;
+  summarizable: boolean;
+  coalescible: boolean;
 };
 
 type BashTiming = {
@@ -120,9 +153,24 @@ type BashTiming = {
 };
 
 type ExploringAction = {
-  command: ParsedShellCommand;
+  event: ShellEvent;
   isError: boolean;
 };
+
+type ExploringTreeNode =
+  | {
+    kind: "action";
+    action: ExploringAction;
+    children: ExploringTreeNode[];
+  }
+  | {
+    kind: "condition";
+    operator: "&&" | "||";
+    leftCommand: string;
+    showCommand: boolean;
+    isError: boolean;
+    children: ExploringTreeNode[];
+  };
 
 type WrappedBashCallLine = {
   text: string;
@@ -178,8 +226,26 @@ export function beginBashCoalescingAssistantMessage(): void {
   currentAssistantStartGroupId = activeBashGroupId;
 }
 
-export function syncBashCoalescingAssistantMessage(message: unknown, finalized = false): void {
+export function syncBashCoalescingAssistantMessage(
+  message: unknown,
+  finalized = false,
+  cwd?: string,
+): void | Promise<void> {
   if (!bashCoalescingActive || !isAssistantMessage(message)) return;
+  const pending = prepareAssistantBashAnalyses(message.content, cwd);
+  if (pending) {
+    return pending.then(() => {
+      syncPreparedBashCoalescingAssistantMessage(message, finalized, cwd);
+    });
+  }
+  syncPreparedBashCoalescingAssistantMessage(message, finalized, cwd);
+}
+
+function syncPreparedBashCoalescingAssistantMessage(
+  message: { role: "assistant"; content: unknown[] },
+  finalized: boolean,
+  cwd: string | undefined,
+): void {
   const startGroupId = currentAssistantStartGroupId;
   const previousGroupId = activeBashGroupId;
   activeBashGroupId = scanAssistantBashCoalescing(
@@ -188,6 +254,7 @@ export function syncBashCoalescingAssistantMessage(message: unknown, finalized =
     bashCoalescingGeneration,
     false,
     finalized,
+    cwd,
   );
   if (previousGroupId && previousGroupId !== activeBashGroupId) {
     bashCallGroupById.get(previousGroupId)?.invalidate?.();
@@ -195,7 +262,23 @@ export function syncBashCoalescingAssistantMessage(message: unknown, finalized =
   if (finalized) currentAssistantStartGroupId = undefined;
 }
 
-export function restoreBashCoalescingGroupsFromMessages(messages: unknown[]): void {
+export function restoreBashCoalescingGroupsFromMessages(
+  messages: unknown[],
+  cwd?: string,
+): void | Promise<void> {
+  const pending = prepareMessageBashAnalyses(messages, cwd);
+  if (pending) {
+    return pending.then(() => {
+      restorePreparedBashCoalescingGroupsFromMessages(messages, cwd);
+    });
+  }
+  restorePreparedBashCoalescingGroupsFromMessages(messages, cwd);
+}
+
+function restorePreparedBashCoalescingGroupsFromMessages(
+  messages: unknown[],
+  cwd: string | undefined,
+): void {
   activeBashGroupId = undefined;
   currentAssistantStartGroupId = undefined;
   bashCoalescingActive = false;
@@ -215,7 +298,14 @@ export function restoreBashCoalescingGroupsFromMessages(messages: unknown[]): vo
     }
 
     if (isAssistantMessage(message)) {
-      groupId = scanAssistantBashCoalescing(message.content, groupId, bashCoalescingGeneration, true);
+      groupId = scanAssistantBashCoalescing(
+        message.content,
+        groupId,
+        bashCoalescingGeneration,
+        true,
+        true,
+        cwd,
+      );
       continue;
     }
 
@@ -234,27 +324,51 @@ export function restoreBashCoalescingGroupsFromMessages(messages: unknown[]): vo
   trimBashCoalescingState();
 }
 
-export function rememberToolExecutionStart(toolName: string, toolCallId: string, args: unknown): void {
+export function rememberToolExecutionStart(
+  toolName: string,
+  toolCallId: string,
+  args: unknown,
+  cwd?: string,
+): void | Promise<void> {
   if (toolName !== "bash") {
     closeActiveBashGroup();
     return;
   }
 
+  const pending = prepareBashAnalyses([{
+    command: bashCommandArg(args),
+    cwd,
+  }]);
+  if (pending) {
+    return pending.then(() => {
+      rememberPreparedToolExecutionStart(toolCallId, args, cwd);
+    });
+  }
+  rememberPreparedToolExecutionStart(toolCallId, args, cwd);
+}
+
+function rememberPreparedToolExecutionStart(
+  toolCallId: string,
+  args: unknown,
+  cwd: string | undefined,
+): void {
   const startedAt = Date.now();
-  const summary = summarizeBashArgs(args, toolCallId);
+  const summary = summarizeBashArgs(args, toolCallId, cwd);
   if (summary.command.trim() === "") return;
 
   const existing = bashCallRecordById.get(toolCallId);
   if (existing?.generation === bashCoalescingGeneration) {
     existing.args = args;
     existing.command = summary.command;
-    existing.parsed = summary.parsed;
-    existing.exploratory = summary.exploratory;
+    existing.analysis = summary.analysis;
+    existing.analysisCwd = summary.analysisCwd;
+    existing.summarizable = summary.summarizable;
+    existing.coalescible = summary.coalescible;
     existing.done = false;
     existing.startedAt = startedAt;
     existing.endedAt = undefined;
     existing.durationMs = undefined;
-    if (!summary.exploratory) {
+    if (!summary.coalescible) {
       if (existing.groupId) removeBashRecordFromGroup(existing.toolCallId, bashCallGroupById.get(existing.groupId));
       existing.groupId = undefined;
       closeActiveBashGroup();
@@ -265,7 +379,7 @@ export function rememberToolExecutionStart(toolName: string, toolCallId: string,
     return;
   }
 
-  if (!summary.exploratory) {
+  if (!summary.coalescible) {
     const record = upsertBashCallRecord(toolCallId, args, summary, undefined, bashCoalescingGeneration);
     record.startedAt = startedAt;
     record.endedAt = undefined;
@@ -340,7 +454,7 @@ export function renderBashResult(
   theme: ThemeLike,
   context?: ShellContextLike,
 ): Component {
-  if (shouldSuppressExplorationOutput(context)) return EMPTY_COMPONENT;
+  if (shouldSuppressBashOutput(context)) return EMPTY_COMPONENT;
 
   const component = context?.lastComponent instanceof BashResultComponent
     ? context.lastComponent
@@ -507,7 +621,8 @@ function bashCallRenderState(
     const records = group.ids
       .map((id) => bashCallRecordById.get(id))
       .filter((item): item is BashCallRecord => item !== undefined);
-    const actions = records.flatMap((item) => exploringActions(item.parsed, item.isError));
+    for (const item of records) refreshBashRecordAnalysis(item, context?.cwd);
+    const nodes = coalescedExploringTrees(records);
     // Keep one visual state for the lifetime of an open coalesced group. If we
     // briefly settle between adjacent calls, the background flips success →
     // pending when the next row arrives and the whole box visibly flashes.
@@ -518,7 +633,7 @@ function bashCallRenderState(
     return {
       hidden: false,
       lines: renderExploringCallLines(
-        actions,
+        nodes,
         active,
         theme,
         context,
@@ -531,9 +646,9 @@ function bashCallRenderState(
   const timeout = explicitBashTimeoutSeconds(record?.args ?? args);
   const active = context?.isPartial === true;
   const exploratoryError = record?.isError === true || context?.isError === true;
-  const lines = summary.exploratory
+  const lines = summary.summarizable
     ? renderExploringCallLines(
-      exploringActions(summary.parsed, exploratoryError),
+      exploringTreesForAnalysis(summary.analysis, exploratoryError),
       active,
       theme,
       context,
@@ -548,7 +663,7 @@ function bashCallRenderState(
   return {
     hidden: false,
     lines,
-    context: summary.exploratory ? { ...context, isError: exploratoryError } : context,
+    context: summary.summarizable ? { ...context, isError: exploratoryError } : context,
   };
 }
 
@@ -825,7 +940,7 @@ function inputCollapseHint(
 }
 
 function wrapTreeCallLine(line: TreeCallLine, width: number, theme: ThemeLike): WrappedBashCallLine[] {
-  const prefixWidth = 3;
+  const prefixWidth = safeVisibleWidth(line.branch);
   const decorate = (text: string): WrappedBashCallLine => ({ text, backgroundColor: line.backgroundColor });
   if (width <= prefixWidth) return [decorate(`${theme.fg("dim", line.branch)}${line.body}`)];
 
@@ -889,6 +1004,7 @@ function scanAssistantBashCoalescing(
   generation: number,
   markDone = false,
   argsComplete = markDone,
+  cwd?: string,
 ): string | undefined {
   let group = groupForGeneration(startGroupId, generation);
 
@@ -906,19 +1022,20 @@ function scanAssistantBashCoalescing(
       continue;
     }
 
-    const summary = summarizeBashArgs(item.arguments, item.id);
+    const summary = summarizeBashArgs(item.arguments, item.id, cwd);
     if (!argsComplete && shouldDelayBashCallRendering(item.arguments, {
       isPartial: true,
       argsComplete: false,
       executionStarted: false,
       toolCallId: item.id,
+      cwd,
     })) {
       // A streamed command such as `c` may still become `cat`. Do not close
       // the preceding group until enough arguments exist to classify it;
       // success → pending transitions here make the growing box flash.
       continue;
     }
-    if (summary.command.trim() === "" || !summary.exploratory) {
+    if (summary.command.trim() === "" || !summary.coalescible) {
       upsertBashCallRecord(item.id, item.arguments, summary, undefined, generation, markDone, false);
       group = undefined;
       continue;
@@ -934,6 +1051,71 @@ function scanAssistantBashCoalescing(
 
 function isAssistantMessage(message: unknown): message is { role: "assistant"; content: unknown[] } {
   return isRecord(message) && message.role === "assistant" && Array.isArray(message.content);
+}
+
+function prepareMessageBashAnalyses(
+  messages: unknown[],
+  cwd: string | undefined,
+): Promise<void> | undefined {
+  const requests: Array<{ command: string; cwd?: string }> = [];
+  for (const message of messages) {
+    if (isAssistantMessage(message)) {
+      collectAssistantBashAnalysisRequests(message.content, cwd, requests);
+    }
+  }
+  return prepareBashAnalyses(requests);
+}
+
+function prepareAssistantBashAnalyses(
+  content: unknown[],
+  cwd: string | undefined,
+): Promise<void> | undefined {
+  const requests: Array<{ command: string; cwd?: string }> = [];
+  collectAssistantBashAnalysisRequests(content, cwd, requests);
+  return prepareBashAnalyses(requests);
+}
+
+function collectAssistantBashAnalysisRequests(
+  content: unknown[],
+  cwd: string | undefined,
+  requests: Array<{ command: string; cwd?: string }>,
+): void {
+  for (const item of content) {
+    if (
+      isRecord(item) &&
+      item.type === "toolCall" &&
+      item.name === "bash"
+    ) {
+      requests.push({ command: bashCommandArg(item.arguments), cwd });
+    }
+  }
+}
+
+function prepareBashAnalyses(
+  requests: Array<{ command: string; cwd?: string }>,
+): Promise<void> | undefined {
+  const missing = requests.filter(({ command, cwd }) =>
+    command.length > 0 &&
+    cachedShellAnalysis(command, shellAnalysisOptions(cwd)) === undefined
+  );
+  if (missing.length === 0) return undefined;
+
+  return requestShellAnalyses(
+    missing.map(({ command, cwd }) => ({
+      command,
+      options: shellAnalysisOptions(cwd),
+    })),
+  ).then(() => undefined);
+}
+
+function shellAnalysisOptions(cwd: string | undefined): {
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+} {
+  return {
+    cwd: path.resolve(cwd ?? process.cwd()),
+    env: process.env,
+  };
 }
 
 function isVisibleAssistantContent(item: Record<string, unknown>): boolean {
@@ -954,20 +1136,52 @@ function closeActiveBashGroup(): void {
   if (groupId) bashCallGroupById.get(groupId)?.invalidate?.();
 }
 
-function summarizeBashArgs(args: unknown, toolCallId?: string): BashSummary {
+function summarizeBashArgs(
+  args: unknown,
+  toolCallId?: string,
+  cwd?: string,
+): BashSummary {
   const command = bashCommandArg(args);
-  const parsed = parsedBashCommand(command, toolCallId);
+  const analysisCwd = path.resolve(cwd ?? process.cwd());
+  const analysis = analyzedBashCommand(command, toolCallId, analysisCwd);
   return {
     command,
-    parsed,
-    exploratory: isExploring(parsed),
+    analysis,
+    analysisCwd,
+    summarizable: canSummarizeShellAnalysis(analysis),
+    coalescible: canCoalesceShellAnalysis(analysis),
   };
 }
 
-function parsedBashCommand(command: string, toolCallId?: string): ParsedShellCommand[] {
+function analyzedBashCommand(
+  command: string,
+  toolCallId: string | undefined,
+  analysisCwd: string,
+): ShellAnalysis {
   const record = toolCallId ? bashCallRecordById.get(toolCallId) : undefined;
-  if (record?.command === command) return record.parsed;
-  return parseShellCommand(command);
+  if (record?.command === command && record.analysisCwd === analysisCwd) {
+    return record.analysis;
+  }
+  return cachedShellAnalysis(command, {
+    cwd: analysisCwd,
+    env: process.env,
+  }) ?? conservativeShellAnalysis(command);
+}
+
+function refreshBashRecordAnalysis(
+  record: BashCallRecord,
+  cwd: string | undefined,
+): void {
+  const analysisCwd = path.resolve(cwd ?? process.cwd());
+  if (record.analysisCwd === analysisCwd) return;
+
+  record.analysis = cachedShellAnalysis(record.command, {
+    cwd: analysisCwd,
+    env: process.env,
+  }) ?? conservativeShellAnalysis(record.command);
+  record.analysisCwd = analysisCwd;
+  record.summarizable = canSummarizeShellAnalysis(record.analysis);
+  record.coalescible = canCoalesceShellAnalysis(record.analysis);
 }
 
 function createBashCallGroup(leaderId: string, generation: number): BashCallGroup {
@@ -995,8 +1209,10 @@ function upsertBashCallRecord(
     toolCallId,
     args,
     command: summary.command,
-    parsed: summary.parsed,
-    exploratory: summary.exploratory,
+    analysis: summary.analysis,
+    analysisCwd: summary.analysisCwd,
+    summarizable: summary.summarizable,
+    coalescible: summary.coalescible,
     groupId,
     generation,
     done: done ?? previous?.done ?? false,
@@ -1011,11 +1227,11 @@ function upsertBashCallRecord(
 
 function updateBashCallRecordFromRender(args: unknown, context?: ShellContextLike): BashCallRecord | undefined {
   if (!context?.toolCallId) return undefined;
-  const summary = summarizeBashArgs(args, context.toolCallId);
+  const summary = summarizeBashArgs(args, context.toolCallId, context.cwd);
   let record = bashCallRecordById.get(context.toolCallId);
   const hadRecord = record !== undefined;
   if (!record) {
-    const group = summary.exploratory && bashCoalescingActive
+    const group = summary.coalescible && bashCoalescingActive
       ? (activeBashGroupForCurrentRun() ?? createBashCallGroup(context.toolCallId, bashCoalescingGeneration))
       : undefined;
     record = upsertBashCallRecord(
@@ -1033,8 +1249,10 @@ function updateBashCallRecordFromRender(args: unknown, context?: ShellContextLik
 
   record.args = args;
   record.command = summary.command;
-  record.parsed = summary.parsed;
-  record.exploratory = summary.exploratory;
+  record.analysis = summary.analysis;
+  record.analysisCwd = summary.analysisCwd;
+  record.summarizable = summary.summarizable;
+  record.coalescible = summary.coalescible;
   if (context.executionStarted === true && !record.done && record.startedAt === undefined) {
     record.startedAt = Date.now();
   }
@@ -1044,9 +1262,9 @@ function updateBashCallRecordFromRender(args: unknown, context?: ShellContextLik
   }
   if (context.isError === true) record.isError = true;
 
-  if (!hadRecord && summary.exploratory && bashCoalescingActive && record.generation === bashCoalescingGeneration) {
+  if (!hadRecord && summary.coalescible && bashCoalescingActive && record.generation === bashCoalescingGeneration) {
     coalesceRenderedBashRecord(record);
-  } else if (!summary.exploratory) {
+  } else if (!summary.coalescible) {
     if (record.groupId) removeBashRecordFromGroup(record.toolCallId, bashCallGroupById.get(record.groupId));
     record.groupId = undefined;
     closeActiveBashGroup();
@@ -1183,25 +1401,42 @@ function rewriteAnsiResetsForToolShell(
 }
 
 function renderExploringCallLines(
-  actions: ExploringAction[],
+  nodes: ExploringTreeNode[],
   active: boolean,
   theme: ThemeLike,
   context?: ShellContextLike,
 ): BashCallLine[] {
   const lines: BashCallLine[] = [bulletLine(active ? "Exploring" : "Explored", theme)];
-  const actionLines = renderExploringActionLines(actions, theme, context);
-  for (let i = 0; i < actionLines.length; i += 1) {
-    const last = i === actionLines.length - 1;
-    const action = actionLines[i]!;
+  appendExploringTreeLines(lines, nodes, "", theme, context);
+  return lines;
+}
+
+function appendExploringTreeLines(
+  lines: BashCallLine[],
+  nodes: ExploringTreeNode[],
+  indent: string,
+  theme: ThemeLike,
+  context?: ShellContextLike,
+): void {
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i]!;
+    const last = i === nodes.length - 1;
+    const rendered = renderExploringTreeNode(node, theme, context);
     lines.push({
       type: "tree",
-      branch: last ? "└─ " : "├─ ",
-      continuation: last ? "   " : "│  ",
-      body: action.body,
-      backgroundColor: action.isError ? "toolErrorBg" : undefined,
+      branch: `${indent}${last ? "└─ " : "├─ "}`,
+      continuation: `${indent}${last ? "   " : "│  "}`,
+      body: rendered.body,
+      backgroundColor: rendered.isError ? "toolErrorBg" : undefined,
     });
+    appendExploringTreeLines(
+      lines,
+      node.children,
+      `${indent}${last ? "   " : "│  "}`,
+      theme,
+      context,
+    );
   }
-  return lines;
 }
 
 function renderPlainCommandCallLines(
@@ -1218,36 +1453,271 @@ function bulletLine(label: string, theme: ThemeLike): string {
   return `${theme.fg("muted", "•")} ${theme.fg("toolTitle", theme.bold(label))}`;
 }
 
-function exploringActions(parsed: ParsedShellCommand[], isError: boolean): ExploringAction[] {
-  return parsed.map((command) => ({ command, isError }));
+function exploringActions(events: ShellEvent[], isError: boolean): ExploringAction[] {
+  return events.map((event) => ({ event, isError }));
 }
 
-function renderExploringActionLines(actions: ExploringAction[], theme: ThemeLike, context?: ShellContextLike): Array<{ body: string; isError: boolean }> {
-  return actions.map((action) => {
-    const item = action.command;
-    switch (item.type) {
-      case "read":
-        return { body: `${theme.fg("accent", "Read")} ${displayShellPath(item.path, context)}`, isError: action.isError };
-      case "list_files":
-        return { body: `${theme.fg("accent", "List")} ${displayShellPath(item.path ?? ".", context)}`, isError: action.isError };
-      case "search":
-        return { body: `${theme.fg("accent", "Search")} ${searchDisplay(item, theme, context)}`, isError: action.isError };
-      case "unknown":
-        return { body: `${theme.fg("accent", "Run")} ${item.cmd}`, isError: action.isError };
+function actionTrees(events: ShellEvent[], isError: boolean): ExploringTreeNode[] {
+  return exploringActions(events, isError).map((action) => ({
+    kind: "action",
+    action,
+    children: [],
+  }));
+}
+
+function exploringTreesForAnalysis(
+  analysis: ShellAnalysis,
+  isError: boolean,
+): ExploringTreeNode[] {
+  return analysis.controlFlow
+    ? exploringTreesFromControlFlow(analysis.controlFlow, isError)
+    : actionTrees(analysis.events, isError);
+}
+
+function coalescedExploringTrees(records: BashCallRecord[]): ExploringTreeNode[] {
+  const nodes: ExploringTreeNode[] = [];
+  let batch: ShellEvent[] = [];
+  let batchError = false;
+
+  const flush = () => {
+    if (batch.length === 0) return;
+    nodes.push(...actionTrees(normalizeShellEvents(batch), batchError));
+    batch = [];
+  };
+
+  for (const record of records) {
+    if (record.analysis.controlFlow) {
+      flush();
+      nodes.push(
+        ...exploringTreesFromControlFlow(
+          record.analysis.controlFlow,
+          record.isError,
+        ),
+      );
+      continue;
     }
-  });
+    if (batch.length > 0 && record.isError !== batchError) flush();
+    batchError = record.isError;
+    batch.push(...record.analysis.events);
+  }
+  flush();
+  return nodes;
 }
 
-function searchDisplay(item: Extract<ParsedShellCommand, { type: "search" }>, theme: ThemeLike, context?: ShellContextLike): string {
-  if (item.query && item.path) return `${item.query}${theme.fg("dim", " in ")}${displayShellPath(item.path, context)}`;
-  if (item.query) return item.query;
-  return item.cmd;
+function exploringTreesFromControlFlow(
+  flow: ShellControlFlowNode[],
+  isError: boolean,
+): ExploringTreeNode[] {
+  const nodes: ExploringTreeNode[] = [];
+
+  for (const item of flow) {
+    if (item.kind === "action") {
+      nodes.push(...actionTrees([item.event], isError));
+      continue;
+    }
+
+    const left = exploringTreesFromControlFlow(item.left, isError);
+    const right = exploringTreesFromControlFlow(item.right, isError);
+    if (right.length === 0) {
+      nodes.push(...left);
+      continue;
+    }
+
+    const condition: ExploringTreeNode = {
+      kind: "condition",
+      operator: item.operator,
+      leftCommand: item.leftCommand,
+      showCommand: left.length === 0 || item.leftStatus === "expression",
+      isError,
+      children: right,
+    };
+    if (left.length === 0) {
+      nodes.push(condition);
+      continue;
+    }
+
+    left[left.length - 1]!.children.push(condition);
+    nodes.push(...left);
+  }
+
+  return nodes;
 }
 
-function displayShellPath(itemPath: string, context?: ShellContextLike): string {
+function renderExploringTreeNode(
+  node: ExploringTreeNode,
+  theme: ThemeLike,
+  context?: ShellContextLike,
+): { body: string; isError: boolean } {
+  if (node.kind === "condition") {
+    const status = node.operator === "&&"
+      ? "successful exit"
+      : "non-zero exit";
+    const subject = node.showCommand
+      ? ` of ${displayControlCommand(node.leftCommand)}`
+      : "";
+    return {
+      body: theme.fg("accent", `On ${status}${subject}`),
+      isError: node.isError,
+    };
+  }
+
+  const { action } = node;
+  const item = action.event;
+  switch (item.kind) {
+    case "read":
+      return {
+        body: renderReadEvent(item, theme, context),
+        isError: action.isError,
+      };
+    case "list":
+      return {
+        body: renderListEvent(item, theme, context),
+        isError: action.isError,
+      };
+    case "search":
+      return {
+        body: renderSearchEvent(item, theme, context),
+        isError: action.isError,
+      };
+    case "unknown":
+      return {
+        body: `${theme.fg("accent", "Run")} ${item.command}`,
+        isError: action.isError,
+      };
+  }
+}
+
+function displayControlCommand(command: string): string {
+  const compact = command.trim().replace(/\s+/g, " ");
+  return `\`${compact.replaceAll("`", "\\`")}\``;
+}
+
+function renderReadEvent(
+  event: ReadEvent,
+  theme: ThemeLike,
+  context?: ShellContextLike,
+): string {
+  const verb = shellEventVerb("Read", theme);
+  const target = displayShellPathWithRanges(
+    event.path,
+    event.observedRanges,
+    theme,
+    context,
+    shellEventCwd(event),
+  );
+  const details: string[] = [];
+  const role = readRoleDisplay(event.role);
+  if (role) details.push(role);
+  if (event.outputMapping === "destroyed") {
+    if (event.coverage === "all") details.push("all lines");
+    details.push("line mapping destroyed");
+  } else if (event.outputMapping === "unknown") {
+    details.push("line mapping unknown");
+  }
+  return `${verb} ${target}${displayDetails(details, theme)}`;
+}
+
+function renderSearchEvent(
+  event: SearchEvent,
+  theme: ThemeLike,
+  context?: ShellContextLike,
+): string {
+  const verb = shellEventVerb("Search", theme);
+  const originCwd = shellEventCwd(event);
+  const patterns = event.patterns
+    .map((pattern) => displaySearchPattern(pattern, context, originCwd))
+    .join(", ");
+  const scopes = displaySearchScopes(event.scope, theme, context, originCwd);
+  const details = [
+    ...searchFilterDetails(event.filters),
+    ...searchContextDetails(event),
+    ...resultSelectionDetails(event.resultRecords),
+  ];
+  const scopeText = scopes ? `${theme.fg("dim", " in ")}${scopes}` : "";
+  return `${verb} ${patterns || event.tool}${scopeText}${displayDetails(details, theme)}`;
+}
+
+function renderListEvent(
+  event: ListEvent,
+  theme: ThemeLike,
+  context?: ShellContextLike,
+): string {
+  const verb = shellEventVerb("List", theme);
+  const scopes = displaySearchScopes(
+    event.scope,
+    theme,
+    context,
+    shellEventCwd(event),
+  ) || ".";
+  const details = [
+    ...listFilterDetails(event.filters),
+    ...resultSelectionDetails(event.resultRecords),
+  ];
+  return `${verb} ${scopes}${displayDetails(details, theme)}`;
+}
+
+function shellEventVerb(
+  verb: "Read" | "Search" | "List",
+  theme: ThemeLike,
+): string {
+  return theme.fg("accent", verb);
+}
+
+function displaySearchPattern(
+  pattern: SearchPattern,
+  context: ShellContextLike | undefined,
+  originCwd: string | undefined,
+): string {
+  if (pattern.source === "file") {
+    return `patterns from ${displayShellPath(pattern.path, context, originCwd)}`;
+  }
+  return JSON.stringify(displayShellValue(pattern.text));
+}
+
+function displaySearchScopes(
+  scopes: SearchScope[],
+  theme: ThemeLike,
+  context: ShellContextLike | undefined,
+  originCwd: string | undefined,
+): string {
+  return scopes
+    .map((scope) =>
+      displayShellPathWithRanges(
+        scope.path,
+        scope.observedRanges,
+        theme,
+        context,
+        originCwd,
+      )
+    )
+    .join(", ");
+}
+
+function displayShellPathWithRanges(
+  itemPath: ShellPath,
+  ranges: LineRange[] | null,
+  theme: ThemeLike,
+  context?: ShellContextLike,
+  originCwd?: string,
+): string {
+  const displayedPath = displayShellPath(itemPath, context, originCwd);
+  const displayedRanges = displayLineRanges(ranges);
+  return displayedRanges
+    ? `${displayedPath}${theme.fg("dim", `:${displayedRanges}`)}`
+    : displayedPath;
+}
+
+function displayShellPath(
+  itemPath: ShellPath,
+  context?: ShellContextLike,
+  originCwd?: string,
+): string {
+  if (typeof itemPath !== "string") return itemPath.expression;
+
   const cwd = path.resolve(context?.cwd ?? process.cwd());
+  const sourceCwd = path.resolve(originCwd ?? cwd);
   const home = homePath();
-  const absolute = resolveShellPath(itemPath, cwd, home);
+  const absolute = resolveShellPath(itemPath, sourceCwd, home);
 
   const cwdRelative = relativePathIfInside(cwd, absolute);
   if (cwdRelative !== undefined) return cwdRelative;
@@ -1258,6 +1728,107 @@ function displayShellPath(itemPath: string, context?: ShellContextLike): string 
   }
 
   return absolute;
+}
+
+function displayShellValue(value: string | DynamicShellValue): string {
+  return typeof value === "string" ? value : value.expression;
+}
+
+function displayLineRanges(ranges: LineRange[] | null): string | undefined {
+  if (!ranges || ranges.length === 0) return undefined;
+  return ranges.map(([start, end]) => {
+    if (end === start) return String(start);
+    return `${start}–${end === null ? "EOF" : end}`;
+  }).join(",");
+}
+
+function readRoleDisplay(role: ReadEvent["role"]): string | undefined {
+  switch (role) {
+    case "search_patterns":
+      return "search patterns";
+    case "script":
+      return "script";
+    case "redirection_input":
+      return "input redirection";
+    case "content":
+    case undefined:
+      return undefined;
+  }
+}
+
+function searchFilterDetails(filters: SearchFilters | undefined): string[] {
+  if (!filters) return [];
+  const details: string[] = [];
+  if (filters.includeGlobs?.length) details.push(`include ${filters.includeGlobs.join(", ")}`);
+  if (filters.excludeGlobs?.length) details.push(`exclude ${filters.excludeGlobs.join(", ")}`);
+  if (filters.fileTypes?.length) details.push(`types ${filters.fileTypes.join(", ")}`);
+  if (filters.excludeFileTypes?.length) details.push(`exclude types ${filters.excludeFileTypes.join(", ")}`);
+  if (filters.maxDepth !== undefined) details.push(`depth ≤ ${filters.maxDepth}`);
+  if (filters.hidden === true) details.push("include hidden");
+  if (filters.hidden === false) details.push("exclude hidden");
+  if (filters.binary === "include") details.push("include binary");
+  if (filters.binary === "exclude") details.push("exclude binary");
+  return details;
+}
+
+function searchContextDetails(event: SearchEvent): string[] {
+  const details: string[] = [];
+  if (event.context) {
+    if (event.context.before === event.context.after) {
+      details.push(`${event.context.before} context`);
+    } else {
+      details.push(`${event.context.before} before, ${event.context.after} after`);
+    }
+  }
+  if (event.maxResultsPerFile !== undefined) {
+    details.push(`up to ${event.maxResultsPerFile} per file`);
+  }
+  return details;
+}
+
+function listFilterDetails(filters: ListFilters | undefined): string[] {
+  if (!filters) return [];
+  const details: string[] = [];
+  if (filters.includeGlobs?.length) details.push(`include ${filters.includeGlobs.join(", ")}`);
+  if (filters.excludeGlobs?.length) details.push(`exclude ${filters.excludeGlobs.join(", ")}`);
+  if (filters.namePatterns?.length) {
+    details.push(`match ${filters.namePatterns.map((pattern) => pattern.text).join(", ")}`);
+  }
+  if (filters.extensions?.length) details.push(`extensions ${filters.extensions.join(", ")}`);
+  if (filters.fileTypes?.length) details.push(`types ${filters.fileTypes.join(", ")}`);
+  if (filters.excludeFileTypes?.length) details.push(`exclude types ${filters.excludeFileTypes.join(", ")}`);
+  if (filters.entryTypes?.length) {
+    details.push(`type: ${filters.entryTypes.join(", ")}`);
+  }
+  if (filters.minDepth !== undefined) details.push(`depth ≥ ${filters.minDepth}`);
+  if (filters.maxDepth !== undefined) details.push(`depth ≤ ${filters.maxDepth}`);
+  if (filters.hidden === true) details.push("include hidden");
+  if (filters.hidden === false) details.push("exclude hidden");
+  return details;
+}
+
+function resultSelectionDetails(
+  selection: ResultRecordSelection | undefined,
+): string[] {
+  if (!selection) return [];
+  switch (selection.kind) {
+    case "first":
+      return [`first ${selection.count} results`];
+    case "last":
+      return [`last ${selection.count} results`];
+    case "range":
+      return [
+        selection.end === null
+          ? `results ${selection.start}–end`
+          : `results ${selection.start}–${selection.end}`,
+      ];
+  }
+}
+
+function displayDetails(details: string[], theme: ThemeLike): string {
+  return details.length > 0
+    ? theme.fg("dim", ` (${details.join("; ")})`)
+    : "";
 }
 
 function resolveShellPath(itemPath: string, cwd: string, home: string | undefined): string {
@@ -1279,13 +1850,14 @@ function homePath(): string | undefined {
   return home ? path.resolve(home) : undefined;
 }
 
-function isExploring(parsed: ParsedShellCommand[]): boolean {
-  return parsed.length > 0 && parsed.every((item) => item.type !== "unknown");
-}
-
-function shouldSuppressExplorationOutput(context?: ShellContextLike): boolean {
-  const parsed = parsedBashCommand(bashCommandArg(context?.args), context?.toolCallId);
-  return isExploring(parsed);
+function shouldSuppressBashOutput(context?: ShellContextLike): boolean {
+  const cwd = path.resolve(context?.cwd ?? process.cwd());
+  const analysis = analyzedBashCommand(
+    bashCommandArg(context?.args),
+    context?.toolCallId,
+    cwd,
+  );
+  return canSuppressShellOutput(analysis);
 }
 
 function bashTimingForContext(context?: ShellContextLike): BashTiming | undefined {
@@ -1343,19 +1915,19 @@ function shouldDelayBashCallRendering(args: unknown, context?: ShellContextLike)
   const command = bashCommandArg(args).trim();
   if (!command) return true;
 
-  const parsed = parsedBashCommand(command, context.toolCallId);
-  if (isExploring(parsed)) return false;
+  const cwd = path.resolve(context.cwd ?? process.cwd());
+  const analysis = analyzedBashCommand(command, context.toolCallId, cwd);
+  if (canSummarizeShellAnalysis(analysis)) return false;
 
   return couldStillBecomeExploratory(command);
 }
 
 const EXPLORATORY_COMMAND_NAMES = [
-  "ack",
-  "ag",
   "awk",
   "bat",
   "batcat",
   "cat",
+  "cut",
   "du",
   "exa",
   "eza",
@@ -1368,13 +1940,14 @@ const EXPLORATORY_COMMAND_NAMES = [
   "ls",
   "more",
   "nl",
-  "pt",
   "rg",
-  "rga",
-  "ripgrep-all",
   "sed",
+  "sort",
   "tail",
+  "tee",
   "tree",
+  "uniq",
+  "wc",
 ];
 
 function couldStillBecomeExploratory(command: string): boolean {
