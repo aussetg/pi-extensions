@@ -146,6 +146,42 @@ test("find and fd preserve filename-search semantics without calling them conten
       certainty: "exact",
     },
   );
+
+  assert.deepEqual(
+    analyzeShellCommand(
+      String.raw`find node_modules -type f \( -name '*.node' -o -name '*.so' \) -printf '%p %s bytes\n' | sort`,
+      options,
+    ).events[0],
+    {
+      kind: "list",
+      tool: "find",
+      scope: [{
+        path: "node_modules",
+        pathKind: "directory",
+        observedRanges: null,
+      }],
+      filters: {
+        namePatterns: [
+          {
+            text: "*.node",
+            syntax: "glob",
+            target: "name",
+            caseSensitive: true,
+          },
+          {
+            text: "*.so",
+            syntax: "glob",
+            target: "name",
+            caseSensitive: true,
+          },
+        ],
+        namePatternMode: "any",
+        entryTypes: ["file"],
+      },
+      execution: "always",
+      certainty: "exact",
+    },
+  );
 });
 
 test("git grep uses repository scope and preserves repeated patterns", () => {

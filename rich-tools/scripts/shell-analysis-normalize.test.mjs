@@ -50,6 +50,30 @@ test("compatible reads merge adjacent and disjoint source ranges", () => {
   });
 });
 
+test("printed headings keep otherwise compatible reads in separate sections", () => {
+  const analysis = analyzeShellCommand(
+    [
+      "sed -n '1,10p' file",
+      String.raw`printf '\n—— later ——\n'`,
+      "sed -n '11,20p' file",
+    ].join("; "),
+    options,
+  );
+
+  assert.deepEqual(
+    analysis.events.map((event) =>
+      event.kind === "read"
+        ? [event.kind, event.observedRanges]
+        : [event.kind, event.text]
+    ),
+    [
+      ["read", [[1, 10]]],
+      ["print", "\n—— later ——\n"],
+      ["read", [[11, 20]]],
+    ],
+  );
+});
+
 test("read normalization keeps roles, execution, and mappings separate", () => {
   const analysis = analyzeShellCommand(
     "cat patterns; grep -f patterns target; false || cat patterns; sort patterns",

@@ -1458,11 +1458,26 @@ function exploringActions(events: ShellEvent[], isError: boolean): ExploringActi
 }
 
 function actionTrees(events: ShellEvent[], isError: boolean): ExploringTreeNode[] {
-  return exploringActions(events, isError).map((action) => ({
-    kind: "action",
-    action,
-    children: [],
-  }));
+  const roots: ExploringTreeNode[] = [];
+  let section: ExploringTreeNode | undefined;
+
+  for (const action of exploringActions(events, isError)) {
+    const node: ExploringTreeNode = {
+      kind: "action",
+      action,
+      children: [],
+    };
+    if (action.event.kind === "print") {
+      roots.push(node);
+      section = node;
+    } else if (section) {
+      section.children.push(node);
+    } else {
+      roots.push(node);
+    }
+  }
+
+  return roots;
 }
 
 function exploringTreesForAnalysis(
@@ -1579,12 +1594,26 @@ function renderExploringTreeNode(
         body: renderSearchEvent(item, theme, context),
         isError: action.isError,
       };
+    case "print":
+      return {
+        body: theme.fg("accent", theme.bold(displayPrintedSection(item.text))),
+        isError: action.isError,
+      };
     case "unknown":
       return {
         body: `${theme.fg("accent", "Run")} ${item.command}`,
         isError: action.isError,
       };
   }
+}
+
+function displayPrintedSection(text: string): string {
+  return text
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join(" · ");
 }
 
 function displayControlCommand(command: string): string {
@@ -1792,7 +1821,8 @@ function listFilterDetails(filters: ListFilters | undefined): string[] {
   if (filters.includeGlobs?.length) details.push(`include ${filters.includeGlobs.join(", ")}`);
   if (filters.excludeGlobs?.length) details.push(`exclude ${filters.excludeGlobs.join(", ")}`);
   if (filters.namePatterns?.length) {
-    details.push(`match ${filters.namePatterns.map((pattern) => pattern.text).join(", ")}`);
+    const qualifier = filters.namePatternMode === "any" ? " any" : "";
+    details.push(`match${qualifier} ${filters.namePatterns.map((pattern) => pattern.text).join(", ")}`);
   }
   if (filters.extensions?.length) details.push(`extensions ${filters.extensions.join(", ")}`);
   if (filters.fileTypes?.length) details.push(`types ${filters.fileTypes.join(", ")}`);

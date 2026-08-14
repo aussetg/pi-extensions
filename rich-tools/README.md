@@ -15,7 +15,7 @@ One Pi extension for rich model-facing tools and richer built-in tool rendering:
 - `write`: Pierre create/update diff preview.
 - `edit`: Pierre diff preview from the built-in numbered diff.
 - `write` / `edit` / `apply_patch`: renders `code-feedback` directly on the settled edit surface beneath the preview.
-- `bash`: uses provenance-aware shell analysis to render exact supported reads, lists, searches, source ranges, result limits, and nested `&&` / `||` exit-status branches as `Exploring` / `Explored`.
+- `bash`: uses provenance-aware shell analysis to render exact supported reads, lists, searches, source ranges, result limits, literal printed section headings, and nested `&&` / `||` exit-status branches as `Exploring` / `Explored`.
 - `bash`: visually coalesces adjacent exploratory bash calls into one UI block, including resumed session history, without changing stored tool history or model context.
 - `bash`: captures TTY colors for the live UI through a PTY, then strips ANSI/PTY artifacts from tool results and full-output logs before they can reach model context.
 - `bash`: squashes binary-looking output lines and visualizes terminal control characters instead of letting them leak into the TUI/model context.

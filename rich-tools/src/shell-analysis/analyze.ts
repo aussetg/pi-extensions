@@ -549,6 +549,7 @@ function interpretCommand(
   budget: ShellExpansionBudget,
   extraRedirections: ShellRedirectionSyntax[],
   stdin: AbstractShellStream = { type: "empty" },
+  pipelineStage = false,
 ): Interpretation {
   const expanded = expandShellCommand(command, state, budget);
   if (expanded.ok === false) {
@@ -614,6 +615,7 @@ function interpretCommand(
     stdin,
     state: expanded.value.commandState,
     execution,
+    pipelineStage,
   });
   return {
     state,
@@ -677,7 +679,7 @@ function interpretPipelineStage(
   stdin: AbstractShellStream,
 ): Interpretation {
   if (stage.kind === "command") {
-    return interpretCommand(stage, state, execution, budget, [], stdin);
+    return interpretCommand(stage, state, execution, budget, [], stdin, true);
   }
   if (
     stage.kind === "redirected" &&
@@ -690,6 +692,7 @@ function interpretPipelineStage(
       budget,
       stage.redirections,
       stdin,
+      true,
     );
   }
   if (stage.kind === "negated") {
@@ -820,6 +823,7 @@ function interpretRedirected(
       stdin: { type: "empty" },
       state,
       execution,
+      pipelineStage: false,
     });
     return {
       state,

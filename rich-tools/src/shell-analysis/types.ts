@@ -129,6 +129,8 @@ export interface ListFilters {
   includeGlobs?: string[];
   excludeGlobs?: string[];
   namePatterns?: ListNamePattern[];
+  /** How multiple name patterns combine. The default is command-specific conjunction. */
+  namePatternMode?: "any";
   extensions?: string[];
   fileTypes?: string[];
   excludeFileTypes?: string[];
@@ -164,6 +166,16 @@ export interface ListEvent extends KnownShellEvent {
   resultRecords?: ResultRecordSelection;
 }
 
+/**
+ * Literal output used as a visual boundary between adjacent shell actions.
+ *
+ * The analyzer only emits this for narrow, statically decoded print forms.
+ */
+export interface PrintEvent extends KnownShellEvent {
+  kind: "print";
+  text: string;
+}
+
 export type UnknownReason =
   | "parse_error"
   | "analysis_limit"
@@ -182,7 +194,12 @@ export interface UnknownEvent {
   certainty: "unknown";
 }
 
-export type ShellEvent = ReadEvent | SearchEvent | ListEvent | UnknownEvent;
+export type ShellEvent =
+  | ReadEvent
+  | SearchEvent
+  | ListEvent
+  | PrintEvent
+  | UnknownEvent;
 
 export interface ShellActionFlowNode {
   kind: "action";
@@ -372,6 +389,8 @@ export interface CommandAdapterInput {
   stdin: AbstractShellStream;
   state: ShellState;
   execution: ShellExecution;
+  /** Literal print commands are only summarized outside pipelines. */
+  pipelineStage: boolean;
 }
 
 export interface CommandAdapterResult {

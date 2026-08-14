@@ -88,6 +88,87 @@ test("head, tail, and sed parse clustered flags and attached values", () => {
   );
 });
 
+test("sed retains disjoint numeric print ranges", () => {
+  assert.deepEqual(
+    analyzeShellCommand(
+      "nl -ba file | sed -n '128,220p;500,592p'",
+      options,
+    ).events,
+    [{
+      kind: "read",
+      path: "file",
+      observedRanges: [[128, 220], [500, 592]],
+      coverage: "subset",
+      outputMapping: "preserved",
+      execution: "always",
+      certainty: "exact",
+    }],
+  );
+});
+
+test("literal printf headings become exact section events and bare echo is ignored", () => {
+  const analysis = analyzeShellCommand(
+    [
+      "sed -n '1,10p' first",
+      String.raw`printf '\n—— second file ——\n'`,
+      "cat second",
+    ].join("; "),
+    options,
+  );
+
+  assert.deepEqual(analysis.events, [
+    {
+      kind: "read",
+      path: "first",
+      observedRanges: [[1, 10]],
+      coverage: "subset",
+      outputMapping: "preserved",
+      execution: "always",
+      certainty: "exact",
+    },
+    {
+      kind: "print",
+      text: "\n—— second file ——\n",
+      execution: "always",
+      certainty: "exact",
+    },
+    {
+      kind: "read",
+      path: "second",
+      observedRanges: null,
+      coverage: "all",
+      outputMapping: "preserved",
+      execution: "always",
+      certainty: "exact",
+    },
+  ]);
+  assert.equal(analysis.completeness, "complete");
+  assert.equal(analysis.effects, "read_only");
+
+  const spacedReads = analyzeShellCommand(
+    "cat first && echo && cat second",
+    options,
+  );
+  assert.deepEqual(
+    spacedReads.events.filter((event) => event.kind === "read").map((event) => event.path),
+    ["first", "second"],
+  );
+  assert.equal(spacedReads.completeness, "complete");
+  assert.equal(spacedReads.effects, "read_only");
+
+  for (const command of [
+    "printf plain",
+    "printf '%s\\n' heading",
+    "printf '\\nheading\\n' | cat",
+  ]) {
+    assert.equal(
+      analyzeShellCommand(command, options).completeness,
+      "unknown",
+      command,
+    );
+  }
+});
+
 test("ripgrep without a path uses its recursive current-directory scope", () => {
   const analysis = analyzeShellCommand("rg needle", options);
 

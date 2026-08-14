@@ -39,6 +39,15 @@ test("complete exact read-only analyses enable every Bash exploration policy", (
     colorPty: true,
     coalesce: true,
   });
+  assert.deepEqual(
+    decisions(String.raw`cat first; printf '\n—— second ——\n'; cat second`),
+    {
+      summarize: true,
+      suppressOutput: true,
+      colorPty: true,
+      coalesce: true,
+    },
+  );
 });
 
 test("empty, partial, unknown, and side-effecting analyses disable every policy", () => {

@@ -26,6 +26,7 @@ import type {
   UnknownReason,
 } from "./types.ts";
 import {
+  normalizeLineRanges,
   observedLineRangesFromSelection,
   rememberShellEventCwd,
   shellEventsFromStream,
@@ -64,12 +65,14 @@ type LineSelector =
   | { kind: "first"; count: number }
   | { kind: "last"; count: number }
   | { kind: "range"; start: number; end: number | null }
+  | { kind: "ranges"; ranges: LineRange[] }
   | { kind: "dynamic"; expression: string };
 
 type MutableListFilters = {
   includeGlobs: string[];
   excludeGlobs: string[];
   namePatterns: ListNamePattern[];
+  namePatternMode?: "any";
   extensions: string[];
   fileTypes: string[];
   excludeFileTypes: string[];
@@ -180,6 +183,12 @@ export function adaptShellCommand(
     case "awk":
       adapted = adaptAwk(input, literal.argv, prepared.stdin);
       break;
+    case "echo":
+      adapted = adaptEcho(input, literal.argv);
+      break;
+    case "printf":
+      adapted = adaptPrintf(input, literal.argv);
+      break;
     case "true":
     case "false":
     case ":":
@@ -191,6 +200,95 @@ export function adaptShellCommand(
   }
 
   return finishPreparedCommand(input, prepared, adapted);
+}
+
+/**
+ * A bare echo is commonly used only to put whitespace between two reads.
+ * Ignore that visual spacer, but reject argument-bearing forms because Bash's
+ * echo option and escape behavior is environment-dependent.
+ */
+function adaptEcho(
+  input: CommandAdapterInput,
+  argv: string[],
+): CommandAdapterResult {
+  if (input.pipelineStage || argv.length !== 1) {
+    return unknownResult(input, "ambiguous_semantics");
+  }
+  return result(EMPTY_STREAM, [], "complete", "read_only");
+}
+
+/**
+ * Decode the narrow printf form agents use for literal section headings.
+ *
+ * Keeping this to one format argument avoids guessing conversion semantics.
+ * Pipeline use also stays conservative because later stages may transform the
+ * marker before it reaches stdout.
+ */
+function adaptPrintf(
+  input: CommandAdapterInput,
+  argv: string[],
+): CommandAdapterResult {
+  if (input.pipelineStage) return unknownResult(input, "ambiguous_semantics");
+
+  const args = argv.slice(1);
+  if (args[0] === "--") args.shift();
+  if (args.length !== 1) return unknownResult(input, "ambiguous_semantics");
+
+  const text = decodeLiteralPrintfFormat(args[0]!);
+  if (text === undefined) return unknownResult(input, "ambiguous_semantics");
+  if (text.trim().length === 0) {
+    return result(EMPTY_STREAM, [], "complete", "read_only");
+  }
+  if (!text.startsWith("\n") || !text.endsWith("\n")) {
+    return unknownResult(input, "ambiguous_semantics");
+  }
+
+  return result(EMPTY_STREAM, [{
+    kind: "print",
+    text,
+    execution: input.execution,
+    certainty: "exact",
+  }], "complete", "read_only");
+}
+
+function decodeLiteralPrintfFormat(format: string): string | undefined {
+  let output = "";
+
+  for (let index = 0; index < format.length; index += 1) {
+    const char = format[index]!;
+    if (char === "%") {
+      if (format[index + 1] !== "%") return undefined;
+      output += "%";
+      index += 1;
+      continue;
+    }
+    if (char !== "\\") {
+      output += char;
+      continue;
+    }
+
+    const escaped = format[index + 1];
+    if (escaped === undefined) return undefined;
+    switch (escaped) {
+      case "\\":
+        output += "\\";
+        break;
+      case "n":
+        output += "\n";
+        break;
+      case "r":
+        output += "\r";
+        break;
+      case "t":
+        output += "\t";
+        break;
+      default:
+        return undefined;
+    }
+    index += 1;
+  }
+
+  return output;
 }
 
 function finishPreparedCommand(
@@ -976,6 +1074,9 @@ function adaptFind(
   const paths: string[] = [];
   let index = 1;
   let afterDoubleDash = false;
+  let groupDepth = 0;
+  let pendingNameAlternative = false;
+  let sawNameAlternative = false;
 
   for (; index < argv.length; index += 1) {
     const arg = argv[index]!;
@@ -1003,16 +1104,45 @@ function adaptFind(
       return unknownResult(input, "ambiguous_semantics");
     }
     if (arg === "-a" || arg === "-and" || arg === "-print" || arg === "-print0" || arg === "-ls") {
+      if (pendingNameAlternative || groupDepth > 0) {
+        return unknownResult(input, "ambiguous_semantics");
+      }
       continue;
     }
-    if (arg === "!" || arg === "-not" || arg === "-o" || arg === "-or" || arg === "(" || arg === ")" || arg === ",") {
+    if (arg === "(") {
+      if (pendingNameAlternative || groupDepth > 0) {
+        return unknownResult(input, "ambiguous_semantics");
+      }
+      groupDepth = 1;
+      continue;
+    }
+    if (arg === ")") {
+      if (groupDepth === 0 || pendingNameAlternative) {
+        return unknownResult(input, "ambiguous_semantics");
+      }
+      groupDepth -= 1;
+      continue;
+    }
+    if (arg === "-o" || arg === "-or") {
+      if (
+        groupDepth !== 1 ||
+        filters.namePatterns.length === 0 ||
+        pendingNameAlternative
+      ) {
+        return unknownResult(input, "ambiguous_semantics");
+      }
+      pendingNameAlternative = true;
+      sawNameAlternative = true;
+      continue;
+    }
+    if (arg === "!" || arg === "-not" || arg === ",") {
       return unknownResult(input, "ambiguous_semantics");
     }
     if (arg === "-name" || arg === "-iname" || arg === "-path" || arg === "-ipath"
       || arg === "-regex" || arg === "-iregex") {
       const value = argv[index + 1];
       if (value === undefined) return unknownResult(input, "unsupported_option");
-      if (filters.namePatterns.length > 0) {
+      if (filters.namePatterns.length > 0 && !pendingNameAlternative) {
         return unknownResult(input, "ambiguous_semantics");
       }
       filters.namePatterns.push({
@@ -1021,10 +1151,14 @@ function adaptFind(
         target: arg.includes("path") || arg.includes("regex") ? "path" : "name",
         caseSensitive: !arg.startsWith("-i"),
       });
+      pendingNameAlternative = false;
       index += 1;
       continue;
     }
     if (arg === "-maxdepth" || arg === "-mindepth") {
+      if (pendingNameAlternative || groupDepth > 0) {
+        return unknownResult(input, "ambiguous_semantics");
+      }
       const value = nonNegativeInteger(argv[index + 1]);
       if (value === undefined) return unknownResult(input, "unsupported_option");
       if (arg === "-maxdepth") filters.maxDepth = value;
@@ -1033,6 +1167,9 @@ function adaptFind(
       continue;
     }
     if (arg === "-type") {
+      if (pendingNameAlternative || groupDepth > 0) {
+        return unknownResult(input, "ambiguous_semantics");
+      }
       const type = findEntryType(argv[index + 1]);
       if (!type) return unknownResult(input, "unsupported_option");
       if (filters.entryTypes.length > 0) {
@@ -1043,6 +1180,9 @@ function adaptFind(
       continue;
     }
     if (arg === "-printf") {
+      if (pendingNameAlternative || groupDepth > 0) {
+        return unknownResult(input, "ambiguous_semantics");
+      }
       if (argv[index + 1] === undefined) return unknownResult(input, "unsupported_option");
       index += 1;
       continue;
@@ -1050,6 +1190,10 @@ function adaptFind(
     return unknownResult(input, "unsupported_option");
   }
 
+  if (groupDepth !== 0 || pendingNameAlternative) {
+    return unknownResult(input, "ambiguous_semantics");
+  }
+  if (sawNameAlternative) filters.namePatternMode = "any";
   return listResult("find", paths, filters, "directory");
 }
 
@@ -2033,13 +2177,17 @@ function selectStream(
         sources: selectFileSources(stream.sources, selector, perSource),
       };
     case "search_results":
-      if (selector.kind === "dynamic") return undefined;
+      if (selector.kind === "dynamic" || selector.kind === "ranges") {
+        return undefined;
+      }
       return {
         ...stream,
         resultRecords: composeResultSelection(stream.resultRecords, selector),
       };
     case "file_paths":
-      if (selector.kind === "dynamic") return undefined;
+      if (selector.kind === "dynamic" || selector.kind === "ranges") {
+        return undefined;
+      }
       return {
         ...stream,
         resultRecords: composeResultSelection(stream.resultRecords, selector),
@@ -2078,6 +2226,25 @@ function selectSourceLines(
 ): StreamLineSelection {
   if (selector.kind === "dynamic") {
     return { kind: "dynamic", expression: selector.expression };
+  }
+  if (selector.kind === "ranges") {
+    if (current.kind === "all") {
+      return { kind: "ranges", ranges: normalizeLineRanges(selector.ranges) };
+    }
+    if (current.kind === "ranges") {
+      return {
+        kind: "ranges",
+        ranges: normalizeLineRanges(
+          selector.ranges.flatMap(([start, end]) =>
+            sliceLineRanges(current.ranges, start, end)
+          ),
+        ),
+      };
+    }
+    return {
+      kind: "dynamic",
+      expression: "disjoint line selection over symbolic input",
+    };
   }
   if (selector.kind === "last") return { kind: "last", count: selector.count };
   const start = selector.kind === "first" ? 1 : selector.start;
@@ -2120,7 +2287,10 @@ function sliceLineRanges(
 
 function composeResultSelection(
   current: ResultRecordSelection | undefined,
-  selector: Exclude<LineSelector, { kind: "dynamic" }>,
+  selector: Exclude<
+    LineSelector,
+    { kind: "dynamic" } | { kind: "ranges" }
+  >,
 ): ResultRecordSelection {
   const next: ResultRecordSelection = selector.kind === "first"
     ? { kind: "first", count: selector.count }
@@ -2150,10 +2320,26 @@ function parseHeadTailCount(value: string, tail: boolean): LineSelector | undefi
 
 function parseSedPrintSelector(script: string): LineSelector | undefined {
   const source = script.trim();
-  const match = /^(\d+)(?:,(\d+|\$))?p$/.exec(source);
-  if (!match && /^\/(?:[^/\\]|\\.)+\/(?:,\+\d+)?p$/.test(source)) {
+  const clauses = source.split(";").map((clause) => clause.trim());
+  const numericRanges = clauses.map(parseNumericSedPrintRange);
+  if (
+    clauses.length > 0 &&
+    clauses.every((clause) => clause.length > 0) &&
+    numericRanges.every((range) => range !== undefined)
+  ) {
+    const ranges = numericRanges as LineRange[];
+    return ranges.length === 1
+      ? { kind: "range", start: ranges[0]![0], end: ranges[0]![1] }
+      : { kind: "ranges", ranges: normalizeLineRanges(ranges) };
+  }
+  if (clauses.length === 1 && /^\/(?:[^/\\]|\\.)+\/(?:,\+\d+)?p$/.test(source)) {
     return { kind: "dynamic", expression: source };
   }
+  return undefined;
+}
+
+function parseNumericSedPrintRange(source: string): LineRange | undefined {
+  const match = /^(\d+)(?:,(\d+|\$))?p$/.exec(source);
   if (!match) return undefined;
   const start = Number.parseInt(match[1]!, 10);
   const end = match[2] === undefined
@@ -2162,7 +2348,7 @@ function parseSedPrintSelector(script: string): LineSelector | undefined {
       ? null
       : Number.parseInt(match[2], 10);
   if (start < 1 || (end !== null && end < start)) return undefined;
-  return { kind: "range", start, end };
+  return [start, end];
 }
 
 function isSafeSedSubstitution(script: string): boolean {
@@ -2352,6 +2538,7 @@ function compactListFilters(
     ...(filters.namePatterns.length > 0
       ? { namePatterns: filters.namePatterns }
       : {}),
+    ...(filters.namePatternMode ? { namePatternMode: filters.namePatternMode } : {}),
     ...(filters.extensions.length > 0
       ? { extensions: filters.extensions }
       : {}),

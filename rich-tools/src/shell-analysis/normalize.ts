@@ -105,12 +105,24 @@ export function shellEventCwd(event: ShellEvent): string | undefined {
  */
 export function normalizeShellEvents(events: ShellEvent[]): ShellEvent[] {
   const normalized: ShellEvent[] = [];
+  let mergeFloor = 0;
 
   for (const sourceEvent of events) {
     const event = normalizeEvent(sourceEvent);
-    const compatibleIndex = normalized.findIndex((candidate) =>
+    if (event.kind === "print") {
+      normalized.push(event);
+      // A printed heading is an ordering boundary. Reads on opposite sides
+      // must not merge and escape the visual section they belong to.
+      mergeFloor = normalized.length;
+      continue;
+    }
+
+    const relativeIndex = normalized.slice(mergeFloor).findIndex((candidate) =>
       eventsCanMerge(candidate, event)
     );
+    const compatibleIndex = relativeIndex === -1
+      ? -1
+      : mergeFloor + relativeIndex;
     if (compatibleIndex === -1) {
       normalized.push(event);
       continue;
@@ -237,6 +249,9 @@ function normalizeEvent(event: ShellEvent): ShellEvent {
         scope: normalizeScopes(event.scope),
       };
       break;
+    case "print":
+      normalized = { ...event };
+      break;
     case "unknown":
       normalized = {
         ...event,
@@ -262,6 +277,7 @@ function eventsCanMerge(left: ShellEvent, right: ShellEvent): boolean {
       return right.kind === "search" && searchesCanMerge(left, right);
     case "list":
       return right.kind === "list" && listsCanMerge(left, right);
+    case "print":
     case "unknown":
       return false;
   }

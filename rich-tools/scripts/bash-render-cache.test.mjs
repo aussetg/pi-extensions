@@ -474,6 +474,32 @@ test("Bash exploration renders pattern-file roles, lists, and destroyed mappings
   assert.match(rendered, /Read file \(all lines; line mapping destroyed\)/);
 });
 
+test("Bash exploration turns literal prints into visual sections", () => {
+  clearBashCoalescingState();
+
+  const rendered = plainAnsi(renderBashCall(
+    {
+      command: [
+        "sed -n '1,10p' first.ts",
+        String.raw`printf '\n—— second file ——\n'`,
+        "sed -n '20,30p' second.ts",
+        String.raw`printf '\n—— final search ——\n'`,
+        "rg needle third.ts",
+      ].join("; "),
+    },
+    theme,
+    callContext({
+      cwd: "/workspace",
+      toolCallId: "bash-printed-sections",
+    }),
+  ).render(160).join("\n"));
+
+  assert.match(
+    rendered,
+    /├─ Read first\.ts:1–10[\s\S]*├─ —— second file ——[\s\S]*│  └─ Read second\.ts:20–30[\s\S]*└─ —— final search ——[\s\S]*   └─ Search "needle" in third\.ts/,
+  );
+});
+
 test("uncertain and side-effecting Bash calls keep their output visible", () => {
   const commands = [
     'eval "$COMMAND"',
