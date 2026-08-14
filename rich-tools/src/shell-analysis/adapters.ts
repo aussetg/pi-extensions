@@ -71,6 +71,7 @@ type LineSelector =
 type MutableListFilters = {
   includeGlobs: string[];
   excludeGlobs: string[];
+  prunedPathPatterns: string[];
   namePatterns: ListNamePattern[];
   namePatternMode?: "any";
   extensions: string[];
@@ -1090,6 +1091,19 @@ function adaptFind(
 
   for (; index < argv.length; index += 1) {
     const arg = argv[index]!;
+    if (
+      (arg === "-path" || arg === "-wholename") &&
+      argv[index + 1] !== undefined &&
+      argv[index + 2] === "-prune" &&
+      (argv[index + 3] === "-o" || argv[index + 3] === "-or")
+    ) {
+      if (pendingNameAlternative || groupDepth > 0) {
+        return unknownResult(input, "ambiguous_semantics");
+      }
+      filters.prunedPathPatterns.push(argv[index + 1]!);
+      index += 3;
+      continue;
+    }
     if ([
       "-delete",
       "-exec",
@@ -2097,7 +2111,9 @@ function prepareInput(
         break;
       case "output":
       case "append":
-        effects = "side_effecting";
+        if (!redirectionTargetsNullDevice(redirection)) {
+          effects = "side_effecting";
+        }
         if (redirectionAffectsStdout(redirection, descriptor)) {
           redirectsStdout = true;
         }
@@ -2150,6 +2166,12 @@ function redirectionAffectsStdout(
   return descriptor === 1 ||
     redirection.operator === "&>" ||
     redirection.operator === "&>>";
+}
+
+function redirectionTargetsNullDevice(
+  redirection: ShellRedirection,
+): boolean {
+  return redirection.target === "/dev/null";
 }
 
 function redirectionInputStream(
@@ -2517,6 +2539,7 @@ function mutableListFilters(): MutableListFilters {
   return {
     includeGlobs: [],
     excludeGlobs: [],
+    prunedPathPatterns: [],
     namePatterns: [],
     extensions: [],
     fileTypes: [],
@@ -2534,6 +2557,9 @@ function compactListFilters(
       : {}),
     ...(filters.excludeGlobs.length > 0
       ? { excludeGlobs: filters.excludeGlobs }
+      : {}),
+    ...(filters.prunedPathPatterns.length > 0
+      ? { prunedPathPatterns: filters.prunedPathPatterns }
       : {}),
     ...(filters.namePatterns.length > 0
       ? { namePatterns: filters.namePatterns }

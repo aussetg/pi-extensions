@@ -48,6 +48,17 @@ test("complete exact read-only analyses enable every Bash exploration policy", (
       coalesce: true,
     },
   );
+  for (const command of [
+    "ls -la && find rich-tools -maxdepth 3 -type f -print 2>/dev/null | sort | sed -n '1,200p'",
+    String.raw`find rich-tools -path rich-tools/node_modules -prune -o -type f -print | sort && printf '\n—— package.json ——\n' && cat rich-tools/package.json`,
+  ]) {
+    assert.deepEqual(decisions(command), {
+      summarize: true,
+      suppressOutput: true,
+      colorPty: true,
+      coalesce: true,
+    }, command);
+  }
 });
 
 test("empty, partial, unknown, and side-effecting analyses disable every policy", () => {

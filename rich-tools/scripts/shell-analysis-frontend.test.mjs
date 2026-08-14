@@ -76,6 +76,55 @@ test("strict shell frontend preserves and/or associativity and pipeline operator
   );
 });
 
+test("strict shell frontend restores Bash precedence around redirected pipelines", () => {
+  const parsed = success(
+    "ls -la && find src -type f -print 2>/dev/null | sort | head -n 20",
+  );
+  assert.equal(parsed.body.length, 1);
+
+  const root = parsed.body[0];
+  assert.equal(root.kind, "and_or");
+  assert.equal(root.operator, "&&");
+  assert.equal(root.left.source, "ls -la");
+  assert.equal(root.right.kind, "pipeline");
+  assert.deepEqual(
+    root.right.stages.map((stage) => stage.kind),
+    ["redirected", "command", "command"],
+  );
+  assert.equal(root.right.stages[0].body.source, "find src -type f -print");
+  assert.equal(root.right.stages[0].redirections[0].source, "2>/dev/null");
+});
+
+test("strict shell frontend restores Bash precedence before trailing and/or lists", () => {
+  const parsed = success(
+    String.raw`find src -type f -print | sort | sed -n '1,15p' && printf '\n—— files ——\n' && cat README.md`,
+  );
+  assert.equal(parsed.body.length, 1);
+
+  const root = parsed.body[0];
+  assert.equal(root.kind, "and_or");
+  assert.equal(root.operator, "&&");
+  assert.equal(root.right.source, "cat README.md");
+  assert.equal(root.left.kind, "and_or");
+  assert.equal(root.left.right.source, String.raw`printf '\n—— files ——\n'`);
+  assert.equal(root.left.left.kind, "pipeline");
+  assert.deepEqual(
+    root.left.left.stages.map((stage) => stage.source),
+    ["find src -type f -print", "sort", "sed -n '1,15p'"],
+  );
+
+  const analysis = analyzeShellCommand(parsed.source, {
+    cwd: "/workspace",
+    env: { HOME: "/home/test" },
+  });
+  assert.equal(analysis.completeness, "complete");
+  assert.equal(analysis.effects, "read_only");
+  assert.deepEqual(
+    analysis.events.map((event) => event.kind),
+    ["list", "print", "read"],
+  );
+});
+
 test("strict shell frontend preserves groups, subshells, and negation", () => {
   const parsed = success("{ cat a; }; (! cat b)");
   assert.deepEqual(

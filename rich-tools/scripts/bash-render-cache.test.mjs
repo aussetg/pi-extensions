@@ -350,6 +350,23 @@ test("Bash exploration renders provenance, conditional actions, and result coord
 
   assert.match(
     successful,
+    /├─ Read primary[\s\S]*└─ Search "needle" in fallback/,
+  );
+  assert.doesNotMatch(successful, /On successful exit/);
+
+  const failedAnd = plainAnsi(renderBashCall(
+    { command: "cat primary && rg needle fallback" },
+    theme,
+    callContext({
+      cwd: "/workspace",
+      isError: true,
+      isPartial: false,
+      toolCallId: "bash-failed-success-conditional-summary",
+    }),
+  ).render(120).join("\n"));
+
+  assert.match(
+    failedAnd,
     /└─ Read primary[\s\S]*└─ On successful exit[\s\S]*└─ Search "needle" in fallback/,
   );
 });
@@ -498,6 +515,59 @@ test("Bash exploration turns literal prints into visual sections", () => {
     rendered,
     /├─ Read first\.ts:1–10[\s\S]*├─ —— second file ——[\s\S]*│  └─ Read second\.ts:20–30[\s\S]*└─ —— final search ——[\s\S]*   └─ Search "needle" in third\.ts/,
   );
+});
+
+test("Bash exploration flattens linear && chains around printed sections", () => {
+  clearBashCoalescingState();
+
+  const rendered = plainAnsi(renderBashCall(
+    {
+      command: [
+        "sed -n '1,20p' first.ts",
+        String.raw`printf '\n—— search ——\n'`,
+        "rg needle second.ts",
+        String.raw`printf '\n—— final read ——\n'`,
+        "sed -n '30,40p' third.ts",
+      ].join(" && "),
+    },
+    theme,
+    callContext({
+      cwd: "/workspace",
+      toolCallId: "bash-flat-printed-sections",
+    }),
+  ).render(160).join("\n"));
+
+  assert.doesNotMatch(rendered, /On successful exit/);
+  assert.match(
+    rendered,
+    /├─ Read first\.ts:1–20[\s\S]*├─ —— search ——[\s\S]*│  └─ Search "needle" in second\.ts[\s\S]*└─ —— final read ——[\s\S]*   └─ Read third\.ts:30–40/,
+  );
+});
+
+test("Bash exploration keeps fallback print headings with their actions", () => {
+  clearBashCoalescingState();
+
+  const rendered = plainAnsi(renderBashCall(
+    {
+      command: [
+        "sed -n '1,8p' missing 2>/dev/null || {",
+        String.raw`printf '\n—— fallback ——\n';`,
+        "sed -n '20,30p' actual;",
+        "}",
+      ].join(" "),
+    },
+    theme,
+    callContext({
+      cwd: "/workspace",
+      toolCallId: "bash-printed-fallback",
+    }),
+  ).render(160).join("\n"));
+
+  assert.match(
+    rendered,
+    /└─ Read missing:1–8[\s\S]*└─ On non-zero exit[\s\S]*└─ —— fallback ——[\s\S]*└─ Read actual:20–30/,
+  );
+  assert.doesNotMatch(rendered, /├─ —— fallback ——/);
 });
 
 test("uncertain and side-effecting Bash calls keep their output visible", () => {

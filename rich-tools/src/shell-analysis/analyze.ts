@@ -1080,7 +1080,7 @@ function parseAndOr(
 function parsePipeline(
   node: TreeSitterNode,
   context: FrontendContext,
-): ShellPipelineSyntax {
+): ShellStatementSyntax {
   const stages = node.namedChildren.filter((child) => child.type !== "comment");
   const operators = node.children
     .filter((child) => !child.isNamed && (child.type === "|" || child.type === "|&"))
@@ -1097,10 +1097,122 @@ function parsePipeline(
     );
   }
 
-  return {
+  const parsed: ShellPipelineSyntax = {
     kind: "pipeline",
     ...sourceNode(node),
     stages: stages.map((stage) => parseStatement(stage, context)),
+    operators,
+  };
+
+  /*
+   * tree-sitter-bash can also attach the trailing and/or list to the final
+   * pipeline stage:
+   *
+   *   a | b | c && d
+   *
+   * Bash parses this as `(a | b | c) && d`, not `a | (b | c && d)`.
+   */
+  const last = parsed.stages[parsed.stages.length - 1];
+  if (last?.kind === "and_or" && parsed.stages.length > 1) {
+    const reassociated = prependPipelineToConditional(
+      last,
+      parsed.stages.slice(0, -1),
+      parsed.operators,
+      context,
+    );
+    return {
+      ...reassociated,
+      source: node.text,
+      span: spanOf(node),
+    };
+  }
+
+  /*
+   * tree-sitter-bash attaches a redirection before `|` to an entire preceding
+   * and/or list:
+   *
+   *   a && b 2>/dev/null | c
+   *
+   * Bash instead parses that as `a && (b 2>/dev/null | c)`. Restore Bash's
+   * precedence so a harmless stderr suppression does not hide the pipeline.
+   */
+  const first = parsed.stages[0];
+  if (
+    first?.kind !== "redirected" ||
+    first.body?.kind !== "and_or"
+  ) {
+    return parsed;
+  }
+
+  const conditional = first.body;
+  const rightStart = conditional.right.span.start;
+  const redirectedRight: ShellRedirectedStatementSyntax = {
+    ...first,
+    source: context.source.slice(rightStart, first.span.end),
+    span: { start: rightStart, end: first.span.end },
+    body: conditional.right,
+  };
+  const rightPipeline: ShellPipelineSyntax = {
+    kind: "pipeline",
+    source: context.source.slice(rightStart, node.endIndex),
+    span: { start: rightStart, end: node.endIndex },
+    stages: [redirectedRight, ...parsed.stages.slice(1)],
+    operators: parsed.operators,
+  };
+  return {
+    ...conditional,
+    source: node.text,
+    span: spanOf(node),
+    right: rightPipeline,
+  };
+}
+
+function prependPipelineToConditional(
+  conditional: ShellAndOrSyntax,
+  prefixStages: ShellStatementSyntax[],
+  prefixOperators: Array<"|" | "|&">,
+  context: FrontendContext,
+): ShellAndOrSyntax {
+  const start = prefixStages[0]!.span.start;
+  const left = conditional.left.kind === "and_or"
+    ? prependPipelineToConditional(
+      conditional.left,
+      prefixStages,
+      prefixOperators,
+      context,
+    )
+    : prependPipelineStages(
+      conditional.left,
+      prefixStages,
+      prefixOperators,
+      context,
+    );
+  return {
+    ...conditional,
+    source: context.source.slice(start, conditional.span.end),
+    span: { start, end: conditional.span.end },
+    left,
+  };
+}
+
+function prependPipelineStages(
+  statement: ShellStatementSyntax,
+  prefixStages: ShellStatementSyntax[],
+  prefixOperators: Array<"|" | "|&">,
+  context: FrontendContext,
+): ShellPipelineSyntax {
+  const start = prefixStages[0]!.span.start;
+  const stages = statement.kind === "pipeline"
+    ? [...prefixStages, ...statement.stages]
+    : [...prefixStages, statement];
+  const operators = statement.kind === "pipeline"
+    ? [...prefixOperators, ...statement.operators]
+    : prefixOperators;
+  return {
+    kind: "pipeline",
+    source: context.source.slice(start, statement.span.end),
+    span: { start, end: statement.span.end },
+    stages,
     operators,
   };
 }

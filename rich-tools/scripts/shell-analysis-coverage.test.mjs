@@ -182,6 +182,28 @@ test("find and fd preserve filename-search semantics without calling them conten
       certainty: "exact",
     },
   );
+
+  assert.deepEqual(
+    analyzeShellCommand(
+      "find rich-tools -path rich-tools/node_modules -prune -o -type f -print | sort",
+      options,
+    ).events[0],
+    {
+      kind: "list",
+      tool: "find",
+      scope: [{
+        path: "rich-tools",
+        pathKind: "directory",
+        observedRanges: null,
+      }],
+      filters: {
+        prunedPathPatterns: ["rich-tools/node_modules"],
+        entryTypes: ["file"],
+      },
+      execution: "always",
+      certainty: "exact",
+    },
+  );
 });
 
 test("git grep uses repository scope and preserves repeated patterns", () => {

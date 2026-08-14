@@ -189,6 +189,25 @@ test("stdout file redirections terminate pipeline provenance and remain side eff
   );
 });
 
+test("redirecting output to /dev/null is not treated as a persistent side effect", () => {
+  assert.deepEqual(
+    analyzeShellCommand("cat file 2>/dev/null | head -n 1", options),
+    {
+      events: [{
+        kind: "read",
+        path: "file",
+        observedRanges: [[1, 1]],
+        coverage: "subset",
+        outputMapping: "preserved",
+        execution: "always",
+        certainty: "exact",
+      }],
+      completeness: "complete",
+      effects: "read_only",
+    },
+  );
+});
+
 test("dynamic output paths stay partial and side effecting without losing known reads", () => {
   const analysis = analyzeShellCommand('cat file > "$OUTPUT"', options);
 

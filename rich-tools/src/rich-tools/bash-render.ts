@@ -1484,9 +1484,27 @@ function exploringTreesForAnalysis(
   analysis: ShellAnalysis,
   isError: boolean,
 ): ExploringTreeNode[] {
+  if (
+    !isError &&
+    analysis.controlFlow?.every(controlFlowUsesOnlyAnd)
+  ) {
+    // A successful pure `&&` list necessarily ran every visible action.
+    // Retain the conditions for failed calls, where later actions may have
+    // been skipped, and for `||`, which represents a genuine fallback.
+    return actionTrees(analysis.events, isError);
+  }
   return analysis.controlFlow
     ? exploringTreesFromControlFlow(analysis.controlFlow, isError)
     : actionTrees(analysis.events, isError);
+}
+
+function controlFlowUsesOnlyAnd(node: ShellControlFlowNode): boolean {
+  return node.kind === "action" ||
+    (
+      node.operator === "&&" &&
+      node.left.every(controlFlowUsesOnlyAnd) &&
+      node.right.every(controlFlowUsesOnlyAnd)
+    );
 }
 
 function coalescedExploringTrees(records: BashCallRecord[]): ExploringTreeNode[] {
@@ -1504,8 +1522,8 @@ function coalescedExploringTrees(records: BashCallRecord[]): ExploringTreeNode[]
     if (record.analysis.controlFlow) {
       flush();
       nodes.push(
-        ...exploringTreesFromControlFlow(
-          record.analysis.controlFlow,
+        ...exploringTreesForAnalysis(
+          record.analysis,
           record.isError,
         ),
       );
@@ -1524,13 +1542,21 @@ function exploringTreesFromControlFlow(
   isError: boolean,
 ): ExploringTreeNode[] {
   const nodes: ExploringTreeNode[] = [];
+  let actions: ShellEvent[] = [];
+
+  const flushActions = () => {
+    if (actions.length === 0) return;
+    nodes.push(...actionTrees(actions, isError));
+    actions = [];
+  };
 
   for (const item of flow) {
     if (item.kind === "action") {
-      nodes.push(...actionTrees([item.event], isError));
+      actions.push(item.event);
       continue;
     }
 
+    flushActions();
     const left = exploringTreesFromControlFlow(item.left, isError);
     const right = exploringTreesFromControlFlow(item.right, isError);
     if (right.length === 0) {
@@ -1555,6 +1581,7 @@ function exploringTreesFromControlFlow(
     nodes.push(...left);
   }
 
+  flushActions();
   return nodes;
 }
 
@@ -1820,6 +1847,9 @@ function listFilterDetails(filters: ListFilters | undefined): string[] {
   const details: string[] = [];
   if (filters.includeGlobs?.length) details.push(`include ${filters.includeGlobs.join(", ")}`);
   if (filters.excludeGlobs?.length) details.push(`exclude ${filters.excludeGlobs.join(", ")}`);
+  if (filters.prunedPathPatterns?.length) {
+    details.push(`prune ${filters.prunedPathPatterns.join(", ")}`);
+  }
   if (filters.namePatterns?.length) {
     const qualifier = filters.namePatternMode === "any" ? " any" : "";
     details.push(`match${qualifier} ${filters.namePatterns.map((pattern) => pattern.text).join(", ")}`);

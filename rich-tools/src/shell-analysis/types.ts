@@ -128,6 +128,8 @@ export interface SearchEvent extends KnownShellEvent, SearchDescription {
 export interface ListFilters {
   includeGlobs?: string[];
   excludeGlobs?: string[];
+  /** `find -path … -prune` patterns whose matching subtrees are not visited. */
+  prunedPathPatterns?: string[];
   namePatterns?: ListNamePattern[];
   /** How multiple name patterns combine. The default is command-specific conjunction. */
   namePatternMode?: "any";
