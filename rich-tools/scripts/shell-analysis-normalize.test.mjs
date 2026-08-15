@@ -178,6 +178,17 @@ test("search filters and result-record selections are merge boundaries", () => {
   assert.equal(analysis.events.length, 4);
 });
 
+test("environment and filesystem searches remain separate", () => {
+  const analysis = analyzeShellCommand(
+    "env | rg foo; rg foo .",
+    options,
+  );
+
+  assert.equal(analysis.events.length, 2);
+  assert.equal(analysis.events[0].domain, "environment");
+  assert.equal(analysis.events[1].domain, undefined);
+});
+
 test("compatible list events merge scopes without losing filters", () => {
   const analysis = analyzeShellCommand(
     "find a -type f; find b -type f",

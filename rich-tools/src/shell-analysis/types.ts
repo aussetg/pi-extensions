@@ -114,6 +114,8 @@ export interface SearchDescription {
   tool: string;
   patterns: SearchPattern[];
   scope: SearchScope[];
+  /** Non-filesystem input searched through stdin. Filesystem search is the default. */
+  domain?: "environment";
   filters?: SearchFilters;
   context?: SearchContext;
   /** Search tools apply this limit independently to each searched file. */
@@ -128,6 +130,8 @@ export interface SearchEvent extends KnownShellEvent, SearchDescription {
 export interface ListFilters {
   includeGlobs?: string[];
   excludeGlobs?: string[];
+  /** Conjunctive `find -not -path …` exclusions. */
+  excludePathPatterns?: string[];
   /** `find -path … -prune` patterns whose matching subtrees are not visited. */
   prunedPathPatterns?: string[];
   namePatterns?: ListNamePattern[];
@@ -140,6 +144,7 @@ export interface ListFilters {
   minDepth?: number;
   maxDepth?: number;
   hidden?: boolean;
+  oneFileSystem?: boolean;
 }
 
 export type ListNamePatternSyntax = "glob" | "regex" | "fixed";
@@ -178,6 +183,11 @@ export interface PrintEvent extends KnownShellEvent {
   text: string;
 }
 
+/** Access to the current process environment through a bare `env` command. */
+export interface EnvironmentEvent extends KnownShellEvent {
+  kind: "environment";
+}
+
 export type UnknownReason =
   | "parse_error"
   | "analysis_limit"
@@ -201,6 +211,7 @@ export type ShellEvent =
   | SearchEvent
   | ListEvent
   | PrintEvent
+  | EnvironmentEvent
   | UnknownEvent;
 
 export interface ShellActionFlowNode {
@@ -268,6 +279,11 @@ export interface FilePathsStream {
   scope: SearchScope[];
   filters?: ListFilters;
   resultRecords?: ResultRecordSelection;
+  /**
+   * True only when each newline-delimited output record is exactly one path.
+   * Formatted and NUL-delimited listings must not be treated as path filters.
+   */
+  pathRecords?: boolean;
 }
 
 export interface DerivedStream {
@@ -285,6 +301,10 @@ export interface EmptyStream {
   type: "empty";
 }
 
+export interface EnvironmentStream {
+  type: "environment";
+}
+
 export interface UnknownStream {
   type: "unknown";
   reason: UnknownReason;
@@ -297,6 +317,7 @@ export type AbstractShellStream =
   | DerivedStream
   | LiteralStream
   | EmptyStream
+  | EnvironmentStream
   | UnknownStream;
 
 export interface ShellState {

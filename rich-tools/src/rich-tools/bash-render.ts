@@ -99,6 +99,7 @@ const BASH_INPUT_PREVIEW_CHARS = 3000;
 const BASH_OUTPUT_SKIPPED_COUNT_MAX_CHARS = 256 * 1024;
 const BASH_STATUS_GAP = 2;
 const BASH_STATUS_MIN_COMMAND_WIDTH = 12;
+const BASH_TIMING_VISIBILITY_THRESHOLD_MS = 30_000;
 const MAX_REMEMBERED_ANSI_OUTPUTS = 200;
 const MAX_REMEMBERED_BASH_CALLS = 500;
 const rememberedAnsiOutputByToolCallId = new Map<string, string>();
@@ -849,7 +850,7 @@ function wrapPlainCommandCallLine(
   const prefix = `${theme.fg("muted", "•")} ${theme.fg("toolTitle", theme.bold(status))} `;
   const preview = shellInputPreview(line.command, context?.expanded === true);
   const highlightedLines = highlightBashCommand(preview.text, theme, line.documentId).split("\n");
-  const statusText = bashStatusText(line.active, line.timing, line.timeout, theme);
+  const statusText = bashStatusText(line.timing, line.timeout, theme);
   const visualLines = highlightedLines.flatMap((commandLine, index) =>
     index === 0
       ? wrapBashCommandWithTopStatus(`${prefix}${commandLine}`, statusText, width)
@@ -1621,6 +1622,11 @@ function renderExploringTreeNode(
         body: renderSearchEvent(item, theme, context),
         isError: action.isError,
       };
+    case "environment":
+      return {
+        body: `${shellEventVerb("Read", theme)} environment`,
+        isError: action.isError,
+      };
     case "print":
       return {
         body: theme.fg("accent", theme.bold(displayPrintedSection(item.text))),
@@ -1683,7 +1689,9 @@ function renderSearchEvent(
   const patterns = event.patterns
     .map((pattern) => displaySearchPattern(pattern, context, originCwd))
     .join(", ");
-  const scopes = displaySearchScopes(event.scope, theme, context, originCwd);
+  const scopes = event.domain === "environment"
+    ? "environment"
+    : displaySearchScopes(event.scope, theme, context, originCwd);
   const details = [
     ...searchFilterDetails(event.filters),
     ...searchContextDetails(event),
@@ -1768,12 +1776,18 @@ function displayShellPath(
   context?: ShellContextLike,
   originCwd?: string,
 ): string {
-  if (typeof itemPath !== "string") return itemPath.expression;
+  if (typeof itemPath !== "string" && itemPath.reason !== "glob") {
+    return itemPath.expression;
+  }
 
   const cwd = path.resolve(context?.cwd ?? process.cwd());
   const sourceCwd = path.resolve(originCwd ?? cwd);
   const home = homePath();
-  const absolute = resolveShellPath(itemPath, sourceCwd, home);
+  const absolute = resolveShellPath(
+    typeof itemPath === "string" ? itemPath : itemPath.expression,
+    sourceCwd,
+    home,
+  );
 
   const cwdRelative = relativePathIfInside(cwd, absolute);
   if (cwdRelative !== undefined) return cwdRelative;
@@ -1847,6 +1861,9 @@ function listFilterDetails(filters: ListFilters | undefined): string[] {
   const details: string[] = [];
   if (filters.includeGlobs?.length) details.push(`include ${filters.includeGlobs.join(", ")}`);
   if (filters.excludeGlobs?.length) details.push(`exclude ${filters.excludeGlobs.join(", ")}`);
+  if (filters.excludePathPatterns?.length) {
+    details.push(`exclude paths matching ${filters.excludePathPatterns.join(", ")}`);
+  }
   if (filters.prunedPathPatterns?.length) {
     details.push(`prune ${filters.prunedPathPatterns.join(", ")}`);
   }
@@ -1864,6 +1881,7 @@ function listFilterDetails(filters: ListFilters | undefined): string[] {
   if (filters.maxDepth !== undefined) details.push(`depth ≤ ${filters.maxDepth}`);
   if (filters.hidden === true) details.push("include hidden");
   if (filters.hidden === false) details.push("exclude hidden");
+  if (filters.oneFileSystem === true) details.push("one filesystem");
   return details;
 }
 
@@ -1940,16 +1958,11 @@ function bashTimingForContext(context?: ShellContextLike): BashTiming | undefine
 }
 
 function bashStatusText(
-  active: boolean,
   timing: BashTiming | undefined,
   timeout: number | undefined,
   theme: ThemeLike,
 ): string {
-  if (!timing) {
-    return !active || timeout === undefined
-      ? ""
-      : theme.fg("muted", `(timeout ${timeout}s)`);
-  }
+  if (!timing || timing.durationMs < BASH_TIMING_VISIBILITY_THRESHOLD_MS) return "";
 
   const duration = formatBashDuration(timing.durationMs);
   if (!timing.active) return theme.fg("muted", `(Took ${duration})`);
@@ -1989,6 +2002,7 @@ const EXPLORATORY_COMMAND_NAMES = [
   "cat",
   "cut",
   "du",
+  "env",
   "exa",
   "eza",
   "fd",
@@ -2000,6 +2014,8 @@ const EXPLORATORY_COMMAND_NAMES = [
   "ls",
   "more",
   "nl",
+  "printf",
+  "pwd",
   "rg",
   "sed",
   "sort",
@@ -2028,7 +2044,11 @@ function couldStillBecomeExploratory(command: string): boolean {
 function leadingCommandWords(command: string): string[] {
   const words: string[] = command.match(/(?:[^\s'"\\]+|"(?:[^"\\]|\\.)*"|'[^']*')+/g) ?? [];
   while (words[0] && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words.shift();
-  return words.map((word) => word.replace(/^['"]|['"]$/g, ""));
+  return words.map((word) =>
+    word
+      .replace(/^['"]|['"]$/g, "")
+      .replace(/[;&|()]+$/, "")
+  );
 }
 
 function bashCommandArg(args: unknown): string {

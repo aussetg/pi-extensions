@@ -51,6 +51,8 @@ test("complete exact read-only analyses enable every Bash exploration policy", (
   for (const command of [
     "ls -la && find rich-tools -maxdepth 3 -type f -print 2>/dev/null | sort | sed -n '1,200p'",
     String.raw`find rich-tools -path rich-tools/node_modules -prune -o -type f -print | sort && printf '\n—— package.json ——\n' && cat rich-tools/package.json`,
+    "env | sort | rg '^(PI_|PWD|HOME)'",
+    "wc -l src/sections/*.html",
   ]) {
     assert.deepEqual(decisions(command), {
       summarize: true,
@@ -69,6 +71,9 @@ test("empty, partial, unknown, and side-effecting analyses disable every policy"
     'grep "$PATTERN" "$FILE"',
     "cat input > output",
     "sed -i 's/a/b/' file",
+    "env -0",
+    "wc -l *.html",
+    "cat src/sections/*.html",
   ];
 
   for (const command of commands) {

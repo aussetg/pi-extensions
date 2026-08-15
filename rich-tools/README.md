@@ -15,13 +15,13 @@ One Pi extension for rich model-facing tools and richer built-in tool rendering:
 - `write`: Pierre create/update diff preview.
 - `edit`: Pierre diff preview from the built-in numbered diff.
 - `write` / `edit` / `apply_patch`: renders `code-feedback` directly on the settled edit surface beneath the preview.
-- `bash`: uses provenance-aware shell analysis to render exact supported reads, lists, searches, source ranges, result limits, literal printed section headings, and nested `&&` / `||` exit-status branches as `Exploring` / `Explored`.
+- `bash`: uses provenance-aware shell analysis to render exact supported file and environment reads, lists, path-stream filters, searches, source ranges, result limits, literal printed section headings, narrow directory-qualified `wc` wildcards, and nested `&&` / `||` exit-status branches as `Exploring` / `Explored`; `cd` and `pwd` only provide path context and do not add tree rows.
 - `bash`: visually coalesces adjacent exploratory bash calls into one UI block, including resumed session history, without changing stored tool history or model context.
 - `bash`: captures TTY colors for the live UI through a PTY, then strips ANSI/PTY artifacts from tool results and full-output logs before they can reach model context.
 - `bash`: squashes binary-looking output lines and visualizes terminal control characters instead of letting them leak into the TUI/model context.
 - `bash`: appends the structured `exitCode` to model-visible output, while keeping the TUI view compact.
 - `bash`: runs tool commands through `/bin/bash -c`, regardless of the user's login shell.
-- `bash`: defaults commands to a 300-second timeout while preserving explicit timeouts; when a timeout is explicitly passed, normal Bash command rows reserve a visual gap for a right-aligned live `runtime / timeout` status that becomes a persisted `Took …` when done.
+- `bash`: defaults commands to a 300-second timeout while preserving explicit timeouts; when a timeout is explicitly passed, normal Bash command rows show a right-aligned live `runtime / timeout` status only after 30 seconds, and retain `Took …` only for calls that ran at least that long.
 - `bash`: uses PTY/color capture only for complete, exact, read-only shell analyses; uncertain or side-effecting commands run in plain non-interactive mode to avoid unbounded TTY spinner/control output.
 
 - Collapsed views follow Pi's built-in 10-line preview behavior; `read` counts rendered terminal lines, and expanding the tool row shows the full rendered content.

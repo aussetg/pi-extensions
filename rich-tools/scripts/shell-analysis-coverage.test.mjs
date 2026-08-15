@@ -204,6 +204,39 @@ test("find and fd preserve filename-search semantics without calling them conten
       certainty: "exact",
     },
   );
+
+  assert.deepEqual(
+    analyzeShellCommand(
+      "find . -xdev -maxdepth 3 -type f -not -path './.git/*' | sort",
+      options,
+    ).events[0],
+    {
+      kind: "list",
+      tool: "find",
+      scope: [{ path: ".", pathKind: "directory", observedRanges: null }],
+      filters: {
+        excludePathPatterns: ["./.git/*"],
+        entryTypes: ["file"],
+        maxDepth: 3,
+        oneFileSystem: true,
+      },
+      execution: "always",
+      certainty: "exact",
+    },
+  );
+
+  for (const command of [
+    "find . -print -not -path './.git/*'",
+    "find . -print0 -not -path './.git/*'",
+    "find . -ls -not -path './.git/*'",
+    String.raw`find . -printf '%p\n' -not -path './.git/*'`,
+  ]) {
+    assert.equal(
+      analyzeShellCommand(command, options).completeness,
+      "unknown",
+      command,
+    );
+  }
 });
 
 test("git grep uses repository scope and preserves repeated patterns", () => {

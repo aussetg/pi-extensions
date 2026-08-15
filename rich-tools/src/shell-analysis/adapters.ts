@@ -36,6 +36,7 @@ import {
   parseRipgrepOptions,
   type ParsedSearchOptions,
 } from "./search-options.ts";
+import { isSimplePathGlob } from "./path-glob.ts";
 
 const EMPTY_STREAM: AbstractShellStream = { type: "empty" };
 
@@ -71,6 +72,7 @@ type LineSelector =
 type MutableListFilters = {
   includeGlobs: string[];
   excludeGlobs: string[];
+  excludePathPatterns: string[];
   prunedPathPatterns: string[];
   namePatterns: ListNamePattern[];
   namePatternMode?: "any";
@@ -81,6 +83,7 @@ type MutableListFilters = {
   minDepth?: number;
   maxDepth?: number;
   hidden?: boolean;
+  oneFileSystem?: boolean;
 };
 
 /**
@@ -91,6 +94,22 @@ export function adaptShellCommand(
   input: CommandAdapterInput,
 ): CommandAdapterResult {
   const prepared = prepareInput(input.stdin, input.redirections);
+  const commandValue = input.argv[0];
+  if (commandValue !== undefined && typeof commandValue !== "string") {
+    return finishPreparedCommand(
+      input,
+      prepared,
+      unknownResult(input, "dynamic_word"),
+    );
+  }
+  if (commandValue === "wc") {
+    return finishPreparedCommand(
+      input,
+      prepared,
+      adaptWc(input, input.argv, prepared.stdin),
+    );
+  }
+
   const literal = literalArgv(input);
   if (literal.ok === false) {
     return finishPreparedCommand(
@@ -175,9 +194,6 @@ export function adaptShellCommand(
     case "uniq":
       adapted = adaptUniq(input, literal.argv, prepared.stdin);
       break;
-    case "wc":
-      adapted = adaptWc(input, literal.argv, prepared.stdin);
-      break;
     case "tee":
       adapted = adaptTee(input, literal.argv, prepared.stdin);
       break;
@@ -189,6 +205,12 @@ export function adaptShellCommand(
       break;
     case "printf":
       adapted = adaptPrintf(input, literal.argv);
+      break;
+    case "env":
+      adapted = adaptEnv(input, literal.argv, prepared.stdin);
+      break;
+    case "pwd":
+      adapted = adaptPwd(input, literal.argv);
       break;
     case "true":
     case "false":
@@ -221,8 +243,8 @@ function adaptEcho(
 /**
  * Decode the narrow printf form agents use for literal section headings.
  *
- * Keeping this to one format argument avoids guessing conversion semantics.
- * Pipeline use also stays conservative because later stages may transform the
+ * Support either a self-contained format or one exact `%s` substitution.
+ * Pipeline use stays conservative because later stages may transform the
  * marker before it reaches stdout.
  */
 function adaptPrintf(
@@ -233,14 +255,16 @@ function adaptPrintf(
 
   const args = argv.slice(1);
   if (args[0] === "--") args.shift();
-  if (args.length !== 1) return unknownResult(input, "ambiguous_semantics");
+  if (args.length < 1 || args.length > 2) {
+    return unknownResult(input, "ambiguous_semantics");
+  }
 
-  const text = decodeLiteralPrintfFormat(args[0]!);
+  const text = decodeLiteralPrintfFormat(args[0]!, args[1]);
   if (text === undefined) return unknownResult(input, "ambiguous_semantics");
   if (text.trim().length === 0) {
     return result(EMPTY_STREAM, [], "complete", "read_only");
   }
-  if (!text.startsWith("\n") || !text.endsWith("\n")) {
+  if (!text.endsWith("\n")) {
     return unknownResult(input, "ambiguous_semantics");
   }
 
@@ -252,16 +276,33 @@ function adaptPrintf(
   }], "complete", "read_only");
 }
 
-function decodeLiteralPrintfFormat(format: string): string | undefined {
+function decodeLiteralPrintfFormat(
+  format: string,
+  substitution: string | undefined,
+): string | undefined {
   let output = "";
+  let substituted = false;
 
   for (let index = 0; index < format.length; index += 1) {
     const char = format[index]!;
     if (char === "%") {
-      if (format[index + 1] !== "%") return undefined;
-      output += "%";
-      index += 1;
-      continue;
+      const conversion = format[index + 1];
+      if (conversion === "%") {
+        output += "%";
+        index += 1;
+        continue;
+      }
+      if (
+        conversion === "s" &&
+        substitution !== undefined &&
+        !substituted
+      ) {
+        output += substitution;
+        substituted = true;
+        index += 1;
+        continue;
+      }
+      return undefined;
     }
     if (char !== "\\") {
       output += char;
@@ -289,7 +330,39 @@ function decodeLiteralPrintfFormat(format: string): string | undefined {
     index += 1;
   }
 
+  if (substituted !== (substitution !== undefined)) return undefined;
   return output;
+}
+
+function adaptPwd(
+  input: CommandAdapterInput,
+  argv: string[],
+): CommandAdapterResult {
+  if (input.pipelineStage || argv.length !== 1) {
+    return unknownResult(input, "ambiguous_semantics");
+  }
+  // `pwd` does not change the state used to resolve later paths. Treat it as
+  // a neutral command so surrounding reads can still be summarized, but do
+  // not invent a non-read action in the exploration tree.
+  return result(EMPTY_STREAM, [], "complete", "read_only");
+}
+
+/**
+ * A bare `env` reads the command environment and writes it to stdout.
+ *
+ * Reject options, assignments, command operands, and piped input. Those forms
+ * can modify the reported environment, execute another command, or obscure an
+ * upstream read.
+ */
+function adaptEnv(
+  input: CommandAdapterInput,
+  argv: string[],
+  stdin: AbstractShellStream,
+): CommandAdapterResult {
+  if (argv.length !== 1 || stdin.type !== "empty") {
+    return unknownResult(input, "ambiguous_semantics");
+  }
+  return result({ type: "environment" }, [], "complete", "read_only");
 }
 
 function finishPreparedCommand(
@@ -523,6 +596,18 @@ function adaptSearch(
   stdin: AbstractShellStream,
   tool: "rg" | "grep" | "egrep" | "fgrep",
 ): CommandAdapterResult {
+  if (stdin.type === "file_paths") {
+    const options = tool === "rg"
+      ? parseRipgrepOptions(argv)
+      : parseGrepOptions(argv, tool);
+    if (options.ok === false) return unknownResult(input, options.reason);
+    if (options.value.operands.length === 0) {
+      return tool === "rg"
+        ? adaptRipgrepPathFilter(input, argv, stdin, options.value)
+        : unknownResult(input, "ambiguous_semantics");
+    }
+  }
+
   const parsed = tool === "rg"
     ? parseRipgrep(input, argv, stdin)
     : parseGrep(input, argv, stdin, tool);
@@ -535,6 +620,80 @@ function adaptSearch(
   );
 }
 
+function adaptRipgrepPathFilter(
+  input: CommandAdapterInput,
+  argv: string[],
+  stdin: Extract<AbstractShellStream, { type: "file_paths" }>,
+  options: ParsedSearchOptions,
+): CommandAdapterResult {
+  if (
+    stdin.pathRecords !== true ||
+    stdin.resultRecords !== undefined ||
+    !isNarrowRipgrepPathFilterArgv(argv) ||
+    options.patterns.length !== 1 ||
+    options.patterns[0]?.source !== "argument" ||
+    options.operands.length !== 0 ||
+    options.filters !== undefined ||
+    options.context !== undefined ||
+    options.maxResultsPerFile !== undefined ||
+    options.recursive ||
+    (
+      stdin.filters?.namePatternMode === "any" &&
+      (stdin.filters.namePatterns?.length ?? 0) > 0
+    )
+  ) {
+    return unknownResult(input, "ambiguous_semantics");
+  }
+
+  const pattern: ListNamePattern = {
+    text: options.patterns[0].value,
+    syntax: options.syntax,
+    target: "path",
+    caseSensitive: !ripgrepPathFilterIgnoresCase(argv),
+  };
+  const filters: ListFilters = {
+    ...stdin.filters,
+    namePatterns: [
+      ...(stdin.filters?.namePatterns ?? []),
+      pattern,
+    ],
+  };
+  return result({
+    ...stdin,
+    filters,
+  }, [], "complete", "read_only");
+}
+
+function isNarrowRipgrepPathFilterArgv(argv: string[]): boolean {
+  let afterDoubleDash = false;
+  for (const arg of argv.slice(1)) {
+    if (afterDoubleDash) continue;
+    if (arg === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!arg.startsWith("-") || arg === "-") continue;
+    if (/^-[iF]+$/.test(arg)) continue;
+    if (arg === "--ignore-case" || arg === "--fixed-strings") continue;
+    return false;
+  }
+  return true;
+}
+
+function ripgrepPathFilterIgnoresCase(argv: string[]): boolean {
+  let afterDoubleDash = false;
+  for (const arg of argv.slice(1)) {
+    if (afterDoubleDash) continue;
+    if (arg === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (arg === "--ignore-case") return true;
+    if (/^-[iF]+$/.test(arg) && arg.includes("i")) return true;
+  }
+  return false;
+}
+
 function parseRipgrep(
   input: CommandAdapterInput,
   argv: string[],
@@ -543,6 +702,9 @@ function parseRipgrep(
   const parsed = parseRipgrepOptions(argv);
   if (parsed.ok === false) return parsed;
   const options = parsed.value;
+  if (stdin.type === "environment" && options.operands.length > 0) {
+    return { ok: false, reason: "ambiguous_semantics" };
+  }
   const patternFiles = patternFilePaths(options);
   const description: SearchDescription = {
     tool: "rg",
@@ -553,6 +715,7 @@ function parseRipgrep(
       "file",
       [literalScope(".", "directory")],
     ),
+    ...(stdin.type === "environment" ? { domain: "environment" as const } : {}),
     ...(options.filters ? { filters: options.filters } : {}),
     ...(options.context ? { context: options.context } : {}),
     ...(options.maxResultsPerFile === undefined
@@ -578,6 +741,12 @@ function parseGrep(
   const parsed = parseGrepOptions(argv, tool);
   if (parsed.ok === false) return parsed;
   const options = parsed.value;
+  if (
+    stdin.type === "environment" &&
+    (options.operands.length > 0 || options.recursive)
+  ) {
+    return { ok: false, reason: "ambiguous_semantics" };
+  }
   const patternFiles = patternFilePaths(options);
   const description: SearchDescription = {
     tool: "grep",
@@ -588,6 +757,7 @@ function parseGrep(
       options.recursive ? "directory" : "file",
       options.recursive ? [literalScope(".", "directory")] : [],
     ),
+    ...(stdin.type === "environment" ? { domain: "environment" as const } : {}),
     ...(options.filters ? { filters: options.filters } : {}),
     ...(options.context ? { context: options.context } : {}),
     ...(options.maxResultsPerFile === undefined
@@ -1078,6 +1248,8 @@ function adaptFind(
   let groupDepth = 0;
   let pendingNameAlternative = false;
   let sawNameAlternative = false;
+  let sawOutputAction = false;
+  let pathRecords = true;
 
   for (; index < argv.length; index += 1) {
     const arg = argv[index]!;
@@ -1117,10 +1289,25 @@ function adaptFind(
     ].includes(arg)) {
       return unknownResult(input, "ambiguous_semantics");
     }
-    if (arg === "-a" || arg === "-and" || arg === "-print" || arg === "-print0" || arg === "-ls") {
+    if (arg === "-a" || arg === "-and") {
       if (pendingNameAlternative || groupDepth > 0) {
         return unknownResult(input, "ambiguous_semantics");
       }
+      continue;
+    }
+    if (arg === "-print") {
+      if (pendingNameAlternative || groupDepth > 0) {
+        return unknownResult(input, "ambiguous_semantics");
+      }
+      sawOutputAction = true;
+      continue;
+    }
+    if (arg === "-print0" || arg === "-ls") {
+      if (pendingNameAlternative || groupDepth > 0) {
+        return unknownResult(input, "ambiguous_semantics");
+      }
+      sawOutputAction = true;
+      pathRecords = false;
       continue;
     }
     if (arg === "(") {
@@ -1149,8 +1336,27 @@ function adaptFind(
       sawNameAlternative = true;
       continue;
     }
+    if (
+      arg === "-not" &&
+      argv[index + 1] === "-path" &&
+      argv[index + 2] !== undefined
+    ) {
+      if (pendingNameAlternative || groupDepth > 0 || sawOutputAction) {
+        return unknownResult(input, "ambiguous_semantics");
+      }
+      filters.excludePathPatterns.push(argv[index + 2]!);
+      index += 2;
+      continue;
+    }
     if (arg === "!" || arg === "-not" || arg === ",") {
       return unknownResult(input, "ambiguous_semantics");
+    }
+    if (arg === "-xdev" || arg === "-mount") {
+      if (pendingNameAlternative || groupDepth > 0) {
+        return unknownResult(input, "ambiguous_semantics");
+      }
+      filters.oneFileSystem = true;
+      continue;
     }
     if (arg === "-name" || arg === "-iname" || arg === "-path" || arg === "-ipath"
       || arg === "-regex" || arg === "-iregex") {
@@ -1197,7 +1403,10 @@ function adaptFind(
       if (pendingNameAlternative || groupDepth > 0) {
         return unknownResult(input, "ambiguous_semantics");
       }
-      if (argv[index + 1] === undefined) return unknownResult(input, "unsupported_option");
+      const format = argv[index + 1];
+      if (format === undefined) return unknownResult(input, "unsupported_option");
+      sawOutputAction = true;
+      pathRecords &&= format === String.raw`%p\n`;
       index += 1;
       continue;
     }
@@ -1208,7 +1417,7 @@ function adaptFind(
     return unknownResult(input, "ambiguous_semantics");
   }
   if (sawNameAlternative) filters.namePatternMode = "any";
-  return listResult("find", paths, filters, "directory");
+  return listResult("find", paths, filters, "directory", pathRecords);
 }
 
 function adaptFd(
@@ -1792,6 +2001,7 @@ function adaptSort(
 ): CommandAdapterResult {
   const files: string[] = [];
   let afterDoubleDash = false;
+  let preservesPathRecords = true;
 
   for (let index = 1; index < argv.length; index += 1) {
     const arg = argv[index]!;
@@ -1834,6 +2044,9 @@ function adaptSort(
         "--zero-terminated",
       ].includes(option)) {
         if (arg.includes("=")) return unknownResult(input, "unsupported_option");
+        if (option === "--check" || option === "--zero-terminated") {
+          preservesPathRecords = false;
+        }
         continue;
       }
       const ignored = takeOptionValue(argv, index, arg, [
@@ -1855,7 +2068,10 @@ function adaptSort(
       let consumedNext = 0;
       for (let offset = 0; offset < cluster.length; offset += 1) {
         const flag = cluster[offset]!;
-        if ("bdfghinMrsVcuVz".includes(flag)) continue;
+        if ("bdfghinMrsVcuVz".includes(flag)) {
+          if (flag === "c" || flag === "z") preservesPathRecords = false;
+          continue;
+        }
         if ("kSTt".includes(flag)) {
           const attached = cluster.slice(offset + 1);
           const value = attached || argv[index + 1];
@@ -1876,7 +2092,13 @@ function adaptSort(
   if (!source) {
     return unknownResult(input, "ambiguous_semantics");
   }
-  return result(destroyLineMapping(source), [], "complete", "read_only");
+  const stdout = destroyLineMapping(source);
+  return result(
+    preservesPathRecords ? stdout : invalidatePathRecords(stdout),
+    [],
+    "complete",
+    "read_only",
+  );
 }
 
 function adaptUniq(
@@ -1886,6 +2108,7 @@ function adaptUniq(
 ): CommandAdapterResult {
   const files: string[] = [];
   let afterDoubleDash = false;
+  let preservesPathRecords = true;
 
   for (let index = 1; index < argv.length; index += 1) {
     const arg = argv[index]!;
@@ -1908,8 +2131,16 @@ function adaptUniq(
       "--unique",
       "--zero-terminated",
     ].includes(arg)) {
+      if (
+        (arg.startsWith("-") && !arg.startsWith("--") && /[cz]/.test(arg))
+        || arg === "--count"
+        || arg === "--zero-terminated"
+      ) {
+        preservesPathRecords = false;
+      }
       continue;
     }
+    const groupsRecords = isOptionNamed(arg, "--group");
     const ignored = takeOptionValue(argv, index, arg, [
       "-f",
       "-s",
@@ -1920,6 +2151,7 @@ function adaptUniq(
       "--group",
     ]);
     if (ignored) {
+      if (groupsRecords) preservesPathRecords = false;
       index += ignored.consumed;
       continue;
     }
@@ -1932,18 +2164,31 @@ function adaptUniq(
   if (files.length > 1) return unknownResult(input, "ambiguous_semantics");
   const source = sourceFromFiles(files, stdin);
   if (!source) return unknownResult(input, "ambiguous_semantics");
-  return result(destroyLineMapping(source), [], "complete", "read_only");
+  const stdout = destroyLineMapping(source);
+  return result(
+    preservesPathRecords ? stdout : invalidatePathRecords(stdout),
+    [],
+    "complete",
+    "read_only",
+  );
 }
 
 function adaptWc(
   input: CommandAdapterInput,
-  argv: string[],
+  argv: ShellPath[],
   stdin: AbstractShellStream,
 ): CommandAdapterResult {
-  const files: string[] = [];
+  const files: ShellPath[] = [];
   let afterDoubleDash = false;
 
   for (const arg of argv.slice(1)) {
+    if (typeof arg !== "string") {
+      if (!isSimplePathGlob(arg)) {
+        return unknownResult(input, "dynamic_word");
+      }
+      files.push(arg);
+      continue;
+    }
     if (!afterDoubleDash && arg === "--") {
       afterDoubleDash = true;
       continue;
@@ -2214,6 +2459,8 @@ function selectStream(
         ...stream,
         resultRecords: composeResultSelection(stream.resultRecords, selector),
       };
+    case "environment":
+      return stream;
     case "literal":
     case "empty":
       return stream;
@@ -2483,6 +2730,7 @@ function scopesFromInput(
     }));
   }
   if (stream.type === "literal") return [];
+  if (stream.type === "environment") return [];
   if (stream.type === "unknown") {
     return [{
       path: {
@@ -2522,6 +2770,7 @@ function listResult(
   paths: string[],
   filters: MutableListFilters,
   explicitPathKind: SearchScope["pathKind"],
+  pathRecords?: boolean,
 ): CommandAdapterResult {
   const scope = paths.length > 0
     ? paths.map((path) => literalScope(path, explicitPathKind))
@@ -2532,6 +2781,7 @@ function listResult(
     tool,
     scope,
     ...(compact ? { filters: compact } : {}),
+    ...(pathRecords === undefined ? {} : { pathRecords }),
   }, [], "complete", "read_only");
 }
 
@@ -2539,6 +2789,7 @@ function mutableListFilters(): MutableListFilters {
   return {
     includeGlobs: [],
     excludeGlobs: [],
+    excludePathPatterns: [],
     prunedPathPatterns: [],
     namePatterns: [],
     extensions: [],
@@ -2557,6 +2808,9 @@ function compactListFilters(
       : {}),
     ...(filters.excludeGlobs.length > 0
       ? { excludeGlobs: filters.excludeGlobs }
+      : {}),
+    ...(filters.excludePathPatterns.length > 0
+      ? { excludePathPatterns: filters.excludePathPatterns }
       : {}),
     ...(filters.prunedPathPatterns.length > 0
       ? { prunedPathPatterns: filters.prunedPathPatterns }
@@ -2580,6 +2834,9 @@ function compactListFilters(
     ...(filters.minDepth === undefined ? {} : { minDepth: filters.minDepth }),
     ...(filters.maxDepth === undefined ? {} : { maxDepth: filters.maxDepth }),
     ...(filters.hidden === undefined ? {} : { hidden: filters.hidden }),
+    ...(filters.oneFileSystem === undefined
+      ? {}
+      : { oneFileSystem: filters.oneFileSystem }),
   };
   return Object.keys(compact).length > 0 ? compact : undefined;
 }
@@ -2593,7 +2850,7 @@ function addListGlob(
 }
 
 function sourceFromFiles(
-  files: string[],
+  files: ShellPath[],
   stdin: AbstractShellStream,
 ): AbstractShellStream | undefined {
   if (files.length === 0) {
@@ -2602,7 +2859,9 @@ function sourceFromFiles(
       : stdin;
   }
   return concatenateFileStreams(
-    files.map((file) => file === "-" ? stdin : fileStream(file)),
+    files.map((file) =>
+      typeof file === "string" && file === "-" ? stdin : fileStream(file)
+    ),
   );
 }
 
@@ -2622,6 +2881,14 @@ function destroyLineMapping(
     return derived;
   }
   return stream;
+}
+
+function invalidatePathRecords(
+  stream: AbstractShellStream,
+): AbstractShellStream {
+  return stream.type === "file_paths" && stream.pathRecords === true
+    ? { ...stream, pathRecords: false }
+    : stream;
 }
 
 type TakenOptionValue = {

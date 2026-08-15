@@ -145,6 +145,27 @@ test("literal printf headings become exact section events and bare echo is ignor
   assert.equal(analysis.completeness, "complete");
   assert.equal(analysis.effects, "read_only");
 
+  assert.deepEqual(
+    analyzeShellCommand(
+      String.raw`printf '%s\n' '--- files ---'; printf '\n%s\n' '--- status ---'`,
+      options,
+    ).events,
+    [
+      {
+        kind: "print",
+        text: "--- files ---\n",
+        execution: "always",
+        certainty: "exact",
+      },
+      {
+        kind: "print",
+        text: "\n--- status ---\n",
+        execution: "always",
+        certainty: "exact",
+      },
+    ],
+  );
+
   const spacedReads = analyzeShellCommand(
     "cat first && echo && cat second",
     options,
@@ -158,7 +179,9 @@ test("literal printf headings become exact section events and bare echo is ignor
 
   for (const command of [
     "printf plain",
-    "printf '%s\\n' heading",
+    "printf '%s\\n' one two",
+    "printf '%b\\n' heading",
+    "printf '%10s\\n' heading",
     "printf '\\nheading\\n' | cat",
   ]) {
     assert.equal(
@@ -166,6 +189,162 @@ test("literal printf headings become exact section events and bare echo is ignor
       "unknown",
       command,
     );
+  }
+});
+
+test("bare pwd is neutral while unsupported pwd forms fail closed", () => {
+  assert.deepEqual(
+    analyzeShellCommand("pwd", options),
+    {
+      events: [],
+      completeness: "complete",
+      effects: "read_only",
+    },
+  );
+
+  for (const command of ["pwd -P", "pwd | cat"]) {
+    assert.equal(analyzeShellCommand(command, options).completeness, "unknown");
+  }
+});
+
+test("bare env is an exact environment read and searches retain that domain", () => {
+  assert.deepEqual(
+    analyzeShellCommand("env", options),
+    {
+      events: [{
+        kind: "environment",
+        execution: "always",
+        certainty: "exact",
+      }],
+      completeness: "complete",
+      effects: "read_only",
+    },
+  );
+
+  assert.deepEqual(
+    analyzeShellCommand(
+      "env | sort | rg '^(PI_|PWD|HOME)'",
+      options,
+    ),
+    {
+      events: [{
+        kind: "search",
+        tool: "rg",
+        patterns: [{
+          text: "^(PI_|PWD|HOME)",
+          syntax: "regex",
+          source: "argument",
+        }],
+        scope: [],
+        domain: "environment",
+        execution: "always",
+        certainty: "exact",
+      }],
+      completeness: "complete",
+      effects: "read_only",
+    },
+  );
+
+  for (const command of [
+    "env -0",
+    "env FOO=bar",
+    "env sh -c true",
+    "cat file | env",
+    "env | rg needle file",
+    "env | grep -r needle",
+  ]) {
+    assert.equal(
+      analyzeShellCommand(command, options).completeness,
+      "unknown",
+      command,
+    );
+  }
+});
+
+test("wc accepts only narrow directory-qualified path globs", () => {
+  assert.deepEqual(
+    analyzeShellCommand("wc -l src/sections/*.html", options),
+    {
+      events: [{
+        kind: "read",
+        path: {
+          kind: "dynamic",
+          expression: "src/sections/*.html",
+          reason: "glob",
+        },
+        observedRanges: null,
+        coverage: "all",
+        outputMapping: "destroyed",
+        execution: "always",
+        certainty: "exact",
+      }],
+      completeness: "complete",
+      effects: "read_only",
+    },
+  );
+
+  for (const command of [
+    "wc -l *.html",
+    "wc -l src/**/file.html",
+    "wc -l src/[ab].html",
+    "wc -l $FILES",
+    "cat src/sections/*.html",
+  ]) {
+    assert.notEqual(
+      analyzeShellCommand(command, options).completeness,
+      "complete",
+      command,
+    );
+  }
+});
+
+test("ripgrep filters newline path streams instead of becoming a content search", () => {
+  const analysis = analyzeShellCommand(
+    "find src scripts -type f | sort | rg -i 'shell|bash' | sed -n '1,400p'",
+    options,
+  );
+
+  assert.deepEqual(analysis, {
+    events: [{
+      kind: "list",
+      tool: "find",
+      scope: [
+        { path: "src", pathKind: "directory", observedRanges: null },
+        { path: "scripts", pathKind: "directory", observedRanges: null },
+      ],
+      filters: {
+        namePatterns: [{
+          text: "shell|bash",
+          syntax: "regex",
+          target: "path",
+          caseSensitive: false,
+        }],
+        entryTypes: ["file"],
+      },
+      resultRecords: { kind: "range", start: 1, end: 400 },
+      execution: "always",
+      certainty: "exact",
+    }],
+    completeness: "complete",
+    effects: "read_only",
+  });
+
+  for (const command of [
+    "find src -type f | grep needle",
+    "find src -type f | head -n 5 | rg needle",
+    "find src -type f | rg -v needle",
+    "find src -type f | sort -z | rg needle",
+    "find src -type f | sort --check | rg needle",
+    "find src -type f | uniq -c | rg '^src/'",
+    "find src -type f | uniq --zero-terminated | rg needle",
+    String.raw`find src -type f -print0 | rg needle`,
+    String.raw`find src -type f -printf '%y %p\n' | rg needle`,
+    String.raw`find src -type f -ls -printf '%p\n' | rg needle`,
+    String.raw`find src -type f -print0 -printf '%p\n' | rg needle`,
+  ]) {
+    const rejected = analyzeShellCommand(command, options);
+    assert.equal(rejected.completeness, "unknown", command);
+    assert.equal(rejected.events.some((event) => event.kind === "search"), false, command);
   }
 });
 

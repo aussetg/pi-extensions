@@ -1,4 +1,5 @@
 import path from "node:path";
+import { isSimplePathGlob } from "./path-glob.ts";
 import type {
   AbstractShellStream,
   FileLineSource,
@@ -67,6 +68,13 @@ export function shellEventsFromStream(
           : {}),
         execution,
         certainty: scopesAreLiteral(stream.scope) ? "exact" : "partial",
+      }];
+      break;
+    case "environment":
+      events = [{
+        kind: "environment",
+        execution,
+        certainty: "exact",
       }];
       break;
     case "empty":
@@ -252,6 +260,9 @@ function normalizeEvent(event: ShellEvent): ShellEvent {
     case "print":
       normalized = { ...event };
       break;
+    case "environment":
+      normalized = { ...event };
+      break;
     case "unknown":
       normalized = {
         ...event,
@@ -278,6 +289,7 @@ function eventsCanMerge(left: ShellEvent, right: ShellEvent): boolean {
     case "list":
       return right.kind === "list" && listsCanMerge(left, right);
     case "print":
+    case "environment":
     case "unknown":
       return false;
   }
@@ -334,6 +346,7 @@ function searchesCanMerge(left: SearchEvent, right: SearchEvent): boolean {
     left.tool === right.tool &&
     left.execution === right.execution &&
     sameValue(left.patterns, right.patterns) &&
+    left.domain === right.domain &&
     sameValue(left.filters, right.filters) &&
     sameValue(left.context, right.context) &&
     left.maxResultsPerFile === right.maxResultsPerFile &&
@@ -434,7 +447,7 @@ function readEventFromSource(
     outputMapping: source.outputMapping,
     ...(source.role ? { role: source.role } : {}),
     execution,
-    certainty: typeof source.path === "string" &&
+    certainty: (typeof source.path === "string" || isSimplePathGlob(source.path)) &&
         source.lines.kind !== "dynamic"
       ? "exact"
       : "partial",

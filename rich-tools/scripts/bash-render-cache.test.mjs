@@ -112,7 +112,7 @@ test("Bash call and result components reuse rendered rows until their state chan
   clearBashCoalescingState();
 
   const call = renderBashCall(
-    { command: "printf '%s\\n' hello" },
+    { command: "printf '%s' hello" },
     theme,
     callContext(),
   );
@@ -125,7 +125,7 @@ test("Bash call and result components reuse rendered rows until their state chan
   assert.strictEqual(call.render(80), invalidatedCallRows);
 
   const updatedCall = renderBashCall(
-    { command: "printf '%s\\n' goodbye" },
+    { command: "printf '%s' goodbye" },
     theme,
     callContext({ lastComponent: call }),
   );
@@ -133,7 +133,7 @@ test("Bash call and result components reuse rendered rows until their state chan
   assert.notStrictEqual(updatedCall.render(80), invalidatedCallRows);
 
   const resultContext = callContext({
-    args: { command: "printf '%s\\n' hello" },
+    args: { command: "printf '%s' hello" },
     isPartial: false,
     toolCallId: "bash-cache-result",
   });
@@ -156,101 +156,117 @@ test("Bash call and result components reuse rendered rows until their state chan
   assert.notStrictEqual(updatedResult.render(80), firstResultRows);
 });
 
-test("Bash timing status appears only for explicit timeouts", () => {
+test("Bash timeout timing appears only after 30 seconds", () => {
   clearBashCoalescingState();
 
-  const toolCallId = "bash-timeout-and-duration";
-  const args = { command: "sleep 1" };
-  const context = callContext({ args, toolCallId });
-  rememberToolExecutionStart("bash", toolCallId, args);
+  const realDateNow = Date.now;
+  let now = 1_000_000;
+  Date.now = () => now;
 
-  let call = renderBashCall(args, theme, context);
-  const runningRows = call.render(80);
-  assert.match(runningRows.join("\n"), /Running sleep 1/);
-  assert.doesNotMatch(runningRows.join("\n"), /300s|Took/);
+  try {
+    const implicitId = "bash-implicit-timeout";
+    const implicitArgs = { command: "sleep 1" };
+    const implicitContext = callContext({ args: implicitArgs, toolCallId: implicitId });
+    rememberToolExecutionStart("bash", implicitId, implicitArgs);
+    now += 30_000;
 
-  let result = renderBashResult(
-    { content: [] },
-    { expanded: false, isPartial: true },
-    theme,
-    context,
-  );
-  assert.deepEqual(result.render(80), []);
+    let implicitCall = renderBashCall(implicitArgs, theme, implicitContext);
+    const runningImplicit = implicitCall.render(80).join("\n");
+    assert.match(runningImplicit, /Running sleep 1/);
+    assert.doesNotMatch(runningImplicit, /300s|Took|\//);
 
-  rememberToolExecutionEnd("bash", toolCallId, false);
-  call = renderBashCall(
-    args,
-    theme,
-    { ...context, isPartial: false, lastComponent: call },
-  );
-  const settled = call.render(80).join("\n");
-  assert.match(settled, /Ran sleep 1/);
-  assert.doesNotMatch(settled, /300s|timeout|Took|\//);
+    rememberToolExecutionEnd("bash", implicitId, false);
+    implicitCall = renderBashCall(
+      implicitArgs,
+      theme,
+      { ...implicitContext, isPartial: false, lastComponent: implicitCall },
+    );
+    const settledImplicit = implicitCall.render(80).join("\n");
+    assert.match(settledImplicit, /Ran sleep 1/);
+    assert.doesNotMatch(settledImplicit, /300s|timeout|Took|\//);
 
-  result = renderBashResult(
-    { content: [{ type: "text", text: "done" }] },
-    { expanded: false, isPartial: false },
-    theme,
-    { ...context, isPartial: false, lastComponent: result },
-  );
-  const settledResultRows = result.render(80).join("\n");
-  assert.match(settledResultRows, /done/);
-  assert.doesNotMatch(settledResultRows, /300s|Took/);
+    const shortId = "bash-short-explicit-timeout";
+    const shortArgs = { command: "sleep 2", timeout: 45 };
+    const shortContext = callContext({ args: shortArgs, toolCallId: shortId });
+    rememberToolExecutionStart("bash", shortId, shortArgs);
+    now += 29_999;
 
-  const explicitId = "bash-explicit-timeout-render";
-  const explicitArgs = {
-    command: `printf '%s' ${"x".repeat(45)}`,
-    timeout: 45,
-  };
-  const explicitContext = callContext({
-    args: explicitArgs,
-    toolCallId: explicitId,
-  });
-  rememberToolExecutionStart("bash", explicitId, explicitArgs);
-  let explicitCall = renderBashCall(explicitArgs, theme, explicitContext);
-  const runningCallRows = explicitCall.render(80);
-  const runningStatusIndex = runningCallRows.findIndex((line) => line.includes("/ 45s"));
-  const runningStatusLine = plainAnsi(
-    runningCallRows[runningStatusIndex] ?? "",
-  );
-  assert.ok(runningCallRows.length > 1);
-  assert.equal(runningStatusIndex, runningCallRows.findIndex((line) => line.includes("Running")));
-  assert.match(runningStatusLine, /x {2,}\(0\.0s \/ 45s\)/);
-  assert.equal(runningStatusLine.lastIndexOf(")"), 78);
+    let shortCall = renderBashCall(shortArgs, theme, shortContext);
+    assert.doesNotMatch(shortCall.render(80).join("\n"), /45s|timeout|Took|\//);
 
-  const explicitResult = renderBashResult(
-    { content: [] },
-    { expanded: false, isPartial: true },
-    theme,
-    explicitContext,
-  );
-  assert.deepEqual(explicitResult.render(80), []);
+    rememberToolExecutionEnd("bash", shortId, false);
+    shortCall = renderBashCall(
+      shortArgs,
+      theme,
+      { ...shortContext, isPartial: false, lastComponent: shortCall },
+    );
+    assert.doesNotMatch(shortCall.render(80).join("\n"), /45s|timeout|Took|\//);
 
-  rememberToolExecutionEnd("bash", explicitId, false);
-  explicitCall = renderBashCall(
-    explicitArgs,
-    theme,
-    { ...explicitContext, isPartial: false, lastComponent: explicitCall },
-  );
-  const settledCallRows = explicitCall.render(80);
-  const settledStatusIndex = settledCallRows.findIndex((line) => line.includes("Took"));
-  const settledStatusLine = plainAnsi(
-    settledCallRows[settledStatusIndex] ?? "",
-  );
-  assert.match(settledCallRows.join("\n"), /Ran/);
-  assert.equal(settledStatusIndex, settledCallRows.findIndex((line) => line.includes("Ran")));
-  assert.match(settledStatusLine, /x {2,}\(Took \d+\.\ds\)/);
-  assert.equal(settledStatusLine.lastIndexOf(")"), 78);
+    const explicitId = "bash-explicit-timeout-render";
+    const explicitArgs = {
+      command: `printf '%s' ${"x".repeat(45)}`,
+      timeout: 45,
+    };
+    const explicitContext = callContext({
+      args: explicitArgs,
+      toolCallId: explicitId,
+    });
+    rememberToolExecutionStart("bash", explicitId, explicitArgs);
+    let explicitCall = renderBashCall(explicitArgs, theme, explicitContext);
+    assert.doesNotMatch(explicitCall.render(80).join("\n"), /45s|timeout|Took|\//);
 
-  const settledExplicitResult = renderBashResult(
-    { content: [{ type: "text", text: "explicit done" }] },
-    { expanded: false, isPartial: false },
-    theme,
-    { ...explicitContext, isPartial: false, lastComponent: explicitResult },
-  );
-  const explicitResultText = settledExplicitResult.render(80).join("\n");
-  assert.match(explicitResultText, /explicit done/);
-  assert.doesNotMatch(explicitResultText, /Took|45s/);
+    now += 30_000;
+    explicitCall = renderBashCall(
+      explicitArgs,
+      theme,
+      { ...explicitContext, lastComponent: explicitCall },
+    );
+    const runningCallRows = explicitCall.render(80);
+    const runningStatusIndex = runningCallRows.findIndex((line) => line.includes("/ 45s"));
+    const runningStatusLine = plainAnsi(
+      runningCallRows[runningStatusIndex] ?? "",
+    );
+    assert.ok(runningCallRows.length > 1);
+    assert.equal(runningStatusIndex, runningCallRows.findIndex((line) => line.includes("Running")));
+    assert.match(runningStatusLine, /x {2,}\(30\.0s \/ 45s\)/);
+    assert.equal(runningStatusLine.lastIndexOf(")"), 78);
+
+    const explicitResult = renderBashResult(
+      { content: [] },
+      { expanded: false, isPartial: true },
+      theme,
+      explicitContext,
+    );
+    assert.deepEqual(explicitResult.render(80), []);
+
+    rememberToolExecutionEnd("bash", explicitId, false);
+    explicitCall = renderBashCall(
+      explicitArgs,
+      theme,
+      { ...explicitContext, isPartial: false, lastComponent: explicitCall },
+    );
+    const settledCallRows = explicitCall.render(80);
+    const settledStatusIndex = settledCallRows.findIndex((line) => line.includes("Took"));
+    const settledStatusLine = plainAnsi(
+      settledCallRows[settledStatusIndex] ?? "",
+    );
+    assert.match(settledCallRows.join("\n"), /Ran/);
+    assert.equal(settledStatusIndex, settledCallRows.findIndex((line) => line.includes("Ran")));
+    assert.match(settledStatusLine, /x {2,}\(Took 30\.0s\)/);
+    assert.equal(settledStatusLine.lastIndexOf(")"), 78);
+
+    const settledExplicitResult = renderBashResult(
+      { content: [{ type: "text", text: "explicit done" }] },
+      { expanded: false, isPartial: false },
+      theme,
+      { ...explicitContext, isPartial: false, lastComponent: explicitResult },
+    );
+    const explicitResultText = settledExplicitResult.render(80).join("\n");
+    assert.match(explicitResultText, /explicit done/);
+    assert.doesNotMatch(explicitResultText, /Took|45s/);
+  } finally {
+    Date.now = realDateNow;
+  }
 });
 
 test("coalesced exploratory Bash calls omit timeout and running-time metadata", () => {
@@ -456,7 +472,7 @@ test("Bash exploration resolves relative paths from analyzed cd state", () => {
   clearBashCoalescingState();
 
   const rendered = renderBashCall(
-    { command: "cd src; sed -n '1,5p' file.ts" },
+    { command: "pwd; cd src; sed -n '1,5p' file.ts" },
     theme,
     callContext({
       cwd: "/workspace",
@@ -465,6 +481,7 @@ test("Bash exploration resolves relative paths from analyzed cd state", () => {
   ).render(120).join("\n");
 
   assert.match(rendered, /Read src\/file\.ts:1–5/);
+  assert.doesNotMatch(rendered, /Working directory|pwd|cd src/);
 });
 
 test("Bash exploration renders pattern-file roles, lists, and destroyed mappings", () => {
@@ -515,6 +532,81 @@ test("Bash exploration turns literal prints into visual sections", () => {
     rendered,
     /├─ Read first\.ts:1–10[\s\S]*├─ —— second file ——[\s\S]*│  └─ Read second\.ts:20–30[\s\S]*└─ —— final search ——[\s\S]*   └─ Search "needle" in third\.ts/,
   );
+});
+
+test("Bash exploration omits pwd while rendering printf substitutions and path filters", () => {
+  clearBashCoalescingState();
+
+  const rendered = plainAnsi(renderBashCall(
+    {
+      command: [
+        "pwd",
+        String.raw`printf '%s\n' '--- shell files ---'`,
+        "find src scripts -xdev -type f | sort | rg -i 'shell|bash'",
+      ].join("; "),
+    },
+    theme,
+    callContext({
+      cwd: "/workspace",
+      toolCallId: "bash-safe-edge-cases",
+    }),
+  ).render(160).join("\n"));
+
+  assert.match(rendered, /Exploring/);
+  assert.doesNotMatch(rendered, /Working directory|\/workspace/);
+  assert.match(rendered, /--- shell files ---/);
+  assert.match(
+    rendered,
+    /List src, scripts \(match shell\|bash; type: file; one filesystem\)/,
+  );
+  assert.doesNotMatch(rendered, /Search "shell\|bash" in \./);
+});
+
+test("Bash exploration renders environment searches and narrow wc globs", () => {
+  clearBashCoalescingState();
+
+  const rendered = plainAnsi(renderBashCall(
+    {
+      command: [
+        String.raw`printf '%s\n' '--- environment ---'`,
+        "env | sort | rg '^(PI_|PWD|HOME)'",
+        String.raw`printf '%s\n' '--- sections ---'`,
+        "wc -l src/sections/*.html",
+      ].join("; "),
+    },
+    theme,
+    callContext({
+      cwd: "/workspace",
+      toolCallId: "bash-environment-and-glob",
+    }),
+  ).render(160).join("\n"));
+
+  assert.match(rendered, /Exploring/);
+  assert.match(rendered, /Search "\^\(PI_\|PWD\|HOME\)" in environment/);
+  assert.match(rendered, /Read src\/sections\/\*\.html/);
+  assert.doesNotMatch(rendered, /Search "\^\(PI_\|PWD\|HOME\)" in \./);
+});
+
+test("streamed commands beginning with neutral shell context retain their stable frame", () => {
+  clearBashCoalescingState();
+
+  const context = callContext({
+    argsComplete: false,
+    executionStarted: false,
+    toolCallId: "bash-streamed-neutral-prefix",
+  });
+  const command = String.raw`pwd; printf '%s\n' '--- files ---'; find src -type f`;
+  const call = renderBashCall({ command }, theme, context);
+  const stableRows = call.render(120);
+  assert.match(stableRows.join("\n"), /Exploring/);
+
+  const incomplete = renderBashCall(
+    { command: `${command} "` },
+    theme,
+    { ...context, lastComponent: call },
+  );
+  assert.strictEqual(incomplete, call);
+  assert.deepEqual(incomplete.render(120), stableRows);
 });
 
 test("Bash exploration flattens linear && chains around printed sections", () => {
@@ -618,7 +710,7 @@ test("explicit Bash durations survive session restore and old calls omit stale t
       role: "toolResult",
       toolCallId: "bash-restored-duration",
       toolName: "bash",
-      details: { durationMs: 1234 },
+      details: { durationMs: 30_000 },
     },
     {
       role: "assistant",
@@ -648,7 +740,7 @@ test("explicit Bash durations survive session restore and old calls omit stale t
     restoredContext,
   ).render(80).join("\n");
   assert.match(restoredCall, /Ran sleep 1/);
-  assert.match(restoredCall, /\(Took 1\.2s\)/);
+  assert.match(restoredCall, /\(Took 30\.0s\)/);
   const restoredResult = renderBashResult(
     { content: [] },
     { expanded: false, isPartial: false },
@@ -697,7 +789,7 @@ test("streamed Bash calls reuse one incremental syntax document", () => {
   call.render(80);
 
   const updated = renderBashCall(
-    { command: "printf '%s\\n' hello" },
+    { command: "printf '%s' hello" },
     theme,
     { ...context, lastComponent: call },
   );
