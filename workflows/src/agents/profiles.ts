@@ -75,6 +75,12 @@ export const BUILTIN_AGENT_PROFILES: readonly AgentProfileDefinition[] = Object.
     tools: ["read", "bash"],
   }),
   Object.freeze({
+    name: "auditor",
+    description: "Bounded package analysis",
+    instructions: "Inspect the requested package and supplied evidence. Return the concrete inventory, risk analysis, or test plan requested. Ground findings in exact project paths and observed behavior, and keep the scope bounded.",
+    tools: ["read", "grep", "find", "ls", "bash"],
+  }),
+  Object.freeze({
     name: "reviewer",
     description: "Adversarial read-only reviewer",
     instructions: "Inspect the exact supplied workspace and mounted evidence. Look for omissions, contradictions, unsafe assumptions, and missing tests.",

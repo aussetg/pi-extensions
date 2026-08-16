@@ -36,17 +36,17 @@ const trackedFiles = command({
 });
 
 const inventoryPackage = agent({
-  profile: "builtin:reviewer",
+  profile: "builtin:auditor",
   output: Inventory,
 });
 
 const analyzeRisks = agent({
-  profile: "builtin:reviewer",
+  profile: "builtin:auditor",
   output: Risks,
 });
 
 const proposeTests = agent({
-  profile: "builtin:reviewer",
+  profile: "builtin:auditor",
   output: TestPlan,
 });
 
