@@ -122,7 +122,7 @@ export const WORKFLOW_RUNTIME_API_DESCRIPTOR = deepFreezeJson({
   descriptorConstructors: ["agent", "command"],
   descriptorKinds: [...WORKFLOW_DESCRIPTOR_KINDS],
   structuredOperations: ["parallel", "map"],
-  presentationOperations: ["unroll", "item"],
+  worklistOperations: ["unroll", "item"],
   durableOperations: [
     "agent",
     "command",
@@ -130,6 +130,42 @@ export const WORKFLOW_RUNTIME_API_DESCRIPTOR = deepFreezeJson({
     "measureProposal",
     "settleExperiment",
   ],
+  experimentSettlement: {
+    report: {
+      baselineFields: ["conclusion"],
+      candidateFields: [
+        "hypothesis",
+        "intervention",
+        "conclusion",
+      ],
+      text: {
+        normalization: "NFC",
+        rejectedCharacters: [
+          "control",
+          "bidirectional-format",
+          "unpaired-surrogate",
+        ],
+        maximumUnicodeScalars: {
+          hypothesis: 4_000,
+          intervention: 8_000,
+          conclusion: 8_000,
+        },
+        maximumUtf8BytesPerScalar: 4,
+      },
+    },
+    receipt: {
+      format: "pi-workflow-proposal-experiment-settlement-receipt",
+      identity: "canonical-wrapper-hash",
+      fields: [
+        "measurementId",
+        "disposition",
+        "report",
+        "finalStateHash",
+      ],
+      rejectedFields: ["restorationReceiptHash"],
+      acceptedRestorationReceipt: false,
+    },
+  },
   synchronousOperations: [],
   referenceKinds: [...WORKFLOW_REFERENCE_KINDS],
   resourceKinds: [...WORKFLOW_RESOURCE_KINDS],

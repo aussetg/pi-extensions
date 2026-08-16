@@ -58,6 +58,7 @@ try {
     path.join(temporary, "systemd"),
     { recursive: true },
   );
+  await assertControlWorkerRuntimeApiHash(temporary);
   const bundledRuntime = await bundlePrivilegedRuntime(temporary);
   const storagePolicyModule = await import(pathToFileURL(path.join(
     temporary,
@@ -1080,6 +1081,35 @@ async function bundlePrivilegedRuntime(releaseRoot) {
     };
   } finally {
     await fs.promises.rm(output, { recursive: true, force: true });
+  }
+}
+
+async function assertControlWorkerRuntimeApiHash(releaseRoot) {
+  const language = await import(pathToFileURL(path.join(
+    releaseRoot,
+    "src",
+    "definition",
+    "workflow-language.js",
+  )).href);
+  const expected = language.WORKFLOW_RUNTIME_API_HASH;
+  const workerPath = path.join(
+    releaseRoot,
+    "src",
+    "runtime",
+    "control-worker.js",
+  );
+  const source = await fs.promises.readFile(workerPath, "utf8");
+  const matches = [...source.matchAll(
+    /const RUNTIME_API_HASH = "(sha256:[a-f0-9]{64})";/gu,
+  )];
+  if (
+    !/^sha256:[a-f0-9]{64}$/u.test(expected)
+    || matches.length !== 1
+    || matches[0][1] !== expected
+  ) {
+    throw new Error(
+      "Workflow control worker runtime API hash differs from the reviewed language",
+    );
   }
 }
 

@@ -1,5 +1,5 @@
 export const WORKFLOW_RUN_DATABASE_BUSY_TIMEOUT_MS = 5_000;
-export const WORKFLOW_RUN_DATABASE_FORMAT_VERSION = 10 as const;
+export const WORKFLOW_RUN_DATABASE_FORMAT_VERSION = 12 as const;
 
 /**
  * Semantic store for host-settled proposal state.
@@ -366,7 +366,7 @@ export const WORKFLOW_RUN_DATABASE_SQL = String.raw`
 CREATE TABLE run_database_metadata (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   format TEXT NOT NULL CHECK (format = 'pi-workflow-run-database'),
-  format_version INTEGER NOT NULL CHECK (format_version = 10),
+  format_version INTEGER NOT NULL CHECK (format_version = 12),
   created_at TEXT NOT NULL
 ) STRICT;
 
@@ -516,8 +516,8 @@ CREATE TABLE run_capabilities (
   UNIQUE (run_id, capability)
 ) STRICT;
 
-CREATE TABLE presentation_groups (
-  group_id TEXT PRIMARY KEY,
+CREATE TABLE worklist_groups (
+  worklist_id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   source_site TEXT NOT NULL,
   occurrence INTEGER NOT NULL CHECK (occurrence >= 0),
@@ -532,30 +532,30 @@ CREATE TABLE presentation_groups (
   updated_at TEXT NOT NULL,
   ended_at TEXT,
   UNIQUE (run_id, source_site, occurrence),
-  UNIQUE (run_id, group_id),
+  UNIQUE (run_id, worklist_id),
   CHECK ((status = 'active') = (ended_at IS NULL)),
   CHECK (status = 'active' OR active_ordinal IS NULL),
   CHECK (status = 'active' OR next_ordinal IS NULL)
 ) STRICT;
-CREATE INDEX presentation_groups_run_status
-  ON presentation_groups(run_id, status, created_at, group_id);
-CREATE UNIQUE INDEX presentation_groups_one_active
-  ON presentation_groups(run_id) WHERE status = 'active';
+CREATE INDEX worklist_groups_run_status
+  ON worklist_groups(run_id, status, created_at, worklist_id);
+CREATE UNIQUE INDEX worklist_groups_one_active
+  ON worklist_groups(run_id) WHERE status = 'active';
 
-CREATE TABLE presentation_items (
-  group_id TEXT NOT NULL REFERENCES presentation_groups(group_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+CREATE TABLE worklist_items (
+  worklist_id TEXT NOT NULL REFERENCES worklist_groups(worklist_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
   ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
   item_key TEXT NOT NULL,
   label TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('pending', 'active', 'completed', 'failed', 'skipped')),
   updated_at TEXT NOT NULL,
   ended_at TEXT,
-  PRIMARY KEY (group_id, ordinal),
-  UNIQUE (group_id, item_key),
+  PRIMARY KEY (worklist_id, ordinal),
+  UNIQUE (worklist_id, item_key),
   CHECK ((status IN ('pending', 'active')) = (ended_at IS NULL))
 ) STRICT;
-CREATE INDEX presentation_items_group_status
-  ON presentation_items(group_id, status, ordinal);
+CREATE INDEX worklist_items_worklist_status
+  ON worklist_items(worklist_id, status, ordinal);
 
 CREATE TABLE invocation_resources (
   resource_id TEXT PRIMARY KEY,
@@ -760,12 +760,31 @@ CREATE TABLE operations (
 CREATE INDEX operations_scope_cursor ON operations(scope_id, cursor);
 CREATE INDEX operations_run_ordinal ON operations(run_id, ordinal);
 CREATE INDEX operations_run_status ON operations(run_id, status, ordinal);
+CREATE INDEX operations_run_kind_ordinal
+  ON operations(run_id, kind, ordinal);
 CREATE INDEX operations_replay_source
   ON operations(
     replay_source_run_id,
     replay_source_scope_path,
     replay_source_cursor
   );
+
+CREATE TABLE effect_progress (
+  operation_id TEXT PRIMARY KEY
+    REFERENCES operations(operation_id) ON DELETE CASCADE
+    DEFERRABLE INITIALLY DEFERRED,
+  run_id TEXT NOT NULL
+    REFERENCES runs(run_id) ON DELETE CASCADE
+    DEFERRABLE INITIALLY DEFERRED,
+  message TEXT,
+  current INTEGER CHECK (current IS NULL OR current >= 0),
+  total INTEGER CHECK (total IS NULL OR total >= 0),
+  updated_at TEXT NOT NULL,
+  UNIQUE (run_id, operation_id),
+  CHECK (current IS NULL OR total IS NULL OR current <= total)
+) STRICT;
+CREATE INDEX effect_progress_run_updated
+  ON effect_progress(run_id, updated_at DESC, operation_id);
 
 CREATE TABLE agent_handoffs (
   operation_id TEXT PRIMARY KEY REFERENCES operations(operation_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,

@@ -231,18 +231,27 @@ const runSchemaSource = await fs.readFile(
   path.join(root, "src", "persistence", "run-database-schema.ts"),
   "utf8",
 );
+const worklistContractSource = await fs.readFile(
+  path.join(root, "src", "runtime", "worklist-contract.ts"),
+  "utf8",
+);
 if (
   !runSchemaSource.includes(
-    "WORKFLOW_RUN_DATABASE_FORMAT_VERSION = 10 as const",
+    "WORKFLOW_RUN_DATABASE_FORMAT_VERSION = 12 as const",
   )
   || !runSchemaSource.includes(
     "WORKFLOW_PROPOSAL_DATABASE_FORMAT_VERSION = 7 as const",
   )
-  || !runSchemaSource.includes("CHECK (format_version = 10)")
+  || !runSchemaSource.includes("CHECK (format_version = 12)")
   || !runSchemaSource.includes("CHECK (format_version = 7)")
+  || !runSchemaSource.includes("CREATE TABLE worklist_groups (")
+  || !runSchemaSource.includes("CREATE TABLE worklist_items (")
+  || !runSchemaSource.includes("worklist_items_worklist_status")
+  || !worklistContractSource.includes("WORKFLOW_WORKLIST_LIMITS")
+  || !worklistContractSource.includes("workflowWorklistId")
 ) {
   throw new Error(
-    "Workflow database formats are not consistently versioned",
+    "Workflow database formats and worklist contracts are not consistent",
   );
 }
 

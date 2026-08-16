@@ -20,6 +20,7 @@ export interface SanitizeRenderedLineOptions {
 }
 
 const SGR_RESET = "\u001b[0m";
+const BIDI_CONTROLS = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/gu;
 
 export function sanitizeRenderedLine(value: unknown, maxBytes = 16_384, options: SanitizeRenderedLineOptions = {}): string {
   const tabWidth = clamp(Math.trunc(options.tabWidth ?? 4), 1, 16);
@@ -28,6 +29,7 @@ export function sanitizeRenderedLine(value: unknown, maxBytes = 16_384, options:
   const sanitized = text
     .replace(/\r\n?/g, "\n")
     .replace(controls, "�")
+    .replace(BIDI_CONTROLS, "�")
     .replace(/\t/g, " ".repeat(tabWidth))
     .replace(/\n+/g, " ↵ ");
   const truncated = truncateBytes(sanitized, maxBytes);

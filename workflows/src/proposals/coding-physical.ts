@@ -52,6 +52,9 @@ import {
   createBtrfsNoDataSendRequest,
 } from "./btrfs-send-request.js";
 import {
+  normalizeExperimentWritePaths,
+} from "./experiment-domain.js";
+import {
   createProposalObservedInventory,
   createProposalProtectedSet,
   normalizeProposalObservedInventory,
@@ -1436,46 +1439,6 @@ function objectFromPhysical(
     snapshotIoctlErrno,
     path: project.storage.objects.objectPath(binding.objectId),
   };
-}
-
-export function normalizeExperimentWritePaths(input: unknown): string[] {
-  if (
-    !Array.isArray(input)
-    || input.length < 1
-    || input.length > 32
-    || input.some(value => !isExperimentPath(value))
-  ) {
-    throw new TypeError(
-      "Proposal experiment write paths are invalid",
-    );
-  }
-  return collapseNestedExperimentPaths(
-    sortedExperimentPaths(input as string[]),
-  );
-}
-
-function isExperimentPath(value: unknown): value is string {
-  return typeof value === "string"
-    && value.length > 0
-    && !value.startsWith("/")
-    && !value.includes("\\")
-    && !value.includes("//")
-    && !/[\u0000-\u001f\u007f]/u.test(value)
-    && !value.split("/").some(component =>
-      component === "." || component === ".." || component === ".git")
-    && Buffer.byteLength(value) <= 4_096;
-}
-
-function sortedExperimentPaths(input: readonly string[]): string[] {
-  return [...new Set(input)].sort((left, right) =>
-    left.split("/").length - right.split("/").length
-    || left.localeCompare(right));
-}
-
-function collapseNestedExperimentPaths(paths: readonly string[]): string[] {
-  return paths.filter((value, index) =>
-    !paths.slice(0, index).some(parent =>
-      value.startsWith(`${parent}/`)));
 }
 
 function physicalAuthority(

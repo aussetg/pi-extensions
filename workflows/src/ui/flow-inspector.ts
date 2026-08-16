@@ -52,7 +52,7 @@ function title(projection: WorkflowRunProjection): string {
 function choices(projection: WorkflowRunProjection): Array<{ label: string; action: string }> {
   const pages: WorkflowInspectorPageKind[] = [
     "operations",
-    "presentations",
+    "worklists",
     "attempts",
     "workspaces",
     "checkpoints",

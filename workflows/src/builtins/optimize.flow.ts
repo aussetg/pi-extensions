@@ -4,6 +4,7 @@ import {
   schema as s,
   workflow,
   type Infer,
+  type ProposalExperimentReport,
   type ProposalMeasurement,
 } from "pi/workflows";
 
@@ -53,7 +54,7 @@ const ExperimentOutcome = s.object({
   hypothesis: s.string({ minLength: 1, maxLength: 4_000 }),
   changeSummary: s.string({ minLength: 1, maxLength: 8_000 }),
   expectedEffect: s.string({ minLength: 1, maxLength: 4_000 }),
-  learned: s.string({ minLength: 1, maxLength: 8_000 }),
+  conclusion: s.string({ minLength: 1, maxLength: 8_000 }),
   nextFocus: s.string({ minLength: 1, maxLength: 4_000 }),
 });
 type ExperimentOutcome = Infer<typeof ExperimentOutcome>;
@@ -79,9 +80,7 @@ const finalize = agent({
 interface ExperimentLedgerEntry {
   iteration: number;
   disposition: "accepted" | "rejected";
-  hypothesis: string;
-  changeSummary: string;
-  learned: string;
+  report: ProposalExperimentReport;
   observations: ProposalMeasurement["observations"];
   evaluation: ProposalMeasurement["evaluation"];
 }
@@ -122,7 +121,9 @@ export default workflow({
     await flow.settleExperiment({
       measurement: baseline,
       disposition: "accepted",
-      learned: "Established the immutable host-measured baseline.",
+      report: {
+        conclusion: "Established the immutable host-measured baseline.",
+      },
     });
 
     let best = baseline;
@@ -161,21 +162,20 @@ export default workflow({
       const disposition = measured.evaluation.acceptable
         ? "accepted" as const
         : "rejected" as const;
-      const learned = [
-        candidate.output.learned,
-        measured.evaluation.summary,
-      ].join(" ");
+      const report = {
+        hypothesis: candidate.output.hypothesis,
+        intervention: candidate.output.changeSummary,
+        conclusion: candidate.output.conclusion,
+      };
       await flow.settleExperiment({
         measurement: measured,
         disposition,
-        learned,
+        report,
       });
       ledger = [...ledger, {
         iteration: iteration + 1,
         disposition,
-        hypothesis: candidate.output.hypothesis,
-        changeSummary: candidate.output.changeSummary,
-        learned,
+        report,
         observations: measured.observations,
         evaluation: measured.evaluation,
       }].slice(-32);

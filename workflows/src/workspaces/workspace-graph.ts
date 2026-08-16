@@ -90,6 +90,18 @@ export interface WorkflowWorkspaceReplacement {
   receiptHash: string;
 }
 
+export function workflowWorkspaceReplacementReceiptHash(input: {
+  replacementId: string;
+  generationId: string;
+  targetCheckpointHash: string;
+  authorityHash: string;
+}): string {
+  return stableHash({
+    format: "pi-workflow-workspace-replacement-receipt",
+    ...input,
+  });
+}
+
 export type WorkflowWorkspaceCheckpointInspector = (
   input: WorkflowWorkspaceCheckpointSnapshot,
 ) => Promise<WorkflowWorkspaceCheckpointMetadata>;
@@ -1896,8 +1908,7 @@ export class WorkflowWorkspaceGraph {
       stateHash: target.stateHash,
       inventoryHash: target.inventoryHash,
       authorityHash: generation.authorityHash,
-      receiptHash: stableHash({
-        format: "pi-workflow-workspace-replacement-receipt",
+      receiptHash: workflowWorkspaceReplacementReceiptHash({
         replacementId: replacement.replacementId,
         generationId: generation.generationId,
         targetCheckpointHash: target.checkpointHash,

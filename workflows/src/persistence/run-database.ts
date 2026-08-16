@@ -34,16 +34,16 @@ import {
   WORKFLOW_STORAGE_POLICY_HASH,
 } from "../workspaces/storage-policy.js";
 import {
-  assertWorkflowPresentationState,
-  registerWorkflowPresentationGroup,
-  settleWorkflowPresentationGroup,
-  settleWorkflowPresentationItem,
-  startWorkflowPresentationItem,
-  WORKFLOW_PRESENTATION_LIMITS,
-  type WorkflowPresentationGroupState,
-  type WorkflowPresentationItemDefinition,
-  type WorkflowPresentationItemStatus,
-} from "../runtime/presentation-contract.js";
+  assertWorkflowWorklistState,
+  registerWorkflowWorklist,
+  settleWorkflowWorklist,
+  settleWorkflowWorklistItem,
+  startWorkflowWorklistItem,
+  WORKFLOW_WORKLIST_LIMITS,
+  type WorkflowWorklistState,
+  type WorkflowWorklistItemDefinition,
+  type WorkflowWorklistItemStatus,
+} from "../runtime/worklist-contract.js";
 import {
   assertWorkflowLaunchOrigin,
   normalizeWorkflowLaunchOrigin,
@@ -152,6 +152,8 @@ import type {
   WorkflowAgentTelemetryRecord,
   WorkflowArtifactRecord,
   WorkflowAttemptRecord,
+  WorkflowEffectProgressRecord,
+  WorkflowEffectProgressUpdate,
   WorkflowEffectSettlementRecord,
   WorkflowControlRequestRecord,
   WorkflowCoordinatorTelemetryRecord,
@@ -161,8 +163,8 @@ import type {
   WorkflowOperationArtifactRecord,
   WorkflowOperationRecord,
   WorkflowOperationStatus,
-  WorkflowPresentationGroupRecord,
-  WorkflowPresentationItemRecord,
+  WorkflowWorklistRecord,
+  WorkflowWorklistItemRecord,
   WorkflowProjectBindingRecord,
   WorkflowProjectGitPointerRecord,
   WorkflowRunEvent,
@@ -252,6 +254,17 @@ const SUBVOLUME_LIFECYCLES = new Set<WorkflowSubvolumeObjectLifecycle>([
 ]);
 const TERMINAL_RUN_STATUSES = new Set<WorkflowRunStatus>(["completed", "failed", "stopped"]);
 const STRUCTURAL_KINDS = new Set<WorkflowOperationKind>(["parallel", "map"]);
+const HOST_EFFECT_KINDS = new Set<WorkflowOperationKind>([
+  "command",
+  "ask",
+  "measure",
+  "record-experiment",
+]);
+
+export const WORKFLOW_EFFECT_PROGRESS_LIMITS = Object.freeze({
+  messageScalars: 512,
+  overviewRecords: 64,
+} as const);
 
 interface WorkflowHumanInteractionRequest {
   expectedRevision: number;
@@ -297,30 +310,30 @@ export interface TransitionWorkflowRunInput {
   at: string;
 }
 
-export interface RegisterWorkflowPresentationInput {
+export interface RegisterWorkflowWorklistInput {
   expectedRevision: number;
   sourceSite: string;
   occurrence: number;
   title?: string;
-  items: readonly WorkflowPresentationItemDefinition[];
+  items: readonly WorkflowWorklistItemDefinition[];
   at: string;
 }
 
-export interface StartWorkflowPresentationItemInput {
+export interface StartWorkflowWorklistItemInput {
   expectedRevision: number;
-  groupId: string;
+  worklistId: string;
   key: string;
   at: string;
 }
 
-export interface SettleWorkflowPresentationItemInput
-  extends StartWorkflowPresentationItemInput {
-  status: Extract<WorkflowPresentationItemStatus, "completed" | "failed">;
+export interface SettleWorkflowWorklistItemInput
+  extends StartWorkflowWorklistItemInput {
+  status: Extract<WorkflowWorklistItemStatus, "completed" | "failed">;
 }
 
-export interface SettleWorkflowPresentationGroupInput {
+export interface SettleWorkflowWorklistInput {
   expectedRevision: number;
-  groupId: string;
+  worklistId: string;
   status: "completed" | "failed";
   at: string;
 }
@@ -405,6 +418,12 @@ export interface WriteWorkflowAgentTelemetryInput {
     activityBytes?: number;
     activityPayloadBytes?: number;
   };
+}
+
+export interface WriteWorkflowEffectProgressInput
+extends WorkflowEffectProgressUpdate {
+  operationId: string;
+  at: string;
 }
 
 export interface StartWorkflowCoordinatorTelemetryInput {
@@ -707,61 +726,61 @@ export class WorkflowRunDatabaseReader implements Disposable {
     );
   }
 
-  readPresentationGroup(
-    groupId: string,
-  ): WorkflowPresentationGroupRecord | undefined {
+  readWorklist(
+    worklistId: string,
+  ): WorkflowWorklistRecord | undefined {
     this.assertOpen();
-    assertIdentifier(groupId, "workflow presentation group id");
+    assertIdentifier(worklistId, "workflow worklist id");
     const row = this.database.prepare(
-      "SELECT * FROM presentation_groups WHERE group_id = ?",
-    ).get(groupId) as SqlRow | undefined;
-    return row ? presentationGroupFromRow(row) : undefined;
+      "SELECT * FROM worklist_groups WHERE worklist_id = ?",
+    ).get(worklistId) as SqlRow | undefined;
+    return row ? worklistFromRow(row) : undefined;
   }
 
-  readPresentationGroupBySite(
+  readWorklistBySite(
     sourceSite: string,
     occurrence: number,
-  ): WorkflowPresentationGroupRecord | undefined {
+  ): WorkflowWorklistRecord | undefined {
     this.assertOpen();
     assertSourceSite(sourceSite);
     assertNonNegativeInteger(
       occurrence,
-      "workflow presentation group occurrence",
+      "workflow worklist occurrence",
     );
     const row = this.database.prepare(`
-      SELECT * FROM presentation_groups
+      SELECT * FROM worklist_groups
       WHERE run_id = ? AND source_site = ? AND occurrence = ?
     `).get(
       this.readRun().runId,
       sourceSite,
       occurrence,
     ) as SqlRow | undefined;
-    return row ? presentationGroupFromRow(row) : undefined;
+    return row ? worklistFromRow(row) : undefined;
   }
 
-  listPresentationGroups(): WorkflowPresentationGroupRecord[] {
+  listWorklists(): WorkflowWorklistRecord[] {
     this.assertOpen();
     return (this.database.prepare(`
-      SELECT * FROM presentation_groups
+      SELECT * FROM worklist_groups
       ORDER BY created_at, source_site, occurrence
-    `).all() as SqlRow[]).map(presentationGroupFromRow);
+    `).all() as SqlRow[]).map(worklistFromRow);
   }
 
-  listPresentationItems(groupId: string): WorkflowPresentationItemRecord[] {
+  listWorklistItems(worklistId: string): WorkflowWorklistItemRecord[] {
     this.assertOpen();
-    assertIdentifier(groupId, "workflow presentation group id");
+    assertIdentifier(worklistId, "workflow worklist id");
     return (this.database.prepare(`
-      SELECT * FROM presentation_items
-      WHERE group_id = ? ORDER BY ordinal
-    `).all(groupId) as SqlRow[]).map(presentationItemFromRow);
+      SELECT * FROM worklist_items
+      WHERE worklist_id = ? ORDER BY ordinal
+    `).all(worklistId) as SqlRow[]).map(worklistItemFromRow);
   }
 
-  readPresentationState(
-    groupId: string,
-  ): WorkflowPresentationGroupState | undefined {
-    const group = this.readPresentationGroup(groupId);
-    if (!group) return undefined;
-    return presentationState(group, this.listPresentationItems(groupId));
+  readWorklistState(
+    worklistId: string,
+  ): WorkflowWorklistState | undefined {
+    const worklist = this.readWorklist(worklistId);
+    if (!worklist) return undefined;
+    return worklistState(worklist, this.listWorklistItems(worklistId));
   }
 
   readHumanInteraction(interactionId: string): WorkflowHumanInteractionRecord | undefined {
@@ -875,6 +894,177 @@ export class WorkflowRunDatabaseReader implements Disposable {
     ).all(after, limit) as SqlRow[]).map(operationFromRow);
   }
 
+  /**
+   * Returns a bounded chronological overview window. Active operations,
+   * explicitly retained attention operations, and recent failures take
+   * precedence over the ordinary recent tail.
+   */
+  listOverviewOperations(options: {
+    limit?: number;
+    recentTail?: number;
+    retainOperationIds?: readonly string[];
+  } = {}): WorkflowOperationRecord[] {
+    this.assertOpen();
+    const limit = pageLimit(options.limit);
+    const recentTail = options.recentTail ?? Math.min(32, limit);
+    if (
+      !Number.isSafeInteger(recentTail)
+      || recentTail < 1
+      || recentTail > limit
+    ) {
+      throw new TypeError(
+        "Workflow overview recent operation tail is invalid",
+      );
+    }
+    const retainOperationIds = [
+      ...new Set(options.retainOperationIds ?? []),
+    ];
+    if (retainOperationIds.length > 32) {
+      throw new TypeError(
+        "Workflow overview operation retention exceeds its bound",
+      );
+    }
+    for (const operationId of retainOperationIds) {
+      assertIdentifier(
+        operationId,
+        "workflow overview retained operation id",
+      );
+    }
+    const retainedSql = retainOperationIds.length
+      ? `OR operation_id IN (${
+          retainOperationIds.map(() => "?").join(", ")
+        })`
+      : "";
+    const runId = this.readRun().runId;
+    const mandatoryCount = requiredNumber(
+      this.database.prepare(`
+        SELECT count(*) AS value
+        FROM operations
+        WHERE run_id = ?
+          AND (
+            status IN ('running', 'waiting')
+            ${retainedSql}
+          )
+      `).get(
+        runId,
+        ...retainOperationIds,
+      ) as SqlRow,
+      "value",
+    );
+    if (mandatoryCount >= limit) {
+      throw corrupt(
+        "Workflow active and attention operations exceed the overview bound",
+      );
+    }
+    const retainedRecentTail = Math.min(
+      recentTail,
+      limit - mandatoryCount,
+    );
+    return (this.database.prepare(`
+      WITH recent AS (
+        SELECT operation_id
+        FROM operations
+        WHERE run_id = ?
+        ORDER BY ordinal DESC
+        LIMIT ?
+      )
+      SELECT *
+      FROM (
+        SELECT operation.*
+        FROM operations operation
+        WHERE run_id = ?
+        ORDER BY
+          CASE
+            WHEN status IN ('running', 'waiting')
+              OR operation_id IN (SELECT operation_id FROM recent)
+              ${retainedSql}
+              THEN 0
+            WHEN status = 'failed' THEN 1
+            ELSE 2
+          END,
+          ordinal DESC
+        LIMIT ?
+      )
+      ORDER BY ordinal
+    `).all(
+      runId,
+      retainedRecentTail,
+      runId,
+      ...retainOperationIds,
+      limit,
+    ) as SqlRow[]).map(operationFromRow);
+  }
+
+  listExperimentOperations(
+    options: { beforeOrdinal?: number } = {},
+  ): WorkflowOperationRecord[] {
+    this.assertOpen();
+    const before = options.beforeOrdinal ?? Number.MAX_SAFE_INTEGER;
+    if (!Number.isSafeInteger(before) || before < 0) {
+      throw new TypeError("Invalid workflow experiment operation boundary");
+    }
+    const runId = this.readRun().runId;
+    const counts = this.database.prepare(`
+      SELECT kind, count(*) AS value
+      FROM operations
+      WHERE run_id = ?
+        AND kind IN ('measure', 'record-experiment')
+        AND ordinal < ?
+      GROUP BY kind
+      ORDER BY kind
+    `).all(runId, before) as SqlRow[];
+    for (const row of counts) {
+      if (requiredNumber(row, "value") > DEFINITION_LIMITS.experiments) {
+        throw corrupt(
+          `Workflow experiment history exceeds ${
+            DEFINITION_LIMITS.experiments
+          } ${requiredString(row, "kind")} operations`,
+        );
+      }
+    }
+    return (this.database.prepare(`
+      SELECT * FROM operations
+      WHERE run_id = ?
+        AND kind IN ('measure', 'record-experiment')
+        AND ordinal < ?
+      ORDER BY ordinal
+      LIMIT ?
+    `).all(
+      runId,
+      before,
+      DEFINITION_LIMITS.experiments * 2,
+    ) as SqlRow[]).map(operationFromRow);
+  }
+
+  listOperationsBetween(options: {
+    afterOrdinal: number;
+    beforeOrdinal: number;
+    limit?: number;
+  }): WorkflowOperationRecord[] {
+    this.assertOpen();
+    const limit = pageLimit(options.limit ?? 1);
+    if (
+      !Number.isSafeInteger(options.afterOrdinal)
+      || options.afterOrdinal < -1
+      || !Number.isSafeInteger(options.beforeOrdinal)
+      || options.beforeOrdinal <= options.afterOrdinal
+    ) {
+      throw new TypeError("Invalid workflow operation ordinal interval");
+    }
+    const runId = this.readRun().runId;
+    return (this.database.prepare(`
+      SELECT * FROM operations
+      WHERE run_id = ? AND ordinal > ? AND ordinal < ?
+      ORDER BY ordinal
+      LIMIT ?
+    `).all(
+      runId,
+      options.afterOrdinal,
+      options.beforeOrdinal,
+      limit,
+    ) as SqlRow[]).map(operationFromRow);
+  }
+
   countOperations(): number {
     this.assertOpen();
     return requiredNumber(this.database.prepare("SELECT count(*) AS value FROM operations").get() as SqlRow, "value");
@@ -908,6 +1098,42 @@ export class WorkflowRunDatabaseReader implements Disposable {
       WHERE operation_id = ? AND settlement_outcome IS NOT NULL
     `).get(operationId) as SqlRow | undefined;
     return row ? effectSettlementFromOperationRow(row) : undefined;
+  }
+
+  readEffectProgress(
+    operationId: string,
+  ): WorkflowEffectProgressRecord | undefined {
+    this.assertOpen();
+    assertIdentifier(operationId, "workflow effect progress operation id");
+    const row = this.database.prepare(`
+      SELECT * FROM effect_progress WHERE operation_id = ?
+    `).get(operationId) as SqlRow | undefined;
+    return row ? effectProgressFromRow(row) : undefined;
+  }
+
+  listEffectProgress(
+    options: { activeOnly?: boolean; limit?: number } = {},
+  ): WorkflowEffectProgressRecord[] {
+    this.assertOpen();
+    const limit = pageLimit(
+      options.limit ?? WORKFLOW_EFFECT_PROGRESS_LIMITS.overviewRecords,
+    );
+    const rows = options.activeOnly
+      ? this.database.prepare(`
+          SELECT progress.*
+          FROM effect_progress progress
+          JOIN operations operation
+            ON operation.operation_id = progress.operation_id
+          WHERE operation.status IN ('running', 'waiting')
+          ORDER BY progress.updated_at DESC, progress.operation_id
+          LIMIT ?
+        `).all(limit)
+      : this.database.prepare(`
+          SELECT * FROM effect_progress
+          ORDER BY updated_at DESC, operation_id
+          LIMIT ?
+        `).all(limit);
+    return (rows as SqlRow[]).map(effectProgressFromRow);
   }
 
   readStructuralJoin(operationId: string): WorkflowStructuralJoinRecord | undefined {
@@ -1177,6 +1403,19 @@ export class WorkflowRunDatabaseReader implements Disposable {
     return row ? workspaceReplacementFromRow(row) : undefined;
   }
 
+  readWorkspaceReplacementByOperation(
+    operationId: string,
+  ): WorkflowWorkspaceReplacementRecord | undefined {
+    this.assertOpen();
+    assertIdentifier(operationId, "workspace replacement operation id");
+    const row = this.database.prepare(`
+      SELECT * FROM workspace_replacements
+      WHERE run_id = (SELECT run_id FROM runs WHERE singleton = 1)
+        AND operation_id = ?
+    `).get(operationId) as SqlRow | undefined;
+    return row ? workspaceReplacementFromRow(row) : undefined;
+  }
+
   listWorkspaceReplacements(): WorkflowWorkspaceReplacementRecord[] {
     this.assertOpen();
     return (this.database.prepare(`
@@ -1300,25 +1539,25 @@ export class WorkflowRunDatabaseReader implements Disposable {
     }
     for (const resource of resources) assertResourceRecord(resource, run.runId);
     for (const scope of scopes) this.assertScopeIntegrity(scope, run.runId);
-    const presentationGroups = this.listPresentationGroups();
-    if (presentationGroups.length > WORKFLOW_PRESENTATION_LIMITS.groupsPerRun) {
-      throw corrupt("Workflow database has too many presentation groups");
+    const worklists = this.listWorklists();
+    if (worklists.length > WORKFLOW_WORKLIST_LIMITS.worklistsPerRun) {
+      throw corrupt("Workflow database has too many worklists");
     }
-    for (const group of presentationGroups) {
-      const presentation = presentationState(
-        group,
-        this.listPresentationItems(group.groupId),
+    for (const worklist of worklists) {
+      const state = worklistState(
+        worklist,
+        this.listWorklistItems(worklist.worklistId),
       );
       try {
-        assertWorkflowPresentationState(presentation);
+        assertWorkflowWorklistState(state);
       } catch (error) {
         throw corrupt(
-          `Workflow presentation group ${group.groupId} is corrupt: ${errorMessage(error)}`,
+          `Workflow worklist ${worklist.worklistId} is corrupt: ${errorMessage(error)}`,
         );
       }
-      if (group.runId !== run.runId) {
+      if (worklist.runId !== run.runId) {
         throw corrupt(
-          `Workflow presentation group ${group.groupId} belongs to another run`,
+          `Workflow worklist ${worklist.worklistId} belongs to another run`,
         );
       }
     }
@@ -1453,6 +1692,23 @@ export class WorkflowRunDatabaseReader implements Disposable {
         }
       }
     }
+    const progressRows = this.database.prepare(`
+      SELECT * FROM effect_progress ORDER BY operation_id
+    `).all() as SqlRow[];
+    for (const row of progressRows) {
+      const progress = effectProgressFromRow(row);
+      const operation = this.readOperation(progress.operationId);
+      if (
+        progress.runId !== run.runId
+        || !operation
+        || operation.runId !== run.runId
+        || !HOST_EFFECT_KINDS.has(operation.kind)
+      ) {
+        throw corrupt(
+          `Workflow effect progress ${progress.operationId} is corrupt`,
+        );
+      }
+    }
     const coordinator = this.readCoordinatorTelemetry();
     if (coordinator && coordinator.runId !== run.runId) {
       throw corrupt("Workflow coordinator telemetry belongs to another run");
@@ -1500,17 +1756,21 @@ export class WorkflowRunDatabaseReader implements Disposable {
   }
 
   protected assertBasicIdentity(): void {
-    const metadata = this.database.prepare(
-      "SELECT * FROM run_database_metadata WHERE singleton = 1",
-    ).get() as SqlRow | undefined;
-    if (
-      !metadata
-      || requiredString(metadata, "format")
-        !== "pi-workflow-run-database"
-      || requiredNumber(metadata, "format_version")
-        !== WORKFLOW_RUN_DATABASE_FORMAT_VERSION
-    ) {
-      throw corrupt("Workflow database uses another format");
+    let compatible = false;
+    try {
+      const metadata = this.database.prepare(
+        "SELECT * FROM run_database_metadata WHERE singleton = 1",
+      ).get() as SqlRow | undefined;
+      compatible = metadata !== undefined
+        && requiredString(metadata, "format")
+          === "pi-workflow-run-database"
+        && requiredNumber(metadata, "format_version")
+          === WORKFLOW_RUN_DATABASE_FORMAT_VERSION;
+    } catch {
+      // Every foreign or obsolete schema takes the same rebuild boundary.
+    }
+    if (!compatible) {
+      throw corrupt("Workflow database uses another format; rebuild it");
     }
     const run = this.readRun();
     const root = this.readScope(run.rootScopeId);
@@ -4457,22 +4717,22 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         if (interruptedOperations !== 0 || liveAttempts !== 0) {
           throw state("Workflow completion has interrupted operations or attempts");
         }
-        const activePresentations = requiredNumber(this.database.prepare(`
-          SELECT count(*) AS value FROM presentation_groups
+        const activeWorklists = requiredNumber(this.database.prepare(`
+          SELECT count(*) AS value FROM worklist_groups
           WHERE run_id = ? AND status = 'active'
         `).get(run.runId) as SqlRow, "value");
-        if (activePresentations !== 0) {
-          throw state("Workflow completion has active presentation groups");
+        if (activeWorklists !== 0) {
+          throw state("Workflow completion has active worklists");
         }
       } else if (input.status === "failed" || input.status === "stopped") {
         this.terminateActiveExecution(run.runId, input.status, input.reason, input.at);
-        const settledPresentations = this.terminateActivePresentations(
+        const settledWorklists = this.terminateActiveWorklists(
           run.runId,
           input.at,
         );
         eventPayload = {
           ...eventPayload,
-          settledPresentations,
+          settledWorklists,
         };
       }
       const terminal = TERMINAL_RUN_STATUSES.has(input.status);
@@ -4508,26 +4768,26 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
     return this.readRun();
   }
 
-  registerPresentationGroup(
-    input: RegisterWorkflowPresentationInput,
-  ): WorkflowPresentationGroupState {
+  registerWorklist(
+    input: RegisterWorkflowWorklistInput,
+  ): WorkflowWorklistState {
     assertPositiveRevision(input.expectedRevision);
     this.assertOpen();
     this.database.exec("BEGIN IMMEDIATE");
     try {
       const run = this.readRun();
       assertExpectedRevision(run.revision, input.expectedRevision);
-      const existingRecord = this.readPresentationGroupBySite(
+      const existingRecord = this.readWorklistBySite(
         input.sourceSite,
         input.occurrence,
       );
       const existing = existingRecord
-        ? presentationState(
+        ? worklistState(
             existingRecord,
-            this.listPresentationItems(existingRecord.groupId),
+            this.listWorklistItems(existingRecord.worklistId),
           )
         : undefined;
-      const proposed = registerWorkflowPresentationGroup({
+      const proposed = registerWorkflowWorklist({
         runId: run.runId,
         sourceSite: input.sourceSite,
         occurrence: input.occurrence,
@@ -4541,25 +4801,25 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       }
       if (run.status !== "running") {
         throw state(
-          `Workflow presentation group cannot start while run is ${run.status}`,
+          `Workflow worklist cannot start while run is ${run.status}`,
         );
       }
-      const groupCount = requiredNumber(this.database.prepare(
-        "SELECT count(*) AS value FROM presentation_groups WHERE run_id = ?",
+      const worklistCount = requiredNumber(this.database.prepare(
+        "SELECT count(*) AS value FROM worklist_groups WHERE run_id = ?",
       ).get(run.runId) as SqlRow, "value");
-      if (groupCount >= WORKFLOW_PRESENTATION_LIMITS.groupsPerRun) {
+      if (worklistCount >= WORKFLOW_WORKLIST_LIMITS.worklistsPerRun) {
         throw state(
-          `Workflow presentation group limit ${WORKFLOW_PRESENTATION_LIMITS.groupsPerRun} was reached`,
+          `Workflow worklist limit ${WORKFLOW_WORKLIST_LIMITS.worklistsPerRun} was reached`,
         );
       }
       this.database.prepare(`
-        INSERT INTO presentation_groups(
-          group_id, run_id, source_site, occurrence, manifest_hash, title,
+        INSERT INTO worklist_groups(
+          worklist_id, run_id, source_site, occurrence, manifest_hash, title,
           status, item_count, settled_count, active_ordinal, next_ordinal,
           created_at, updated_at, ended_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
-        proposed.groupId,
+        proposed.worklistId,
         proposed.runId,
         proposed.sourceSite,
         proposed.occurrence,
@@ -4576,11 +4836,11 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       );
       for (const item of proposed.items) {
         this.database.prepare(`
-          INSERT INTO presentation_items(
-            group_id, ordinal, item_key, label, status, updated_at, ended_at
+          INSERT INTO worklist_items(
+            worklist_id, ordinal, item_key, label, status, updated_at, ended_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?)
         `).run(
-          proposed.groupId,
+          proposed.worklistId,
           item.ordinal,
           item.key,
           item.label,
@@ -4600,9 +4860,9 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         runId: run.runId,
         sequence: nextRevision,
         revision: nextRevision,
-        type: "presentation-group-registered",
+        type: "worklist-registered",
         payload: {
-          groupId: proposed.groupId,
+          worklistId: proposed.worklistId,
           itemCount: proposed.items.length,
           ...(proposed.title !== undefined ? { title: proposed.title } : {}),
         },
@@ -4616,61 +4876,61 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
     }
   }
 
-  startPresentationItem(
-    input: StartWorkflowPresentationItemInput,
-  ): WorkflowPresentationGroupState {
-    return this.transitionPresentation(
+  startWorklistItem(
+    input: StartWorkflowWorklistItemInput,
+  ): WorkflowWorklistState {
+    return this.transitionWorklist(
       input.expectedRevision,
-      input.groupId,
+      input.worklistId,
       input.at,
-      current => startWorkflowPresentationItem(
+      current => startWorkflowWorklistItem(
         current,
         input.key,
         input.at,
       ),
       next => ({
-        type: "presentation-item-active",
-        payload: { groupId: next.groupId, key: input.key },
+        type: "worklist-item-active",
+        payload: { worklistId: next.worklistId, key: input.key },
       }),
     );
   }
 
-  settlePresentationItem(
-    input: SettleWorkflowPresentationItemInput,
-  ): WorkflowPresentationGroupState {
-    return this.transitionPresentation(
+  settleWorklistItem(
+    input: SettleWorkflowWorklistItemInput,
+  ): WorkflowWorklistState {
+    return this.transitionWorklist(
       input.expectedRevision,
-      input.groupId,
+      input.worklistId,
       input.at,
-      current => settleWorkflowPresentationItem(
+      current => settleWorkflowWorklistItem(
         current,
         input.key,
         input.status,
         input.at,
       ),
       next => ({
-        type: `presentation-item-${input.status}`,
-        payload: { groupId: next.groupId, key: input.key },
+        type: `worklist-item-${input.status}`,
+        payload: { worklistId: next.worklistId, key: input.key },
       }),
     );
   }
 
-  settlePresentationGroup(
-    input: SettleWorkflowPresentationGroupInput,
-  ): WorkflowPresentationGroupState {
-    return this.transitionPresentation(
+  settleWorklist(
+    input: SettleWorkflowWorklistInput,
+  ): WorkflowWorklistState {
+    return this.transitionWorklist(
       input.expectedRevision,
-      input.groupId,
+      input.worklistId,
       input.at,
-      current => settleWorkflowPresentationGroup(
+      current => settleWorkflowWorklist(
         current,
         input.status,
         input.at,
       ),
       next => ({
-        type: `presentation-group-${input.status}`,
+        type: `worklist-${input.status}`,
         payload: {
-          groupId: next.groupId,
+          worklistId: next.worklistId,
           settledCount: next.settledCount,
         },
       }),
@@ -5137,6 +5397,65 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
    * Observability is durable evidence, not workflow authority. These writes do
    * not advance the semantic run revision or alter run/operation state.
    */
+  writeEffectProgress(
+    inputValue: WriteWorkflowEffectProgressInput,
+  ): WorkflowEffectProgressRecord {
+    this.assertOpen();
+    const input = normalizeEffectProgressInput(inputValue);
+    this.database.exec("BEGIN IMMEDIATE");
+    try {
+      const run = this.readRun();
+      const operation = this.readOperation(input.operationId);
+      if (
+        !operation
+        || operation.runId !== run.runId
+        || !HOST_EFFECT_KINDS.has(operation.kind)
+        || (
+          operation.status !== "running"
+          && operation.status !== "waiting"
+        )
+        || this.readEffectSettlement(operation.operationId)
+      ) {
+        throw state(
+          "Workflow effect progress requires an active host effect",
+        );
+      }
+      const previous = this.readEffectProgress(operation.operationId);
+      if (
+        previous
+        && Date.parse(input.at) < Date.parse(previous.updatedAt)
+      ) {
+        throw state("Workflow effect progress time moved backwards");
+      }
+      this.database.prepare(`
+        INSERT INTO effect_progress(
+          operation_id, run_id, message, current, total, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(operation_id) DO UPDATE SET
+          message = excluded.message,
+          current = excluded.current,
+          total = excluded.total,
+          updated_at = excluded.updated_at
+      `).run(
+        operation.operationId,
+        run.runId,
+        input.message ?? null,
+        input.current ?? null,
+        input.total ?? null,
+        input.at,
+      );
+      this.database.exec("COMMIT");
+    } catch (error) {
+      try {
+        this.database.exec("ROLLBACK");
+      } catch {
+        // Preserve the original failure.
+      }
+      throw normalizeConstraint(error);
+    }
+    return this.readEffectProgress(input.operationId)!;
+  }
+
   writeAgentTelemetry(
     input: WriteWorkflowAgentTelemetryInput,
   ): WorkflowAgentTelemetryRecord {
@@ -5959,7 +6278,7 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         ...(request.targetId ? { operationId: request.targetId } : {}),
       } as JsonObject;
       this.terminateActiveExecution(run.runId, "stopped", reason, at);
-      this.terminateActivePresentations(run.runId, at);
+      this.terminateActiveWorklists(run.runId, at);
       this.updateControlledRun(run, nextRevision, "stopped", reason, at, null);
       return;
     }
@@ -6075,28 +6394,28 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
     }
   }
 
-  private transitionPresentation(
+  private transitionWorklist(
     expectedRevision: number,
-    groupId: string,
+    worklistId: string,
     at: string,
     transition: (
-      current: WorkflowPresentationGroupState,
-    ) => WorkflowPresentationGroupState,
+      current: WorkflowWorklistState,
+    ) => WorkflowWorklistState,
     event: (
-      next: WorkflowPresentationGroupState,
+      next: WorkflowWorklistState,
     ) => { type: string; payload: JsonObject },
-  ): WorkflowPresentationGroupState {
+  ): WorkflowWorklistState {
     assertPositiveRevision(expectedRevision);
-    assertIdentifier(groupId, "workflow presentation group id");
-    assertIsoDate(at, "workflow presentation transition time");
+    assertIdentifier(worklistId, "workflow worklist id");
+    assertIsoDate(at, "workflow worklist transition time");
     this.assertOpen();
     this.database.exec("BEGIN IMMEDIATE");
     try {
       const run = this.readRun();
       assertExpectedRevision(run.revision, expectedRevision);
-      const current = this.readPresentationState(groupId);
+      const current = this.readWorklistState(worklistId);
       if (!current) {
-        throw state(`Unknown workflow presentation group ${groupId}`);
+        throw state(`Unknown workflow worklist ${worklistId}`);
       }
       const next = transition(current);
       if (next === current) {
@@ -6105,10 +6424,10 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       }
       if (run.status !== "running") {
         throw state(
-          `Workflow presentation cannot change while run is ${run.status}`,
+          `Workflow worklist cannot change while run is ${run.status}`,
         );
       }
-      this.persistPresentationState(current, next);
+      this.persistWorklistState(current, next);
       const nextRevision = expectedRevision + 1;
       this.bumpRunRevision(
         expectedRevision,
@@ -6133,20 +6452,20 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
     }
   }
 
-  private persistPresentationState(
-    current: WorkflowPresentationGroupState,
-    next: WorkflowPresentationGroupState,
+  private persistWorklistState(
+    current: WorkflowWorklistState,
+    next: WorkflowWorklistState,
   ): void {
-    if (current.groupId !== next.groupId
+    if (current.worklistId !== next.worklistId
       || current.manifestHash !== next.manifestHash
       || current.items.length !== next.items.length) {
-      throw state("Workflow presentation transition changed immutable identity");
+      throw state("Workflow worklist transition changed immutable identity");
     }
     assertOneChange(this.database.prepare(`
-      UPDATE presentation_groups
+      UPDATE worklist_groups
       SET status = ?, settled_count = ?, active_ordinal = ?, next_ordinal = ?,
         updated_at = ?, ended_at = ?
-      WHERE group_id = ?
+      WHERE worklist_id = ?
     `).run(
       next.status,
       next.settledCount,
@@ -6154,14 +6473,14 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
       next.nextOrdinal ?? null,
       next.updatedAt,
       next.endedAt ?? null,
-      next.groupId,
-    ), "workflow presentation group transition");
+      next.worklistId,
+    ), "workflow worklist transition");
     for (let ordinal = 0; ordinal < next.items.length; ordinal++) {
       const before = current.items[ordinal]!;
       const after = next.items[ordinal]!;
       if (before.key !== after.key || before.label !== after.label
         || before.ordinal !== after.ordinal) {
-        throw state("Workflow presentation transition changed item identity");
+        throw state("Workflow worklist transition changed item identity");
       }
       if (before.status === after.status
         && before.updatedAt === after.updatedAt
@@ -6169,16 +6488,16 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
         continue;
       }
       assertOneChange(this.database.prepare(`
-        UPDATE presentation_items
+        UPDATE worklist_items
         SET status = ?, updated_at = ?, ended_at = ?
-        WHERE group_id = ? AND ordinal = ?
+        WHERE worklist_id = ? AND ordinal = ?
       `).run(
         after.status,
         after.updatedAt,
         after.endedAt ?? null,
-        next.groupId,
+        next.worklistId,
         ordinal,
-      ), "workflow presentation item transition");
+      ), "workflow worklist item transition");
     }
   }
 
@@ -6186,29 +6505,29 @@ export class WorkflowRunDatabase extends WorkflowRunDatabaseReader {
     this.bumpRunRevision(expected, next, at, this.readRun().currentOperationId ?? null);
   }
 
-  private terminateActivePresentations(runId: string, at: string): number {
-    const groups = this.database.prepare(`
-      SELECT group_id FROM presentation_groups
+  private terminateActiveWorklists(runId: string, at: string): number {
+    const worklists = this.database.prepare(`
+      SELECT worklist_id FROM worklist_groups
       WHERE run_id = ? AND status = 'active'
-      ORDER BY created_at, group_id
+      ORDER BY created_at, worklist_id
     `).all(runId) as SqlRow[];
-    for (const row of groups) {
-      const groupId = requiredString(row, "group_id");
+    for (const row of worklists) {
+      const worklistId = requiredString(row, "worklist_id");
       this.database.prepare(`
-        UPDATE presentation_items
+        UPDATE worklist_items
         SET status = CASE status WHEN 'active' THEN 'failed' ELSE 'skipped' END,
           updated_at = ?, ended_at = ?
-        WHERE group_id = ? AND status IN ('pending', 'active')
-      `).run(at, at, groupId);
+        WHERE worklist_id = ? AND status IN ('pending', 'active')
+      `).run(at, at, worklistId);
       assertOneChange(this.database.prepare(`
-        UPDATE presentation_groups
+        UPDATE worklist_groups
         SET status = 'failed', settled_count = item_count,
           active_ordinal = NULL, next_ordinal = NULL,
           updated_at = ?, ended_at = ?
-        WHERE group_id = ? AND status = 'active'
-      `).run(at, at, groupId), "workflow terminal presentation group");
+        WHERE worklist_id = ? AND status = 'active'
+      `).run(at, at, worklistId), "workflow terminal worklist");
     }
-    return groups.length;
+    return worklists.length;
   }
 
   private bumpRunRevision(
@@ -10478,11 +10797,11 @@ function eventFromRow(row: SqlRow): WorkflowRunEvent {
   };
 }
 
-function presentationGroupFromRow(
+function worklistFromRow(
   row: SqlRow,
-): WorkflowPresentationGroupRecord {
+): WorkflowWorklistRecord {
   return {
-    groupId: requiredString(row, "group_id"),
+    worklistId: requiredString(row, "worklist_id"),
     runId: requiredString(row, "run_id"),
     sourceSite: requiredString(row, "source_site"),
     occurrence: requiredNumber(row, "occurrence"),
@@ -10493,7 +10812,7 @@ function presentationGroupFromRow(
     status: requiredString(
       row,
       "status",
-    ) as WorkflowPresentationGroupRecord["status"],
+    ) as WorkflowWorklistRecord["status"],
     itemCount: requiredNumber(row, "item_count"),
     settledCount: requiredNumber(row, "settled_count"),
     ...(row.active_ordinal !== null && row.active_ordinal !== undefined
@@ -10510,18 +10829,18 @@ function presentationGroupFromRow(
   };
 }
 
-function presentationItemFromRow(
+function worklistItemFromRow(
   row: SqlRow,
-): WorkflowPresentationItemRecord {
+): WorkflowWorklistItemRecord {
   return {
-    groupId: requiredString(row, "group_id"),
+    worklistId: requiredString(row, "worklist_id"),
     ordinal: requiredNumber(row, "ordinal"),
     key: requiredString(row, "item_key"),
     label: requiredString(row, "label"),
     status: requiredString(
       row,
       "status",
-    ) as WorkflowPresentationItemRecord["status"],
+    ) as WorkflowWorklistItemRecord["status"],
     updatedAt: requiredString(row, "updated_at"),
     ...(optionalString(row, "ended_at")
       ? { endedAt: optionalString(row, "ended_at")! }
@@ -10529,23 +10848,23 @@ function presentationItemFromRow(
   };
 }
 
-function presentationState(
-  group: WorkflowPresentationGroupRecord,
-  items: readonly WorkflowPresentationItemRecord[],
-): WorkflowPresentationGroupState {
-  if (items.length !== group.itemCount) {
+function worklistState(
+  worklist: WorkflowWorklistRecord,
+  items: readonly WorkflowWorklistItemRecord[],
+): WorkflowWorklistState {
+  if (items.length !== worklist.itemCount) {
     throw corrupt(
-      `Workflow presentation group ${group.groupId} has an invalid item count`,
+      `Workflow worklist ${worklist.worklistId} has an invalid item count`,
     );
   }
   return {
-    groupId: group.groupId,
-    runId: group.runId,
-    sourceSite: group.sourceSite,
-    occurrence: group.occurrence,
-    manifestHash: group.manifestHash,
-    ...(group.title !== undefined ? { title: group.title } : {}),
-    status: group.status,
+    worklistId: worklist.worklistId,
+    runId: worklist.runId,
+    sourceSite: worklist.sourceSite,
+    occurrence: worklist.occurrence,
+    manifestHash: worklist.manifestHash,
+    ...(worklist.title !== undefined ? { title: worklist.title } : {}),
+    status: worklist.status,
     items: items.map(item => ({
       key: item.key,
       label: item.label,
@@ -10554,16 +10873,16 @@ function presentationState(
       updatedAt: item.updatedAt,
       ...(item.endedAt !== undefined ? { endedAt: item.endedAt } : {}),
     })),
-    settledCount: group.settledCount,
-    ...(group.activeOrdinal !== undefined
-      ? { activeOrdinal: group.activeOrdinal }
+    settledCount: worklist.settledCount,
+    ...(worklist.activeOrdinal !== undefined
+      ? { activeOrdinal: worklist.activeOrdinal }
       : {}),
-    ...(group.nextOrdinal !== undefined
-      ? { nextOrdinal: group.nextOrdinal }
+    ...(worklist.nextOrdinal !== undefined
+      ? { nextOrdinal: worklist.nextOrdinal }
       : {}),
-    createdAt: group.createdAt,
-    updatedAt: group.updatedAt,
-    ...(group.endedAt !== undefined ? { endedAt: group.endedAt } : {}),
+    createdAt: worklist.createdAt,
+    updatedAt: worklist.updatedAt,
+    ...(worklist.endedAt !== undefined ? { endedAt: worklist.endedAt } : {}),
   };
 }
 
@@ -10785,6 +11104,61 @@ function effectSettlementFromOperationRow(
       : {}),
     settledAt: requiredString(row, "settled_at"),
   };
+}
+
+function effectProgressFromRow(
+  row: SqlRow,
+): WorkflowEffectProgressRecord {
+  const message = optionalString(row, "message");
+  const current = row.current === null || row.current === undefined
+    ? undefined
+    : requiredNumber(row, "current");
+  const total = row.total === null || row.total === undefined
+    ? undefined
+    : requiredNumber(row, "total");
+  const result: WorkflowEffectProgressRecord = {
+    operationId: requiredString(row, "operation_id"),
+    runId: requiredString(row, "run_id"),
+    ...(message !== undefined ? { message } : {}),
+    ...(current !== undefined ? { current } : {}),
+    ...(total !== undefined ? { total } : {}),
+    updatedAt: requiredString(row, "updated_at"),
+  };
+  assertIdentifier(
+    result.operationId,
+    "workflow effect progress operation id",
+  );
+  assertIdentifier(result.runId, "workflow effect progress run id");
+  if (
+    result.message !== undefined
+    && sanitizeEffectProgressMessage(result.message) !== result.message
+  ) {
+    throw corrupt("Workflow effect progress message is corrupt");
+  }
+  if (result.current !== undefined) {
+    assertNonNegativeInteger(
+      result.current,
+      "workflow effect progress current",
+    );
+  }
+  if (result.total !== undefined) {
+    assertNonNegativeInteger(
+      result.total,
+      "workflow effect progress total",
+    );
+  }
+  if (
+    result.current !== undefined
+    && result.total !== undefined
+    && result.current > result.total
+  ) {
+    throw corrupt("Workflow effect progress exceeds its total");
+  }
+  assertIsoDate(
+    result.updatedAt,
+    "workflow effect progress update time",
+  );
+  return result;
 }
 
 function structuralJoinFromRow(
@@ -11562,6 +11936,72 @@ function assertSettleEffectInput(input: SettleWorkflowEffectInput): void {
   }
   canonicalJsonValue(input.outcome === "success" ? input.result! : input.failure!, jsonLimits());
   assertIsoDate(input.at, "workflow effect settlement time");
+}
+
+function normalizeEffectProgressInput(
+  value: WriteWorkflowEffectProgressInput,
+): WriteWorkflowEffectProgressInput {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new TypeError("Workflow effect progress input is invalid");
+  }
+  const allowed = new Set([
+    "at",
+    "current",
+    "message",
+    "operationId",
+    "total",
+  ]);
+  if (Object.keys(value).some(key => !allowed.has(key))) {
+    throw new TypeError("Workflow effect progress input has unknown fields");
+  }
+  assertIdentifier(value.operationId, "workflow effect progress operation id");
+  assertIsoDate(value.at, "workflow effect progress update time");
+  if (value.message !== undefined && typeof value.message !== "string") {
+    throw new TypeError("Workflow effect progress message is invalid");
+  }
+  if (value.current !== undefined) {
+    assertNonNegativeInteger(
+      value.current,
+      "workflow effect progress current",
+    );
+  }
+  if (value.total !== undefined) {
+    assertNonNegativeInteger(
+      value.total,
+      "workflow effect progress total",
+    );
+  }
+  if (
+    value.current !== undefined
+    && value.total !== undefined
+    && value.current > value.total
+  ) {
+    throw new TypeError("Workflow effect progress exceeds its total");
+  }
+  const message = value.message === undefined
+    ? undefined
+    : sanitizeEffectProgressMessage(value.message);
+  return {
+    operationId: value.operationId,
+    ...(message ? { message } : {}),
+    ...(value.current !== undefined ? { current: value.current } : {}),
+    ...(value.total !== undefined ? { total: value.total } : {}),
+    at: value.at,
+  };
+}
+
+function sanitizeEffectProgressMessage(value: string): string {
+  let result = "";
+  let scalars = 0;
+  for (const scalar of value.trim()) {
+    if (scalars >= WORKFLOW_EFFECT_PROGRESS_LIMITS.messageScalars) break;
+    result += /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u
+      .test(scalar)
+      ? "�"
+      : scalar;
+    scalars++;
+  }
+  return result;
 }
 
 function sameEffectSettlement(

@@ -252,7 +252,16 @@ class WorkflowControlProcessBridge<TContext> {
         }
         return;
       }
-      if (this.phase !== "running") throw new WorkflowControlExecutionError("Workflow message arrived before initialization");
+      if (this.phase !== "running") {
+        if (message.type === "done" && message.error !== undefined) {
+          this.phase = "finished";
+          this.finishFailure(this.deserializeError(message.error));
+          return;
+        }
+        throw new WorkflowControlExecutionError(
+          "Workflow message arrived before initialization",
+        );
+      }
       if (message.type === "host-call") {
         this.claimRequestId(message.requestId);
         void this.handleHostCall(message);

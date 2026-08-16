@@ -296,7 +296,7 @@ describe("runtime workspace checkpoints", () => {
   });
 
   it("stores no proposal transition in the physical checkpoint table", () => {
-    expect(WORKFLOW_RUN_DATABASE_FORMAT_VERSION).toBe(10);
+    expect(WORKFLOW_RUN_DATABASE_FORMAT_VERSION).toBe(12);
     const table = WORKFLOW_RUN_DATABASE_SQL.match(
       /CREATE TABLE physical_workspace_checkpoints \(([\s\S]*?)\n\) STRICT;/u,
     )?.[1];

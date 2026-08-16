@@ -9,9 +9,9 @@ import type {
   WorkflowLaunchOrigin,
 } from "./workflow-launch-origin.js";
 import type {
-  WorkflowPresentationGroupStatus,
-  WorkflowPresentationItemStatus,
-} from "../runtime/presentation-contract.js";
+  WorkflowWorklistStatus,
+  WorkflowWorklistItemStatus,
+} from "../runtime/worklist-contract.js";
 import type {
   ProposalSettlementCommandAttempt,
   ProposalSettlementCommandResult,
@@ -169,24 +169,24 @@ export interface WorkflowRunStorageObservationRecord {
   observedAt: string;
 }
 
-export interface WorkflowPresentationItemRecord {
-  groupId: string;
+export interface WorkflowWorklistItemRecord {
+  worklistId: string;
   ordinal: number;
   key: string;
   label: string;
-  status: WorkflowPresentationItemStatus;
+  status: WorkflowWorklistItemStatus;
   updatedAt: string;
   endedAt?: string;
 }
 
-export interface WorkflowPresentationGroupRecord {
-  groupId: string;
+export interface WorkflowWorklistRecord {
+  worklistId: string;
   runId: string;
   sourceSite: string;
   occurrence: number;
   manifestHash: string;
   title?: string;
-  status: WorkflowPresentationGroupStatus;
+  status: WorkflowWorklistStatus;
   itemCount: number;
   settledCount: number;
   activeOrdinal?: number;
@@ -309,6 +309,23 @@ export interface WorkflowEffectSettlementRecord {
   result?: JsonValue;
   failure?: JsonObject;
   settledAt: string;
+}
+
+/** Latest revision-neutral observability reported by one active host effect. */
+export interface WorkflowEffectProgressRecord {
+  operationId: string;
+  runId: string;
+  message?: string;
+  current?: number;
+  total?: number;
+  updatedAt: string;
+}
+
+/** Runtime-owned progress fields accepted by an effect execution context. */
+export interface WorkflowEffectProgressUpdate {
+  message?: string;
+  current?: number;
+  total?: number;
 }
 
 export interface WorkflowStructuralJoinLaneRecord {

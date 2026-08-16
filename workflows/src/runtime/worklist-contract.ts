@@ -1,46 +1,45 @@
 import { FLOW_NAME_PATTERN } from "../definition/limits.js";
 import { stableHash } from "../utils/hashes.js";
 
-export const WORKFLOW_PRESENTATION_LIMITS = Object.freeze({
-  groupsPerRun: 64,
-  itemsPerGroup: 64,
+export const WORKFLOW_WORKLIST_LIMITS = Object.freeze({
+  worklistsPerRun: 64,
+  itemsPerWorklist: 64,
   titleScalars: 192,
   labelScalars: 2_000,
   manifestBytes: 128 * 1024,
-  overviewGroups: 8,
-  inlineItems: 6,
+  windowItems: 6,
 } as const);
 
-export type WorkflowPresentationGroupStatus = "active" | "completed" | "failed";
-export type WorkflowPresentationItemStatus =
+export type WorkflowWorklistStatus = "active" | "completed" | "failed";
+export type WorkflowWorklistItemStatus =
   | "pending"
   | "active"
   | "completed"
   | "failed"
   | "skipped";
 
-export interface WorkflowPresentationItemDefinition {
+export interface WorkflowWorklistItemDefinition {
   key: string;
   label: string;
 }
 
-export interface WorkflowPresentationItemState
-  extends WorkflowPresentationItemDefinition {
+export interface WorkflowWorklistItemState
+  extends WorkflowWorklistItemDefinition {
   ordinal: number;
-  status: WorkflowPresentationItemStatus;
+  status: WorkflowWorklistItemStatus;
   updatedAt: string;
   endedAt?: string;
 }
 
-export interface WorkflowPresentationGroupState {
-  groupId: string;
+export interface WorkflowWorklistState {
+  worklistId: string;
   runId: string;
   sourceSite: string;
   occurrence: number;
   manifestHash: string;
   title?: string;
-  status: WorkflowPresentationGroupStatus;
-  items: readonly WorkflowPresentationItemState[];
+  status: WorkflowWorklistStatus;
+  items: readonly WorkflowWorklistItemState[];
   settledCount: number;
   activeOrdinal?: number;
   nextOrdinal?: number;
@@ -49,17 +48,17 @@ export interface WorkflowPresentationGroupState {
   endedAt?: string;
 }
 
-export interface RegisterWorkflowPresentationGroupInput {
+export interface RegisterWorkflowWorklistInput {
   runId: string;
   sourceSite: string;
   occurrence: number;
   title?: string;
-  items: readonly WorkflowPresentationItemDefinition[];
+  items: readonly WorkflowWorklistItemDefinition[];
   at: string;
 }
 
-export interface WorkflowPresentationWindow {
-  items: readonly WorkflowPresentationItemState[];
+export interface WorkflowWorklistWindow {
+  items: readonly WorkflowWorklistItemState[];
   omittedBefore: number;
   omittedAfter: number;
   settledCount: number;
@@ -69,27 +68,27 @@ export interface WorkflowPresentationWindow {
 const SOURCE_SITE = /^[a-z][a-z0-9-]{0,127}$/u;
 const FORBIDDEN_DISPLAY = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u;
 
-export function registerWorkflowPresentationGroup(
-  input: RegisterWorkflowPresentationGroupInput,
-  existing?: WorkflowPresentationGroupState,
-): WorkflowPresentationGroupState {
+export function registerWorkflowWorklist(
+  input: RegisterWorkflowWorklistInput,
+  existing?: WorkflowWorklistState,
+): WorkflowWorklistState {
   assertRegistration(input);
   const identity = manifestIdentity(input);
   const manifestHash = stableHash(identity);
-  const groupId = workflowPresentationGroupId(
+  const worklistId = workflowWorklistId(
     input.runId,
     input.sourceSite,
     input.occurrence,
   );
   if (existing) {
-    assertWorkflowPresentationState(existing);
-    if (existing.groupId !== groupId || existing.manifestHash !== manifestHash) {
-      throw new Error("Workflow presentation group changed its durable manifest");
+    assertWorkflowWorklistState(existing);
+    if (existing.worklistId !== worklistId || existing.manifestHash !== manifestHash) {
+      throw new Error("Workflow worklist changed its durable manifest");
     }
     return existing;
   }
   return {
-    groupId,
+    worklistId,
     runId: input.runId,
     sourceSite: input.sourceSite,
     occurrence: input.occurrence,
@@ -110,27 +109,27 @@ export function registerWorkflowPresentationGroup(
   };
 }
 
-export function startWorkflowPresentationItem(
-  state: WorkflowPresentationGroupState,
+export function startWorkflowWorklistItem(
+  state: WorkflowWorklistState,
   key: string,
   at: string,
-): WorkflowPresentationGroupState {
-  assertWorkflowPresentationState(state);
+): WorkflowWorklistState {
+  assertWorkflowWorklistState(state);
   assertTransitionTime(state, at);
   const ordinal = itemOrdinal(state, key);
   const item = state.items[ordinal]!;
   if (item.status === "skipped") {
-    throw new Error(`Skipped presentation item ${key} cannot be entered`);
+    throw new Error(`Skipped worklist item ${key} cannot be entered`);
   }
   if (item.status !== "pending") return state;
   if (state.status !== "active") {
-    throw new Error(`Cannot enter pending item ${key} in ${state.status} presentation group`);
+    throw new Error(`Cannot enter pending item ${key} in ${state.status} worklist`);
   }
   if (state.activeOrdinal !== undefined) {
-    throw new Error(`Presentation item ${state.items[state.activeOrdinal]?.key ?? state.activeOrdinal} is already active`);
+    throw new Error(`Worklist item ${state.items[state.activeOrdinal]?.key ?? state.activeOrdinal} is already active`);
   }
   if (state.nextOrdinal !== ordinal) {
-    throw new Error(`Presentation item ${key} was entered out of manifest order`);
+    throw new Error(`Worklist item ${key} was entered out of manifest order`);
   }
   return {
     ...state,
@@ -144,23 +143,23 @@ export function startWorkflowPresentationItem(
   };
 }
 
-export function settleWorkflowPresentationItem(
-  state: WorkflowPresentationGroupState,
+export function settleWorkflowWorklistItem(
+  state: WorkflowWorklistState,
   key: string,
-  status: Extract<WorkflowPresentationItemStatus, "completed" | "failed">,
+  status: Extract<WorkflowWorklistItemStatus, "completed" | "failed">,
   at: string,
-): WorkflowPresentationGroupState {
-  assertWorkflowPresentationState(state);
+): WorkflowWorklistState {
+  assertWorkflowWorklistState(state);
   assertTransitionTime(state, at);
   const ordinal = itemOrdinal(state, key);
   const item = state.items[ordinal]!;
   if (item.status === status) return state;
   if (item.status === "completed" || item.status === "failed" || item.status === "skipped") {
-    throw new Error(`Presentation item ${key} changed terminal outcome`);
+    throw new Error(`Worklist item ${key} changed terminal outcome`);
   }
   if (state.status !== "active" || item.status !== "active"
     || state.activeOrdinal !== ordinal) {
-    throw new Error(`Presentation item ${key} is not active`);
+    throw new Error(`Worklist item ${key} is not active`);
   }
   const nextOrdinal = ordinal + 1 < state.items.length
     ? ordinal + 1
@@ -179,19 +178,19 @@ export function settleWorkflowPresentationItem(
   };
 }
 
-export function settleWorkflowPresentationGroup(
-  state: WorkflowPresentationGroupState,
-  status: Exclude<WorkflowPresentationGroupStatus, "active">,
+export function settleWorkflowWorklist(
+  state: WorkflowWorklistState,
+  status: Exclude<WorkflowWorklistStatus, "active">,
   at: string,
-): WorkflowPresentationGroupState {
-  assertWorkflowPresentationState(state);
+): WorkflowWorklistState {
+  assertWorkflowWorklistState(state);
   assertTransitionTime(state, at);
   if (state.status === status) return state;
   if (state.status !== "active") {
-    throw new Error("Workflow presentation group changed terminal outcome");
+    throw new Error("Workflow worklist changed terminal outcome");
   }
   if (status === "completed" && state.activeOrdinal !== undefined) {
-    throw new Error("A completed presentation group cannot retain an active item");
+    throw new Error("A completed worklist cannot retain an active item");
   }
   let newlySettled = 0;
   const items = state.items.map(item => {
@@ -217,14 +216,14 @@ export function settleWorkflowPresentationGroup(
   };
 }
 
-export function selectWorkflowPresentationWindow(
-  state: WorkflowPresentationGroupState,
-  limit = WORKFLOW_PRESENTATION_LIMITS.inlineItems,
-): WorkflowPresentationWindow {
-  assertWorkflowPresentationState(state);
+export function selectWorkflowWorklistWindow(
+  state: WorkflowWorklistState,
+  limit = WORKFLOW_WORKLIST_LIMITS.windowItems,
+): WorkflowWorklistWindow {
+  assertWorkflowWorklistState(state);
   if (!Number.isSafeInteger(limit) || limit < 1
-    || limit > WORKFLOW_PRESENTATION_LIMITS.itemsPerGroup) {
-    throw new TypeError("Invalid workflow presentation window limit");
+    || limit > WORKFLOW_WORKLIST_LIMITS.itemsPerWorklist) {
+    throw new TypeError("Invalid workflow worklist window limit");
   }
   const totalCount = state.items.length;
   if (totalCount <= limit) {
@@ -254,43 +253,43 @@ export function selectWorkflowPresentationWindow(
   };
 }
 
-export function workflowPresentationGroupId(
+export function workflowWorklistId(
   runId: string,
   sourceSite: string,
   occurrence: number,
 ): string {
-  return `presentation_${stableHash({
+  return `worklist_${stableHash({
     runId,
     sourceSite,
     occurrence,
   }).slice(7, 39)}`;
 }
 
-export function assertWorkflowPresentationState(
-  state: WorkflowPresentationGroupState,
+export function assertWorkflowWorklistState(
+  state: WorkflowWorklistState,
 ): void {
-  assertIdentifier(state.runId, "workflow presentation run ID");
+  assertIdentifier(state.runId, "workflow worklist run ID");
   if (!SOURCE_SITE.test(state.sourceSite)) {
-    throw new TypeError("Invalid workflow presentation source site");
+    throw new TypeError("Invalid workflow worklist source site");
   }
   if (!Number.isSafeInteger(state.occurrence) || state.occurrence < 0) {
-    throw new TypeError("Invalid workflow presentation occurrence");
+    throw new TypeError("Invalid workflow worklist occurrence");
   }
   if (state.title !== undefined) {
     assertDisplayText(
       state.title,
-      "workflow presentation title",
-      WORKFLOW_PRESENTATION_LIMITS.titleScalars,
+      "workflow worklist title",
+      WORKFLOW_WORKLIST_LIMITS.titleScalars,
     );
   }
-  if (!new Set<WorkflowPresentationGroupStatus>([
+  if (!new Set<WorkflowWorklistStatus>([
     "active",
     "completed",
     "failed",
   ]).has(state.status)) {
-    throw new Error("Workflow presentation state has invalid group status");
+    throw new Error("Workflow worklist state has invalid status");
   }
-  const expectedGroupId = workflowPresentationGroupId(
+  const expectedWorklistId = workflowWorklistId(
     state.runId,
     state.sourceSite,
     state.occurrence,
@@ -302,9 +301,9 @@ export function assertWorkflowPresentationState(
     title: state.title ?? null,
     items: state.items.map(item => ({ key: item.key, label: item.label })),
   });
-  if (state.groupId !== expectedGroupId
+  if (state.worklistId !== expectedWorklistId
     || state.manifestHash !== expectedManifestHash) {
-    throw new Error("Workflow presentation state has invalid durable identity");
+    throw new Error("Workflow worklist state has invalid durable identity");
   }
   if (Buffer.byteLength(JSON.stringify({
     runId: state.runId,
@@ -312,22 +311,22 @@ export function assertWorkflowPresentationState(
     occurrence: state.occurrence,
     title: state.title ?? null,
     items: state.items.map(item => ({ key: item.key, label: item.label })),
-  }), "utf8") > WORKFLOW_PRESENTATION_LIMITS.manifestBytes) {
-    throw new Error("Workflow presentation state has an oversized manifest");
+  }), "utf8") > WORKFLOW_WORKLIST_LIMITS.manifestBytes) {
+    throw new Error("Workflow worklist state has an oversized manifest");
   }
-  assertIsoDate(state.createdAt, "workflow presentation creation time");
-  assertIsoDate(state.updatedAt, "workflow presentation update time");
+  assertIsoDate(state.createdAt, "workflow worklist creation time");
+  assertIsoDate(state.updatedAt, "workflow worklist update time");
   if (state.updatedAt < state.createdAt) {
-    throw new Error("Workflow presentation update precedes creation");
+    throw new Error("Workflow worklist update precedes creation");
   }
   if (state.endedAt !== undefined) {
-    assertIsoDate(state.endedAt, "workflow presentation end time");
+    assertIsoDate(state.endedAt, "workflow worklist end time");
     if (state.endedAt < state.updatedAt) {
-      throw new Error("Workflow presentation end precedes its update");
+      throw new Error("Workflow worklist end precedes its update");
     }
   }
-  if (state.items.length > WORKFLOW_PRESENTATION_LIMITS.itemsPerGroup) {
-    throw new Error("Workflow presentation state has too many items");
+  if (state.items.length > WORKFLOW_WORKLIST_LIMITS.itemsPerWorklist) {
+    throw new Error("Workflow worklist state has too many items");
   }
   let activeOrdinal: number | undefined;
   let settledCount = 0;
@@ -338,35 +337,35 @@ export function assertWorkflowPresentationState(
     const item = state.items[ordinal]!;
     if (item.ordinal !== ordinal || !FLOW_NAME_PATTERN.test(item.key)
       || keys.has(item.key)) {
-      throw new Error("Workflow presentation state has invalid item identity");
+      throw new Error("Workflow worklist state has invalid item identity");
     }
     keys.add(item.key);
     assertDisplayText(
       item.label,
-      "workflow presentation item label",
-      WORKFLOW_PRESENTATION_LIMITS.labelScalars,
+      "workflow worklist item label",
+      WORKFLOW_WORKLIST_LIMITS.labelScalars,
     );
-    if (!new Set<WorkflowPresentationItemStatus>([
+    if (!new Set<WorkflowWorklistItemStatus>([
       "pending",
       "active",
       "completed",
       "failed",
       "skipped",
     ]).has(item.status)) {
-      throw new Error("Workflow presentation state has invalid item status");
+      throw new Error("Workflow worklist state has invalid item status");
     }
-    assertIsoDate(item.updatedAt, "workflow presentation item update time");
+    assertIsoDate(item.updatedAt, "workflow worklist item update time");
     if (item.updatedAt < state.createdAt) {
-      throw new Error("Workflow presentation item update precedes group creation");
+      throw new Error("Workflow worklist item update precedes worklist creation");
     }
     if (item.status === "active") {
       if (firstPending !== undefined) {
         throw new Error(
-          "Workflow presentation state has pending work before its active item",
+          "Workflow worklist state has pending work before its active item",
         );
       }
       if (activeOrdinal !== undefined) {
-        throw new Error("Workflow presentation state has multiple active items");
+        throw new Error("Workflow worklist state has multiple active items");
       }
       activeOrdinal = ordinal;
       unsettledStarted = true;
@@ -376,24 +375,24 @@ export function assertWorkflowPresentationState(
     } else {
       if (unsettledStarted) {
         throw new Error(
-          "Workflow presentation state has settled work after unsettled work",
+          "Workflow worklist state has settled work after unsettled work",
         );
       }
       if (state.status === "active" && item.status === "skipped") {
         throw new Error(
-          "Active workflow presentation state contains a skipped item",
+          "Active workflow worklist state contains a skipped item",
         );
       }
       settledCount++;
     }
     if ((item.status === "pending" || item.status === "active")
       !== (item.endedAt === undefined)) {
-      throw new Error("Workflow presentation item has invalid terminal fields");
+      throw new Error("Workflow worklist item has invalid terminal fields");
     }
     if (item.endedAt !== undefined) {
-      assertIsoDate(item.endedAt, "workflow presentation item end time");
+      assertIsoDate(item.endedAt, "workflow worklist item end time");
       if (item.endedAt < item.updatedAt) {
-        throw new Error("Workflow presentation item end precedes its update");
+        throw new Error("Workflow worklist item end precedes its update");
       }
     }
   }
@@ -401,20 +400,20 @@ export function assertWorkflowPresentationState(
   if (state.activeOrdinal !== activeOrdinal
     || state.nextOrdinal !== expectedNext
     || state.settledCount !== settledCount) {
-    throw new Error("Workflow presentation state has invalid progress counters");
+    throw new Error("Workflow worklist state has invalid progress counters");
   }
   if (state.status === "active") {
     if (state.endedAt !== undefined) {
-      throw new Error("Active workflow presentation state has an end time");
+      throw new Error("Active workflow worklist state has an end time");
     }
   } else if (state.endedAt === undefined || activeOrdinal !== undefined
     || firstPending !== undefined || settledCount !== state.items.length) {
-    throw new Error("Terminal workflow presentation state is not fully settled");
+    throw new Error("Terminal workflow worklist state is not fully settled");
   }
 }
 
 function manifestIdentity(
-  input: RegisterWorkflowPresentationGroupInput,
+  input: RegisterWorkflowWorklistInput,
 ): Record<string, unknown> {
   return {
     runId: input.runId,
@@ -425,44 +424,44 @@ function manifestIdentity(
   };
 }
 
-function assertRegistration(input: RegisterWorkflowPresentationGroupInput): void {
-  assertIdentifier(input.runId, "workflow presentation run ID");
+function assertRegistration(input: RegisterWorkflowWorklistInput): void {
+  assertIdentifier(input.runId, "workflow worklist run ID");
   if (!SOURCE_SITE.test(input.sourceSite)) {
-    throw new TypeError("Invalid workflow presentation source site");
+    throw new TypeError("Invalid workflow worklist source site");
   }
   if (!Number.isSafeInteger(input.occurrence) || input.occurrence < 0) {
-    throw new TypeError("Invalid workflow presentation occurrence");
+    throw new TypeError("Invalid workflow worklist occurrence");
   }
-  assertIsoDate(input.at, "workflow presentation registration time");
+  assertIsoDate(input.at, "workflow worklist registration time");
   if (input.title !== undefined) {
     assertDisplayText(
       input.title,
-      "workflow presentation title",
-      WORKFLOW_PRESENTATION_LIMITS.titleScalars,
+      "workflow worklist title",
+      WORKFLOW_WORKLIST_LIMITS.titleScalars,
     );
   }
   if (!Array.isArray(input.items)
-    || input.items.length > WORKFLOW_PRESENTATION_LIMITS.itemsPerGroup) {
-    throw new TypeError("Invalid workflow presentation item count");
+    || input.items.length > WORKFLOW_WORKLIST_LIMITS.itemsPerWorklist) {
+    throw new TypeError("Invalid workflow worklist item count");
   }
   const keys = new Set<string>();
   for (const item of input.items) {
     if (!item || typeof item !== "object" || !FLOW_NAME_PATTERN.test(item.key)) {
-      throw new TypeError("Invalid workflow presentation item key");
+      throw new TypeError("Invalid workflow worklist item key");
     }
     if (keys.has(item.key)) {
-      throw new TypeError(`Duplicate workflow presentation item key ${item.key}`);
+      throw new TypeError(`Duplicate workflow worklist item key ${item.key}`);
     }
     keys.add(item.key);
     assertDisplayText(
       item.label,
-      "workflow presentation item label",
-      WORKFLOW_PRESENTATION_LIMITS.labelScalars,
+      "workflow worklist item label",
+      WORKFLOW_WORKLIST_LIMITS.labelScalars,
     );
   }
   const bytes = Buffer.byteLength(JSON.stringify(manifestIdentity(input)), "utf8");
-  if (bytes > WORKFLOW_PRESENTATION_LIMITS.manifestBytes) {
-    throw new TypeError("Workflow presentation manifest is too large");
+  if (bytes > WORKFLOW_WORKLIST_LIMITS.manifestBytes) {
+    throw new TypeError("Workflow worklist manifest is too large");
   }
 }
 
@@ -493,34 +492,34 @@ function assertIsoDate(value: string, label: string): void {
 }
 
 function assertTransitionTime(
-  state: WorkflowPresentationGroupState,
+  state: WorkflowWorklistState,
   at: string,
 ): void {
-  assertIsoDate(at, "workflow presentation transition time");
+  assertIsoDate(at, "workflow worklist transition time");
   if (at < state.updatedAt) {
-    throw new TypeError("Workflow presentation transition time moved backwards");
+    throw new TypeError("Workflow worklist transition time moved backwards");
   }
 }
 
 function itemOrdinal(
-  state: WorkflowPresentationGroupState,
+  state: WorkflowWorklistState,
   key: string,
 ): number {
   if (!FLOW_NAME_PATTERN.test(key)) {
-    throw new TypeError("Invalid workflow presentation item key");
+    throw new TypeError("Invalid workflow worklist item key");
   }
   const ordinal = state.items.findIndex(item => item.key === key);
   if (ordinal < 0) {
-    throw new Error(`Unknown workflow presentation item ${key}`);
+    throw new Error(`Unknown workflow worklist item ${key}`);
   }
   return ordinal;
 }
 
 function replaceItem(
-  items: readonly WorkflowPresentationItemState[],
+  items: readonly WorkflowWorklistItemState[],
   ordinal: number,
-  replacement: WorkflowPresentationItemState,
-): readonly WorkflowPresentationItemState[] {
+  replacement: WorkflowWorklistItemState,
+): readonly WorkflowWorklistItemState[] {
   return [
     ...items.slice(0, ordinal),
     replacement,
@@ -530,7 +529,7 @@ function replaceItem(
 
 function withoutActiveAndNext(
   nextOrdinal: number | undefined,
-): Pick<WorkflowPresentationGroupState, "activeOrdinal" | "nextOrdinal"> {
+): Pick<WorkflowWorklistState, "activeOrdinal" | "nextOrdinal"> {
   return {
     activeOrdinal: undefined,
     nextOrdinal,

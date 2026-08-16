@@ -3,6 +3,8 @@ import { canonicalJsonObject, canonicalJsonValue, deepFreezeJson } from "../defi
 import { DEFINITION_LIMITS } from "../definition/limits.js";
 import type {
   WorkflowEffectSettlementRecord,
+  WorkflowEffectProgressRecord,
+  WorkflowEffectProgressUpdate,
   WorkflowOperationKind,
   WorkflowOperationRecord,
   WorkflowRunRecord,
@@ -88,11 +90,20 @@ export interface WorkflowEffectRestoreContext extends WorkflowEffectAdapterConte
   result: JsonValue;
 }
 
+/** Trusted runtime-only context available while a host effect is executing. */
+export interface WorkflowEffectExecutionContext
+extends WorkflowEffectAdapterContext {
+  operation: WorkflowOperationRecord;
+  reportProgress(
+    update: WorkflowEffectProgressUpdate,
+  ): WorkflowEffectProgressRecord;
+}
+
 export interface WorkflowSemanticEffectAdapter {
   readonly kind: WorkflowEffectKind;
   semanticInput(context: Omit<WorkflowEffectAdapterContext, "semanticInput" | "operation">): JsonValue | Promise<JsonValue>;
   journalIdentity(context: WorkflowEffectAdapterContext & { operation: WorkflowOperationRecord }): WorkflowEffectIdentity | Promise<WorkflowEffectIdentity>;
-  execute(context: WorkflowEffectAdapterContext & { operation: WorkflowOperationRecord }): JsonValue | Promise<JsonValue>;
+  execute(context: WorkflowEffectExecutionContext): JsonValue | Promise<JsonValue>;
   evidence?(context: WorkflowEffectAdapterContext & {
     operation: WorkflowOperationRecord;
     result: JsonValue;
@@ -471,6 +482,40 @@ export class WorkflowSemanticEngine {
           semanticInput,
           operation,
           signal: scope.signal,
+          reportProgress: update => {
+            if (identity.completionAuthority !== "host-effect") {
+              throw new WorkflowSemanticDriftError(
+                `Workflow operation ${operation.path} is not a host effect`,
+                operation.path,
+              );
+            }
+            if (
+              !update
+              || typeof update !== "object"
+              || Array.isArray(update)
+              || Object.keys(update).some(key =>
+                key !== "message"
+                && key !== "current"
+                && key !== "total")
+            ) {
+              throw new TypeError(
+                "Workflow effect progress update is invalid",
+              );
+            }
+            return this.database.writeEffectProgress({
+              operationId: operation.operationId,
+              ...(update.message !== undefined
+                ? { message: update.message }
+                : {}),
+              ...(update.current !== undefined
+                ? { current: update.current }
+                : {}),
+              ...(update.total !== undefined
+                ? { total: update.total }
+                : {}),
+              at: this.timestamp(),
+            });
+          },
         }));
         if (this.fatalFault !== undefined) throw this.fatalFault;
       } finally {

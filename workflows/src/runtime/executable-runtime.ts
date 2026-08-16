@@ -37,9 +37,9 @@ import {
 } from "./effect-adapters.js";
 import { WorkflowStructuralValueCodec } from "./structural-values.js";
 import type {
-  WorkflowPresentationGroupState,
-  WorkflowPresentationItemDefinition,
-} from "./presentation-contract.js";
+  WorkflowWorklistState,
+  WorkflowWorklistItemDefinition,
+} from "./worklist-contract.js";
 
 export interface WorkflowExecutableRuntimeOptions {
   workflow: ParsedWorkflow;
@@ -72,9 +72,9 @@ export interface WorkflowExecutableRuntimeOptions {
 
 /** Connect the reviewed control process to the cursor engine and effect adapters. */
 export class WorkflowExecutableRuntime {
-  private readonly presentationOccurrences = new Map<string, number>();
-  private activePresentation?: {
-    state: WorkflowPresentationGroupState;
+  private readonly worklistOccurrences = new Map<string, number>();
+  private activeWorklist?: {
+    state: WorkflowWorklistState;
     encountered: Set<string>;
   };
 
@@ -95,8 +95,8 @@ export class WorkflowExecutableRuntime {
   }
 
   async run(): Promise<WorkflowSemanticRunOutcome> {
-    this.presentationOccurrences.clear();
-    this.activePresentation = undefined;
+    this.worklistOccurrences.clear();
+    this.activeWorklist = undefined;
     const adapters = this.adapters();
     const engine = new WorkflowSemanticEngine(this.options.database, adapters, {
       structuralValues: new WorkflowStructuralValueCodec(),
@@ -172,7 +172,7 @@ export class WorkflowExecutableRuntime {
         bodyValue,
         optionsValue,
       ),
-      item: async (sourceSite, keyValue, bodyValue) => await this.presentationItem(
+      item: async (sourceSite, keyValue, bodyValue) => await this.worklistItem(
         sourceSite,
         keyValue,
         bodyValue,
@@ -233,8 +233,9 @@ export class WorkflowExecutableRuntime {
         },
       }),
       settleExperiment: async (sourceSite, requestValue) => {
-        const request = plainRecord(
+        const request = exactRecord(
           requestValue,
+          new Set(["measurement", "disposition", "report"]),
           "workflow experiment settlement",
         );
         return await semantic.effect("record-experiment", {
@@ -242,7 +243,7 @@ export class WorkflowExecutableRuntime {
           input: {
             measurement: request.measurement,
             disposition: request.disposition,
-            learned: request.learned,
+            report: request.report,
           },
         });
       },
@@ -279,13 +280,13 @@ export class WorkflowExecutableRuntime {
     bodyValue: unknown,
     optionsValue: unknown,
   ): Promise<unknown> {
-    if (this.activePresentation) {
-      throw new TypeError("Workflow presentation groups may not be nested");
+    if (this.activeWorklist) {
+      throw new TypeError("Workflow worklists may not be nested");
     }
     if (typeof bodyValue !== "function") {
       throw new TypeError("Workflow unroll body must be a callback");
     }
-    const items = presentationItems(itemsValue);
+    const items = worklistItems(itemsValue);
     const options = optionsValue === undefined
       ? {}
       : exactRecord(
@@ -296,59 +297,59 @@ export class WorkflowExecutableRuntime {
     if (options.title !== undefined && typeof options.title !== "string") {
       throw new TypeError("Workflow unroll title must be text");
     }
-    const occurrence = this.presentationOccurrences.get(sourceSite) ?? 0;
-    this.presentationOccurrences.set(sourceSite, occurrence + 1);
-    const state = this.presentationMutation(revision =>
-      this.options.database.registerPresentationGroup({
+    const occurrence = this.worklistOccurrences.get(sourceSite) ?? 0;
+    this.worklistOccurrences.set(sourceSite, occurrence + 1);
+    const state = this.worklistMutation(revision =>
+      this.options.database.registerWorklist({
         expectedRevision: revision,
         sourceSite,
         occurrence,
         ...(typeof options.title === "string" ? { title: options.title } : {}),
         items,
-        at: this.presentationTime(),
+        at: this.worklistTime(),
       }));
     const context = { state, encountered: new Set<string>() };
-    this.activePresentation = context;
+    this.activeWorklist = context;
     try {
       const result = await (
         bodyValue as () => Promise<unknown>
       )();
-      context.state = this.presentationMutation(revision =>
-        this.options.database.settlePresentationGroup({
+      context.state = this.worklistMutation(revision =>
+        this.options.database.settleWorklist({
           expectedRevision: revision,
-          groupId: context.state.groupId,
+          worklistId: context.state.worklistId,
           status: "completed",
-          at: this.presentationTime(),
+          at: this.worklistTime(),
         }));
       return result;
     } catch (error) {
       if (error instanceof WorkflowSemanticEngineCrashError) throw error;
       try {
-        context.state = this.presentationMutation(revision =>
-          this.options.database.settlePresentationGroup({
+        context.state = this.worklistMutation(revision =>
+          this.options.database.settleWorklist({
             expectedRevision: revision,
-            groupId: context.state.groupId,
+            worklistId: context.state.worklistId,
             status: "failed",
-            at: this.presentationTime(),
+            at: this.worklistTime(),
           }));
       } catch (settlementError) {
         throw new AggregateError(
           [error, settlementError],
-          "Workflow presentation failure could not be settled",
+          "Workflow worklist failure could not be settled",
         );
       }
       throw error;
     } finally {
-      this.activePresentation = undefined;
+      this.activeWorklist = undefined;
     }
   }
 
-  private async presentationItem(
+  private async worklistItem(
     _sourceSite: string,
     keyValue: unknown,
     bodyValue: unknown,
   ): Promise<unknown> {
-    const context = this.activePresentation;
+    const context = this.activeWorklist;
     if (!context) {
       throw new TypeError(
         "Workflow flow.item is available only inside flow.unroll",
@@ -359,52 +360,52 @@ export class WorkflowExecutableRuntime {
     }
     if (context.encountered.has(keyValue)) {
       throw new TypeError(
-        `Workflow presentation item ${keyValue} was entered more than once`,
+        `Workflow worklist item ${keyValue} was entered more than once`,
       );
     }
     context.encountered.add(keyValue);
-    context.state = this.presentationMutation(revision =>
-      this.options.database.startPresentationItem({
+    context.state = this.worklistMutation(revision =>
+      this.options.database.startWorklistItem({
         expectedRevision: revision,
-        groupId: context.state.groupId,
+        worklistId: context.state.worklistId,
         key: keyValue,
-        at: this.presentationTime(),
+        at: this.worklistTime(),
       }));
     try {
       const result = await (
         bodyValue as () => Promise<unknown>
       )();
-      context.state = this.presentationMutation(revision =>
-        this.options.database.settlePresentationItem({
+      context.state = this.worklistMutation(revision =>
+        this.options.database.settleWorklistItem({
           expectedRevision: revision,
-          groupId: context.state.groupId,
+          worklistId: context.state.worklistId,
           key: keyValue,
           status: "completed",
-          at: this.presentationTime(),
+          at: this.worklistTime(),
         }));
       return result;
     } catch (error) {
       if (error instanceof WorkflowSemanticEngineCrashError) throw error;
       try {
-        context.state = this.presentationMutation(revision =>
-          this.options.database.settlePresentationItem({
+        context.state = this.worklistMutation(revision =>
+          this.options.database.settleWorklistItem({
             expectedRevision: revision,
-            groupId: context.state.groupId,
+            worklistId: context.state.worklistId,
             key: keyValue,
             status: "failed",
-            at: this.presentationTime(),
+            at: this.worklistTime(),
           }));
       } catch (settlementError) {
         throw new AggregateError(
           [error, settlementError],
-          "Workflow presentation item failure could not be settled",
+          "Workflow worklist item failure could not be settled",
         );
       }
       throw error;
     }
   }
 
-  private presentationMutation<T>(
+  private worklistMutation<T>(
     mutate: (revision: number) => T,
   ): T {
     for (let attempt = 0; attempt < 8; attempt++) {
@@ -417,10 +418,10 @@ export class WorkflowExecutableRuntime {
         }
       }
     }
-    throw new Error("Workflow presentation mutation retry exhausted");
+    throw new Error("Workflow worklist mutation retry exhausted");
   }
 
-  private presentationTime(): string {
+  private worklistTime(): string {
     return (this.options.now?.() ?? new Date()).toISOString();
   }
 
@@ -474,12 +475,23 @@ function callbackRecord(value: unknown, label: string): Record<string, () => Pro
 }
 
 function structuredOptions(value: unknown): {
+  title?: string;
   concurrency?: number;
   errors?: "fail-fast" | "collect";
 } {
   if (value === undefined) return {};
   const record = plainRecord(value, "workflow structured options");
-  const result: { concurrency?: number; errors?: "fail-fast" | "collect" } = {};
+  const result: {
+    title?: string;
+    concurrency?: number;
+    errors?: "fail-fast" | "collect";
+  } = {};
+  if (record.title !== undefined) {
+    if (typeof record.title !== "string") {
+      throw new TypeError("Workflow structured title must be text");
+    }
+    result.title = record.title;
+  }
   if (record.concurrency !== undefined) {
     if (!Number.isSafeInteger(record.concurrency) || (record.concurrency as number) < 1) {
       throw new TypeError("Workflow concurrency must be a positive integer");
@@ -520,9 +532,9 @@ function exactRecord(
   return record;
 }
 
-function presentationItems(
+function worklistItems(
   value: unknown,
-): WorkflowPresentationItemDefinition[] {
+): WorkflowWorklistItemDefinition[] {
   if (!Array.isArray(value)) {
     throw new TypeError("Workflow unroll items must be an array");
   }

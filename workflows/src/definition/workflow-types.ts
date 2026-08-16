@@ -45,7 +45,7 @@ export type WorkflowDescriptor = WorkflowAgentDescriptor | WorkflowCommandDescri
 export type WorkflowExecutionContext =
   | "root"
   | "concurrent"
-  | "presentation"
+  | "worklist"
   | "key";
 
 export interface WorkflowOperationSite {

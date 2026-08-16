@@ -2,7 +2,7 @@ import vm from "node:vm";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createWorkflowControlRealm } from "./control-realm.js";
 
-const RUNTIME_API_HASH = "sha256:859f443779a5e22fff6f10ed55d55fb535bda46d1e6c762620344a3bcc0783dd";
+const RUNTIME_API_HASH = "sha256:7b0f97f9be3002056d20c2cb11087960d12f757aea88c4c2c2a11cbea4e42ca7";
 const WIRE_BYTES = 4 * 1024 * 1024;
 const WIRE_DEPTH = 48;
 const WIRE_NODES = 50_000;

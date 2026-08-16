@@ -42,7 +42,7 @@ const WORKFLOW_FLOW_METHODS = Object.freeze([
 ] as const);
 
 type FlowMethod = WorkflowOperationSite["method"];
-type ContextBoundaryKind = "concurrent" | "presentation" | "key";
+type ContextBoundaryKind = "concurrent" | "worklist" | "key";
 
 interface ContextBoundary {
   kind: ContextBoundaryKind;
@@ -124,7 +124,7 @@ const FRESH_CONTAINER_METHODS = new Set(["concat", "filter", "flat", "flatMap", 
 const CONTEXT_ORDER: WorkflowExecutionContext[] = [
   "root",
   "concurrent",
-  "presentation",
+  "worklist",
   "key",
 ];
 
@@ -163,13 +163,13 @@ export function analyzeWorkflowSource(
     directEffects.get(owner)!.map(({ node, method }) => ({ node, method, owner })))
     .sort((left, right) => left.node.start - right.node.start);
   let semanticSite = 0;
-  let presentationSite = 0;
+  let worklistSite = 0;
   const internalSites: InternalOperationSite[] = calls.map(call => {
     const method = assertFlowMethod(call.method, call.node);
-    const presentation = method === "unroll" || method === "item";
-    const index = presentation ? presentationSite++ : semanticSite++;
+    const worklist = method === "unroll" || method === "item";
+    const index = worklist ? worklistSite++ : semanticSite++;
     return {
-      sourceSite: `${presentation ? "presentation" : "site"}-${
+      sourceSite: `${worklist ? "worklist" : "site"}-${
         String(index).padStart(6, "0")
       }`,
       method,
@@ -294,8 +294,8 @@ function validateOperationSite(state: ValidateOperationInput): void {
     case "unroll": {
       expectCallArguments(call, 2, 3);
       if (signatures.some(signature =>
-        signature.some(entry => entry.kind === "presentation"))) {
-        throw new WorkflowScriptError("flow.unroll groups may not be nested", location(call));
+        signature.some(entry => entry.kind === "worklist"))) {
+        throw new WorkflowScriptError("flow.unroll worklists may not be nested", location(call));
       }
       const callback = resolveCallback(model, site.owner, args[1]);
       if (!callback || callback.params.length !== 0) {
@@ -309,7 +309,7 @@ function validateOperationSite(state: ValidateOperationInput): void {
     case "item": {
       expectCallArguments(call, 2, 2);
       if (signatures.length === 0 || signatures.some(signature =>
-        !signature.some(entry => entry.kind === "presentation"))) {
+        !signature.some(entry => entry.kind === "worklist"))) {
         throw new WorkflowScriptError(
           "flow.item is available only inside a flow.unroll callback",
           location(call),
@@ -536,7 +536,7 @@ function markStructuredCallbacks(
       ? objectProperties(call.arguments[2], "flow.map options").get("key")?.value
       : undefined, "key");
   } else if (method === "unroll" || method === "item") {
-    mark(call.arguments?.[1], "presentation");
+    mark(call.arguments?.[1], "worklist");
   } else if (method === "parallel") {
     const branches = call.arguments?.[0];
     if (branches?.type !== "ObjectExpression") {
@@ -1224,19 +1224,27 @@ function validateParallelCall(call: WorkflowAstNode): Pick<WorkflowOperationSite
     }
   }
   const options = call.arguments?.[1]
-    ? validateConcurrencyOptions(call.arguments[1], "flow.parallel options", new Set(["concurrency", "errors"]))
+    ? validateConcurrencyOptions(
+        call.arguments[1],
+        "flow.parallel options",
+        new Set(["title", "concurrency", "errors"]),
+      )
     : { errors: "fail-fast" as const };
   return { parallelKeys: [...branches.keys()], ...options };
 }
 
 function validateMapCall(call: WorkflowAstNode): Pick<WorkflowOperationSite, "errors" | "requestedConcurrency"> {
   const options = requireLiteralObject(call.arguments?.[2], "flow.map options");
-  assertExactKeys(options, new Set(["key", "concurrency", "errors"]), "flow.map options");
+  assertExactKeys(
+    options,
+    new Set(["key", "title", "concurrency", "errors"]),
+    "flow.map options",
+  );
   if (!options.has("key")) throw new WorkflowScriptError("flow.map options require key", location(call.arguments?.[2]));
   return validateConcurrencyOptions(
     call.arguments[2],
     "flow.map options",
-    new Set(["key", "concurrency", "errors"]),
+    new Set(["key", "title", "concurrency", "errors"]),
   );
 }
 

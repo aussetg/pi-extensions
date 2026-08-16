@@ -150,28 +150,71 @@ declare module "pi/workflows" {
     readonly [opaqueValue]: "launch-snapshot";
   }
 
-  export interface ProposalMeasurement extends JsonObject {
-    format: "pi-workflow-proposal-measurement";
-    measurementId: string;
-    observations: JsonObject;
-    evaluation: {
-      baseline: boolean;
-      acceptable: boolean;
-      targetReached: boolean;
-      scopeValid: boolean;
-      summary: string;
-      violations: string[];
+  export type ProposalMetricRepresentation =
+    | { readonly kind: "number"; readonly unit?: string }
+    | { readonly kind: "percent" }
+    | {
+        readonly kind: "duration";
+        readonly unit: "ns" | "µs" | "ms" | "s" | "min" | "h";
+      }
+    | { readonly kind: "bytes" };
+
+  export interface ProposalMetricDefinition extends JsonObject {
+    readonly output: string;
+    readonly title: string;
+    readonly role: "primary" | "guardrail" | "observe";
+    readonly direction: "minimize" | "maximize";
+    readonly representation: ProposalMetricRepresentation;
+    readonly aggregation: "median" | "mean" | "min" | "max";
+    readonly sampling: {
+      readonly warmups: number;
+      readonly samples: number;
+    };
+    readonly target?: {
+      readonly kind: "value" | "relativeGain" | "absoluteGain";
+      readonly value: number;
+    };
+    readonly improvement?: {
+      readonly minimumAbsolute?: number;
+      readonly minimumRelative?: number;
+    };
+    readonly guardrail?: {
+      readonly reference: "baseline" | "best";
+      readonly maximumAbsoluteRegression?: number;
+      readonly maximumRelativeRegression?: number;
     };
   }
 
+  export interface ProposalMeasurement extends JsonObject {
+    readonly format: "pi-workflow-proposal-measurement";
+    readonly measurementId: string;
+    readonly metricDefinitions: readonly ProposalMetricDefinition[];
+    readonly observations: JsonObject;
+    readonly evaluation: {
+      readonly baseline: boolean;
+      readonly acceptable: boolean;
+      readonly targetReached: boolean;
+      readonly scopeValid: boolean;
+      readonly summary: string;
+      readonly violations: readonly string[];
+    };
+  }
+
+  export interface ProposalExperimentReport extends JsonObject {
+    readonly hypothesis?: string;
+    readonly intervention?: string;
+    readonly conclusion: string;
+  }
+
   export interface ProposalExperiment extends JsonObject {
-    format: "pi-workflow-proposal-experiment";
-    experimentId: string;
-    measurementId: string;
-    disposition: "accepted" | "rejected";
-    learned: string;
-    stateHash: string;
-    receiptHash: string;
+    readonly format: "pi-workflow-proposal-experiment";
+    readonly experimentId: string;
+    readonly measurementId: string;
+    readonly disposition: "accepted" | "rejected";
+    readonly report: ProposalExperimentReport;
+    readonly finalStateHash: string;
+    readonly restorationReceiptHash?: string;
+    readonly receiptHash: string;
   }
 
   export interface BranchError {
@@ -206,12 +249,20 @@ declare module "pi/workflows" {
 
     parallel<const B extends Readonly<Record<string, () => Promise<unknown>>>>(
       branches: B,
-      options?: { concurrency?: number; errors?: "fail-fast" },
+      options?: {
+        title?: string;
+        concurrency?: number;
+        errors?: "fail-fast";
+      },
     ): Promise<{ [K in keyof B]: Awaited<ReturnType<B[K]>> }>;
 
     parallel<const B extends Readonly<Record<string, () => Promise<unknown>>>>(
       branches: B,
-      options: { concurrency?: number; errors: "collect" },
+      options: {
+        title?: string;
+        concurrency?: number;
+        errors: "collect";
+      },
     ): Promise<{ [K in keyof B]: Result<Awaited<ReturnType<B[K]>>, BranchError> }>;
 
     map<Item, Output>(
@@ -219,6 +270,7 @@ declare module "pi/workflows" {
       body: (item: Item, index: number) => Promise<Output>,
       options: {
         key: (item: Item, index: number) => string;
+        title?: string;
         concurrency?: number;
         errors?: "fail-fast";
       },
@@ -229,6 +281,7 @@ declare module "pi/workflows" {
       body: (item: Item, index: number) => Promise<Output>,
       options: {
         key: (item: Item, index: number) => string;
+        title?: string;
         concurrency?: number;
         errors: "collect";
       },
@@ -261,7 +314,7 @@ declare module "pi/workflows" {
     settleExperiment(request: {
       measurement: ProposalMeasurement;
       disposition: "accepted" | "rejected";
-      learned: string;
+      report: ProposalExperimentReport;
     }): Promise<ProposalExperiment>;
 
   }

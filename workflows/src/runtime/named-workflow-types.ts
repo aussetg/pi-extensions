@@ -17,13 +17,14 @@ export interface WorkflowRunSummary {
   endedAt?: string;
 }
 
-/** Minimal run state needed by the ambient TUI status. */
+/** Detached run state used by the ambient TUI status and live widget. */
 export interface WorkflowAmbientRun {
   runId: string;
   status: Exclude<WorkflowRunSummary["status"], "corrupt">;
   revision: number;
   updatedAt: string;
   requiresAttention: boolean;
+  projection?: WorkflowRunProjection;
 }
 
 export interface WorkflowNamedResult {

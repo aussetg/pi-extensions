@@ -16,6 +16,16 @@ import type {
   WorkflowLaunchAuthority,
   WorkflowLaunchOrigin,
 } from "../persistence/workflow-launch-origin.js";
+import type {
+  MetricAggregate,
+  MetricDirection,
+  MetricGuardrail,
+  MetricImprovement,
+  MetricRepresentation,
+  MetricRole,
+  MetricSampling,
+  MetricTarget,
+} from "../measurements/metric-definition.js";
 import type { JsonObject, JsonSchema, JsonValue } from "../types.js";
 
 export const WORKFLOW_PROJECTION_LIMITS = Object.freeze({
@@ -23,8 +33,19 @@ export const WORKFLOW_PROJECTION_LIMITS = Object.freeze({
   overviewArtifacts: 32,
   overviewAttempts: 64,
   overviewAgentActivities: 8,
-  overviewPresentationGroups: 8,
-  overviewPresentationItems: 6,
+  overviewEffectProgress: 64,
+  facetWorklists: 8,
+  facetWorklistItems: 6,
+  facetExperimentMetrics: 32,
+  facetExperimentSamplesPerMetric: 8,
+  facetExperimentEntries: 16,
+  facetExperimentReportFieldScalars: 1_024,
+  facetExperimentEvaluationSummaryScalars: 1_024,
+  facetExperimentEvaluationViolations: 8,
+  facetExperimentEvaluationViolationScalars: 512,
+  facetBytes: 128 * 1024,
+  projectionIssues: 16,
+  projectionIssueScalars: 1_024,
   pageEntries: 64,
   pageBytes: 256 * 1024,
   projectionBytes: 256 * 1024,
@@ -100,8 +121,19 @@ export interface WorkflowStructureProjection {
   }>;
 }
 
-export interface WorkflowPresentationGroupProjection {
-  groupId: string;
+export interface WorkflowWorklistItemProjection {
+  ordinal: number;
+  key: string;
+  label: string;
+  status: "pending" | "active" | "completed" | "failed" | "skipped";
+  updatedAt: string;
+  endedAt?: string;
+}
+
+export interface WorkflowWorklistFacetProjection {
+  kind: "worklist";
+  /** Stable identity derived from the durable worklist authority. */
+  facetId: string;
   sourceSite: string;
   occurrence: number;
   title?: string;
@@ -111,17 +143,156 @@ export interface WorkflowPresentationGroupProjection {
   activeOrdinal?: number;
   omittedBefore: number;
   omittedAfter: number;
-  items: Array<{
-    ordinal: number;
-    key: string;
-    label: string;
-    status: "pending" | "active" | "completed" | "failed" | "skipped";
-    updatedAt: string;
-    endedAt?: string;
-  }>;
+  items: readonly WorkflowWorklistItemProjection[];
   createdAt: string;
   updatedAt: string;
   endedAt?: string;
+}
+
+export interface WorkflowExperimentMetricProjection {
+  output: string;
+  title: string;
+  role: MetricRole;
+  direction: MetricDirection;
+  representation: MetricRepresentation;
+  aggregation: MetricAggregate;
+  sampling: MetricSampling;
+  target?: MetricTarget;
+  improvement?: MetricImprovement;
+  guardrail?: MetricGuardrail;
+}
+
+export interface WorkflowExperimentObservationProjection {
+  output: string;
+  value: number;
+  /** Bounded aggregate-input values, not command output or artifact bodies. */
+  samples: readonly number[];
+  sampleCount: number;
+  omittedSamples: number;
+}
+
+export interface WorkflowExperimentObservationSetProjection {
+  measurementId: string;
+  measurementOperationId: string;
+  baselineMeasurementId: string;
+  referenceMeasurementId: string | null;
+  checkpoint: {
+    checkpointId: string;
+    objectId: string;
+    stateHash: string;
+    checkpointHash: string;
+    changedPathCount: number;
+  };
+  /** Identity of the complete measurement evidence artifact. */
+  artifactDigest: string;
+  observations: readonly WorkflowExperimentObservationProjection[];
+  measuredAt: string;
+}
+
+export interface WorkflowExperimentReportProjection {
+  hypothesis?: string;
+  intervention?: string;
+  conclusion: string;
+}
+
+export interface WorkflowExperimentEvaluationProjection {
+  acceptable: boolean;
+  targetReached: boolean;
+  scopeValid: boolean;
+  summary: string;
+  violations: readonly string[];
+  violationCount: number;
+  omittedViolations: number;
+}
+
+export type WorkflowExperimentEntryState =
+  | "accepted"
+  | "rejected"
+  | "failed"
+  | "stopped"
+  | "cancelled";
+
+export type WorkflowExperimentEntryDetail =
+  | "observations"
+  | "report"
+  | "evaluation";
+
+export interface WorkflowExperimentEntryProjection {
+  ordinal: number;
+  state: WorkflowExperimentEntryState;
+  measurementId?: string;
+  experimentId?: string;
+  measurementOperationId: string;
+  settlementOperationId?: string;
+  observations?: WorkflowExperimentObservationSetProjection;
+  report?: WorkflowExperimentReportProjection;
+  evaluation?: WorkflowExperimentEvaluationProjection;
+  /** Identity of the complete settlement evidence artifact. */
+  settlementArtifactDigest?: string;
+  restorationReceiptHash?: string;
+  failure?: {
+    summary: string;
+    operationId: string;
+  };
+  /** Detail removed under byte pressure is always named explicitly. */
+  detailOmitted?: readonly WorkflowExperimentEntryDetail[];
+  startedAt: string;
+  updatedAt: string;
+  endedAt?: string;
+}
+
+export interface WorkflowExperimentActiveProjection {
+  ordinal: number;
+  state: "measuring" | "awaiting-settlement" | "settling";
+  measurementId?: string;
+  measurementOperationId: string;
+  settlementOperationId?: string;
+  completed?: number;
+  total?: number;
+  startedAt: string;
+  updatedAt: string;
+}
+
+export interface WorkflowExperimentSeriesFacetProjection {
+  kind: "experiment-series";
+  /** Stable identity derived from the baseline measurement operation. */
+  facetId: string;
+  baselineMeasurementOperationId: string;
+  status: "active" | "completed" | "failed" | "stopped";
+  updatedAt: string;
+  metrics: readonly WorkflowExperimentMetricProjection[];
+  baseline?: WorkflowExperimentObservationSetProjection;
+  best?: WorkflowExperimentObservationSetProjection;
+  latest?: WorkflowExperimentObservationSetProjection;
+  counts: {
+    /** All measurement attempts after the baseline attempt. */
+    candidates: number;
+    /** Accepted candidates; the accepted baseline is not counted. */
+    accepted: number;
+    rejected: number;
+    failed: number;
+    active: 0 | 1;
+  };
+  /** State of the accepted best, never of a rejected measurement. */
+  targetReached: boolean;
+  active?: WorkflowExperimentActiveProjection;
+  /** Bounded tail of terminal experiment entries. */
+  entries: readonly WorkflowExperimentEntryProjection[];
+  /** Exact number of terminal entries omitted before the retained tail. */
+  omittedBefore: number;
+}
+
+/** Closed set of runtime-owned semantic read models for this release. */
+export type WorkflowSemanticFacetProjection =
+  | WorkflowWorklistFacetProjection
+  | WorkflowExperimentSeriesFacetProjection;
+
+export interface WorkflowProjectionIssue {
+  facetKind: WorkflowSemanticFacetProjection["kind"];
+  code: string;
+  summary: string;
+  facetId?: string;
+  operationId?: string;
 }
 
 export interface WorkflowResourceProjection {
@@ -176,9 +347,20 @@ export interface WorkflowAttemptProjection {
   };
 }
 
+export interface WorkflowEffectProgressProjection {
+  operationId: string;
+  message?: string;
+  current?: number;
+  total?: number;
+  updatedAt: string;
+}
+
 export interface WorkflowObservabilityProjection {
   attempts: WorkflowAttemptProjection[];
   attemptOmittedCount: number;
+  effectProgress: WorkflowEffectProgressProjection[];
+  /** Changes for revision-neutral observability commits. */
+  updateToken: string;
   coordinator?: {
     state: "active" | "settled" | "exited";
     unit: string;
@@ -211,7 +393,10 @@ export interface WorkflowRunProjection {
   operations: WorkflowOperationProjection[];
   operationOmittedCount: number;
   structures: WorkflowStructureProjection[];
-  presentations: WorkflowPresentationGroupProjection[];
+  facets: readonly WorkflowSemanticFacetProjection[];
+  /** Exact number of worklist facets outside the retained facet window. */
+  worklistFacetOmittedCount: number;
+  projectionIssues: readonly WorkflowProjectionIssue[];
   resources: WorkflowResourceProjection[];
   humanInteractions: WorkflowHumanInteractionProjection[];
   artifacts: WorkflowArtifactProjection[];
@@ -269,7 +454,7 @@ export interface WorkflowDefinitionReviewProjection {
 
 export type WorkflowInspectorPageKind =
   | "operations"
-  | "presentations"
+  | "worklists"
   | "attempts"
   | "artifacts"
   | "workspaces"

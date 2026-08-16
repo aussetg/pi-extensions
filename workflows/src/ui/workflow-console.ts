@@ -15,9 +15,14 @@ import {
   visibleWidth,
 } from "../utils/truncate.js";
 import {
+  renderWorkflowFacet,
+  type WorkflowFacetDensity,
+} from "./workflow-facet-renderer.js";
+import {
   humanizeWorkflowName,
   operationLabel as workflowOperationLabel,
   workflowDisplayName,
+  workflowProjectionIssueHeadline,
 } from "./workflow-run-presentation.js";
 
 const WIDE_LAYOUT_COLUMNS = 110;
@@ -25,6 +30,8 @@ const MINIMUM_FRAME_COLUMNS = 32;
 const DEFAULT_VIEWPORT_ROWS = 24;
 const MINIMUM_VIEWPORT_ROWS = 12;
 const MAXIMUM_VIEWPORT_ROWS = 48;
+const CONSOLE_FACET_DENSITY: WorkflowFacetDensity = "detailed";
+const CONSOLE_FACET_LINE_BUDGET = 96;
 
 export type WorkflowConsoleSection = "runs" | "library" | "attention";
 export type WorkflowConsoleTheme = Pick<Theme, "fg" | "bg" | "bold">;
@@ -126,6 +133,15 @@ type RunDetailState =
       message: string;
     };
 
+interface WorkflowConsoleRenderCacheKey {
+  width: number;
+  generation: number;
+  detailVersion: string;
+  density: WorkflowFacetDensity;
+  lineBudget: number;
+  theme: WorkflowConsoleTheme;
+}
+
 /** Keyboard-driven, deterministic master/detail shell. */
 export class WorkflowConsoleComponent implements Component {
   private snapshot: WorkflowConsoleSnapshot;
@@ -143,7 +159,8 @@ export class WorkflowConsoleComponent implements Component {
     selected: { runs: 0, library: 0, attention: 0 },
     detailOffset: 0,
   };
-  private cachedWidth?: number;
+  private cacheGeneration = 0;
+  private cachedKey?: WorkflowConsoleRenderCacheKey;
   private cachedLines?: string[];
   private lastWidth = 0;
   private lastListPageSize = 1;
@@ -386,18 +403,29 @@ export class WorkflowConsoleComponent implements Component {
   render(width: number): string[] {
     const safeWidth = Math.max(1, Math.trunc(width));
     this.lastWidth = safeWidth;
-    if (this.cachedLines && this.cachedWidth === safeWidth) return this.cachedLines;
+    const key: WorkflowConsoleRenderCacheKey = {
+      width: safeWidth,
+      generation: this.cacheGeneration,
+      detailVersion: consoleDetailVersion(this.runDetail),
+      density: CONSOLE_FACET_DENSITY,
+      lineBudget: CONSOLE_FACET_LINE_BUDGET,
+      theme: this.theme,
+    };
+    if (sameConsoleRenderCacheKey(this.cachedKey, key)) {
+      return this.cachedLines!;
+    }
 
     const lines = safeWidth < MINIMUM_FRAME_COLUMNS
       ? this.renderTiny(safeWidth)
       : this.renderFrame(safeWidth);
-    this.cachedWidth = safeWidth;
+    this.cachedKey = key;
     this.cachedLines = lines;
     return lines;
   }
 
   invalidate(): void {
-    this.cachedWidth = undefined;
+    this.cacheGeneration++;
+    this.cachedKey = undefined;
     this.cachedLines = undefined;
   }
 
@@ -594,8 +622,17 @@ export class WorkflowConsoleComponent implements Component {
 
   private renderRunDetail(run: WorkflowRunProjection, width: number): string[] {
     const current = currentOperation(run);
+    const currentProgress = current
+      ? run.observability.effectProgress.find(progress =>
+          progress.operationId === current.operationId)
+      : undefined;
     const observedUsage = aggregateUsage(run);
     const observedResources = aggregateResources(run);
+    const facetLines = renderConsoleFacets(run, width, this.theme);
+    const projectionIssueLines = renderConsoleProjectionIssues(
+      run,
+      this.theme,
+    );
     const lines = [
       columns(
         `${statusGlyph(run.status, this.theme)} ${this.theme.bold(this.theme.fg("text", runTitle(run)))}`,
@@ -612,7 +649,27 @@ export class WorkflowConsoleComponent implements Component {
       ...coordinatorHealthLines(run, this.snapshot.observedAt, this.theme),
       ...(observedUsage ? [field("usage", usageSummary(observedUsage), this.theme)] : []),
       ...(observedResources ? [field("resources", observedResources, this.theme)] : []),
-      ...(current ? [field("current", operationLabel(current), this.theme)] : []),
+      ...(current ? [field(
+        "current",
+        `${operationLabel(current)}${
+          currentProgress ? ` · ${effectProgressSummary(currentProgress)}` : ""
+        }`,
+        this.theme,
+      )] : []),
+      ...(projectionIssueLines.length
+        ? [
+            "",
+            sectionHeading("Semantic integrity", this.theme),
+            ...projectionIssueLines,
+          ]
+        : []),
+      ...(facetLines.length
+        ? [
+            "",
+            sectionHeading("Semantics", this.theme),
+            ...facetLines,
+          ]
+        : []),
       "",
       sectionHeading("Execution", this.theme),
       ...run.operations.map(operation => renderOperation(operation, this.snapshot.observedAt, width, this.theme)),
@@ -620,6 +677,29 @@ export class WorkflowConsoleComponent implements Component {
         ? [this.theme.fg("dim", `  … ${run.operationOmittedCount} operations omitted`)]
         : []),
     ];
+
+    if (run.observability.effectProgress.length) {
+      lines.push("", sectionHeading("Live host effects", this.theme));
+      for (const progress of run.observability.effectProgress) {
+        const operation = run.operations.find(value =>
+          value.operationId === progress.operationId);
+        lines.push(columns(
+          `${statusGlyph("running", this.theme)} ${
+            this.theme.fg(
+              "text",
+              operation ? operationLabel(operation) : "Host effect",
+            )
+          }`,
+          this.theme.fg("dim", effectProgressSummary(progress)),
+          width,
+        ));
+        lines.push(field(
+          "updated",
+          formatAge(progress.updatedAt, this.snapshot.observedAt),
+          this.theme,
+        ));
+      }
+    }
 
     const liveAgents = run.observability.attempts.filter(attempt =>
       attempt.agent && ["running", "waiting"].includes(attempt.status));
@@ -1061,6 +1141,133 @@ export class WorkflowConsoleComponent implements Component {
 
 function sections(): WorkflowConsoleSection[] {
   return ["runs", "library", "attention"];
+}
+
+function renderConsoleFacets(
+  run: WorkflowRunProjection,
+  width: number,
+  theme: WorkflowConsoleTheme,
+): string[] {
+  const lines: string[] = [];
+  let remaining = CONSOLE_FACET_LINE_BUDGET
+    - (run.worklistFacetOmittedCount > 0 ? 1 : 0);
+  for (let index = 0; index < run.facets.length && remaining > 0; index++) {
+    const separator = lines.length > 0 ? 1 : 0;
+    if (separator && remaining > 1) {
+      lines.push("");
+      remaining--;
+    }
+    const facetsLeft = run.facets.length - index;
+    const share = Math.max(1, Math.floor(remaining / facetsLeft));
+    const rendered = renderWorkflowFacet(run.facets[index]!, {
+      width,
+      density: CONSOLE_FACET_DENSITY,
+      lineBudget: share,
+      theme,
+    });
+    lines.push(...rendered);
+    remaining -= rendered.length;
+  }
+  if (run.worklistFacetOmittedCount > 0) {
+    lines.push(theme.fg(
+      "dim",
+      `… ${run.worklistFacetOmittedCount} ${
+        run.worklistFacetOmittedCount === 1
+          ? "worklist"
+          : "worklists"
+      } omitted`,
+    ));
+  }
+  return lines;
+}
+
+function renderConsoleProjectionIssues(
+  run: WorkflowRunProjection,
+  theme: WorkflowConsoleTheme,
+): string[] {
+  const lines: string[] = [];
+  for (const issue of run.projectionIssues) {
+    if (lines.length > 0) lines.push("");
+    lines.push(
+      `${theme.fg("error", "×")} ${
+        theme.fg("error", workflowProjectionIssueHeadline(issue))
+      }`,
+      `  ${theme.fg("muted", clean(issue.summary, 1_024))}`,
+      field("code", clean(issue.code, 256), theme),
+    );
+    if (issue.operationId) {
+      lines.push(field(
+        "operation",
+        clean(issue.operationId, 512),
+        theme,
+      ));
+    }
+    if (issue.facetId) {
+      lines.push(field(
+        "facet",
+        clean(issue.facetId, 512),
+        theme,
+      ));
+    }
+  }
+  return lines;
+}
+
+function consoleDetailVersion(detail: RunDetailState): string {
+  switch (detail.state) {
+    case "idle":
+      return "idle";
+    case "loading":
+    case "error":
+      return [
+        detail.state,
+        detail.runId,
+        detail.revision,
+        detail.databaseVersion,
+      ].join(":");
+    case "ready":
+      return [
+        detail.state,
+        detail.projection.runId,
+        detail.projection.revision,
+        detail.projection.latestEventSequence,
+        detail.projection.observability.updateToken,
+        detail.databaseVersion,
+      ].join(":");
+  }
+}
+
+function sameConsoleRenderCacheKey(
+  left: WorkflowConsoleRenderCacheKey | undefined,
+  right: WorkflowConsoleRenderCacheKey,
+): boolean {
+  return Boolean(left
+    && left.width === right.width
+    && left.generation === right.generation
+    && left.detailVersion === right.detailVersion
+    && left.density === right.density
+    && left.lineBudget === right.lineBudget
+    && left.theme === right.theme);
+}
+
+function effectProgressSummary(
+  progress: WorkflowRunProjection[
+    "observability"
+  ]["effectProgress"][number],
+): string {
+  const counter = progress.current !== undefined
+    && progress.total !== undefined
+    ? `${progress.current}/${progress.total}`
+    : progress.current !== undefined
+      ? String(progress.current)
+      : progress.total !== undefined
+        ? `total ${progress.total}`
+        : undefined;
+  return [
+    progress.message ? clean(progress.message, 512) : undefined,
+    counter,
+  ].filter((value): value is string => Boolean(value)).join(" · ")
+    || "working";
 }
 
 function sectionLabel(section: WorkflowConsoleSection): string {

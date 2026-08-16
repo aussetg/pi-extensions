@@ -29,38 +29,38 @@ export function readWorkflowInspectorPage(
           }));
         return page(run.runId, run.revision, kind, rows, limit, entry => (entry as any).ordinal);
       }
-      case "presentations": {
-        const after = presentationCursor(cursor);
+      case "worklists": {
+        const after = worklistCursor(cursor);
         const rows: Array<ReturnType<typeof boundedEntry>> = [];
         let afterReached = after === undefined;
-        for (const group of database.listPresentationGroups()) {
-          const items = database.listPresentationItems(group.groupId);
+        for (const worklist of database.listWorklists()) {
+          const items = database.listWorklistItems(worklist.worklistId);
           const entries = items.length
             ? items
             : [{
-                groupId: group.groupId,
+                worklistId: worklist.worklistId,
                 ordinal: -1,
                 key: "",
                 label: "",
                 status: "skipped" as const,
-                updatedAt: group.updatedAt,
+                updatedAt: worklist.updatedAt,
               }];
           for (const item of entries) {
             if (!afterReached) {
-              if (group.groupId === after!.groupId
+              if (worklist.worklistId === after!.worklistId
                 && item.ordinal === after!.ordinal) {
                 afterReached = true;
               }
               continue;
             }
             rows.push(boundedEntry({
-              groupId: group.groupId,
-              sourceSite: group.sourceSite,
-              occurrence: group.occurrence,
-              title: group.title ?? null,
-              groupStatus: group.status,
-              settledCount: group.settledCount,
-              itemCount: group.itemCount,
+              worklistId: worklist.worklistId,
+              sourceSite: worklist.sourceSite,
+              occurrence: worklist.occurrence,
+              title: worklist.title ?? null,
+              worklistStatus: worklist.status,
+              settledCount: worklist.settledCount,
+              itemCount: worklist.itemCount,
               ordinal: item.ordinal,
               key: item.key,
               label: item.label,
@@ -73,10 +73,10 @@ export function readWorkflowInspectorPage(
           if (rows.length >= limit + 1) break;
         }
         if (!afterReached) {
-          throw new TypeError("Workflow presentation cursor is stale");
+          throw new TypeError("Workflow worklist cursor is stale");
         }
         return page(run.runId, run.revision, kind, rows, limit, entry => ({
-          groupId: (entry as any).groupId,
+          worklistId: (entry as any).worklistId,
           ordinal: (entry as any).ordinal,
         }));
       }
@@ -202,7 +202,7 @@ function boundedEntry<T>(entry: T): T | JsonObject {
   if (Buffer.byteLength(JSON.stringify(entry), "utf8") <= LIMITS.pageBytes / 2) return entry;
   const value = entry as Record<string, unknown>;
   return Object.fromEntries([
-    "sequence", "revision", "type", "operationId", "groupId", "ordinal",
+    "sequence", "revision", "type", "operationId", "worklistId", "ordinal",
     "attemptId", "candidateId", "measurementId",
     "experimentId", "resourceId", "digest", "kind", "status", "createdAt", "frozenAt", "at",
   ].flatMap(key => value[key] === undefined ? [] : [[key, value[key]]]).concat([["detailOmitted", true]])) as JsonObject;
@@ -248,17 +248,17 @@ function pairCursor<A extends string, B extends string>(
   return { [first]: value[first], [second]: value[second] } as Record<A | B, string>;
 }
 
-function presentationCursor(
+function worklistCursor(
   value: unknown,
-): { groupId: string; ordinal: number } | undefined {
+): { worklistId: string; ordinal: number } | undefined {
   if (value === undefined) return undefined;
-  if (!plainRecord(value) || typeof value.groupId !== "string"
+  if (!plainRecord(value) || typeof value.worklistId !== "string"
     || !Number.isSafeInteger(value.ordinal)
     || (value.ordinal as number) < -1) {
-    throw new TypeError("Invalid workflow presentation cursor");
+    throw new TypeError("Invalid workflow worklist cursor");
   }
   return {
-    groupId: value.groupId,
+    worklistId: value.worklistId,
     ordinal: value.ordinal as number,
   };
 }

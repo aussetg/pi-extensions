@@ -3,7 +3,7 @@ import { agent, schema as s, workflow } from "pi/workflows";
 
 const Angle = s.object({
   id: s.id(),
-  title: s.string({ minLength: 1, maxLength: 200 }),
+  title: s.string({ minLength: 1, maxLength: 192 }),
 });
 
 const Evidence = s.object({
@@ -68,6 +68,7 @@ export default workflow({
     const results = await flow.map(angles, async angle => ({
       angle,
       finding: await flow.agent(researchAngle, {
+        title: angle.title,
         prompt: [
           `Question: ${question}`,
           `Research angle: ${angle.title}`,
@@ -76,6 +77,7 @@ export default workflow({
       }),
     }), {
       key: angle => angle.id,
+      title: "Research angles",
       concurrency: 4,
       errors: "collect",
     });

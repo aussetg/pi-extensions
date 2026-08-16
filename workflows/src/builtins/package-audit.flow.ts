@@ -84,6 +84,7 @@ export default workflow({
 
     const analyses = await flow.map(packages, auditPackage, {
       key: pkg => pkg.id,
+      title: "Packages",
       concurrency: 4,
     });
 
