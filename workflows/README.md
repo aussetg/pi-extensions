@@ -30,8 +30,8 @@ built for one systemd/Btrfs Linux host and has no fallback execution paths.
 | `/goal OBJECTIVE` | Awaited alias for `/flow run builtin:goal`. |
 | `/execute-plan OBJECTIVE` | Awaited alias for `/flow run builtin:execute-plan`. |
 
-Six bundled definitions are model-exposed: `coding`, `execute-plan`, `goal`,
-`optimize`, `package-audit`, and `research`.
+Five bundled definitions are model-exposed: `execute-plan`, `goal`, `optimize`,
+`package-audit`, and `research`.
 
 ## Requirements
 
@@ -147,7 +147,7 @@ attestation, and starts the two fixed system sockets.
 
 By default, each agent profile uses Pi's currently selected model and thinking
 level. Pin profile-specific routes in
-`~/.pi/agent/workflow-routes.json`:
+`~/.pi/agent/workflow/routes.json`:
 
 ```json
 {
@@ -168,9 +168,103 @@ The model must be an exact `provider/model` identifier in Pi's current model
 registry. Valid thinking levels are `off`, `minimal`, `low`, `medium`, `high`,
 `xhigh`, and `max`. Unspecified profiles retain the current-model default.
 
-Agent workers can use Pi's `auth.json` and `models.json`, plus the bounded
-provider environment variables forwarded by the coordinator. Mediated Kagi
-tools read `PI_WORKFLOW_KAGI_API_KEY`, falling back to `KAGI_API_KEY`.
+The coordinator may resolve Pi's `auth.json`, `models.json`, and bounded
+provider environment while preparing an invocation. An agent worker does not
+read those files or inherit API-key environment variables. After protocol
+authentication, it receives only the pinned provider credential in memory
+and credential-blind model metadata from the sealed capsule. Kagi access is
+coordinator-mediated.
+
+### Storage and host paths
+
+Workflow storage is split by authority and filesystem function.
+`~/.pi/agent/workflow/` contains definitions and logical run state, but it is
+not a complete inventory of files created by the extension.
+
+#### Definitions and logical state
+
+```text
+~/.pi/agent/workflow/
+├── *.flow.ts       user workflow definitions
+├── registry.json   user definition exposure policy
+├── routes.json     profile-to-model routes
+├── drafts/
+├── inbox/
+├── locks/
+├── projects/
+├── runs/
+└── schedules/
+```
+
+Trusted project definitions and profiles remain under `<project>/.pi/`.
+Schedules also project reviewed service and timer units into
+`$XDG_CONFIG_HOME/systemd/user/`, or `~/.config/systemd/user/` when
+`XDG_CONFIG_HOME` is unset.
+
+#### Physical Btrfs workspace stores
+
+A run with project-workspace authority lazily creates or reuses one physical
+store on every participating Btrfs mount:
+
+```text
+<Btrfs mount root>/.pi-workflow-store/
+└── runs/
+    └── flow_<32 lowercase hex>/
+        ├── trees/       primary Q/W/S/replay/P/C/F subvolumes
+        └── auxiliary/
+            └── <semantic-path hash>/
+                ├── trees/
+                └── receipts/
+```
+
+For example, a project below the `/home` mount uses
+`/home/.pi-workflow-store`. A project on a dedicated
+`/home/aussetg/Projects` mount uses
+`/home/aussetg/Projects/.pi-workflow-store`. Declared auxiliary roots on
+other participating mounts cause the same fixed store to be created there.
+
+The physical broker creates each store as a root-owned, writable nested Btrfs
+subvolume with mode `0711`. This placement is deliberate:
+
+- snapshots can be created on the same filesystem without walking project
+  files;
+- an ancestor snapshot contains only the nested store boundary, not other
+  workflow snapshots;
+- workers receive only the admitted project prefix and cannot list or control
+  the store; and
+- callers cannot select the store path or name.
+
+Read-only workflows can create a physical store because their agents still
+need isolated project snapshots. They skip proposal verification and retire
+mutable workspace authority at terminal settlement, but successful runs can
+retain immutable replay checkpoints until `/flow delete RUN`. Deletion
+retires that run's objects and quota authority, not the shared
+`.pi-workflow-store` subvolume.
+
+Do not modify these stores or remove them with ordinary `rm`. Their contents
+include nested Btrfs subvolumes and root-owned recovery authority. Use
+`/flow delete RUN` for run lifecycle management. A complete store teardown is
+an administrative operation that requires all affected runs and workflow
+services to be inactive.
+
+#### Installed boundary and transient runtime
+
+The reviewed root-side installation and active services also use paths
+outside the Pi directory:
+
+| Path | Purpose | Lifetime |
+| --- | --- | --- |
+| `/usr/lib/pi-workflows/` | Sealed releases and fixed native launchers. | Installation; old unreferenced releases are bounded and retired by later installations. |
+| `/etc/pi-workflows/` | Sealed release attestation and launch environment. | Installation. |
+| `/var/lib/pi-workflows/bindings/` | Root-owned run bindings, source receipts, cleanup intents, and terminal evidence. | Per run; retired by verified cleanup and deletion. |
+| `/var/cache/pi-workflows/node/` | Release-specific Node compile cache. | Installation cache. |
+| `/etc/systemd/system/pi-workflow-*` | Fixed privileged services and sockets. | Installation. |
+| `/workspace`, `/evidence`, `/outputs`, `/runtime`, `/state` | Fixed host mount targets used by transient services. | Created at installation; expected to be unmounted when inactive. |
+| `/run/pi-workflows/`, `/run/pi-workflow*`, and workflow paths below `/run/user/1000/` | Broker sockets, authenticated agent socket, temporary views, and cleanup roots. | Runtime only; reconciled or removed when services and runs stop. |
+
+See [WORKSPACE.md](WORKSPACE.md#physical-store-placement) for snapshot
+placement and retention, and [ORCHESTRATION.md](ORCHESTRATION.md) for the
+service boundary.
 
 ## Quick start
 
@@ -187,7 +281,6 @@ Other common launches:
 ```text
 /goal Find and explain the root cause of the flaky test
 /execute-plan Implement the accepted parser cleanup and run the relevant checks
-/flow run builtin:coding --args '{"objective":"Add coverage for empty input"}'
 /flow run builtin:package-audit --args '{"packages":[{"id":"core","path":"packages/core"}]}'
 ```
 
@@ -203,7 +296,7 @@ IDs such as `builtin:research` in scripts and durable instructions.
 - **Background** (`--async`) returns after launch and posts one completion
   notification to the launching Pi session. It is available only in TUI and
   RPC modes.
-- Closing or reloading Pi removes presentation polling only. It does not stop
+- Closing or reloading Pi removes UI polling only. It does not stop
   systemd-owned runs.
 
 `RUN` may be a full ID or an unambiguous hexadecimal prefix of at least four
@@ -294,8 +387,8 @@ Scheduled attention is projected into a project-scoped inbox:
 Inbox disposition does not alter the underlying run or schedule evidence.
 The inbox never injects a message into an LLM turn.
 
-See [ORCHESTRATION.md](ORCHESTRATION.md#scheduling) for authority, recovery,
-timer, and user-manager behavior.
+See [ORCHESTRATION.md](ORCHESTRATION.md) for systemd ownership and durable
+execution behavior.
 
 ## Bundled workflows
 
@@ -303,14 +396,18 @@ timer, and user-manager behavior.
 | --- | --- | --- |
 | `builtin:research` | `question`; optional keyed `angles` | Researches independent angles, synthesizes, challenges, and revises. Read-only. |
 | `builtin:package-audit` | One to twelve `{ id, path }` packages | Inventories packages concurrently and produces risks, test plans, and portfolio priorities. Read-only. |
-| `builtin:coding` | `objective` | Produces one durable proposal, projects every non-protected change, verifies clean immutable state, and applies without overwriting conflicts. |
 | `builtin:goal` | `objective` | Pursues one objective through bounded handoffs, corrections, and automatic settlement. |
 | `builtin:execute-plan` | `objective` | Creates a stable plan, executes it in one workspace, and settles the resulting proposal. |
 | `builtin:optimize` | Objective, write paths, evaluator, metrics; optional sampling and iteration limit | Performs bounded optimization and retains the accepted best proposal. |
 
-Use `/flow explain ID` for the exact schema. The four mutation built-ins
-require a discoverable `builtin:coding` verification profile. The two
-read-only built-ins discard their private workspaces without verification.
+The retained `coding` source is under `src/builtins/disabled/`; registry
+discovery does not list or run it.
+
+Use `/flow explain ID` for the exact schema. The three mutation built-ins
+require the discoverable `builtin:coding` verification profile. Any reviewed
+`user:` or trusted `project:` definition with `access: "write"` receives the
+same automatic settlement authority. The two read-only built-ins discard
+their private workspaces without verification.
 There are no bundled measurement profiles; `builtin:optimize` requires an
 exact trusted profile supplied in its input.
 
@@ -321,7 +418,7 @@ Definitions come from three namespaces:
 | Namespace | Directory | Trust |
 | --- | --- | --- |
 | `builtin` | `src/builtins/*.flow.ts` | Shipped with the extension. |
-| `user` | `~/.pi/agent/workflows/*.flow.ts` | Available to all projects. |
+| `user` | `~/.pi/agent/workflow/*.flow.ts` | Available to all projects. |
 | `project` | `<project>/.pi/workflows/*.flow.ts` | Available only after project trust. |
 
 Installed identity is `namespace:filename`, not authored metadata. Names must
@@ -404,9 +501,11 @@ The schema facade provides `string`, `number`, `integer`, `boolean`, `literal`,
 
 ### Descriptors and effects
 
-`agent({...})` fixes a trusted profile, output schema, `snapshot` or
-`proposal` workspace authority, `none` or mediated `research` network
-authority, and optional reviewed instructions.
+`agent({...})` fixes a trusted profile, output schema, `read` or `write`
+workspace access, `none` or mediated `research` network authority, and
+optional reviewed instructions. Static review derives private workspace
+authority from project access and automatic settlement authority from
+`access: "write"`; workflow identity does not grant either capability.
 
 `command({...})` fixes a command profile, output mode, read-only or temporary
 effect, failure policy, and title. Runtime arguments replace complete reviewed
@@ -444,7 +543,7 @@ Agent profiles can only narrow this tool vocabulary:
 ```text
 read grep find ls
 edit write delete_file workspace_command
-web_search web_fetch
+web_search
 ```
 
 The actual catalog is the intersection of profile policy, descriptor
@@ -453,7 +552,7 @@ workspace/network authority, and the executor's fixed schemas.
 
 ## Draft review and promotion
 
-Draft revisions live under `~/.pi/agent/workflow-drafts`. User drafts are
+Draft revisions live under `~/.pi/agent/workflow/drafts`. User drafts are
 global; project drafts require project trust and bind the canonical project.
 
 The model can create, validate, and compare-and-swap replace inert drafts:
@@ -494,8 +593,24 @@ completed operation checkpoint IDs.
 
 The selected checkpoint is the last completed operation eligible for reuse.
 A branch-lane checkpoint cannot be selected by itself. Selecting a completed
-structural operation binds its fork checkpoint and every successful lane's
-terminal checkpoint as one closed boundary.
+structural operation binds its fork checkpoint and every terminal lane's
+checkpoint, terminal key, and outcome as one closed boundary. Collected
+failed lanes bind observational state;
+their terminal failed call may be replayed only inside that closed join.
+
+Every completed agent has one canonical `boundary.json`. It binds the exact
+instruction and invocation, typed result, handoff, transcript, retained
+activity and tool receipts, resource observations, published artifacts,
+private notes, causal input index, and physical checkpoint. The durable
+handoff stores this boundary hash.
+
+Downstream agents receive each visible boundary below
+`/evidence/incoming/…`. Artifact bodies are materialized under `artifacts/`;
+the transcript, tools, resources, activities, notes, result, handoff, and
+producer boundary remain separate from `/workspace`. The causal
+`/evidence/index.json` binds every incoming boundary hash and joined
+checkpoint hash. Evidence is mounted read-only and never enters proposal
+projection.
 
 Replay is exact and prefix-only. The runtime remints every source checkpoint
 as target-owned Btrfs authority, imports agent attempts, handoffs, evidence,

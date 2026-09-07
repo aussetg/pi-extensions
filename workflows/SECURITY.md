@@ -39,7 +39,10 @@ storage-v1 flow_<32 lowercase hex>
 delete-v1 flow_<32 lowercase hex>
 ```
 
-`launch-v1` starts an admitted proposal-native coordinator. `storage-v1`
+`launch-v1` starts a coordinator whose reviewed capabilities require a
+private project workspace. Read agents receive workspace authority; write
+agents additionally receive automatic settlement authority. Workflow names
+and namespaces do not grant either authority. `storage-v1`
 probes existing quota support and creates an ordinary run's immutable launch
 snapshot before its user coordinator starts. When traditional qgroups are
 already enabled, root also creates and binds the run quota. It never enables
@@ -52,16 +55,21 @@ record a root-owned cleanup intent, retire their complete discovered object
 closure, and remove run qgroups before deletion. The user-side deletion
 challenge and replay-reference check still apply. The caller cannot add
 fields.
-Root reconstructs all paths and policy from sealed release data, durable run
-authority, and fixed host configuration.
+Root reconstructs all paths and policy from sealed release data, the exact
+invocation snapshot, durable run authority, and fixed host configuration.
+For built-ins, it also requires the matching sealed release review. For
+`user:` and trusted `project:` definitions, it repeats the bounded static
+source review and binds the resulting capability set and snapshot hash before
+source capture.
 
 SQLite records quota observations at admission, mutation, checkpoint,
 exhaustion, and cleanup. Exhaustion is monotonic. Physical retirement records
 member retirement before a qgroup can reach `removed`; interrupted removal
 resumes from `cleanup-pending`.
 
-Root performs structural operations only:
+Root performs only fixed review and structural operations:
 
+- bounded static workflow source review and authority binding;
 - source capture;
 - workspace derivation;
 - read-only snapshots;
@@ -71,7 +79,9 @@ Root performs structural operations only:
 - rollback and retirement; and
 - systemd service control.
 
-Root never evaluates workflow TypeScript or model-selected shell commands.
+Root never invokes workflow `run()` code or model-selected shell commands.
+Static review parses workflow source as data; semantic execution later occurs
+as the unprivileged storage identity.
 
 ## Agent isolation
 
@@ -85,6 +95,16 @@ Agent services:
 - receive only fixed `/workspace`, `/evidence`, and `/outputs` mounts;
 - cannot access Btrfs or mount control interfaces; and
 - run with normal JIT support.
+
+The worker can write only `/evidence/current/notes` inside the evidence
+plane. After the service is quiescent, the coordinator materializes and
+hashes the transcript, durable tool receipts, activities, resource
+observations, output, handoff, artifacts, notes, and checkpoint into one
+canonical boundary. Later workers receive verified copies and immutable
+checkpoint mounts. Joined lane mounts bind the lane terminal key and success,
+failure, or cancellation outcome; failed lane state remains observational.
+The handoff row commits the boundary hash before semantic agent completion
+can advance.
 
 `MemoryDenyWriteExecute=yes` remains appropriate for narrow non-JIT inventory
 and publisher helpers. It is intentionally absent from coding agent services.
@@ -135,8 +155,18 @@ the host Pi directory or release/package roots.
 
 ## Filesystem authority
 
-Only W is writable project state. Q, checkpoints, P, C, F, and incoming
-evidence workspaces are immutable.
+Only W is writable project state visible to an agent. Q, checkpoints, P, F,
+and incoming evidence workspaces are immutable. C is a temporary host-owned
+writable projection used to construct and verify immutable F; agents never
+receive it.
+
+Physical objects are stored outside the user workflow-state directory. The
+broker derives the fixed `<Btrfs mount root>/.pi-workflow-store` path for each
+participating filesystem and creates it as a root-owned nested subvolume with
+mode `0711`. The caller cannot choose this path. Project snapshots contain
+only the nested-subvolume boundary, while worker mount namespaces omit the
+store entirely. Run cleanup can retire children, but the shared store remains
+reserved for reuse.
 
 Btrfs operations validate filesystem UUID, metadata UUID, subvolume UUID,
 parent UUID, read-only state, device/inode custody, deterministic object name,

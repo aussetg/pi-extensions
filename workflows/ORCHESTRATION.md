@@ -137,9 +137,10 @@ continues.
 Cross-run replay requires a completed source run and one caller-selected
 root-scope checkpoint. Admission resolves it to a closed successful semantic
 prefix. A selected structural checkpoint also closes over its fork, child
-scopes, successful lane calls,
-terminal lane checkpoints, and join evidence. A lane checkpoint cannot be
-selected independently.
+scopes, successful lane calls, any collected terminal failed call, every
+terminal lane checkpoint, and outcome-bearing join evidence. Failed and
+cancelled lane checkpoints are observational and never become continuation
+state. A lane checkpoint cannot be selected independently.
 
 For every operation in that prefix, replay:
 
@@ -196,15 +197,15 @@ An empty proposal is accepted only when immutable Q and P inventory is empty.
 
 ## Built-ins
 
-- `coding`: one implementation pass.
 - `execute-plan`: bounded planning, sequential execution, and replanning.
 - `goal`: bounded worker/reviewer correction loops.
 - `optimize`: measured checkpoint experiments with exact restoration.
 - `research`: bounded parallel research followed by synthesis.
 - `package-audit`: bounded package lanes followed by synthesis.
 
-All built-ins use the same workspace, checkpoint, handoff, evidence, and
-automatic settlement rules.
+The retained `coding` source is disabled and is not discovered or callable.
+All enabled built-ins use the same workspace, checkpoint, handoff, evidence,
+and automatic settlement rules.
 
 ## Admission
 
