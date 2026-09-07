@@ -4,9 +4,8 @@ Requires Pi 0.82.0 or newer.
 
 One Pi extension for rich model-facing tools and richer built-in tool rendering:
 
-- model-aware tool profiles: OpenAI-family models get `bash` / `apply_patch` / `view_image`, while other families keep Pi's native tools.
+- model-aware tool profiles: OpenAI-family models, including open-ended numbered GPT releases such as `gpt-6`, get the Codex-style `bash` / `apply_patch` / `view_image` profile, while other families keep Pi's native tools.
 - `web_search`: searches the web through Kagi Search, with result workflows, lenses, filters, personalizations, pagination, and optional inline extraction.
-- `web_fetch`: extracts markdown from up to ten web pages through Kagi Extract.
 - `read_image`: delegates image analysis to a vision-capable model when the active model cannot see images.
 - `apply_patch`: grammar-constrained patch-envelope edits on capable OpenAI models, with a JSON
   function-tool fallback elsewhere and Pierre diff previews. Historical calls are normalized during
@@ -15,7 +14,7 @@ One Pi extension for rich model-facing tools and richer built-in tool rendering:
 - `write`: Pierre create/update diff preview.
 - `edit`: Pierre diff preview from the built-in numbered diff.
 - `write` / `edit` / `apply_patch`: renders `code-feedback` directly on the settled edit surface beneath the preview.
-- `bash`: uses provenance-aware shell analysis to render exact supported file and environment reads, lists, path-stream filters, searches, source ranges, result limits, literal printed section headings, narrow directory-qualified `wc` wildcards, and nested `&&` / `||` exit-status branches as `Exploring` / `Explored`; `cd` and `pwd` only provide path context and do not add tree rows.
+- `bash`: uses provenance-aware shell analysis to render exact supported file and environment reads, lists, path-stream filters, searches, source ranges, result limits, literal printed section headings, narrow directory-qualified `wc` and `ls` wildcard operands, and nested `&&` / `||` exit-status branches as `Exploring` / `Explored`; `cd` and `pwd` only provide path context and do not add tree rows.
 - `bash`: visually coalesces adjacent exploratory bash calls into one UI block, including resumed session history, without changing stored tool history or model context.
 - `bash`: captures TTY colors for the live UI through a PTY, then strips ANSI/PTY artifacts from tool results and full-output logs before they can reach model context.
 - `bash`: squashes binary-looking output lines and visualizes terminal control characters instead of letting them leak into the TUI/model context.

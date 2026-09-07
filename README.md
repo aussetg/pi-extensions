@@ -19,11 +19,9 @@ Every top-level extension is a directory with an `index.ts` entry point:
 | `code-feedback` | LSP diagnostics and automatic formatter feedback |
 | `helpers` | Runtime profiling and small TUI fixes |
 | `latex-fonts` | Font styling (`\mathbf`, `\mathcal`, …) layered on the built-in LaTeX renderer |
-| `wolfram-sessions` | Session-scoped Wolfram/Mathematica kernels |
 | `rich-tools` | Rich tool rendering, web tools, patching, and image support |
-| `system-context` | Linux system context injected into the model prompt |
 | `wayland-surface` | Wayland surface sharing and screenshots |
-| `workflows` | Deterministic multi-agent workflows |
+| `workflows` | Durable named workflows with isolated agents and exact apply approval |
 
 ----
 
