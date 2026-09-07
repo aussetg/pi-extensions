@@ -2,6 +2,63 @@
 
 Requires Pi 0.82.0 or newer.
 
+The native patch tool delegates to a [shared managed edit operation](PATCH-BRIDGE.md).
+When `code-feedback` is loaded, before/final snapshots and formatting share the
+patch mutation window. Bounded, stale-checked diagnostics run after its queues release.
+The local CLI bridge is enabled by default on the tested
+Pi 0.85.1 / embedded Bun runtime. It grants trusted local Bash descendants Pi's
+patch authority; it is **not** a sandbox-preserving boundary. The temporary
+`apply_patch` executable accepts one patch argument or stdin and waits for the same
+managed operation, including formatter settlement. Bash renders saved child diffs
+and feedback as one native-style `apply_patch via bash` view per Bash invocation,
+including on failure. Shell output remains separate. Independent
+started/settled session records retain bounded before-to-final evidence; an
+interrupted start is shown as an unknown outcome, never automatically retried.
+See [authority, limits, and usage](PATCH-BRIDGE.md#stage-4-local-executable).
+See [persistent rendering and validation](PATCH-BRIDGE.md#stage-5-persistent-child-operation-rendering).
+
+## Choosing a patch route
+
+- Prefer the **native `apply_patch` tool** for directly authored patches.
+- Use the **`apply_patch` executable inside managed Bash** for patches generated
+  by Python, scripts, or pipelines. Both routes use the same edit pipeline.
+- The executable accepts one patch argument or stdin. Python can use
+  `subprocess.run(["apply_patch"], input=patch, text=True, check=True)`.
+  Paths resolve from the client's actual cwd, including a subprocess-specific cwd.
+- A zero CLI exit means the mutation was fully applied, not that formatting,
+  diagnostics, or subsequent tests succeeded. Formatting has settled before the
+  CLI returns; inspect the separate feedback statuses. Existing feedback scope
+  still applies: files outside the session project root or in excluded directories
+  are not automatically formatted just because a patch changed them.
+
+The bridge requires project trust and an active native patch tool.
+Use `pi --no-patch-bridge` to disable it; `--patch-bridge` remains accepted but
+is no longer necessary. The opt-out wins if both flags are supplied.
+It is session-local, not a global installation. Abort, timeout, parent
+completion, and reload revoke admission and drain accepted work before parent
+finalization. A background descendant cannot submit after its parent completes.
+A lost reply may follow a committed edit: inspect receipts and files, **do not
+automatically retry or fall back to standalone writes**.
+
+Bridge operations do **not** dispatch arbitrary extensions' native
+`tool_call`/`tool_result` hooks. Disable the bridge if a safety policy depends
+on those hooks. Do not forward bridge environment variables or its launcher PATH
+to workers, remote processes, containers, or sandboxes. This is trusted local
+coordination, not sandbox confinement, crash atomicity, or protection from other
+filesystem writers.
+
+Run the complete patch acceptance suite with:
+
+```fish
+npm --prefix rich-tools run test:patch-acceptance
+```
+
+See the [stage-6 evidence and limits](PATCH-BRIDGE.md#stage-6-acceptance-validation).
+Production extension changes require `/reload`; the integration tests start
+fresh isolated Pi processes and therefore test the files on disk immediately.
+
+## Tools and rendering
+
 One Pi extension for rich model-facing tools and richer built-in tool rendering:
 
 - model-aware tool profiles: OpenAI-family models, including open-ended numbered GPT releases such as `gpt-6`, get the Codex-style `bash` / `apply_patch` / `view_image` profile, while other families keep Pi's native tools.

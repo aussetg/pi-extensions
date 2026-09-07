@@ -38,7 +38,8 @@ export function registerToolProfileTools(pi: ExtensionAPI): void {
 
     if (activeTools.has("apply_patch")) {
       lines.push(
-        "- Use apply_patch for file edits.",
+        "- Prefer the native apply_patch tool for directly authored file edits.",
+        "- Use the apply_patch executable for programmatically generated patches only when bash advertises the managed bridge; both routes share the same edit pipeline.",
         "- Send one complete patch beginning with *** Begin Patch, containing one or more *** Add/Update/Delete File sections, and ending with *** End Patch.",
         "- In *** Add File sections, prefix every content line with '+'.",
         "- In *** Update File sections, use @@ hunks whose lines begin with space, '+', or '-'.",

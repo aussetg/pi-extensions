@@ -23,6 +23,7 @@ import {
   rememberBashAnsiOutput,
   rememberToolExecutionEnd,
   rememberToolExecutionStart,
+  markBashPatchOperations,
   renderBashCall,
   renderBashResult,
   restoreBashCoalescingGroupsFromMessages,
@@ -50,6 +51,8 @@ import {
   contextShellText,
 } from "./shell-full-output.ts";
 import { isRecord, type ShellContextLike, type ThemeLike, type ToolResultLike } from "./util.ts";
+import { registerPatchBridge } from "../patch-bridge/extension.ts";
+import { hasPatchChildren } from "../patch-bridge/records.ts";
 
 type RenderOptions = { expanded: boolean; isPartial: boolean };
 const DEFAULT_BASH = "/bin/bash";
@@ -64,10 +67,10 @@ export function registerRichToolRenderers(pi: ExtensionAPI): void {
 
 function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
   const cwd = process.cwd();
+  const patchBridge = registerPatchBridge(pi);
 
-  // Spread Pi's own definitions first. Bash execution only fills an omitted
-  // timeout before delegating; prepareArguments, prompt metadata, and
-  // executionMode stay exactly as Pi defines them.
+  // Preserve Pi's preparation/execution metadata. The optional local patch
+  // bridge wraps this existing shell backend, including PTY and timeout policy.
 
   const bash = createBashTool(cwd, {
     spawnHook(context: BashSpawnContextLike): BashSpawnContextLike {
@@ -75,7 +78,7 @@ function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
       return {
         ...context,
         command: useColorPty ? colorPtyCommand(context.command) : bashShellCommand(context.command),
-        env: useColorPty ? colorShellEnv(context.env) : plainShellEnv(context.env),
+        env: patchBridge.environment(useColorPty ? colorShellEnv(context.env) : plainShellEnv(context.env)),
       };
     },
   }) as DelegatingToolDefinition;
@@ -88,16 +91,16 @@ function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
     async execute(toolCallId: unknown, params: unknown, ...rest: unknown[]) {
       const prepared = await prepareBashExecution(
         params,
-        cwd,
+        contextCwd(rest[2]) ?? cwd,
         asAbortSignal(rest[0]),
       );
-      return preparedBashExecution.run(prepared, () =>
-        executeBash.call(
-          bash,
-          toolCallId,
-          withDefaultBashTimeout(params),
-          ...rest,
-        )
+      return patchBridge.run(
+        toolCallId as string, withDefaultBashTimeout(params), asAbortSignal(rest[0]),
+        rest[1] as Parameters<typeof patchBridge.run>[3],
+        rest[2] as Parameters<typeof patchBridge.run>[4],
+        async (signal, update) => preparedBashExecution.run(prepared, () =>
+          executeBash.call(bash, toolCallId, withDefaultBashTimeout(params), signal, update, ...rest.slice(2)),
+        ),
       );
     },
     renderShell: "self",
@@ -198,13 +201,14 @@ function registerBashAnsiSanitizer(pi: ExtensionAPI): void {
 }
 
 function registerBashCoalescing(pi: ExtensionAPI): void {
-  pi.on?.("session_start", (_event: unknown, ctx: unknown) => {
+  const restore = (_event: unknown, ctx: unknown) => {
     clearBashCoalescingState();
     return restoreBashCoalescingGroupsFromMessages(
       sessionMessages(ctx),
       contextCwd(ctx),
     );
-  });
+  };
+  for (const event of ["session_start", "session_tree", "session_compact"] as const) pi.on?.(event, restore);
 
   pi.on?.("agent_start", () => {
     startBashCoalescingRun();
@@ -251,6 +255,11 @@ function registerBashCoalescing(pi: ExtensionAPI): void {
   pi.on?.("tool_execution_end", (event: unknown) => {
     if (!isToolExecutionEndEvent(event)) return;
     rememberToolExecutionEnd(event.toolName, event.toolCallId, event.isError === true);
+  });
+  pi.on?.("tool_execution_update", (event: unknown) => {
+    if (!isRecord(event) || event.toolName !== "bash" || typeof event.toolCallId !== "string" ||
+      !isRecord(event.partialResult)) return;
+    if (hasPatchChildren(event.partialResult.details)) markBashPatchOperations(event.toolCallId);
   });
 }
 

@@ -1,4 +1,6 @@
 import path from "node:path";
+import { hasPatchChildren } from "../patch-bridge/records.ts";
+import { renderPatchChildren } from "../patch-bridge/render.ts";
 import { DEFAULT_MAX_BYTES, formatSize, keyHint } from "@earendil-works/pi-coding-agent";
 import {
   sliceByColumn,
@@ -130,6 +132,7 @@ type BashCallRecord = {
   startedAt?: number;
   endedAt?: number;
   durationMs?: number;
+  hasPatchOperations?: boolean;
 };
 
 type BashCallGroup = {
@@ -317,6 +320,7 @@ function restorePreparedBashCoalescingGroupsFromMessages(
         record.isError ||= message.isError === true;
         const durationMs = bashDurationMs(message.details);
         if (durationMs !== undefined) record.durationMs = durationMs;
+        if (hasPatchChildren(message.details)) markBashPatchOperations(message.toolCallId);
       }
     }
   }
@@ -416,6 +420,19 @@ export function rememberToolExecutionEnd(toolName: string, toolCallId: string, i
   group?.invalidate?.();
 }
 
+/** Break an exploratory group as soon as a real child edit is observed. */
+export function markBashPatchOperations(toolCallId: string): boolean {
+  const record = bashCallRecordById.get(toolCallId);
+  if (!record || record.hasPatchOperations) return false;
+  record.hasPatchOperations = true;
+  record.summarizable = false;
+  record.coalescible = false;
+  if (record.groupId) removeBashRecordFromGroup(toolCallId, bashCallGroupById.get(record.groupId));
+  record.groupId = undefined;
+  closeActiveBashGroup();
+  return true;
+}
+
 export function withRecordedBashDuration(toolCallId: string, details: unknown): unknown {
   const record = bashCallRecordById.get(toolCallId);
   if (!record || record.startedAt === undefined) return details;
@@ -429,6 +446,7 @@ export function withRecordedBashDuration(toolCallId: string, details: unknown): 
 }
 
 export function renderBashCall(args: unknown, theme: ThemeLike, context?: ShellContextLike): Component {
+  if (context?.hasPatchOperations && context.toolCallId) markBashPatchOperations(context.toolCallId);
   if (shouldDelayBashCallRendering(args, context)) {
     // Once a streamed command has produced a stable exploratory summary, keep
     // that frame while the next quote, pipe, or subcommand is incomplete.
@@ -455,7 +473,9 @@ export function renderBashResult(
   theme: ThemeLike,
   context?: ShellContextLike,
 ): Component {
-  if (shouldSuppressBashOutput(context)) return EMPTY_COMPONENT;
+  const hasChildren = hasPatchChildren(result.details);
+  if (hasChildren && context?.toolCallId && markBashPatchOperations(context.toolCallId)) context.invalidate?.();
+  if (!hasChildren && shouldSuppressBashOutput(context)) return EMPTY_COMPONENT;
 
   const component = context?.lastComponent instanceof BashResultComponent
     ? context.lastComponent
@@ -471,6 +491,7 @@ class BashResultComponent implements Component {
   private context: ShellContextLike | undefined;
   private cachedWidth: number | undefined;
   private cachedLines: string[] | undefined;
+  private children: Component | undefined;
 
   update(
     result: ToolResultLike,
@@ -482,6 +503,9 @@ class BashResultComponent implements Component {
     this.options = options;
     this.theme = theme;
     this.context = context;
+    this.children = hasPatchChildren(result.details)
+      ? renderPatchChildren(result.details, options.expanded, theme, { ...context, isPartial: options.isPartial })
+      : undefined;
     this.clearRenderCache();
   }
 
@@ -495,7 +519,7 @@ class BashResultComponent implements Component {
     );
     const output = stripPiBashTruncationFooterForDisplay(rawOutput, this.result.details).trim();
     const warning = bashTruncationNotice(this.result.details, this.theme);
-    if (!output && !warning) return this.rememberRender(safeWidth, []);
+    if (!output && !warning) return this.rememberRender(safeWidth, this.children?.render(safeWidth) ?? []);
 
     const contentWidth = Math.max(1, safeWidth - 2);
     const color = isToolError(this.result, this.context) ? "error" : "toolOutput";
@@ -508,23 +532,25 @@ class BashResultComponent implements Component {
       bodyLines.push(warning);
     }
 
-    if (bodyLines.length === 0) return this.rememberRender(safeWidth, []);
+    if (bodyLines.length === 0) return this.rememberRender(safeWidth, this.children?.render(safeWidth) ?? []);
 
     const background = toolBackground(this.theme, this.context);
     return this.rememberRender(safeWidth, [
       ...new Text(bodyLines.join("\n"), 1, 0, background).render(safeWidth),
       backgroundBlankLine(safeWidth, background),
+      ...(this.children?.render(safeWidth) ?? []),
     ]);
   }
 
   invalidate(): void {
     this.clearRenderCache();
+    this.children?.invalidate();
   }
 
   private rememberRender(width: number, lines: string[]): string[] {
     this.cachedWidth = width;
-    this.cachedLines = lines;
-    return lines;
+    this.cachedLines = lines.map((line) => truncateToWidth(line, width, ""));
+    return this.cachedLines;
   }
 
   private clearRenderCache(): void {
@@ -1145,12 +1171,13 @@ function summarizeBashArgs(
   const command = bashCommandArg(args);
   const analysisCwd = path.resolve(cwd ?? process.cwd());
   const analysis = analyzedBashCommand(command, toolCallId, analysisCwd);
+  const hasPatchOperations = toolCallId && bashCallRecordById.get(toolCallId)?.hasPatchOperations;
   return {
     command,
     analysis,
     analysisCwd,
-    summarizable: canSummarizeShellAnalysis(analysis),
-    coalescible: canCoalesceShellAnalysis(analysis),
+    summarizable: !hasPatchOperations && canSummarizeShellAnalysis(analysis),
+    coalescible: !hasPatchOperations && canCoalesceShellAnalysis(analysis),
   };
 }
 
@@ -1181,8 +1208,8 @@ function refreshBashRecordAnalysis(
     env: process.env,
   }) ?? conservativeShellAnalysis(record.command);
   record.analysisCwd = analysisCwd;
-  record.summarizable = canSummarizeShellAnalysis(record.analysis);
-  record.coalescible = canCoalesceShellAnalysis(record.analysis);
+  record.summarizable = !record.hasPatchOperations && canSummarizeShellAnalysis(record.analysis);
+  record.coalescible = !record.hasPatchOperations && canCoalesceShellAnalysis(record.analysis);
 }
 
 function createBashCallGroup(leaderId: string, generation: number): BashCallGroup {
@@ -1221,6 +1248,7 @@ function upsertBashCallRecord(
     startedAt: previous?.startedAt,
     endedAt: previous?.endedAt,
     durationMs: previous?.durationMs,
+    hasPatchOperations: previous?.hasPatchOperations,
   };
   bashCallRecordById.set(toolCallId, record);
   return record;

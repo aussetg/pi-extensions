@@ -30,6 +30,7 @@ useSynchronousShellAnalysisForTests();
 const { registerRichToolRenderers } = await import("../src/rich-tools/extension.ts");
 const { clearBashCoalescingState } = await import("../src/rich-tools/bash-render.ts");
 const { registerViewImageTool } = await import("../src/view-image-tool.ts");
+const { registerToolProfileTools } = await import("../src/tool-profiles.ts");
 const tui = await import(actualTui);
 const actualCodingAgent = await import(
   "../../workflows/node_modules/@earendil-works/pi-coding-agent/dist/index.js"
@@ -37,6 +38,31 @@ const actualCodingAgent = await import(
 
 const ONE_PIXEL_PNG =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+test("OpenAI guidance distinguishes native edits from the optional generated-patch executable", async () => {
+  const key = "__piRichToolsToolProfilePolicyState";
+  const previous = globalThis[key];
+  delete globalThis[key];
+  try {
+    let active = ["read", "edit", "bash"];
+    const hooks = new Map();
+    registerToolProfileTools({
+      on(name, handler) { hooks.set(name, [...(hooks.get(name) ?? []), handler]); },
+      registerTool() {},
+      getActiveTools() { return active; },
+      setActiveTools(value) { active = value; },
+    });
+    const ctx = { model: { id: "gpt-6" } };
+    for (const handler of hooks.get("session_start") ?? []) await handler({ reason: "startup" }, ctx);
+    const result = await hooks.get("before_agent_start").at(-1)({ systemPrompt: "base" }, ctx);
+    assert.match(result.systemPrompt, /Prefer the native apply_patch tool for directly authored file edits/);
+    assert.match(result.systemPrompt, /only when bash advertises the managed bridge/);
+    assert.match(result.systemPrompt, /both routes share the same edit pipeline/);
+  } finally {
+    if (previous === undefined) delete globalThis[key];
+    else globalThis[key] = previous;
+  }
+});
 
 test("the public self-shell contract suppresses hidden Bash continuation rows", () => {
   actualCodingAgent.initTheme("dark");
@@ -192,10 +218,10 @@ test("Bash result interception preserves model-visible text apart from the exist
   });
 
   const toolResultHandlers = handlers.get("tool_result") ?? [];
-  assert.equal(toolResultHandlers.length, 1);
+  assert.equal(toolResultHandlers.length, 2);
 
   const trailingContent = { type: "text", text: "second content block" };
-  const transformed = await toolResultHandlers[0]({
+  const event = {
     toolName: "bash",
     toolCallId: "bash-model-output-contract",
     content: [
@@ -204,7 +230,9 @@ test("Bash result interception preserves model-visible text apart from the exist
     ],
     details: { exitCode: 7 },
     isError: true,
-  });
+  };
+  assert.equal(await toolResultHandlers[0](event), undefined, "Inactive bridge leaves ordinary Bash results unchanged");
+  const transformed = await toolResultHandlers[1](event);
 
   assert.deepEqual(transformed, {
     content: [

@@ -27,6 +27,8 @@ export type ShellContextLike = {
   lastComponent?: unknown;
   showImages?: boolean;
   toolCallId?: string;
+  /** Managed shell mutations must remain separate from exploratory summaries. */
+  hasPatchOperations?: boolean;
 };
 
 export type TextContentLike = { type: "text"; text: string };

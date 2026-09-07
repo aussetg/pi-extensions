@@ -212,6 +212,7 @@ type ThemeLike = {
   fg: (color: string, text: string) => string;
   bg?: (color: string, text: string) => string;
   bold: (text: string) => string;
+  italic?: (text: string) => string;
 };
 
 type ShellContextLike = {
@@ -220,6 +221,8 @@ type ShellContextLike = {
   lastComponent?: unknown;
   invalidate?: () => void;
   cwd?: string;
+  /** Presentation only: never creates or dispatches a tool call. */
+  viaBash?: boolean;
 };
 
 function toolBackground(
@@ -353,6 +356,7 @@ class ApplyPatchPierreResultComponent implements Component {
   private payloads: PierreDiffPayload[];
   private theme: ThemeLike;
   private expanded: boolean;
+  private showFileHeaders: boolean;
   private invalidateView: (() => void) | undefined;
   private footerParts: ResultPart[] = [];
   private footerBg: ((text: string) => string) | undefined;
@@ -365,12 +369,14 @@ class ApplyPatchPierreResultComponent implements Component {
     options: {
       footerParts: ResultPart[];
       expanded: boolean;
+      showFileHeaders: boolean;
       invalidate?: () => void;
     },
   ) {
     this.payloads = payloads;
     this.theme = theme;
     this.expanded = options.expanded;
+    this.showFileHeaders = options.showFileHeaders;
     this.invalidateView = options.invalidate;
     this.footerParts = options.footerParts;
     this.footerBg = toolBackground(theme, { isPartial: false, isError: false });
@@ -387,6 +393,7 @@ class ApplyPatchPierreResultComponent implements Component {
     options: {
       footerParts: ResultPart[];
       expanded: boolean;
+      showFileHeaders: boolean;
       invalidate?: () => void;
     },
   ): void {
@@ -396,7 +403,8 @@ class ApplyPatchPierreResultComponent implements Component {
     const diffSame =
       payloadsSame &&
       themeSame &&
-      this.expanded === options.expanded;
+      this.expanded === options.expanded &&
+      this.showFileHeaders === options.showFileHeaders;
 
     this.invalidateView = options.invalidate;
 
@@ -404,6 +412,7 @@ class ApplyPatchPierreResultComponent implements Component {
 
     this.theme = theme;
     this.expanded = options.expanded;
+    this.showFileHeaders = options.showFileHeaders;
 
     if (!diffSame) {
       this.payloads = payloads;
@@ -453,7 +462,7 @@ class ApplyPatchPierreResultComponent implements Component {
 
   private diffOptions(payloads: PierreDiffPayload[]) {
     return {
-      showFileHeaders: payloads.length > 1,
+      showFileHeaders: this.showFileHeaders || payloads.length > 1,
       expandCollapsedHunks: this.expanded,
       suppressLeadingSpacing: true,
       onInvalidate: () => {
@@ -470,12 +479,14 @@ function renderPierrePayloads(
   expanded: boolean,
   theme: ThemeLike,
   context?: ShellContextLike,
+  showFileHeaders = payloads.length > 1,
 ): Component | undefined {
   if (payloads.length === 0) return undefined;
 
   const options = {
     footerParts,
     expanded,
+    showFileHeaders,
     invalidate: context?.invalidate,
   };
   const component =
@@ -580,6 +591,7 @@ export function renderApplyPatchCall(
   context?: ShellContextLike,
 ) {
   let out = theme.fg("toolTitle", theme.bold("apply_patch"));
+  if (context?.viaBash) out += " " + theme.fg("muted", theme.italic?.("via bash") ?? "via bash");
   try {
     const oversized = oversizedPatchText(args);
     if (oversized) {
@@ -601,7 +613,7 @@ export function renderApplyPatchCall(
           "muted",
           `(${operationCount} operation${operationCount === 1 ? "" : "s"})`,
         );
-    else out += " " + theme.fg("muted", "(waiting for operations)");
+    else if (!context?.viaBash) out += " " + theme.fg("muted", "(waiting for operations)");
   } catch {
     // Keep renderer resilient; fallback to just tool title.
   }
@@ -675,6 +687,7 @@ export function renderApplyPatchResult(
         expanded,
         theme,
         context,
+        details.results.length > 1,
       );
       if (pierre) return pierre;
 
@@ -703,6 +716,7 @@ export function renderApplyPatchResult(
         expanded,
         theme,
         context,
+        details.results.length > 1,
       );
       if (pierre) return pierre;
     }
