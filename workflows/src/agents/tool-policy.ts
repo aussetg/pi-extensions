@@ -7,7 +7,7 @@ import type { AgentExecutorDescriptor, AgentProfileSnapshot, AgentToolDescriptor
 export const FIXED_AGENT_TOOL_SETS = Object.freeze({
   inspection: Object.freeze(["read", "grep", "find", "ls", "bash"]),
   workspaceEditing: Object.freeze(["edit", "write"]),
-  mediatedResearch: Object.freeze(["web_search", "web_fetch"]),
+  mediatedResearch: Object.freeze(["web_search"]),
 });
 
 export type FixedAgentToolName =

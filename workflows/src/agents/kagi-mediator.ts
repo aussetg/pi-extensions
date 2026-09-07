@@ -10,7 +10,7 @@ export interface KagiWebMediatorOptions {
   timeoutMs?: number;
 }
 
-/** Small coordinator-side Kagi Search/Extract client; the key never enters semantic identity. */
+/** Small coordinator-side Kagi Search client; the key never enters semantic identity. */
 export class KagiWebMediator implements AgentWebMediator {
   private readonly apiKey: string;
   private readonly fetchImpl: typeof globalThis.fetch;
@@ -56,29 +56,7 @@ export class KagiWebMediator implements AgentWebMediator {
     } as unknown as JsonValue;
   }
 
-  async fetch(input: { url: string; maxBytes: number }, signal: AbortSignal): Promise<JsonValue> {
-    const response = await this.request("/extract", {
-      pages: [{ url: input.url }],
-      timeout: Math.min(10, this.timeoutMs / 1_000),
-      format: "json",
-    }, signal);
-    const data = array(record(response, "Kagi extract response").data, "Kagi extract data");
-    const page = data.find((entry) => entry && typeof entry === "object" && !Array.isArray(entry)
-      && (entry as Record<string, unknown>).url === input.url) as Record<string, unknown> | undefined;
-    if (!page) throw new Error("Kagi Extract returned no matching page");
-    if (typeof page.error === "string" && page.error) throw new Error(`Kagi Extract failed: ${bounded(page.error, 2_000)}`);
-    if (typeof page.markdown !== "string") throw new Error("Kagi Extract returned no markdown content");
-    const content = truncateUtf8(page.markdown, input.maxBytes);
-    return {
-      url: input.url,
-      content: content.text,
-      bytes: Buffer.byteLength(content.text),
-      truncated: content.truncated,
-      format: "markdown",
-    } as unknown as JsonValue;
-  }
-
-  private async request(endpoint: "/search" | "/extract", body: unknown, signal: AbortSignal): Promise<unknown> {
+  private async request(endpoint: "/search", body: unknown, signal: AbortSignal): Promise<unknown> {
     const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]);
     const response = await this.fetchImpl(`${KAGI_API_ROOT}${endpoint}`, {
       method: "POST",
@@ -100,14 +78,6 @@ export class KagiWebMediator implements AgentWebMediator {
     }
     return value;
   }
-}
-
-function truncateUtf8(value: string, maximumBytes: number): { text: string; truncated: boolean } {
-  const source = Buffer.from(value, "utf8");
-  if (source.length <= maximumBytes) return { text: value, truncated: false };
-  let end = maximumBytes;
-  while (end > 0 && (source[end] & 0xc0) === 0x80) end -= 1;
-  return { text: source.subarray(0, end).toString("utf8"), truncated: true };
 }
 
 function record(value: unknown, label: string): Record<string, unknown> {

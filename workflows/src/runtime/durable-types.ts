@@ -142,9 +142,7 @@ export type AgentTerminalToolName =
   | "log_result"
   | "publish_artifact";
 
-export type AgentMediatedToolName =
-  | "web_search"
-  | "web_fetch";
+export type AgentMediatedToolName = "web_search";
 export type AgentProtocolToolName = AgentTerminalToolName | AgentMediatedToolName;
 
 /** Minimal durable agent-session shape used by the restart supervisor. */

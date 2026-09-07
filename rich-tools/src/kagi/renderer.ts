@@ -1,18 +1,9 @@
 /** TUI-only rendering for Kagi calls and results. */
 
-import {
-  formatSize,
-  keyHint,
-  truncateHead,
-  type TruncationResult,
-} from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { cleanSearchText, humanCategory } from "./formatting.ts";
 import { stripTerminalControls } from "./terminal.ts";
-import type { FetchParams, SearchParams, SearchWorkflow, WebFetchDetails, WebSearchDetails } from "./types.ts";
-
-const FETCH_COLLAPSED_MAX_LINES = 14;
-const FETCH_COLLAPSED_MAX_BYTES = 12 * 1024;
+import type { SearchParams, SearchWorkflow, WebSearchDetails } from "./types.ts";
 
 interface ThemeLike {
   fg(color: string, text: string): string;
@@ -38,13 +29,6 @@ interface RenderOptions {
 interface SearchRenderSummary {
   totalResults: number;
   workflow: SearchWorkflow;
-  ms?: number;
-  truncated?: boolean;
-}
-
-interface FetchRenderSummary {
-  success: number;
-  failed: number;
   ms?: number;
   truncated?: boolean;
 }
@@ -79,48 +63,11 @@ export function renderSearchResult(
   return new Text(`\n${renderSearchResultsPreview(details, expanded, theme)}`, 0, 0);
 }
 
-export function renderFetchCall(args: Partial<FetchParams>, theme: ThemeLike, context?: RenderContext): Text {
-  let text = theme.fg("toolTitle", theme.bold("web_fetch "));
-  if (Array.isArray(args.urls) && args.urls.length === 1) {
-    text += theme.fg("accent", stripTerminalControls(args.urls[0]!));
-  }
-  else text += theme.fg("accent", `${Array.isArray(args.urls) ? args.urls.length : 0} URLs`);
-  const summary = context?.state?.fetchSummary as FetchRenderSummary | undefined;
-  if (summary) text += theme.fg("dim", " — ") + renderFetchSummary(summary, theme);
-  else if (args.maxCharacters) text += theme.fg("dim", ` (${args.maxCharacters} chars/url)`);
-  return new Text(text, 0, 0);
-}
-
-export function renderFetchResult(
-  result: ToolResultLike,
-  { expanded, isPartial }: RenderOptions,
-  theme: ThemeLike,
-  context?: RenderContext,
-): Text {
-  if (isPartial) return new Text(theme.fg("warning", "Fetching with Kagi..."), 0, 0);
-  if (context?.isError) return new Text(theme.fg("error", "✗ ") + resultText(result), 0, 0);
-
-  const details = result.details;
-  if (!isWebFetchDetails(details)) return new Text(theme.fg("dim", "No Kagi fetch results"), 0, 0);
-  setFetchSummaryOnRenderContext(context, details);
-
-  return new Text(`\n${renderFetchBody(result, expanded, theme)}`, 0, 0);
-}
-
 function resultText(result: ToolResultLike): string {
   return stripTerminalControls(result.content?.find((item) => item.type === "text")?.text ?? "Error");
 }
 
 function isWebSearchDetails(details: unknown): details is WebSearchDetails {
-  return Boolean(
-    details
-    && typeof details === "object"
-    && (details as { provider?: unknown }).provider === "kagi"
-    && Array.isArray((details as { results?: unknown }).results),
-  );
-}
-
-function isWebFetchDetails(details: unknown): details is WebFetchDetails {
   return Boolean(
     details
     && typeof details === "object"
@@ -226,68 +173,4 @@ function setSearchSummaryOnRenderContext(context: RenderContext | undefined, det
   context.state.searchSummaryKey = key;
   context.state.searchSummary = summary;
   if (context.invalidate) queueMicrotask(context.invalidate);
-}
-
-function fetchRenderSummary(details: WebFetchDetails): FetchRenderSummary {
-  const success = details.results.filter((item) => item.status === "success").length;
-  const failed = details.results.length - success;
-  return {
-    success,
-    failed,
-    ms: details.meta?.ms,
-    truncated: details.truncation?.truncated || details.fullOutputReason !== undefined,
-  };
-}
-
-function fetchSummaryKey(summary: FetchRenderSummary): string {
-  return `${summary.success}:${summary.failed}:${summary.ms ?? ""}:${summary.truncated ? 1 : 0}`;
-}
-
-function renderFetchSummary(summary: FetchRenderSummary, theme: ThemeLike): string {
-  let text = theme.fg("success", `${summary.success} fetched`);
-  if (summary.failed > 0) text += theme.fg("error", ` · ${summary.failed} failed`);
-  if (summary.ms !== undefined) text += theme.fg("dim", ` · ${summary.ms}ms`);
-  if (summary.truncated) text += theme.fg("warning", " · saved");
-  return text;
-}
-
-function setFetchSummaryOnRenderContext(context: RenderContext | undefined, details: WebFetchDetails): void {
-  if (!context?.state) return;
-  const summary = fetchRenderSummary(details);
-  const key = fetchSummaryKey(summary);
-  if (context.state.fetchSummaryKey === key) return;
-  context.state.fetchSummaryKey = key;
-  context.state.fetchSummary = summary;
-  if (context.invalidate) queueMicrotask(context.invalidate);
-}
-
-function fetchResultBody(result: ToolResultLike): string {
-  const text = resultText(result).trimEnd();
-  const lines = text.split("\n");
-  if (lines[0]?.startsWith("Fetched ")) return lines.slice(1).join("\n").replace(/^\n+/, "").trimEnd();
-  return text;
-}
-
-function truncationNotice(truncation: TruncationResult, theme: ThemeLike): string {
-  const parts: string[] = [];
-  const hiddenLines = truncation.totalLines - truncation.outputLines;
-  const hiddenBytes = truncation.totalBytes - truncation.outputBytes;
-  if (hiddenLines > 0) parts.push(`${hiddenLines} more ${hiddenLines === 1 ? "line" : "lines"}`);
-  if (hiddenBytes > 0) parts.push(`${formatSize(hiddenBytes)} more`);
-  const summary = parts.length > 0 ? parts.join(", ") : "more output";
-  return theme.fg("muted", `... (truncated: ${summary},`) + ` ${keyHint("app.tools.expand", "to expand")})`;
-}
-
-function renderFetchBody(result: ToolResultLike, expanded: boolean, theme: ThemeLike): string {
-  const body = fetchResultBody(result);
-  if (!body) return theme.fg("dim", "No fetched content");
-  if (expanded) return body;
-
-  const preview = truncateHead(body, {
-    maxLines: FETCH_COLLAPSED_MAX_LINES,
-    maxBytes: FETCH_COLLAPSED_MAX_BYTES,
-  });
-  let text = preview.content.trimEnd();
-  if (preview.truncated) text += `\n${truncationNotice(preview, theme)}`;
-  return text;
 }

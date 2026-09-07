@@ -10,10 +10,6 @@ export interface AgentWebMediator {
     input: { query: string; maxResults: number },
     signal: AbortSignal,
   ): Promise<JsonValue>;
-  fetch(
-    input: { url: string; maxBytes: number },
-    signal: AbortSignal,
-  ): Promise<JsonValue>;
 }
 
 /** The only coordinator-mediated agent effects are bounded network reads. */
@@ -35,14 +31,6 @@ implements AgentMediatedToolExecutor {
         maxResults: typeof payload.maxResults === "number"
           ? payload.maxResults
           : 10,
-      }, request.signal);
-    }
-    if (request.toolName === "web_fetch") {
-      return await this.web.fetch({
-        url: String(payload.url),
-        maxBytes: typeof payload.maxBytes === "number"
-          ? payload.maxBytes
-          : 512 * 1024,
       }, request.signal);
     }
     throw new Error(

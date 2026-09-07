@@ -5,7 +5,6 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   PERSONALIZATION_KINDS,
-  type FetchParams,
   type KagiErrorDetail,
   type SearchParams,
   type SearchWorkflow,
@@ -26,13 +25,6 @@ export interface SearchRequest {
   workflow: SearchWorkflow;
   numResults: number;
   extractCount: number;
-  timeoutSeconds: number;
-}
-
-export interface ExtractRequest {
-  body: Record<string, unknown>;
-  urls: string[];
-  maxCharacters: number;
   timeoutSeconds: number;
 }
 
@@ -136,7 +128,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 export async function kagiPost<T>(
-  path: "/search" | "/extract",
+  path: "/search",
   body: Record<string, unknown>,
   options: KagiRequestOptions,
 ): Promise<{ data: T; headers: Headers; status: number }> {
@@ -287,26 +279,6 @@ export function buildSearchRequest(params: SearchParams): SearchRequest {
   return { body, workflow, numResults, extractCount, timeoutSeconds };
 }
 
-export function buildExtractRequest(params: FetchParams): ExtractRequest {
-  const urls = cleanStringArray(params.urls) ?? [];
-  if (urls.length === 0) throw new Error("web_fetch requires at least one URL.");
-  if (urls.length > 10) throw new Error("Kagi Extract accepts at most 10 URLs per request.");
-  for (let index = 0; index < urls.length; index++) validateHttpsUrl(urls[index]!, index);
-
-  const timeoutSeconds = clampNumber(params.timeoutSeconds, 10, 0.5, 10);
-  const maxCharacters = clampInteger(params.maxCharacters, 20_000, 1_000, 200_000);
-  return {
-    urls,
-    maxCharacters,
-    timeoutSeconds,
-    body: {
-      pages: urls.map((url) => ({ url })),
-      format: "json",
-      timeout: timeoutSeconds,
-    },
-  };
-}
-
 function validateDate(name: string, value: string | undefined): string | undefined {
   if (!value) return undefined;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error(`${name} must be an ISO date in YYYY-MM-DD format.`);
@@ -316,17 +288,6 @@ function validateDate(name: string, value: string | undefined): string | undefin
   if (daysInMonth === undefined || day < 1 || day > daysInMonth) {
     throw new Error(`${name} must be a valid ISO date in YYYY-MM-DD format.`);
   }
-  return value;
-}
-
-function validateHttpsUrl(value: string, index: number): string {
-  let parsed: URL;
-  try {
-    parsed = new URL(value);
-  } catch {
-    throw new Error(`urls[${index}] must be a valid HTTPS URL.`);
-  }
-  if (parsed.protocol !== "https:") throw new Error(`urls[${index}] must use HTTPS.`);
   return value;
 }
 

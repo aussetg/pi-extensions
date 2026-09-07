@@ -45,12 +45,6 @@ function webSearchTool() {
   return tool;
 }
 
-function webFetchTool() {
-  const tool = registeredTools().get("web_fetch");
-  assert.ok(tool);
-  return tool;
-}
-
 function mockKagi(t, fetch, options = {}) {
   const previousFetch = globalThis.fetch;
   const previousApiKey = process.env.KAGI_API_KEY;
@@ -128,9 +122,9 @@ test("terminal sanitizer removes executable controls while preserving readable t
   assertTerminalSafe(safe);
 });
 
-test("registers web_search and web_fetch with bounded parameter schemas", () => {
+test("registers only web_search with a bounded parameter schema", () => {
   const tools = registeredTools();
-  assert.deepEqual([...tools.keys()], ["web_search", "web_fetch"]);
+  assert.deepEqual([...tools.keys()], ["web_search"]);
 
   const search = tools.get("web_search");
   assert.equal(search.parameters.properties.query.type, "string");
@@ -138,10 +132,7 @@ test("registers web_search and web_fetch with bounded parameter schemas", () => 
   assert.deepEqual(search.parameters.properties.workflow.enum, ["search", "news", "videos", "podcasts", "images"]);
   assert.equal(search.parameters.properties.domainPersonalizations.maxItems, 1000);
 
-  const fetch = tools.get("web_fetch");
-  assert.equal(fetch.parameters.properties.urls.minItems, 1);
-  assert.equal(fetch.parameters.properties.urls.maxItems, 10);
-  assert.equal(fetch.parameters.properties.maxCharacters.maximum, 200000);
+  assert.equal(search.parameters.properties.extractCount.maximum, 10);
 });
 
 test("web_search builds the complete Kagi request body and authentication headers", async (t) => {
@@ -266,27 +257,16 @@ test("web_search maps categories and cleans Kagi HTML fields", async (t) => {
 test("Kagi response data cannot inject terminal controls into results or renderers", async (t) => {
   const clipboard = "\x1b]52;c;clipboard-secret\x07";
   const deviceControl = "\x1bPdevice-secret\x1b\\";
-  mockKagi(t, async (url) => {
-    if (String(url).endsWith("/search")) {
-      return jsonResponse({
-        meta: { trace: `safe-${clipboard}trace` },
-        data: {
-          ["we\x1b[31mb"]: [{
-            title: `Safe ${clipboard}Title &#27;]52;c;encoded-secret&#7;`,
-            url: `https://example.com/${clipboard}page`,
-            snippet: `Readable ${deviceControl}snippet\b`,
-          }],
-        },
-      });
-    }
-    return jsonResponse({
-      data: [{
-        url: "https://example.com/page",
-        markdown: `# Safe page\n\nbefore${clipboard}after\n${deviceControl}body\x1b[31m red\x1b[0m`,
+  mockKagi(t, async () => jsonResponse({
+    meta: { trace: `safe-${clipboard}trace` },
+    data: {
+      ["we\x1b[31mb"]: [{
+        title: `Safe ${clipboard}Title &#27;]52;c;encoded-secret&#7;`,
+        url: `https://example.com/${clipboard}page`,
+        snippet: `Readable ${deviceControl}snippet\b`,
       }],
-      errors: [{ message: `safe ${clipboard}error` }],
-    });
-  });
+    },
+  }));
 
   const searchTool = webSearchTool();
   const search = await searchTool.execute("safe-search", { query: "safe" });
@@ -300,19 +280,6 @@ test("Kagi response data cannot inject terminal controls into results or rendere
     {},
   ).render(200).join("\n");
   assertTerminalSafe(renderedSearch);
-
-  const fetchTool = webFetchTool();
-  const fetched = await fetchTool.execute("safe-fetch", { urls: ["https://example.com/page"] });
-  assertTerminalSafe(fetched);
-  assert.doesNotMatch(fetched.content[0].text, /clipboard-secret|device-secret/);
-  assert.match(fetched.content[0].text, /beforeafter/);
-  const renderedFetch = fetchTool.renderResult(
-    fetched,
-    { expanded: true, isPartial: false },
-    plainTheme,
-    {},
-  ).render(200).join("\n");
-  assertTerminalSafe(renderedFetch);
 });
 
 test("web_search truncates oversized model output and saves the complete response", async (t) => {
@@ -335,107 +302,6 @@ test("web_search truncates oversized model output and saves the complete respons
   assert.match(saved, /line-0/);
   assert.match(saved, /line-119/);
   assert.doesNotMatch(saved, /Output truncated:/);
-});
-
-test("web_fetch builds the Extract request and maps pages by URL", async (t) => {
-  let captured;
-  mockKagi(t, async (url, init) => {
-    captured = { url, body: JSON.parse(init.body) };
-    return jsonResponse({
-      meta: { trace: "extract-trace", ms: 19 },
-      data: [
-        { url: "https://example.com/b", error: "robots denied" },
-        { url: "https://example.com/a", markdown: "# Alpha\n\nBody" },
-      ],
-      errors: [{ code: "PAGE_ERROR", location: "pages[1]", message: "one page failed" }],
-    });
-  });
-
-  const result = await webFetchTool().execute("fetch-map", {
-    urls: [" https://example.com/a ", "https://example.com/b"],
-    maxCharacters: 5000,
-    timeoutSeconds: 2.5,
-  });
-
-  assert.equal(captured.url, "https://kagi.com/api/v1/extract");
-  assert.deepEqual(captured.body, {
-    pages: [{ url: "https://example.com/a" }, { url: "https://example.com/b" }],
-    format: "json",
-    timeout: 2.5,
-  });
-  assert.deepEqual(result.details.results, [
-    { url: "https://example.com/a", status: "success", title: "Alpha", characters: 13 },
-    { url: "https://example.com/b", status: "error", error: "robots denied" },
-  ]);
-  assert.deepEqual(result.details.errors, [{ code: "PAGE_ERROR", location: "pages[1]", message: "one page failed" }]);
-  assert.match(result.content[0].text, /Fetched 1 of 2 URL\(s\).*extract-trace.*19ms/);
-  assert.match(result.content[0].text, /# Alpha/);
-  assert.match(result.content[0].text, /Status: failed\nError: robots denied/);
-  assert.match(result.content[0].text, /PAGE_ERROR — pages\[1\] — one page failed/);
-});
-
-test("web_fetch does not reuse a partial response for a missing earlier URL", async (t) => {
-  mockKagi(t, async () => jsonResponse({
-    data: [{ url: "https://example.com/b", markdown: "# Bravo\n\nBody" }],
-  }));
-
-  const result = await webFetchTool().execute("fetch-partial", {
-    urls: ["https://example.com/a", "https://example.com/b"],
-  });
-
-  assert.deepEqual(result.details.results, [
-    {
-      url: "https://example.com/a",
-      status: "error",
-      error: "No markdown content returned",
-    },
-    {
-      url: "https://example.com/b",
-      status: "success",
-      title: "Bravo",
-      characters: 13,
-    },
-  ]);
-  assert.equal(result.content[0].text.match(/Body/g)?.length, 1);
-  assert.match(result.content[0].text, /# https:\/\/example\.com\/a[\s\S]*Status: failed/);
-});
-
-test("web_fetch rejects empty, excessive, malformed, and non-HTTPS URL lists", async (t) => {
-  let requests = 0;
-  mockKagi(t, async () => {
-    requests += 1;
-    return jsonResponse({ data: [] });
-  });
-  const tool = webFetchTool();
-
-  await assert.rejects(tool.execute("blank", { urls: [" "] }), /at least one URL/);
-  await assert.rejects(tool.execute("many", { urls: Array.from({ length: 11 }, (_, index) => `https://example.com/${index}`) }), /at most 10/);
-  await assert.rejects(tool.execute("malformed", { urls: ["not a URL"] }), /valid HTTPS URL/);
-  await assert.rejects(tool.execute("http", { urls: ["http://example.com"] }), /must use HTTPS/);
-  assert.equal(requests, 0);
-});
-
-test("web_fetch enforces maxCharacters while preserving complete extracted content on disk", async (t) => {
-  const markdown = `# Large page\n\n${"content ".repeat(250)}`;
-  mockKagi(t, async () => jsonResponse({
-    data: [{ url: "https://example.com/large", markdown }],
-  }));
-
-  const result = await webFetchTool().execute("fetch-limit", {
-    urls: ["https://example.com/large"],
-    maxCharacters: 1000,
-  });
-  const fullOutputPath = rememberFullOutput(t, result.details.fullOutputPath);
-
-  assert.equal(result.details.fullOutputReason, "one or more pages exceeded maxCharacters");
-  assert.equal(result.details.results[0].characters, markdown.length);
-  assert.match(result.content[0].text, /Page content truncated to 1000 characters/);
-  assert.match(result.content[0].text, /Full extracted content saved to:/);
-
-  const saved = await readFile(fullOutputPath, "utf8");
-  assert.match(saved, new RegExp(`${"content ".repeat(20).trim()}`));
-  assert.equal(saved.includes(markdown.trim()), true);
-  assert.doesNotMatch(saved, /Page content truncated/);
 });
 
 test("search renderers provide stable collapsed, expanded, summary, partial, and error views", async () => {
@@ -484,40 +350,6 @@ test("search renderers provide stable collapsed, expanded, summary, partial, and
   assert.match(call, /web_search "current news" — 6 results \[news\] · 12ms/);
   assert.match(tool.renderResult({}, { expanded: false, isPartial: true }, plainTheme, {}).render(200).join("\n"), /Searching Kagi/);
   assert.match(tool.renderResult({ content: [{ type: "text", text: "bad key" }] }, { expanded: false, isPartial: false }, plainTheme, { isError: true }).render(200).join("\n"), /✗ bad key/);
-});
-
-test("fetch renderers summarize outcomes and limit only the collapsed view", async () => {
-  const tool = webFetchTool();
-  const body = `Fetched 1 of 2 URL(s) with Kagi Extract:\n${Array.from({ length: 20 }, (_, index) => `body line ${index + 1}`).join("\n")}`;
-  const result = {
-    content: [{ type: "text", text: body }],
-    details: {
-      ok: true,
-      provider: "kagi",
-      urls: ["https://example.com/a", "https://example.com/b"],
-      meta: { ms: 8 },
-      results: [
-        { url: "https://example.com/a", status: "success" },
-        { url: "https://example.com/b", status: "error", error: "failed" },
-      ],
-      fullOutputReason: "one or more pages exceeded maxCharacters",
-    },
-  };
-  let invalidations = 0;
-  const context = { state: {}, invalidate: () => { invalidations += 1; } };
-
-  const collapsed = tool.renderResult(result, { expanded: false, isPartial: false }, plainTheme, context).render(200).join("\n");
-  assert.match(collapsed, /body line 1/);
-  assert.doesNotMatch(collapsed, /body line 20/);
-  assert.match(collapsed, /truncated:.*to expand/);
-  assert.equal(invalidations, 0, "must not invalidate re-entrantly while rendering");
-  await Promise.resolve();
-  assert.equal(invalidations, 1);
-
-  const expanded = tool.renderResult(result, { expanded: true, isPartial: false }, plainTheme, context).render(200).join("\n");
-  assert.match(expanded, /body line 20/);
-  const call = tool.renderCall({ urls: result.details.urls }, plainTheme, context).render(200).join("\n");
-  assert.match(call, /web_fetch 2 URLs — 1 fetched · 1 failed · 8ms · saved/);
 });
 
 test("Kagi config-file credentials take precedence over the environment fallback", async (t) => {

@@ -14,7 +14,7 @@ export interface AgentProtocolWorkspaceAuthority {
 }
 
 export interface AgentMediatedToolRequest {
-  toolName: "web_search" | "web_fetch";
+  toolName: AgentMediatedToolName;
   toolCallId: string;
   payload: JsonValue;
   runDir: string;
@@ -28,7 +28,7 @@ export interface AgentMediatedToolRequest {
 }
 
 export interface AgentMediatedToolCancellation {
-  toolName: "web_search" | "web_fetch";
+  toolName: AgentMediatedToolName;
   toolCallId: string;
   runDir: string;
   executionId: string;
@@ -68,26 +68,14 @@ export async function assertMediatedWorkspace(workspace: AgentProtocolWorkspaceA
 }
 
 export function validateMediatedPayload(toolName: AgentMediatedToolName, value: JsonValue): void {
-  if (toolName === "web_search") {
-    const payload = exactObject(value, ["query", "maxResults"], toolName, true);
-    boundedText(payload.query, "web search query", 4_096);
-    if (payload.maxResults !== undefined
-      && (!Number.isSafeInteger(payload.maxResults) || (payload.maxResults as number) < 1 || (payload.maxResults as number) > 20)) {
-      throw new TypeError("web_search maxResults is invalid");
-    }
-    return;
-  }
-  if (toolName !== "web_fetch") {
+  if (toolName !== "web_search") {
     throw new TypeError(`${toolName} is not a mediated network tool`);
   }
-  const payload = exactObject(value, ["url", "maxBytes"], toolName, true);
-  const url = boundedText(payload.url, "web fetch URL", 8_192);
-  let parsed: URL;
-  try { parsed = new URL(url); } catch { throw new TypeError("web_fetch URL is invalid"); }
-  if (parsed.protocol !== "https:" || parsed.username || parsed.password) throw new TypeError("web_fetch requires an unauthenticated HTTPS URL");
-  if (payload.maxBytes !== undefined
-    && (!Number.isSafeInteger(payload.maxBytes) || (payload.maxBytes as number) < 1_024 || (payload.maxBytes as number) > 2 * 1024 * 1024)) {
-    throw new TypeError("web_fetch maxBytes is invalid");
+  const payload = exactObject(value, ["query", "maxResults"], toolName, true);
+  boundedText(payload.query, "web search query", 4_096);
+  if (payload.maxResults !== undefined
+    && (!Number.isSafeInteger(payload.maxResults) || (payload.maxResults as number) < 1 || (payload.maxResults as number) > 20)) {
+    throw new TypeError("web_search maxResults is invalid");
   }
 }
 

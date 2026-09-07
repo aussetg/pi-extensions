@@ -33,12 +33,6 @@ export interface SearchParams {
   timeoutSeconds?: number;
 }
 
-export interface FetchParams {
-  urls: string[];
-  maxCharacters?: number;
-  timeoutSeconds?: number;
-}
-
 export interface KagiMeta {
   trace?: string;
   ms?: number;
@@ -58,19 +52,6 @@ export interface KagiSearchResult {
 export interface KagiSearchResponse {
   meta?: KagiMeta;
   data?: Record<string, unknown>;
-}
-
-export interface KagiExtractPage {
-  url?: string;
-  markdown?: string | null;
-  error?: string;
-}
-
-export interface KagiExtractResponse {
-  meta?: KagiMeta;
-  data?: KagiExtractPage[];
-  errors?: KagiErrorDetail[];
-  error?: KagiErrorDetail[];
 }
 
 export interface KagiErrorDetail {
@@ -100,22 +81,4 @@ export interface WebSearchDetails {
   }>;
   truncation?: TruncationResult;
   fullOutputPath?: string;
-}
-
-export interface WebFetchDetails {
-  ok: true;
-  provider: "kagi";
-  urls: string[];
-  meta?: KagiMeta;
-  results: Array<{
-    url: string;
-    status: "success" | "error";
-    title?: string;
-    characters?: number;
-    error?: string;
-  }>;
-  errors?: KagiErrorDetail[];
-  truncation?: TruncationResult;
-  fullOutputPath?: string;
-  fullOutputReason?: string;
 }

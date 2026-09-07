@@ -1,4 +1,4 @@
-/** Kagi-backed web_search and web_fetch tool registration. */
+/** Kagi-backed web_search tool registration. */
 
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -8,11 +8,9 @@ import {
   formatSize,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { buildExtractRequest, buildSearchRequest, kagiPost } from "./kagi/api.ts";
-import { formatExtract, formatSearch } from "./kagi/formatting.ts";
+import { buildSearchRequest, kagiPost } from "./kagi/api.ts";
+import { formatSearch } from "./kagi/formatting.ts";
 import {
-  renderFetchCall,
-  renderFetchResult,
   renderSearchCall,
   renderSearchResult,
 } from "./kagi/renderer.ts";
@@ -21,11 +19,8 @@ import {
   PERSONALIZATION_KINDS,
   SEARCH_WORKFLOWS,
   TIME_RELATIVE,
-  type FetchParams,
-  type KagiExtractResponse,
   type KagiSearchResponse,
   type SearchParams,
-  type WebFetchDetails,
   type WebSearchDetails,
 } from "./kagi/types.ts";
 
@@ -110,24 +105,6 @@ const WebSearchParams = Type.Object({
   })),
 });
 
-const WebFetchParams = Type.Object({
-  urls: Type.Array(Type.String(), {
-    description: "One to ten HTTPS URLs to extract as markdown via Kagi Extract.",
-    minItems: 1,
-    maxItems: 10,
-  }),
-  maxCharacters: Type.Optional(Type.Integer({
-    description: "Maximum markdown characters to include per URL before global tool truncation (default: 20000).",
-    minimum: 1000,
-    maximum: 200000,
-  })),
-  timeoutSeconds: Type.Optional(Type.Number({
-    description: "Bulk extraction timeout in seconds (0.5-10). All URLs are fetched concurrently.",
-    minimum: 0.5,
-    maximum: 10,
-  })),
-});
-
 export function registerKagiWebTools(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "web_search",
@@ -175,49 +152,5 @@ export function registerKagiWebTools(pi: ExtensionAPI): void {
 
     renderCall: renderSearchCall,
     renderResult: renderSearchResult,
-  });
-
-  pi.registerTool({
-    name: "web_fetch",
-    label: "Web Fetch",
-    description: `Fetch the markdown content of web pages using Kagi Extract API. Accepts up to 10 HTTPS URLs. Output is truncated to ${DEFAULT_MAX_LINES} lines or ${formatSize(DEFAULT_MAX_BYTES)} (whichever is hit first). If truncated, full output is saved to a temp file.`,
-    promptSnippet: "Fetch web page markdown with Kagi Extract.",
-    promptGuidelines: [
-      "Use web_fetch to read a known URL after web_search returns it or when the user gives a URL.",
-      "Use web_fetch with multiple URLs only when comparing sources; keep batches small because extraction costs API units.",
-      "Use web_fetch maxCharacters to increase per-page content when a long page is important.",
-    ],
-    parameters: WebFetchParams,
-
-    async execute(_toolCallId: string, params: FetchParams, signal?: AbortSignal) {
-      const request = buildExtractRequest(params);
-      const response = await kagiPost<KagiExtractResponse>("/extract", request.body, {
-        signal,
-        timeoutMs: Math.ceil((request.timeoutSeconds + 8) * 1000),
-      });
-
-      const formatted = formatExtract(response.data, request.urls, request.maxCharacters);
-      const truncated = await truncateToolOutput(formatted.text, "pi-kagi-fetch-", "content.md", {
-        fullText: formatted.fullText,
-        forceSaveFullOutput: formatted.perPageTruncated,
-        saveReason: formatted.perPageTruncated ? "one or more pages exceeded maxCharacters" : undefined,
-      });
-      const details: WebFetchDetails = {
-        ok: true,
-        provider: "kagi",
-        urls: request.urls,
-        meta: response.data.meta,
-        results: formatted.results,
-        errors: formatted.errors,
-        truncation: truncated.truncation,
-        fullOutputPath: truncated.fullOutputPath,
-        fullOutputReason: truncated.fullOutputReason,
-      };
-
-      return { content: [{ type: "text" as const, text: truncated.text }], details };
-    },
-
-    renderCall: renderFetchCall,
-    renderResult: renderFetchResult,
   });
 }

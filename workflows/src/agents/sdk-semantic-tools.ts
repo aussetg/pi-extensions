@@ -7,7 +7,6 @@ import { stableJson } from "../utils/stable-json.js";
 import type { AgentExecutionRequest } from "./executor.js";
 import type { AgentWorkerProtocol } from "./sdk-protocol.js";
 import {
-  WEB_FETCH_PARAMETERS,
   WEB_SEARCH_PARAMETERS,
 } from "./sdk-semantic-tool-descriptors.js";
 
@@ -27,20 +26,11 @@ export function createSdkSemanticTools(
       protocol,
     ));
   }
-  if (requested.has("web_fetch")) {
-    tools.push(mediatedTool(
-      "web_fetch",
-      "Web Fetch",
-      "Fetch one HTTPS source through the coordinator's bounded mediated network service.",
-      WEB_FETCH_PARAMETERS,
-      protocol,
-    ));
-  }
   return tools;
 }
 
 function mediatedTool(
-  name: "web_search" | "web_fetch",
+  name: "web_search",
   label: string,
   description: string,
   parameters: any,

@@ -482,7 +482,7 @@ export class AgentProtocolServer implements AsyncDisposable {
     payload: JsonValue,
   ): Promise<JsonValue> {
     if (!this.options.mediatedTools) throw protocolFailure("mediator-unavailable", `${toolName} is unavailable`, true);
-    if (toolName !== "web_search" && toolName !== "web_fetch") {
+    if (toolName !== "web_search") {
       throw protocolFailure(
         "authority",
         `${toolName} is neither a terminal, additional, nor network tool`,

@@ -66,7 +66,7 @@ export const BUILTIN_AGENT_PROFILES: readonly AgentProfileDefinition[] = Object.
     name: "researcher",
     description: "Source-grounded research",
     instructions: "Gather primary evidence, cite concrete URLs or project paths, distinguish observation from inference, and return the requested contract.",
-    tools: ["read", "grep", "find", "ls", "bash", "web_search", "web_fetch"],
+    tools: ["read", "grep", "find", "ls", "bash", "web_search"],
   }),
   Object.freeze({
     name: "synthesizer",
@@ -92,7 +92,7 @@ export const BUILTIN_AGENT_PROFILES: readonly AgentProfileDefinition[] = Object.
     instructions: "Implement one bounded objective directly in the isolated writable workspace. Inspect current work, preserve accepted progress, run relevant checks, and report exact evidence.",
     tools: [
       "read", "grep", "find", "ls", "bash", "edit", "write",
-      "web_search", "web_fetch",
+      "web_search",
     ],
   }),
 ]);

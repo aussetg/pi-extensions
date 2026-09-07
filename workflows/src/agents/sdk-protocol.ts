@@ -16,7 +16,6 @@ export const AGENT_PROTOCOL_TOOL_NAMES: readonly string[] = [
   "log_result",
   "publish_artifact",
   "web_search",
-  "web_fetch",
 ] satisfies readonly AgentProtocolToolName[];
 
 export interface AgentProtocolErrorBody {
