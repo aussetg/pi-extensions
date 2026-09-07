@@ -587,6 +587,41 @@ test("Bash exploration renders environment searches and narrow wc globs", () => 
   assert.doesNotMatch(rendered, /Search "\^\(PI_\|PWD\|HOME\)" in \./);
 });
 
+test("Bash renders searches around an ls glob as one settled exploration", () => {
+  clearBashCoalescingState();
+  const args = {
+    command: "rg -n 'log_path' .pi/skills/job-search-radar/config/jobradar.yml; " +
+      "ls -lt /tmp/jobradar*.log; " +
+      "rg -n '400|exceed|context|truncat|error' /tmp/jobradar-semantic.log | tail -20",
+  };
+  const toolCallId = "bash-ls-glob";
+  const context = callContext({ args, cwd: "/workspace", toolCallId });
+  rememberToolExecutionStart("bash", toolCallId, args);
+  const call = renderBashCall(args, theme, context);
+  assert.match(plainAnsi(call.render(160).join("\n")), /Exploring/);
+
+  rememberToolExecutionEnd("bash", toolCallId, false);
+  const settledContext = { ...context, isPartial: false };
+  const settled = renderBashCall(args, theme, { ...settledContext, lastComponent: call });
+  const rendered = plainAnsi(settled.render(160).join("\n"));
+  assert.match(rendered, /Explored/);
+  assert.match(rendered, /Search "log_path" in \.pi\/skills\/job-search-radar\/config\/jobradar\.yml/);
+  assert.match(rendered, /List \/tmp\/jobradar\*\.log/);
+  assert.match(rendered, /Search "400\|exceed\|context\|truncat\|error" in \/tmp\/jobradar-semantic\.log/);
+  assert.match(rendered, /last 20/);
+  assert.doesNotMatch(rendered, /\bRan\b/);
+
+  const result = { content: [{ type: "text", text: "raw-listing-output" }], details: { exitCode: 0 } };
+  for (const expanded of [false, true]) {
+    assert.deepEqual(renderBashResult(
+      result,
+      { expanded, isPartial: false },
+      theme,
+      { ...settledContext, expanded },
+    ).render(160), []);
+  }
+});
+
 test("streamed commands beginning with neutral shell context retain their stable frame", () => {
   clearBashCoalescingState();
 
@@ -673,6 +708,9 @@ test("uncertain and side-effecting Bash calls keep their output visible", () => 
     "sed -i 's/a/b/' file",
     "rg foo | tee hits.txt",
     "find . -delete",
+    "ls *.log",
+    "ls -I /tmp/*.log",
+    "ls --ignore /tmp/*.log",
   ];
 
   for (const [index, command] of commands.entries()) {

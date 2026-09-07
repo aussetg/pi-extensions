@@ -261,6 +261,101 @@ test("bare env is an exact environment read and searches retain that domain", ()
   }
 });
 
+test("ls retains directory-qualified glob operands as exact symbolic scopes", () => {
+  for (const expression of [
+    "/tmp/jobradar*.log",
+    "./*.log",
+    "src/components/Button?.tsx",
+    "logs/2026-*/run-*.txt",
+  ]) {
+    assert.deepEqual(analyzeShellCommand(`ls -lt ${expression}`, options), {
+      events: [{
+        kind: "list",
+        tool: "ls",
+        scope: [{
+          path: { kind: "dynamic", expression, reason: "glob" },
+          pathKind: "unknown",
+          observedRanges: null,
+        }],
+        execution: "always",
+        certainty: "exact",
+      }],
+      completeness: "complete",
+      effects: "read_only",
+    }, expression);
+  }
+});
+
+test("ls keeps literal and glob operands distinct across options and --", () => {
+  const analysis = analyzeShellCommand(
+    "ls README.md ./part?.log -lt -- /tmp/run*.log -literal '*.log' \"./quoted*.log\"",
+    options,
+  );
+  assert.equal(analysis.completeness, "complete");
+  assert.equal(analysis.events[0].certainty, "exact");
+  assert.deepEqual(analysis.events[0].scope.map((scope) => scope.path), [
+    "README.md",
+    { kind: "dynamic", expression: "./part?.log", reason: "glob" },
+    { kind: "dynamic", expression: "/tmp/run*.log", reason: "glob" },
+    "-literal",
+    "*.log",
+    "./quoted*.log",
+  ]);
+
+  for (const option of ["-I '*.bak'", "--ignore '*.bak'", "--ignore='*.bak'"]) {
+    const filtered = analyzeShellCommand(`ls ${option} /tmp/*.log`, options);
+    assert.equal(filtered.completeness, "complete", option);
+    assert.deepEqual(filtered.events[0].filters, { excludeGlobs: ["*.bak"] });
+  }
+});
+
+test("ls rejects dynamic option values and unsupported expansions", () => {
+  for (const command of [
+    "ls *.log",
+    "ls -- *.log",
+    "ls src/**/file.log",
+    "ls src/[ab].log",
+    "ls -dir/*.log",
+    "ls $FILES",
+    "ls $HOME/*.log",
+    "ls $(pwd)/*.log",
+    "ls ./file{1,2}.log",
+    "ls -I /tmp/*.log",
+    "ls -lI /tmp/*.log",
+    "ls -I/tmp/*.log",
+    "ls --ignore /tmp/*.log",
+    "ls --ignore=*.bak",
+    "ls --hide /tmp/*.log",
+    "ls --sort /tmp/*.log",
+    "ls --width /tmp/*.log",
+    "ls -w /tmp/*.log",
+    "ls -T /tmp/*.log",
+    "ls --unsupported /tmp/*.log",
+  ]) {
+    assert.equal(analyzeShellCommand(command, options).completeness, "unknown", command);
+  }
+});
+
+test("searches around a glob listing retain their scopes and result limits", () => {
+  const analysis = analyzeShellCommand(
+    "rg -n 'log_path' .pi/skills/job-search-radar/config/jobradar.yml; " +
+      "ls -lt /tmp/jobradar*.log; " +
+      "rg -n '400|exceed|context|truncat|error' /tmp/jobradar-semantic.log | tail -20",
+    options,
+  );
+  assert.equal(analysis.completeness, "complete");
+  assert.equal(analysis.effects, "read_only");
+  assert.deepEqual(analysis.events.map((event) => [event.kind, event.certainty]), [
+    ["search", "exact"],
+    ["list", "exact"],
+    ["search", "exact"],
+  ]);
+  assert.equal(analysis.events[0].scope[0].path, ".pi/skills/job-search-radar/config/jobradar.yml");
+  assert.equal(analysis.events[1].scope[0].path.expression, "/tmp/jobradar*.log");
+  assert.equal(analysis.events[2].scope[0].path, "/tmp/jobradar-semantic.log");
+  assert.deepEqual(analysis.events[2].resultRecords, { kind: "last", count: 20 });
+});
+
 test("wc accepts only narrow directory-qualified path globs", () => {
   assert.deepEqual(
     analyzeShellCommand("wc -l src/sections/*.html", options),

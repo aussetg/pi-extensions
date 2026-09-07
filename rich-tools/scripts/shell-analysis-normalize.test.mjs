@@ -4,12 +4,50 @@ import { analyzeShellCommand } from "../src/shell-analysis/analyze.ts";
 import {
   normalizeLineRanges,
   normalizeShellEvents,
+  shellEventsFromStream,
 } from "../src/shell-analysis/normalize.ts";
 
 const options = {
   cwd: "/workspace",
   env: { HOME: "/home/test" },
 };
+
+test("listing certainty admits only literal paths and narrow symbolic globs", () => {
+  for (const [path, certainty] of [
+    ["./literal*.log", "exact"],
+    [{ kind: "dynamic", expression: "./part?.log", reason: "glob" }, "exact"],
+    [{ kind: "dynamic", expression: "*.log", reason: "glob" }, "partial"],
+    [{ kind: "dynamic", expression: "./**/*.log", reason: "glob" }, "partial"],
+    [{ kind: "dynamic", expression: "./part?.log", reason: "parameter_expansion" }, "partial"],
+  ]) {
+    const scope = [
+      { path: "README.md", pathKind: "unknown", observedRanges: null },
+      { path, pathKind: "unknown", observedRanges: null },
+    ];
+    const [event] = shellEventsFromStream(
+      { type: "file_paths", tool: "ls", scope },
+      "always",
+    );
+    assert.equal(event.certainty, certainty, JSON.stringify(path));
+    assert.deepEqual(event.scope, scope);
+  }
+});
+
+test("symbolic listing scopes do not relax content-search certainty", () => {
+  const [event] = shellEventsFromStream({
+    type: "search_results",
+    search: {
+      tool: "rg",
+      patterns: [{ text: "needle", syntax: "regex", source: "argument" }],
+      scope: [{
+        path: { kind: "dynamic", expression: "./*.log", reason: "glob" },
+        pathKind: "file",
+        observedRanges: null,
+      }],
+    },
+  }, "always");
+  assert.equal(event.certainty, "partial");
+});
 
 test("line ranges are sorted, deduplicated, and coalesced", () => {
   assert.deepEqual(

@@ -83,6 +83,32 @@ test("shell analysis uses one asynchronous persistent worker and caches full ana
   assert.equal(stats.pendingRequests, 0);
 });
 
+test("shell analysis worker preserves symbolic ls scopes and cached certainty", async (t) => {
+  resetShellAnalysisServiceForTests();
+  t.after(resetShellAnalysisServiceForTests);
+
+  const command = "ls -lt /tmp/jobradar*.log | tail -20";
+  const analysis = await requestShellAnalysis(command);
+  assert.deepEqual(analysis, {
+    completeness: "complete",
+    effects: "read_only",
+    events: [{
+      kind: "list",
+      tool: "ls",
+      scope: [{
+        path: { kind: "dynamic", expression: "/tmp/jobradar*.log", reason: "glob" },
+        pathKind: "unknown",
+        observedRanges: null,
+      }],
+      resultRecords: { kind: "last", count: 20 },
+      execution: "always",
+      certainty: "exact",
+    }],
+  });
+  assert.deepEqual(await requestShellAnalysis(command), analysis);
+  assert.equal(shellAnalysisServiceStats().workerJobs, 1);
+});
+
 test("shell analysis worker failure resolves conservatively", async (t) => {
   resetShellAnalysisServiceForTests();
   const previousNode = process.env.PI_RICH_TOOLS_SHELL_ANALYSIS_NODE;

@@ -67,7 +67,12 @@ export function shellEventsFromStream(
           ? { resultRecords: stream.resultRecords }
           : {}),
         execution,
-        certainty: scopesAreLiteral(stream.scope) ? "exact" : "partial",
+        // Exact symbolic scope, not a claim about which files matched.
+        certainty: stream.scope.every((scope) =>
+            typeof scope.path === "string" || isSimplePathGlob(scope.path)
+          )
+          ? "exact"
+          : "partial",
       }];
       break;
     case "environment":

@@ -109,6 +109,13 @@ export function adaptShellCommand(
       adaptWc(input, input.argv, prepared.stdin),
     );
   }
+  if (commandValue === "ls") {
+    return finishPreparedCommand(
+      input,
+      prepared,
+      adaptDirectoryList(input, input.argv, commandValue),
+    );
+  }
 
   const literal = literalArgv(input);
   if (literal.ok === false) {
@@ -155,7 +162,6 @@ export function adaptShellCommand(
     case "git":
       adapted = adaptGit(input, literal.argv, prepared.stdin);
       break;
-    case "ls":
     case "eza":
     case "exa":
       adapted = adaptDirectoryList(input, literal.argv, command);
@@ -1044,15 +1050,21 @@ function adaptGitLsFiles(
 
 function adaptDirectoryList(
   input: CommandAdapterInput,
-  argv: string[],
+  argv: ShellPath[],
   tool: "ls" | "eza" | "exa",
 ): CommandAdapterResult {
   const filters = mutableListFilters();
-  const paths: string[] = [];
+  const paths: ShellPath[] = [];
   let afterDoubleDash = false;
 
   for (let index = 1; index < argv.length; index += 1) {
     const arg = argv[index]!;
+    if (typeof arg !== "string") {
+      // Only operands may stay symbolic; option values are consumed below.
+      if (!isSimplePathGlob(arg)) return unknownResult(input, "dynamic_word");
+      paths.push(arg);
+      continue;
+    }
     if (afterDoubleDash) {
       paths.push(arg);
       continue;
@@ -1125,6 +1137,7 @@ function adaptDirectoryList(
           const attached = cluster.slice(offset + 1);
           const value = attached || argv[index + 1];
           if (value === undefined) return unknownResult(input, "unsupported_option");
+          if (typeof value !== "string") return unknownResult(input, "dynamic_word");
           if (flag === "I") filters.excludeGlobs.push(value);
           if (flag === "L" && tool !== "ls") {
             const depth = nonNegativeInteger(value);
@@ -2767,13 +2780,17 @@ function literalScope(
 
 function listResult(
   tool: string,
-  paths: string[],
+  paths: ShellPath[],
   filters: MutableListFilters,
   explicitPathKind: SearchScope["pathKind"],
   pathRecords?: boolean,
 ): CommandAdapterResult {
   const scope = paths.length > 0
-    ? paths.map((path) => literalScope(path, explicitPathKind))
+    ? paths.map((path) => ({
+      path,
+      pathKind: explicitPathKind,
+      observedRanges: null,
+    }))
     : [literalScope(".", "directory")];
   const compact = compactListFilters(filters);
   return result({
@@ -2897,7 +2914,7 @@ type TakenOptionValue = {
 };
 
 function takeOptionValue(
-  argv: string[],
+  argv: ShellPath[],
   index: number,
   arg: string,
   names: string[],
@@ -2908,7 +2925,7 @@ function takeOptionValue(
       if (arg === name) {
         if (optionalValues.has(name)) return { value: "", consumed: 0 };
         const value = argv[index + 1];
-        return value === undefined ? undefined : { value, consumed: 1 };
+        return typeof value === "string" ? { value, consumed: 1 } : undefined;
       }
       if (arg.startsWith(`${name}=`)) {
         return { value: arg.slice(name.length + 1), consumed: 0 };
@@ -2919,7 +2936,7 @@ function takeOptionValue(
     if (arg === name) {
       if (optionalValues.has(name)) return { value: "", consumed: 0 };
       const value = argv[index + 1];
-      return value === undefined ? undefined : { value, consumed: 1 };
+      return typeof value === "string" ? { value, consumed: 1 } : undefined;
     }
     if (arg.startsWith(name) && arg.length > name.length) {
       return { value: arg.slice(name.length), consumed: 0 };

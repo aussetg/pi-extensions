@@ -53,6 +53,8 @@ test("complete exact read-only analyses enable every Bash exploration policy", (
     String.raw`find rich-tools -path rich-tools/node_modules -prune -o -type f -print | sort && printf '\n—— package.json ——\n' && cat rich-tools/package.json`,
     "env | sort | rg '^(PI_|PWD|HOME)'",
     "wc -l src/sections/*.html",
+    "ls -lt /tmp/jobradar*.log",
+    "ls -- ./part?.log | head -n 2",
   ]) {
     assert.deepEqual(decisions(command), {
       summarize: true,
@@ -74,6 +76,10 @@ test("empty, partial, unknown, and side-effecting analyses disable every policy"
     "env -0",
     "wc -l *.html",
     "cat src/sections/*.html",
+    "ls *.log",
+    "ls -I /tmp/*.log",
+    "ls --ignore /tmp/*.log",
+    "ls /tmp/*.log > listing.txt",
   ];
 
   for (const command of commands) {
