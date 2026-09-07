@@ -615,7 +615,7 @@ function pathEquals(left: string, right: string): boolean {
   return path.resolve(left) === path.resolve(right);
 }
 
-function fileReadSkippedReason(result: ReadUtf8Result | undefined): string | undefined {
+export function fileReadSkippedReason(result: ReadUtf8Result | undefined): string | undefined {
   if (!result?.skippedReason) return undefined;
   if (result.skippedReason === "missing") return undefined;
   if (result.skippedReason === "too-large") {
@@ -712,7 +712,7 @@ async function maybeFormatFile(
   return formatService.formatFile(filePath, content);
 }
 
-function summarizeFormatter(result: FormatterResult | undefined): FormatterSummary | undefined {
+export function summarizeFormatter(result: FormatterResult | undefined): FormatterSummary | undefined {
   if (!result) return undefined;
   return {
     formatterName: result.formatterName,
@@ -724,7 +724,7 @@ function summarizeFormatter(result: FormatterResult | undefined): FormatterSumma
   };
 }
 
-function attachDiagnosticFilterFromSnapshots(
+export function attachDiagnosticFilterFromSnapshots(
   beforeDiagnostics: DiagnosticSnapshot | undefined,
   completed: CompletedEdit,
   runtime: CodeFeedbackRuntime,
@@ -753,7 +753,7 @@ function attachDiagnosticFilterFromSnapshots(
   }
 }
 
-function scheduleDelayedDiagnosticsIfNeeded(
+export function scheduleDelayedDiagnosticsIfNeeded(
   firstRefresh: DiagnosticRefreshResult | undefined,
   lspService: LspService,
   runtime: CodeFeedbackRuntime,
@@ -761,16 +761,16 @@ function scheduleDelayedDiagnosticsIfNeeded(
   beforeDiagnostics: DiagnosticSnapshot | undefined,
   finalContent: string,
   mutationToken: FileMutationToken,
-): void {
-  if (!runtime.config.lsp.enabled) return;
-  if (runtime.config.diagnostics.inline === "off") return;
-  if (!firstRefresh || firstRefresh.fresh) return;
-  if (completed.touchedRanges.length === 0) return;
-  if (completed.diagnosticFilter?.linked.length) return;
-  if (!isFileMutationCurrent(runtime, mutationToken)) return;
+): boolean {
+  if (!runtime.config.lsp.enabled) return false;
+  if (runtime.config.diagnostics.inline === "off") return false;
+  if (!firstRefresh || firstRefresh.fresh) return false;
+  if (completed.touchedRanges.length === 0) return false;
+  if (completed.diagnosticFilter?.linked.length) return false;
+  if (!isFileMutationCurrent(runtime, mutationToken)) return false;
 
   const controller = startDelayedDiagnosticRequest(runtime, mutationToken);
-  if (!controller) return;
+  if (!controller) return false;
   const finalContentHash = contentHash(finalContent);
 
   const delayedStartedAt = Date.now();
@@ -811,6 +811,7 @@ function scheduleDelayedDiagnosticsIfNeeded(
   }).finally(() => {
     finishDelayedDiagnosticRequest(runtime, mutationToken, controller);
   });
+  return true;
 }
 
 const MAX_DELAYED_VALIDATION_FILES = 32;
@@ -893,7 +894,7 @@ function appendInlineFeedback(event: FeedbackResultSource, completed: CompletedE
   return result;
 }
 
-function appendInlineFeedbackForEdits(
+export function appendInlineFeedbackForEdits(
   event: FeedbackResultSource,
   completedEdits: CompletedEdit[],
   runtime: CodeFeedbackRuntime,

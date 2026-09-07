@@ -11,6 +11,7 @@ import { applyPatchCreateBody, applyPatchUpdateWithRecovery } from "./apply-body
 import type { FuzzyMatchKind } from "./context-match.ts";
 import { generateDiffFromReplacements } from "./diff-generate.ts";
 import { unifiedPatchFromNumberedDiff } from "./unified-diff.ts";
+import type { PatchMutationResult } from "./patch-operation-contract.ts";
 import {
   detectLineEnding,
   DiffError,
@@ -32,7 +33,7 @@ type FileMutationQueue = <T>(
 ) => Promise<T>;
 
 let piFileMutationQueue: FileMutationQueue | null | undefined;
-const localMutationQueues = new Map<string, Promise<unknown>>();
+const localMutationQueues = new Map<string, Promise<void>>();
 
 async function getFileMutationQueue(): Promise<FileMutationQueue> {
   if (piFileMutationQueue !== undefined) {
@@ -59,14 +60,57 @@ async function localWithFileMutationQueue<T>(
   fn: () => Promise<T>,
 ): Promise<T> {
   const previous = localMutationQueues.get(filePath) ?? Promise.resolve();
-  const run = previous.catch(() => {}).then(fn);
-  const cleanup = run.finally(() => {
-    if (localMutationQueues.get(filePath) === cleanup) {
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => { release = resolve; });
+  const queued = previous.then(() => next);
+  localMutationQueues.set(filePath, queued);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (localMutationQueues.get(filePath) === queued) {
       localMutationQueues.delete(filePath);
     }
+  }
+}
+
+/**
+ * Existing files use Pi's realpath identity. For new files, resolve the
+ * nearest existing ancestor so parent-directory aliases share a patch queue.
+ * This is coordination, not protection against concurrent symlink swaps.
+ */
+async function mutationQueueKey(filePath: string): Promise<string> {
+  const suffix: string[] = [];
+  let current = path.resolve(filePath);
+  for (;;) {
+    try {
+      return path.join(await fs.realpath(current), ...suffix);
+    } catch (error) {
+      if (!isNotFoundError(error) && (error as NodeJS.ErrnoException)?.code !== "ENOTDIR") {
+        throw error;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) throw error;
+      suffix.unshift(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+function checkAbort(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new Error("Aborted");
+}
+
+/** Stop waiting without allowing an abandoned queue callback to mutate later. */
+function waitForMutationQueue<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return pending;
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(new Error("Aborted"));
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+    pending.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
   });
-  localMutationQueues.set(filePath, cleanup);
-  return run;
 }
 
 function nextSiblingTempPath(abs: string, tag: string): string {
@@ -204,23 +248,53 @@ async function reflinkBackupFile(abs: string, mode?: number): Promise<string> {
 export async function withMutationQueues<T>(
   touchedPaths: string[],
   fn: () => Promise<T>,
+  signal?: AbortSignal,
 ): Promise<T> {
+  checkAbort(signal);
   const withFileMutationQueue = await getFileMutationQueue();
-  const uniquePaths = [...new Set(touchedPaths)].sort();
-  let run = fn;
+  const keys: string[] = [];
+  for (const filePath of touchedPaths) {
+    checkAbort(signal);
+    keys.push(await mutationQueueKey(filePath));
+  }
+  // Deduplicate and order *before* acquiring Pi's non-reentrant queues.
+  // Ordering textual aliases first can both self-deadlock and invert locks.
+  const uniquePaths = [...new Set(keys)].sort();
+  let entered = false;
+  let run = async () => {
+    checkAbort(signal);
+    entered = true;
+    return fn();
+  };
 
-  // Acquire in stable order so multi-file patches and moves cannot deadlock
-  // against another apply_patch call that touches the same files in reverse.
   for (let i = uniquePaths.length - 1; i >= 0; i--) {
     const filePath = uniquePaths[i]!;
     const next = run;
-    run = () => withFileMutationQueue(filePath, next);
+    run = async () => {
+      checkAbort(signal);
+      const pending = withFileMutationQueue(filePath, next);
+      try {
+        return await waitForMutationQueue(pending, signal);
+      } catch (error) {
+        // Release earlier locks promptly if admission is cancelled while
+        // waiting for a later path. The abandoned callback checks the signal.
+        // Once entered, every layer must instead drain application/rollback.
+        if (entered) return pending;
+        throw error;
+      }
+    };
   }
 
   return run();
 }
 
 export type ApplyOperationResult = ApplyPatchResultEntry;
+
+export interface ApplyOperationsResult extends PatchMutationResult {
+  fuzz: number;
+  warnings: string[];
+  aborted?: boolean;
+}
 
 export interface PreparedApplyTask {
   index: number;
@@ -302,7 +376,7 @@ export function prepareApplyTasks(
   const tasks: PreparedApplyTask[] = [];
   const presetResults: Array<ApplyOperationResult | undefined> = new Array(
     operations.length,
-  );
+  ).fill(undefined);
   const failedTouchedPaths: string[][] = [];
 
   for (let i = 0; i < operations.length; i++) {
@@ -451,11 +525,7 @@ export async function applyOperations(
     message: string,
     preview?: { path?: string; diff?: string },
   ) => void,
-): Promise<{
-  fuzz: number;
-  results: ApplyOperationResult[];
-  warnings: string[];
-}> {
+): Promise<ApplyOperationsResult> {
   const { tasks, presetResults, failedTouchedPaths } = prepareApplyTasks(
     operations,
     cwd,
@@ -466,7 +536,7 @@ export async function applyOperations(
   const blockedPreflightPaths = new Set<string>(failedTouchedPaths.flat());
 
   const finalizeResults = (): ApplyOperationResult[] =>
-    results.map((res, i): ApplyOperationResult => {
+    Array.from(results, (res, i): ApplyOperationResult => {
       if (res) return res;
       const op = operations[i]!;
       return {
@@ -476,6 +546,20 @@ export async function applyOperations(
         output: "Internal error: missing result",
       };
     });
+
+  const abortedPreflight = (): ApplyOperationsResult => {
+    for (const task of tasks) {
+      results[task.index] ??= skippedResult(task, "Aborted before commit; no patch changes were applied.");
+    }
+    return {
+      outcome: "rejected",
+      explanation: "Aborted before commit; no patch changes were applied.",
+      results: finalizeResults(),
+      fuzz: 0,
+      warnings: [],
+      aborted: true,
+    };
+  };
 
   const getVirtualState = async (
     abs: string,
@@ -511,10 +595,11 @@ export async function applyOperations(
     }
   };
 
+  if (signal?.aborted) return abortedPreflight();
   onProgress?.(`Preflighting ${operations.length} operation(s)...`);
 
   for (const task of tasks) {
-    if (signal?.aborted) throw new Error("Aborted");
+    if (signal?.aborted) return abortedPreflight();
 
     if (
       task.touchedPaths.some((touchedPath) =>
@@ -544,6 +629,7 @@ export async function applyOperations(
 
     const { type, rel, abs, diff } = task;
     try {
+      checkAbort(signal);
       if (type === "create_file") {
         if (typeof diff !== "string")
           throw new DiffError(`create_file missing diff for ${rel}`);
@@ -622,6 +708,7 @@ export async function applyOperations(
             result: {
               type,
               path: relTo,
+              originalPath: rel,
               status: "completed",
               output: `Moved from ${rel}`,
               change: updateChangeFromNumberedDiff({
@@ -735,6 +822,7 @@ export async function applyOperations(
     }
   }
 
+  if (signal?.aborted) return abortedPreflight();
   let fuzzTotal = 0;
   const warnings = new Set<string>();
 
@@ -949,18 +1037,33 @@ export async function applyOperations(
   for (let i = 0; i < planned.length; i++) {
     const plannedTask = planned[i]!;
     try {
-      if (signal?.aborted) throw new Error("Aborted");
+      checkAbort(signal);
 
       onProgress?.(
         `${plannedTask.task.index + 1}/${operations.length} commit ${plannedTask.task.type} ${plannedTask.task.rel}`,
         plannedTask.preview,
       );
+      checkAbort(signal);
 
       await commitMutation(plannedTask.mutation);
+      checkAbort(signal);
     } catch (err) {
       const rollbackErrors = await rollbackJournal();
       commitFailure(plannedTask, err, rollbackErrors);
-      return { fuzz: fuzzTotal, results: finalizeResults(), warnings: [...warnings] };
+      return {
+        outcome: rollbackErrors.length > 0
+          ? "unknown"
+          : journal.length > 0 ? "rolled-back" : "rejected",
+        explanation: rollbackErrors.length > 0
+          ? `Commit failed and rollback was incomplete: ${errorMessage(err)}\n${rollbackErrors.join("\n")}`
+          : journal.length > 0
+            ? `Rolled back after commit failure: ${errorMessage(err)}`
+            : `Commit rejected before any journaled changes: ${errorMessage(err)}`,
+        fuzz: fuzzTotal,
+        results: finalizeResults(),
+        warnings: [...warnings],
+        ...(signal?.aborted ? { aborted: true } : {}),
+      };
     }
 
     results[plannedTask.task.index] = plannedTask.result;
@@ -971,6 +1074,14 @@ export async function applyOperations(
 
   for (const warning of await cleanupJournal()) warnings.add(warning);
 
-  return { fuzz: fuzzTotal, results: finalizeResults(), warnings: [...warnings] };
+  const finalResults = finalizeResults();
+  const completed = finalResults.filter((result) => result.status === "completed").length;
+  return {
+    outcome: completed === 0 ? "rejected" : completed === operations.length ? "applied" : "partial",
+    fuzz: fuzzTotal,
+    results: finalResults,
+    warnings: [...warnings],
+    ...(signal?.aborted ? { aborted: true } : {}),
+  };
 }
 

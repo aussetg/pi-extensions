@@ -15,11 +15,31 @@ surface is the `/lsp` command and a compact footer status.
 - the human-facing `/lsp` command
 - CLI flags for disabling or tightening parts of the feedback loop
 - a footer item showing active LSP clients and recent diagnostic latency
-- hooks around successful `write`, `edit`, `apply_patch`, applied LSP WorkspaceEdits, and `bash`
+- a participant in `rich-tools`' shared patch operation
+- hooks around successful `write`, `edit`, applied LSP WorkspaceEdits, and `bash`
   results
 
 Formatting is deliberately **not** an LSP tool method. It runs automatically after a tracked
 mutation and before diagnostics.
+
+For `apply_patch`, snapshots and formatting run inside the shared operation's file
+queues, not its native tool hooks. A session-local discovery event supplies the
+participant regardless of extension load order. Repeated sections and move chains
+produce one feedback edit per net file identity; each final file is formatted at
+most once. Native hooks do not run a second patch pass.
+
+Mutation success, formatting status, and diagnostic status remain separate.
+Failed formatters may already have changed a file: the operation captures actual
+final content instead of treating formatter failure as patch rejection. Unknown
+mutation outcomes invalidate tracked diagnostics but never trigger formatting.
+The native adapter preserves `piCodeFeedback` rendering and strict-mode errors.
+
+Formatter subprocesses run in their own Linux process groups. Cancellation and
+timeouts terminate the group and wait for live members to stop before returning.
+Even a successful wrapper's remaining children are stopped. This supervises
+trusted local formatters; it is not confinement of programs that deliberately
+escape their process group. Cancellation can wait for uninterruptible kernel work.
+The existing write/edit/LSP coordination policies are otherwise unchanged.
 
 ## Setup
 
@@ -55,7 +75,8 @@ Post-edit diagnostics that appear or worsen on other files without an attributio
 separately as **possible workspace impact (not attributed)**. They are useful project signals, but
 they never make strict mode fail an edit.
 
-The normal inline diagnostic budget is 500 ms. If a server is slower, code-feedback keeps waiting
+The normal inline diagnostic budget is 500 ms (one shared budget for a whole managed patch).
+If a server is slower, code-feedback keeps waiting
 in the background for up to 8 seconds and can prepend stale-checked feedback before the next model
 request. Delayed feedback is tied to mutation generations and hashes of every displayed file, so a
 later tracked edit or external content change invalidates it. `/lsp context off` disables only this

@@ -1,4 +1,5 @@
 // Types used for tool progress, application, and result reporting.
+import type { PatchMutationResult, PatchOperationReceipt } from "./patch-operation-contract.ts";
 
 export type ApplyPatchOpType = "create_file" | "update_file" | "delete_file";
 
@@ -33,6 +34,8 @@ export type ApplyPatchFileChange =
 export interface ApplyPatchResultEntry {
   type: ApplyPatchOpType;
   path: string;
+  /** Source of a move; path is its destination. Independent of optional diffs. */
+  originalPath?: string;
   status: "completed" | "failed";
   output?: string;
   change?: ApplyPatchFileChange;
@@ -51,6 +54,10 @@ export type ApplyPatchDetails =
       fuzz: number;
       results: ApplyPatchResultEntry[];
       warnings?: string[];
+      /** Optional for historical results. Does not claim feedback completion. */
+      mutation?: Omit<PatchMutationResult, "results">;
+      feedback?: import("./patch-feedback.ts").PatchFeedbackResult;
+      interruptedBy?: PatchOperationReceipt["interruptedBy"];
     };
 
 export interface LineReplacement {

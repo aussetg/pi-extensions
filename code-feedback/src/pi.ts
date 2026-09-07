@@ -59,6 +59,9 @@ export interface PiToolDefinition {
 }
 
 export interface PiApi {
+  events?: {
+    on(name: string, listener: (data: unknown) => void): () => void;
+  };
   registerFlag(name: string, definition: PiFlagDefinition): void;
   getFlag(name: string): boolean | string | undefined;
   appendEntry(customType: string, data?: unknown): void;

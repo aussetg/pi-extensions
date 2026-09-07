@@ -1,22 +1,38 @@
 import type { AgentToolUpdateCallback, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { applyOperations, prepareApplyTasks, withMutationQueues } from "./apply.ts";
 import {
   prepareApplyPatchToolArguments,
   registerApplyPatchCompatibility,
 } from "./apply-patch-compat.ts";
 import { APPLY_PATCH_LARK_GRAMMAR } from "./apply-patch-grammar.ts";
-import {
-  prepareApplyPatchArguments,
-  takePreparedApplyPatchWarnings,
-} from "./patch-envelope.ts";
+import { executePatchOperation } from "./patch-operation.ts";
+import { patchToolResult } from "./patch-tool-result.ts";
 import { createThrottledProgressEmitter } from "./progress.ts";
-import { collectProgressPreview, renderApplyPatchCall, renderApplyPatchResult } from "./render.ts";
-import type { ApplyPatchDetails, ApplyPatchOperation } from "./types.ts";
-import { DiffError, shortenPathForDisplay } from "./util.ts";
+import { renderApplyPatchCall, renderApplyPatchResult } from "./render.ts";
+import type { ApplyPatchDetails } from "./types.ts";
+import { DiffError } from "./util.ts";
+import { PATCH_FEEDBACK_EVENT, type PatchFeedbackDiscovery } from "./patch-feedback.ts";
 
 export function registerApplyPatchTool(pi: ExtensionAPI): void {
   registerApplyPatchCompatibility(pi);
+
+  // Pi drops execute()'s result when we throw to mark a tool error. Restore the
+  // structured mutation outcome in its result hook without changing isError,
+  // content, or other extensions' details. Entries live only until finalization.
+  const failedDetails = new Map<string, ReturnType<typeof patchToolResult>["details"]>();
+  pi.on("tool_result", (event) => {
+    if (event.toolName !== "apply_patch") return;
+    const details = failedDetails.get(event.toolCallId);
+    if (!details) return;
+    failedDetails.delete(event.toolCallId);
+    return {
+      details: {
+        ...(event.details && typeof event.details === "object" ? event.details : {}),
+        ...details,
+      },
+    };
+  });
+  pi.on("session_shutdown", () => failedDetails.clear());
 
   pi.registerTool({
     name: "apply_patch",
@@ -47,103 +63,44 @@ export function registerApplyPatchTool(pi: ExtensionAPI): void {
       return renderApplyPatchResult(result, options, theme, context);
     },
 
-    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
+      failedDetails.delete(toolCallId);
       const update = onUpdate as
         | AgentToolUpdateCallback<ApplyPatchDetails>
         | undefined;
       const progressEmitter = createThrottledProgressEmitter(update, 40);
 
-      const toolParams = prepareApplyPatchToolArguments(params) as {
-        patch?: unknown;
+      const discovery: PatchFeedbackDiscovery = {
+        isProjectTrusted: () => ctx.isProjectTrusted(),
       };
-      if (typeof toolParams.patch !== "string") {
-        throw new DiffError("apply_patch requires a complete patch envelope.");
+      pi.events.emit(PATCH_FEEDBACK_EVENT, discovery);
+      const operation = await executePatchOperation({
+        input: params,
+        cwd: ctx.cwd,
+        signal,
+        operationId: toolCallId,
+        feedback: discovery.participant,
+        onProgress: (message, preview) => {
+          progressEmitter.emit(message, preview);
+          if (message === "Settling patch formatting..." || message === "Collecting patch diagnostics...") {
+            progressEmitter.flush();
+          }
+        },
+      });
+      try {
+        progressEmitter.flush();
+      } catch (error) {
+        operation.warnings.push(`Warning: patch progress reporting failed: ${error instanceof Error ? error.message : String(error)}`);
       }
-
-      const preparedParams = prepareApplyPatchArguments({
-        patch: toolParams.patch,
-      }) as { operations?: unknown };
-      const ops = preparedParams.operations as ApplyPatchOperation[] | undefined;
-      if (!Array.isArray(ops)) {
-        throw new DiffError(
-          "Invalid apply_patch patch envelope. Use a full envelope beginning with '*** Begin Patch' and ending with '*** End Patch'.",
-        );
+      const result = patchToolResult(operation);
+      // Preserve native partial-success behavior. A future CLI maps partial to
+      // nonzero independently; neither adapter infers outcomes from prose.
+      if ((operation.mutation.outcome !== "applied" && operation.mutation.outcome !== "partial") ||
+        operation.feedback.strictError) {
+        failedDetails.set(toolCallId, result.details);
+        throw new DiffError(result.content.map((block) => block.text).join("\n\n"));
       }
-      if (ops.length === 0) {
-        throw new DiffError("apply_patch requires at least one operation.");
-      }
-      const preparedWarnings = takePreparedApplyPatchWarnings(preparedParams);
-
-      const queueTasks = prepareApplyTasks(ops, ctx.cwd).tasks;
-      const queuePaths = queueTasks.flatMap((task) => task.touchedPaths);
-      const preview = collectProgressPreview(ops);
-      progressEmitter.emit("Applying patch operations...", preview, true);
-      const { fuzz, results, warnings: applyWarnings } = await (async () => {
-        try {
-          return await withMutationQueues(
-            queuePaths,
-            () =>
-              applyOperations(
-                ops,
-                ctx.cwd,
-                signal,
-                (msg, stepPreview) => progressEmitter.emit(msg, stepPreview),
-              ),
-          );
-        } finally {
-          progressEmitter.flush();
-        }
-      })();
-      const warnings = [...preparedWarnings, ...applyWarnings];
-
-      const failed = results.filter((r) => r.status === "failed");
-      const warningText = warnings.length > 0 ? warnings.join("\n") : undefined;
-      const summaryLines = results
-        .map((r) => {
-          const opName =
-            r.type === "create_file"
-              ? "create"
-              : r.type === "update_file"
-                ? "update"
-                : "delete";
-          const status = r.status === "completed" ? "✓" : "✗";
-          return `${status} ${opName} ${shortenPathForDisplay(r.path)}${r.output ? ` — ${r.output}` : ""}`;
-        })
-        .join("\n");
-
-      const completedCount = results.filter(
-        (r) => r.status === "completed",
-      ).length;
-      const prefix =
-        failed.length === 0
-          ? undefined
-          : completedCount > 0
-            ? "Patch partially applied:"
-            : "Patch was not applied:";
-      const bodyText = [
-        prefix,
-        summaryLines || (failed.length === 0 ? "✓" : ""),
-      ]
-        .filter(
-          (line): line is string =>
-            typeof line === "string" && line.length > 0,
-        )
-        .join("\n");
-      const contentText = warningText
-        ? `${bodyText || "✓"}\n${warningText}`
-        : bodyText || "✓";
-
-      // Pi only marks a tool result as an error when execute() throws. Keep
-      // partial application as a normal result, but do not report an
-      // entirely failed patch as a successful tool execution.
-      if (completedCount === 0 && failed.length > 0) {
-        throw new DiffError(contentText);
-      }
-
-      return {
-        content: [{ type: "text", text: contentText }],
-        details: { stage: "done", fuzz, results, warnings },
-      };
+      return result;
     },
   });
 }

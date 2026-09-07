@@ -12,6 +12,8 @@ import { registerLspTool } from "./src/lsp/tool.ts";
 import type { PiApi } from "./src/pi.ts";
 import { updateFooterStatus } from "./src/render.ts";
 import { beginTurn, cancelDelayedDiagnostics, configureFeedbackServices, createRuntime, setProjectRoot, setProjectTrust } from "./src/runtime.ts";
+import { PATCH_FEEDBACK_EVENT, type PatchFeedbackDiscovery } from "../rich-tools/src/patch-feedback.ts";
+import { createPatchFeedbackParticipant } from "./src/patch-feedback.ts";
 
 export default function (pi: PiApi) {
   registerFlags(pi);
@@ -28,6 +30,12 @@ export default function (pi: PiApi) {
   const formatService = createFormatService({
     projectRoot: runtime.projectRoot,
     trustedEnvironmentRoots: runtime.trustedEnvironmentRoots,
+  });
+  const participant = createPatchFeedbackParticipant(runtime, lspService, formatService);
+  const unsubscribePatchFeedback = pi.events?.on(PATCH_FEEDBACK_EVENT, (data) => {
+    const request = data as PatchFeedbackDiscovery;
+    setProjectTrust(runtime, request);
+    request.participant = participant;
   });
 
   registerLspCommand(pi, runtime, lspService, formatService);
@@ -67,12 +75,17 @@ export default function (pi: PiApi) {
 
   pi.on("tool_call", async (event, ctx) => {
     setProjectTrust(runtime, ctx);
+    // The shared operation captures before state only after queue admission.
+    // Keep hook-only behavior for embedders without the discovery bus.
+    if (unsubscribePatchFeedback && (event as { toolName?: string }).toolName === "apply_patch") return;
     await handleToolCall(event as Parameters<typeof handleToolCall>[0], ctx, runtime, lspService);
   });
 
   pi.on("tool_result", async (event, ctx) => {
     setProjectTrust(runtime, ctx);
-    const result = await handleToolResult(event as Parameters<typeof handleToolResult>[0], ctx, runtime, lspService, formatService);
+    const result = unsubscribePatchFeedback && (event as { toolName?: string }).toolName === "apply_patch"
+      ? undefined
+      : await handleToolResult(event as Parameters<typeof handleToolResult>[0], ctx, runtime, lspService, formatService);
     updateFooterStatus(ctx, runtime, lspService.getStatus());
     return result;
   });
@@ -82,6 +95,7 @@ export default function (pi: PiApi) {
   });
 
   pi.on("session_shutdown", async () => {
+    unsubscribePatchFeedback?.();
     cancelDelayedDiagnostics(runtime);
     await lspService.shutdownAll();
   });
