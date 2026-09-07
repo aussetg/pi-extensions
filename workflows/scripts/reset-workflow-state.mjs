@@ -28,10 +28,10 @@ for (const target of [
   "/run/pi-workflows",
   "/usr/lib/pi-workflows",
   "/etc/pi-workflows",
-  "/home/aussetg/.pi/agent/workflow-runs",
-  "/home/aussetg/.pi/agent/workflow-inbox",
-  "/home/aussetg/.pi/agent/workflow-locks",
-  "/home/aussetg/.pi/agent/workflow-projects",
+  "/home/aussetg/.pi/agent/workflow/runs",
+  "/home/aussetg/.pi/agent/workflow/inbox",
+  "/home/aussetg/.pi/agent/workflow/locks",
+  "/home/aussetg/.pi/agent/workflow/projects",
 ]) {
   await fs.promises.rm(target, { recursive: true, force: true });
 }

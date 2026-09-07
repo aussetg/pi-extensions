@@ -6,10 +6,10 @@ import {
 describe("command private source paths", () => {
   it("keeps disjoint run and workspace trees private", () => {
     expect(commandPrivateSourcePaths(
-      "/home/user/workflow-runs/flow_fixture",
+      "/home/user/.pi/agent/workflow/runs/flow_fixture",
       "/run/user/1000/pi-workflow-checkpoint-fixture/inventory",
     )).toEqual([
-      "/home/user/workflow-runs/flow_fixture",
+      "/home/user/.pi/agent/workflow/runs/flow_fixture",
       "/run/user/1000/pi-workflow-checkpoint-fixture/inventory",
     ]);
   });

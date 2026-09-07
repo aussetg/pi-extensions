@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { getAgentDir } from "../persistence/paths.js";
+import { getAgentDir, workflowRoot } from "../persistence/paths.js";
 import { readBoundedTextFile } from "../persistence/safe-paths.js";
 import { isThinkingLevel, THINKING_LEVELS } from "../thinking.js";
 import { stableHash } from "../utils/hashes.js";
@@ -36,7 +36,7 @@ const PROFILE_ID = /^(?:builtin|user|project):[a-z][a-z0-9_-]{0,63}$/;
 const ROUTE_FILE_BYTES = 256 * 1024;
 
 export function workflowRouteFile(agentDir = getAgentDir()): string {
-  return path.join(path.resolve(agentDir), "workflow-routes.json");
+  return path.join(workflowRoot(agentDir), "routes.json");
 }
 
 /**

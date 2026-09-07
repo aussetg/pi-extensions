@@ -10,6 +10,9 @@ import { DEFINITION_LIMITS } from "../definition/limits.js";
 import type { JsonObject, JsonSchema, JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
+import {
+  workflowAgentDirForRunRoot,
+} from "../persistence/paths.js";
 import type { AgentEvent, AgentEventSink, AgentProtocolHandle } from "./executor.js";
 import {
   assertMediatedWorkspace,
@@ -694,11 +697,12 @@ function sameSecret(left: string, right: string): boolean {
 function agentDirectoryForRun(runDirInput: string): string {
   const runDir = path.resolve(runDirInput);
   const runRoot = path.dirname(runDir);
+  const agentDir = workflowAgentDirForRunRoot(runRoot);
   if (
-    path.basename(runRoot) !== "workflow-runs"
+    !agentDir
     || !/^flow_[a-f0-9]{32}$/u.test(path.basename(runDir))
   ) {
     throw new Error("Agent protocol run directory lacks canonical storage");
   }
-  return path.dirname(runRoot);
+  return agentDir;
 }

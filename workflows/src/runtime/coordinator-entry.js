@@ -31,13 +31,16 @@ try {
     ? path.resolve(args[1])
     : undefined;
   const catalogRoot = runDirectory ? path.dirname(runDirectory) : undefined;
+  const workflowRoot = catalogRoot ? path.dirname(catalogRoot) : undefined;
   const sealedProposalRuntime =
     globalThis.PI_WORKFLOW_SEALED_PROPOSAL_RUNTIME === true;
   let inbox;
   if (
     !sealedProposalRuntime
     && catalogRoot
-    && path.basename(catalogRoot) === "workflow-runs"
+    && workflowRoot
+    && path.basename(catalogRoot) === "runs"
+    && path.basename(workflowRoot) === "workflow"
   ) {
     const inboxImplementation = fs.existsSync(
       new URL("../inbox/service.js", import.meta.url),
@@ -48,7 +51,7 @@ try {
       inboxImplementation
     );
     inbox = new WorkflowScheduleInboxService({
-      root: path.join(path.dirname(catalogRoot), "workflow-inbox"),
+      root: path.join(workflowRoot, "inbox"),
     });
   }
   process.exitCode = await workflowCoordinatorMain(args, {

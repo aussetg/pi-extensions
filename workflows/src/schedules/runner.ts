@@ -7,7 +7,10 @@ import {
   workflowRunPaths,
   type WorkflowRunCatalogEntry,
 } from "../persistence/run-catalog.js";
-import { workflowScheduleInboxRoot } from "../persistence/paths.js";
+import {
+  workflowAgentDirForRunRoot,
+  workflowScheduleInboxRoot,
+} from "../persistence/paths.js";
 import {
   WorkflowRunDatabaseReader,
 } from "../persistence/run-database.js";
@@ -801,9 +804,10 @@ function scheduleTrigger(
 function defaultInbox(
   catalog: WorkflowRunCatalog,
 ): WorkflowScheduleInboxService | undefined {
-  if (path.basename(catalog.root) !== "workflow-runs") return undefined;
+  const agentDir = workflowAgentDirForRunRoot(catalog.root);
+  if (!agentDir) return undefined;
   return new WorkflowScheduleInboxService({
-    root: workflowScheduleInboxRoot(path.dirname(catalog.root)),
+    root: workflowScheduleInboxRoot(agentDir),
   });
 }
 

@@ -19,6 +19,8 @@ import {
 import {
   projectRoot,
   getAgentDir,
+  workflowRunRoot,
+  workflowScheduleRoot,
   workflowScheduleInboxRoot,
 } from "../persistence/paths.js";
 import {
@@ -1738,11 +1740,11 @@ function defaultInbox(
   catalog: WorkflowRunCatalog,
   now: () => Date,
 ): WorkflowScheduleInboxService | undefined {
-  if (path.basename(store.root) !== "workflow-schedules") {
+  const agentDir = path.dirname(path.dirname(store.root));
+  if (store.root !== workflowScheduleRoot(agentDir)) {
     return undefined;
   }
-  const agentDir = path.dirname(store.root);
-  if (catalog.root !== path.join(agentDir, "workflow-runs")) {
+  if (catalog.root !== workflowRunRoot(agentDir)) {
     return undefined;
   }
   return new WorkflowScheduleInboxService({

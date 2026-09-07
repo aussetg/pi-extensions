@@ -581,7 +581,7 @@ static int launch_coordinator(sd_bus *bus, int argc, char **argv)
 	    !joined_path(
 		    argv[10], "src/runtime/coordinator-entry.js", argv[4]) ||
 	    !contained_path(argv[6], argv[7]) ||
-	    !joined_path(argv[7], "workflow-runs", argv[9]) ||
+	    !joined_path(argv[7], "workflow/runs", argv[9]) ||
 	    !joined_path(argv[9], argv[2], argv[5]))
 		return -EINVAL;
 	char unit[128];

@@ -19,6 +19,7 @@ import {
 import {
   readWorkflowInvocationSnapshot,
 } from "../persistence/workflow-invocation.js";
+import { workflowRunRoot } from "../persistence/paths.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
 import {
@@ -912,7 +913,7 @@ function normalizePolicy(
   if (
     path.basename(result.releaseRoot) !== result.releaseHash.slice(7)
     || !contained(result.userHome, result.agentDir)
-    || result.runRoot !== path.join(result.agentDir, "workflow-runs")
+    || result.runRoot !== workflowRunRoot(result.agentDir)
     || result.bindingRoot === result.runRoot
   ) {
     throw new WorkflowPrivilegedRunBindingError(

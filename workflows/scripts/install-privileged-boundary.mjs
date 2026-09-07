@@ -64,7 +64,8 @@ const verifiedSource = await verifier.verifyWorkflowRelease(
 const releaseHash = verifiedSource.manifest.releaseHash;
 const releaseName = releaseHash.slice("sha256:".length);
 const installedRelease = path.join(FIXED_RELEASE_ROOT, releaseName);
-const runRoot = path.join(options.agentDir, "workflow-runs");
+const workflowRoot = path.join(options.agentDir, "workflow");
+const runRoot = path.join(workflowRoot, "runs");
 
 await validateStorageIdentity(options.userHome, options.agentDir);
 await Promise.all([
@@ -156,6 +157,7 @@ await assertExactFileProjection({
   managed: name => name.startsWith("pi-workflow-"),
   label: "systemd",
 });
+await prepareWorkflowRoot(workflowRoot);
 await prepareRunRoot(runRoot);
 const environmentPath = await installEnvironment({
   HOME: options.userHome,
@@ -724,8 +726,31 @@ async function installReleaseAttestation(target, attestation) {
   await fs.promises.rename(temporary, target);
 }
 
+async function prepareWorkflowRoot(workflowRoot) {
+  try {
+    await fs.promises.mkdir(workflowRoot, { mode: 0o700 });
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  }
+  const status = await fs.promises.lstat(workflowRoot);
+  if (
+    !status.isDirectory()
+    || status.isSymbolicLink()
+    || (status.uid !== 0 && status.uid !== 1000)
+    || (status.gid !== 0 && status.gid !== 1000)
+  ) {
+    throw new Error("Workflow root is unsafe");
+  }
+  await fs.promises.chown(workflowRoot, 1000, 1000);
+  await fs.promises.chmod(workflowRoot, 0o700);
+}
+
 async function prepareRunRoot(runRoot) {
-  await fs.promises.mkdir(runRoot, { recursive: true, mode: 0o700 });
+  try {
+    await fs.promises.mkdir(runRoot, { mode: 0o700 });
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  }
   const status = await fs.promises.lstat(runRoot);
   if (
     !status.isDirectory()

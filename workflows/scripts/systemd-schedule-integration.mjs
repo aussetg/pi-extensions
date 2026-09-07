@@ -118,7 +118,7 @@ async function runInsideSandbox() {
   ]);
 
   const agentDir = path.join(home, "agent");
-  const scheduleRoot = path.join(agentDir, "workflow-schedules");
+  const scheduleRoot = path.join(agentDir, "workflow", "schedules");
   const projectRoot = path.join(home, "project");
   const unitDirectory = path.join(home, ".config", "systemd", "user");
   const workerEntryPath = path.join(agentDir, "integration-worker.mjs");

@@ -59,7 +59,7 @@ function semanticBinding() {
     productionAdmission: false,
     testAdmission: "disposable-host",
     runId: RUN_ID,
-    runDirectory: `/tmp/workflow-runs/${RUN_ID}`,
+    runDirectory: `/tmp/workflow/runs/${RUN_ID}`,
     databaseDevice: "59",
     databaseInode: "31335071",
     invocationSnapshotHash: HASH,
