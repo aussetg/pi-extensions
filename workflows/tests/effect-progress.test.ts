@@ -427,7 +427,7 @@ async function progressDatabase(): Promise<ProgressDatabaseFixture> {
 
 function workflowInvocation(): Promise<WorkflowInvocationSnapshot> {
   invocationPromise ??= (async () => {
-    const sourcePath = path.resolve("src/builtins/coding.flow.ts");
+    const sourcePath = path.resolve("src/builtins/disabled/coding.flow.ts");
     const source = await fs.promises.readFile(sourcePath, "utf8");
     const parsed = parseWorkflow(source, { fileName: sourcePath });
     const policy = await readWorkflowRegistryPolicy(

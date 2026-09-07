@@ -863,7 +863,7 @@ async function workflowInvocation(
 ): Promise<WorkflowInvocationSnapshot> {
   const name = "projection-fixture";
   const source = await fs.promises.readFile(
-    path.resolve("src/builtins/coding.flow.ts"),
+    path.resolve("src/builtins/disabled/coding.flow.ts"),
     "utf8",
   );
   const sourcePath = path.join(directory, `${name}.flow.ts`);

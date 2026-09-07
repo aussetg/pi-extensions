@@ -10,5 +10,9 @@
     "skipLibCheck": false,
     "types": []
   },
-  "include": ["workflow-api.d.ts", "src/builtins/*.flow.ts"]
+  "include": [
+    "workflow-api.d.ts",
+    "src/builtins/*.flow.ts",
+    "src/builtins/disabled/*.flow.ts"
+  ]
 }

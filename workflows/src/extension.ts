@@ -22,7 +22,7 @@ import { registerWorkflowDraftTool } from "./tool/workflow-draft.js";
 import { FlowUiController } from "./ui/flow-ui-controller.js";
 import { registerWorkflowCompletionRenderers } from "./ui/workflow-completion-renderer.js";
 
-const MODEL_BUILTINS = ["coding", "execute-plan", "goal", "optimize", "package-audit", "research"] as const;
+const MODEL_BUILTINS = ["execute-plan", "goal", "optimize", "package-audit", "research"] as const;
 
 /** Thin primary-session registration and client wiring. Run ownership stays in systemd. */
 export async function createWorkflowExtension(
