@@ -48,6 +48,8 @@ const OPENAI_HIDDEN_BASELINE_TOOLS = new Set([
 const MUTATING_BASELINE_TOOLS = new Set(["edit", "write", "apply_patch"]);
 const IMAGE_VIEW_BASELINE_TOOLS = new Set(["read", "view_image"]);
 
+// Keep numbered GPT generations open-ended: gpt-6, gpt-6-codex, and later
+// releases should inherit the Codex-style profile without a model allowlist.
 const OPENAI_MODEL_RE = /(^|[/\s:_.-])(?:gpt(?:[-_./]?(?:\d[a-z0-9]*|oss))|o[134]|codex)(?=$|[/\s:_.-])/;
 const ANTHROPIC_MODEL_RE = /(^|[/\s:_.-])(anthropic|claude)(?=$|[/\s:_.-])/;
 const GOOGLE_MODEL_RE = /(^|[/\s:_.-])(google|gemini|gemma)(?=$|[/\s:_.-])/;

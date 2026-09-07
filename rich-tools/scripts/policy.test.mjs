@@ -248,11 +248,31 @@ test("model family detection covers openai, anthropic, google, mistral, and unkn
 });
 
 test("openai model identity wins over generic OpenAI-compatible transport", () => {
-  for (const id of ["openai/gpt-4.1", "gpt-5.2", "openai/o4-mini", "o3-mini", "openai/gpt-4o-mini"]) {
+  for (const id of [
+    "openai/gpt-4.1",
+    "gpt-5.2",
+    "gpt-6",
+    "openai/gpt-6",
+    "gpt-6-codex",
+    "openai/o4-mini",
+    "o3-mini",
+    "openai/gpt-4o-mini",
+  ]) {
     assert.equal(resolveModelToolFamily({ api: "openai-responses", provider: "openrouter", id }), "openai", id);
   }
 
   assert.equal(resolveModelToolFamily({ api: "openai-responses", provider: "openrouter", id: "meta/llama-4" }), "anthropic");
+});
+
+test("gpt-6 receives the Codex-style tools including apply_patch", () => {
+  resetPolicyState();
+
+  const pi = fakePi(["read", "grep", "find", "ls", "edit", "write", "bash", "lsp"]);
+  const policy = createToolProfilePolicy(pi);
+  policy.captureBaseline("startup");
+  policy.apply({ model: { provider: "openrouter", id: "gpt-6" } });
+
+  assert.deepEqual(pi.activeTools, ["bash", "lsp", "view_image", "apply_patch"]);
 });
 
 test("model identity wins over OpenAI-compatible transport", () => {
