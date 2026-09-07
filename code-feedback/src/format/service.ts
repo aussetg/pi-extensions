@@ -1,9 +1,9 @@
-import { spawn } from "node:child_process";
 import * as path from "node:path";
 import { readUtf8IfExists } from "../fs.ts";
-import { mergeProcessEnv, resolveWorkspaceRootForPath } from "../language-environments.ts";
+import { resolveWorkspaceRootForPath } from "../language-environments.ts";
 import type { FormatterResult, FormatterRunRecord, FormatServiceStatus } from "../types.ts";
 import { listFormatterCommandStatus, selectFormatter, type SelectedFormatter } from "./formatters.ts";
+import { runFormatterProcess, type FormatterProcessResult } from "./process.ts";
 
 export interface FormatServiceConfiguration {
   projectRoot: string;
@@ -13,14 +13,6 @@ export interface FormatServiceConfiguration {
 
 export interface FormatServiceOptions extends FormatServiceConfiguration {
   formatterOverrides?: Record<string, unknown>;
-}
-
-interface SpawnResult {
-  status: number | null;
-  signal: NodeJS.Signals | null;
-  stdout: string;
-  stderr: string;
-  timedOut: boolean;
 }
 
 const DEFAULT_FORMAT_TIMEOUT_MS = 15_000;
@@ -46,9 +38,15 @@ export class FormatService {
     this.timeoutMs = options.timeoutMs ?? this.timeoutMs;
   }
 
-  async formatFile(filePath: string, beforeContent: string): Promise<FormatterResult> {
+  async formatFile(filePath: string, beforeContent: string, signal?: AbortSignal): Promise<FormatterResult> {
     const startedAt = Date.now();
     const resolved = path.resolve(this.projectRoot, filePath);
+    if (signal?.aborted) {
+      return this.record(resolved, {
+        changed: false, finalContent: beforeContent, errors: [],
+        skippedReason: "formatting cancelled before launch", durationMs: 0,
+      });
+    }
     const workspaceRoot = resolveWorkspaceRootForPath(resolved, this.projectRoot, this.trustedEnvironmentRoots);
     const selection = selectFormatter(resolved, workspaceRoot, this.formatterOverrides, this.trustedEnvironmentRoots);
 
@@ -75,7 +73,7 @@ export class FormatService {
     }
 
     const formatter = selection.formatter;
-    const run = await runFormatterProcess(formatter, workspaceRoot, this.timeoutMs);
+    const run = await runFormatterProcess(formatter, workspaceRoot, this.timeoutMs, signal);
     const finalContent = readUtf8IfExists(resolved) ?? beforeContent;
     const errors = formatterErrors(formatter, run);
 
@@ -118,58 +116,12 @@ export function createFormatService(options: FormatServiceOptions): FormatServic
   return new FormatService(options);
 }
 
-function runFormatterProcess(formatter: SelectedFormatter, cwd: string, timeoutMs: number): Promise<SpawnResult> {
-  return new Promise((resolve) => {
-    const child = spawn(formatter.command, formatter.args, {
-      cwd,
-      env: mergeProcessEnv(formatter.env),
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+function formatterErrors(formatter: SelectedFormatter, result: FormatterProcessResult): string[] {
+  if (!result.timedOut && !result.aborted && result.status === 0) return [];
 
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    let timedOut = false;
-
-    const timeout = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGTERM");
-      setTimeout(() => child.kill("SIGKILL"), 750).unref();
-    }, Math.max(1, timeoutMs));
-    timeout.unref();
-
-    child.stdout.on("data", (chunk: Buffer) => {
-      stdout = appendLimited(stdout, chunk.toString("utf8"));
-    });
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderr = appendLimited(stderr, chunk.toString("utf8"));
-    });
-    child.on("error", (error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeout);
-      resolve({ status: null, signal: null, stdout, stderr: appendLimited(stderr, error.message), timedOut });
-    });
-    child.on("close", (status, signal) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeout);
-      resolve({ status, signal, stdout, stderr, timedOut });
-    });
-  });
-}
-
-function formatterErrors(formatter: SelectedFormatter, result: SpawnResult): string[] {
-  if (!result.timedOut && result.status === 0) return [];
-
-  const lines = [`${formatter.label} failed${result.timedOut ? " (timed out)" : result.status === null ? "" : ` with exit ${result.status}`}`];
+  const lines = [`${formatter.label} failed${result.aborted ? " (cancelled)" : result.timedOut ? " (timed out)" : result.status === null ? "" : ` with exit ${result.status}`}`];
   const output = [result.stderr.trim(), result.stdout.trim()].filter(Boolean).join("\n");
   if (output) lines.push(output.length > MAX_OUTPUT_CHARS ? `${output.slice(0, MAX_OUTPUT_CHARS)}\n... truncated` : output);
   if (result.signal) lines.push(`signal: ${result.signal}`);
   return [lines.join("\n")];
-}
-
-function appendLimited(existing: string, extra: string): string {
-  const combined = existing + extra;
-  return combined.length <= MAX_OUTPUT_CHARS ? combined : combined.slice(-MAX_OUTPUT_CHARS);
 }
