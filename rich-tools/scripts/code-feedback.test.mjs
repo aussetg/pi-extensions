@@ -73,3 +73,71 @@ test("shared code-feedback rendering preserves inline fallback text", () => {
     /code feedback[\s\S]*formatter unavailable/,
   );
 });
+
+const styledTheme = {
+  ...theme,
+  fg: (color, text) => `\x1b[${{ error: 31, warning: 33, accent: 36, muted: 90, success: 32 }[color]}m${text}\x1b[39m`,
+};
+
+function workspaceEdit() {
+  return {
+    filePath: "/workspace/edited.py",
+    diagnostics: { linked: [], summary: { hiddenUnrelated: 10, hiddenByLimit: 0 } },
+    workspaceDelta: {
+      label: "possible workspace impact",
+      diagnostics: [{
+        severity: "error",
+        message: "Cannot resolve imported module `numpy`",
+        source: "ty",
+        code: "unresolved-import",
+        uri: "file:///workspace/scripts/prepare.py",
+        range: { start: { line: 7, character: 8 } },
+      }],
+      summary: { totalNewOrWorsened: 3, shownDiagnostics: 1, hiddenByLimit: 2 },
+    },
+  };
+}
+
+for (const mixed of [false, true]) {
+  test(`workspace impact is styled ${mixed ? "alongside linked diagnostics and formatting" : "without linked diagnostics"}`, () => {
+    const edit = workspaceEdit();
+    if (mixed) {
+      edit.formatter = { changed: true, formatterName: "ruff" };
+      edit.diagnostics.linked.push({
+        diagnostic: {
+          severity: "warning",
+          message: "Local warning",
+          uri: "file:///workspace/edited.py",
+          range: { start: { line: 2, character: 1 } },
+        },
+        linkReason: "overlap",
+      });
+    }
+    const feedback = renderCodeFeedbackFromDetails({
+      piCodeFeedback: {
+        inlineText: "code-feedback:\n  plain fallback should not be used",
+        edits: [edit],
+      },
+    }, styledTheme, { expanded: false, cwd: "/workspace" });
+
+    const rows = feedback.render(120);
+    const styled = rows.join("\n");
+    const plain = styled.replace(/\x1b\[[0-9;]*m/g, "");
+    assert.match(plain, /possible workspace impact \(not attributed\): 1 error/);
+    assert.match(styled, /\x1b\[31mERROR\x1b\[39m/);
+    assert.match(styled, /\x1b\[36mscripts\/prepare\.py:7:8\x1b\[39m/);
+    assert.match(styled, /\x1b\[90mty\/unresolved-import\x1b\[39m/);
+    assert.match(styled, /\x1b\[90mCannot resolve imported module `numpy`\x1b\[39m/);
+    assert.match(plain, /7 unrelated hidden/);
+    assert.match(plain, /possible impact hidden: 2 beyond inline limit/);
+    assert.doesNotMatch(plain, /plain fallback/);
+    assert.equal((plain.match(/Cannot resolve/g) ?? []).length, 1);
+    if (mixed) {
+      assert.match(plain, /Local warning/);
+      assert.match(plain, /formatted edited\.py with ruff/);
+      assert.ok(plain.indexOf("Local warning") < plain.indexOf("possible workspace impact"));
+    }
+    for (const row of rows) assert.equal(visibleWidth(row), 120);
+    for (const row of feedback.render(12)) assert.ok(visibleWidth(row) <= 12);
+  });
+}

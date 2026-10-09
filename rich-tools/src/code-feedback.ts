@@ -26,6 +26,7 @@ interface CodeFeedbackEditInput {
   filePath?: string;
   formatter?: CodeFeedbackRecord;
   diagnostics?: CodeFeedbackRecord;
+  workspaceDelta?: CodeFeedbackRecord;
 }
 
 interface CodeFeedbackDiagnosticEntry {
@@ -146,6 +147,7 @@ function readCodeFeedbackEdit(value: unknown): CodeFeedbackEditInput | undefined
     filePath: stringProp(value, "filePath"),
     formatter: recordProp(value, "formatter"),
     diagnostics: recordProp(value, "diagnostics"),
+    workspaceDelta: recordProp(value, "workspaceDelta"),
   };
 }
 
@@ -156,7 +158,8 @@ function renderStructuredCodeFeedback(
 ): string[] {
   const diagnostics = collectCodeFeedbackDiagnostics(feedback.edits, options.cwd);
   const formatterLines = renderCodeFeedbackFormatterLines(feedback.edits, theme, options);
-  if (diagnostics.length === 0 && formatterLines.length === 0) return [];
+  const workspaceLines = renderWorkspaceFeedback(feedback.edits, theme, options);
+  if (diagnostics.length === 0 && formatterLines.length === 0 && workspaceLines.length === 0) return [];
 
   const severityCounts = countCodeFeedbackSeverities(diagnostics);
   const formatterSummary = summarizeCodeFeedbackFormatters(feedback.edits);
@@ -176,6 +179,38 @@ function renderStructuredCodeFeedback(
   for (const diagnostic of diagnostics) {
     lines.push(...renderCodeFeedbackDiagnostic(diagnostic, theme, options));
   }
+  lines.push(...workspaceLines);
+  return lines;
+}
+
+function renderWorkspaceFeedback(
+  edits: CodeFeedbackEditInput[],
+  theme: ThemeLike,
+  options: { expanded: boolean; cwd?: string },
+): string[] {
+  const diagnostics: CodeFeedbackDiagnosticEntry[] = [];
+  let hidden = 0;
+  for (const edit of edits) {
+    const delta = edit.workspaceDelta;
+    if (!delta) continue;
+    hidden += numberProp(recordProp(delta, "summary"), "hiddenByLimit") ?? 0;
+    if (!Array.isArray(delta.diagnostics)) continue;
+    for (const diagnostic of delta.diagnostics) {
+      const entry = readCodeFeedbackDiagnosticEntry(edit, diagnostic, options.cwd);
+      if (entry) diagnostics.push(entry);
+    }
+  }
+  if (diagnostics.length === 0 && hidden === 0) return [];
+
+  const lines = [
+    `  ${theme.fg("muted", "possible workspace impact (not attributed):")} ${formatCodeFeedbackSeverityCounts(countCodeFeedbackSeverities(diagnostics), theme)}`,
+  ];
+  for (const diagnostic of diagnostics) {
+    lines.push(...renderCodeFeedbackDiagnostic(diagnostic, theme, options));
+  }
+  if (hidden > 0) {
+    lines.push(`  ${theme.fg("muted", `possible impact hidden: ${hidden} beyond inline limit`)}`);
+  }
   return lines;
 }
 
@@ -188,7 +223,8 @@ function collectCodeFeedbackDiagnostics(
     const linked = edit.diagnostics?.linked;
     if (!Array.isArray(linked)) continue;
     for (const item of linked) {
-      const entry = readCodeFeedbackDiagnosticEntry(edit, item, cwd);
+      if (!isRecord(item)) continue;
+      const entry = readCodeFeedbackDiagnosticEntry(edit, item.diagnostic, cwd, stringProp(item, "linkReason"));
       if (entry) entries.push(entry);
     }
   }
@@ -197,12 +233,11 @@ function collectCodeFeedbackDiagnostics(
 
 function readCodeFeedbackDiagnosticEntry(
   edit: CodeFeedbackEditInput,
-  linked: unknown,
+  diagnostic: unknown,
   cwd?: string,
+  linkReason?: string,
 ): CodeFeedbackDiagnosticEntry | undefined {
-  if (!isRecord(linked)) return undefined;
-  const diagnostic = recordProp(linked, "diagnostic");
-  if (!diagnostic) return undefined;
+  if (!isRecord(diagnostic)) return undefined;
   const severity = severityFromValue(diagnostic.severity);
   const message = stringProp(diagnostic, "message");
   if (!severity || !message) return undefined;
@@ -226,7 +261,7 @@ function readCodeFeedbackDiagnosticEntry(
     location,
     sourceCode: sourceCode || undefined,
     message,
-    linkReason: stringProp(linked, "linkReason"),
+    linkReason,
   };
 }
 
@@ -313,7 +348,12 @@ function summarizeCodeFeedbackHiddenDiagnostics(edits: CodeFeedbackEditInput[]):
   let hiddenByLimit = 0;
   for (const edit of edits) {
     const summary = recordProp(edit.diagnostics ?? {}, "summary");
-    hiddenUnrelated += numberProp(summary, "hiddenUnrelated") ?? 0;
+    const workspaceSummary = recordProp(edit.workspaceDelta ?? {}, "summary");
+    hiddenUnrelated += Math.max(
+      0,
+      (numberProp(summary, "hiddenUnrelated") ?? 0) -
+        (numberProp(workspaceSummary, "totalNewOrWorsened") ?? 0),
+    );
     hiddenByLimit += numberProp(summary, "hiddenByLimit") ?? 0;
   }
   const parts: string[] = [];
