@@ -60,6 +60,11 @@ interface RenderSegment {
   bold?: boolean;
 }
 
+// Ordinary edits must expose every changed line. Only overwhelming whole-file
+// creations/deletions get a preview, measured after terminal wrapping.
+const WHOLE_FILE_COLLAPSE_THRESHOLD = 80;
+const WHOLE_FILE_PREVIEW_LINES = 20;
+
 type PierrePayloadDigest = FileDiffMetadataKeyParts & {
   payloadKey: string;
 };
@@ -286,9 +291,29 @@ export class PierreInlineDiffComponent implements Component {
         payload.metadata,
         this.config.gutter.lineNumberMinWidth,
       );
+      const wholeFileLineType = payload.metadata.type === "new" ? "addition"
+        : payload.metadata.type === "deleted" ? "deletion" : undefined;
+      const canCollapse = !this.expandCollapsedHunks && wholeFileLineType !== undefined &&
+        rows.every((row) => row.kind === "metadata" ||
+          (row.kind === "line" && row.lineType === wholeFileLineType));
+      const fileLines: string[] = [];
+      const metadataLines: string[] = [];
       for (const row of rows) {
-        lines.push(...this.renderRow(row, safeWidth, lineNumberWidth));
+        const rendered = this.renderRow(row, safeWidth, lineNumberWidth);
+        // Keep EOF notices visible even when their source lines are folded.
+        const target = canCollapse && row.kind === "metadata" ? metadataLines : fileLines;
+        target.push(...rendered);
       }
+      if (canCollapse && fileLines.length > WHOLE_FILE_COLLAPSE_THRESHOLD) {
+        lines.push(...fileLines.slice(0, WHOLE_FILE_PREVIEW_LINES));
+        lines.push(...this.renderRow({
+          kind: "collapsed",
+          count: fileLines.length - WHOLE_FILE_PREVIEW_LINES,
+        }, safeWidth, lineNumberWidth));
+      } else {
+        lines.push(...fileLines);
+      }
+      lines.push(...metadataLines);
     }
 
     for (let i = 0; i < this.config.spacing.afterDiff; i += 1) {

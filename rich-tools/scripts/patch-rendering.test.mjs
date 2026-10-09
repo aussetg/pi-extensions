@@ -20,6 +20,7 @@ registerHooks({
   },
 });
 const { renderPatchRecord, renderPatchRecords, renderPatchChildren } = await import("../src/patch-bridge/render.ts");
+const { renderApplyPatchResult } = await import("../src/render.ts");
 const { registerPatchBridge } = await import("../src/patch-bridge/extension.ts");
 const {
   renderBashCall, renderBashResult, clearBashCoalescingState, startBashCoalescingRun,
@@ -52,6 +53,78 @@ const toolResult = (value = receipt()) => ({
   role: "toolResult", toolName: "bash", toolCallId: "parent",
   details: { piPatchBridge: { version: 1, receipts: [value] } },
 });
+
+for (const type of ["add", "delete"]) {
+  test(`large ${type} previews fold identically in native and bridge views`, () => {
+    const content = Array.from({ length: 100 }, (_, i) => `source_${i + 1}`).join("\n");
+    const entry = {
+      type: type === "add" ? "create_file" : "delete_file",
+      path: "/tmp/large.txt", status: "completed", change: { type, content },
+    };
+    const op = operation();
+    op.preview.results = [entry];
+    op.warnings = ["KEEP_WARNING"];
+    const result = { content: [], details: {
+      stage: "done", fuzz: 0, results: [entry], warnings: op.warnings,
+    } };
+    const context = {};
+    const native = (expanded) => {
+      const component = renderApplyPatchResult(result, { expanded, isPartial: false }, theme, context);
+      context.lastComponent = component;
+      return stripVTControlCharacters(component.render(100).join("\n"));
+    };
+    const bridge = (expanded) => stripVTControlCharacters(
+      renderPatchRecord(settled(receipt(op)), expanded, theme).render(100).join("\n"),
+    );
+    for (const render of [native, bridge]) {
+      const compact = render(false);
+      assert.match(compact, /source_20\b/);
+      assert.doesNotMatch(compact, /source_21\b|source_100\b/);
+      assert.match(compact, /80 more lines, ctrl\+o to expand/);
+      assert.match(compact, /No newline at end of file/);
+      assert.match(compact, /KEEP_WARNING/);
+      assert.match(render(true), /source_100\b/);
+      assert.equal(render(false), compact, "collapse again after expansion");
+    }
+  });
+}
+
+test("whole-file folding threshold uses wrapped lines and preserves sibling edits", () => {
+  const entry = (content) => ({
+    type: "create_file", path: "/tmp/large.txt", status: "completed",
+    change: { type: "add", content },
+  });
+  const render = (entries, width = 100) => stripVTControlCharacters(
+    renderApplyPatchResult({ content: [], details: {
+      stage: "done", fuzz: 0, results: entries, warnings: [],
+    } }, { expanded: false, isPartial: false }, theme).render(width).join("\n"),
+  );
+  const source = (count) => Array.from({ length: count }, (_, i) => `source_${i + 1}\n`).join("");
+  assert.doesNotMatch(render([entry(source(80))]), /ctrl\+o/);
+  assert.match(render([entry(source(81))]), /61 more lines/);
+  assert.doesNotMatch(render([entry("")]), /ctrl\+o/);
+  const long = entry(Array.from({ length: 10 }, () => "x".repeat(400) + "\n").join(""));
+  assert.doesNotMatch(render([long], 200), /ctrl\+o/);
+  assert.match(render([long], 40), /ctrl\+o/);
+
+  // A replacement and a pure insertion into an existing file are still edits.
+  for (const removed of [0, 100]) {
+    const update = {
+      type: "update_file", path: "/tmp/existing.txt", status: "completed",
+      change: { type: "update", unifiedDiff:
+        "--- existing.txt\n+++ existing.txt\n" +
+        `@@ -1,${removed + 1} +1,101 @@\n anchor\n` +
+        Array.from({ length: removed }, (_, i) => `-old_${i}\n`).join("") +
+        Array.from({ length: 100 }, (_, i) => `+EDIT_${i}\n`).join(""),
+      },
+    };
+    const output = render([entry(source(100)), update]);
+    assert.match(output, /80 more lines/);
+    assert.match(output, /EDIT_99\b/);
+    assert.equal((output.match(/ctrl\+o/g) ?? []).length, 1);
+  }
+});
+
 async function workspace(t) {
   const cwd = await fs.mkdtemp("/tmp/patch-preview-");
   t.after(() => fs.rm(cwd, { recursive: true, force: true }));
