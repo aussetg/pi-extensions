@@ -137,8 +137,8 @@ function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
     },
   });
 
-  // Owned implementation (replaceAll, expectedCount, located failures); same details shape as Pi's.
-  const edit = createEditToolDefinition(cwd);
+  // Owned implementation over the shared edit engine; details keep Pi's diff/patch shape.
+  const edit = createEditToolDefinition(cwd, pi);
   pi.registerTool({
     ...edit,
     renderShell: "self",

@@ -4,14 +4,16 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { executePatchOperation } from "../patch-operation.ts";
+import { executeEditOperation } from "../edit-operation.ts";
+import type { ManagedMutationOptions } from "../managed-mutation.ts";
 import { patchToolResult } from "../patch-tool-result.ts";
 import { skippedPatchFeedback, type PatchFeedbackParticipant } from "../patch-feedback.ts";
-import { patchMutationExitCode, type BridgeKind, type PatchOperationReceipt, type PatchOperationResult, type PatchOperationRecord } from "../patch-operation-contract.ts";
+import { patchMutationExitCode, type BridgeTool, type PatchOperationReceipt, type PatchOperationResult, type PatchOperationRecord } from "../patch-operation-contract.ts";
 import { buildPatchReceipt, MAX_INVOCATION_EVIDENCE_BYTES } from "./records.ts";
 import { loadPeerProbe, type PeerProbe } from "./peer.ts";
 import {
   VERSION, MAX_FRAME_BYTES, MAX_RESPONSE_BYTES, SOCKET_ENV, CAPABILITY_ENV, BIN_ENV,
-  parseRequest, parseEditFiles, boundedText,
+  TOOL_GATES, parseRequest, parseEditFiles, boundedText, type PatchBridgeRequest,
 } from "./protocol.ts";
 
 const MAX_CONNECTIONS = 32;
@@ -22,6 +24,20 @@ const MAX_REQUESTS = 32;
 const MAX_INVOCATION_PATCH_BYTES = 2 * 1024 * 1024;
 const OPERATION_TIMEOUT_MS = 60_000;
 const LIMITS = { maxOperations: 128, maxFileBytes: 2 * 1024 * 1024, maxTotalFileBytes: 8 * 1024 * 1024 };
+
+type Run = (options: ManagedMutationOptions) => Promise<PatchOperationResult>;
+
+/** Parsed at admission, so bad input is a usage error and nothing runs. */
+const TOOLS: Record<BridgeTool, { noun: string; prepare(input: string): Run }> = {
+  apply_patch: { noun: "Patch", prepare: (input) => (options) => executePatchOperation({ ...options, input: { patch: input } }) },
+  apply_edit: {
+    noun: "Edit",
+    prepare(input) {
+      const files = parseEditFiles(input);
+      return (options) => executeEditOperation({ ...options, files });
+    },
+  },
+};
 
 type Interruption = PatchOperationReceipt["interruptedBy"];
 export interface BridgeInvocation {
@@ -34,8 +50,8 @@ export interface BridgeInvocation {
   requests: Map<string, { hash: string; cwd: string; result: Promise<Reply> }>;
   pending: Set<Promise<unknown>>;
   patchBytes: number;
-  /** Without a kind: may this invocation use any bridge executable at all. */
-  allowed(kind?: BridgeKind): boolean;
+  /** Without a tool: may this invocation use any bridge executable at all. */
+  allowed(tool?: BridgeTool): boolean;
   feedback(): PatchFeedbackParticipant | undefined;
   progress?(message: string, operationId?: string): void;
   /** Started persistence must succeed before execution. Settled failures never undo edits. */
@@ -49,10 +65,6 @@ interface Reply {
   requestId: string;
   exitCode: number;
   text: string;
-}
-
-function requestKind(request: ReturnType<typeof parseRequest>): BridgeKind {
-  return request.edits !== undefined ? "edit" : "patch";
 }
 
 function errorText(error: unknown): string {
@@ -91,7 +103,7 @@ export class PatchBridgeServer {
       this.peer = await this.peerLoader(directory);
       const bin = path.join(directory, "bin");
       await fs.mkdir(bin, { mode: 0o700 });
-      for (const name of ["apply_patch", "apply_edit"]) {
+      for (const name of Object.keys(TOOLS)) {
         const client = fileURLToPath(new URL(`../../bin/${name}.mjs`, import.meta.url));
         const quoted = `'${client.replaceAll("'", "'\\''")}'`;
         await fs.writeFile(path.join(bin, name), `#!/bin/sh\nexec /usr/bin/node ${quoted} "$@"\n`, { mode: 0o700 });
@@ -206,14 +218,14 @@ export class PatchBridgeServer {
         buffer = Buffer.alloc(0);
         const inv = this.invocations.get(request.capability);
         if (!inv?.active || !inv.allowed()) throw new Error("Unknown, revoked, or disabled patch bridge capability.");
-        const kind = requestKind(request);
-        if (!inv.allowed(kind)) throw new Error(`${kind === "edit" ? "apply_edit needs the edit" : "apply_patch needs the apply_patch"} tool to be active.`);
+        if (!inv.allowed(request.tool)) throw new Error(`${request.tool} needs the ${TOOL_GATES[request.tool]} tool to be active.`);
+        const run = TOOLS[request.tool].prepare(request.input);
         if (inv.pending.size >= MAX_INVOCATION_IN_FLIGHT || this.inFlight >= MAX_IN_FLIGHT) {
           throw new Error("Patch bridge request queue is full.");
         }
         socket.setTimeout(0);
         this.inFlight++;
-        const pending = this.serve(inv, request, peer)
+        const pending = this.serve(inv, request, run, peer)
           .then((reply) => this.send(socket, reply), (error) => {
             this.send(socket, { version: VERSION, ok: false, error: boundedText(errorText(error), 1024) });
           })
@@ -229,36 +241,36 @@ export class PatchBridgeServer {
     });
   }
 
-  private async serve(inv: BridgeInvocation, request: ReturnType<typeof parseRequest>, peer: ReturnType<PeerProbe["capture"]>): Promise<Reply> {
+  private async serve(
+    inv: BridgeInvocation, request: PatchBridgeRequest, run: Run, peer: ReturnType<PeerProbe["capture"]>,
+  ): Promise<Reply> {
     const cwd = await peer.cwd();
     if (Buffer.byteLength(cwd) > 16 * 1024) throw new Error("Patch bridge cwd exceeds the receipt identity limit.");
-    const kind = requestKind(request);
-    const body = request.patch ?? request.edits;
-    const hash = createHash("sha256").update(body).digest("hex");
-    if (!inv.active || !inv.allowed(kind)) throw new Error("Patch bridge capability revoked before admission.");
+    const { tool, input } = request;
+    const hash = createHash("sha256").update(input).digest("hex");
+    if (!inv.active || !inv.allowed(tool)) throw new Error("Patch bridge capability revoked before admission.");
     const previous = inv.requests.get(request.requestId);
     if (previous) {
-      if (previous.hash !== `${kind}:${hash}` || previous.cwd !== cwd) throw new Error("Request ID reused with different patch or cwd.");
+      if (previous.hash !== `${tool}:${hash}` || previous.cwd !== cwd) throw new Error("Request ID reused with different input or cwd.");
       return previous.result;
     }
-    if (inv.requests.size >= MAX_REQUESTS || inv.patchBytes + Buffer.byteLength(body) > MAX_INVOCATION_PATCH_BYTES) {
+    if (inv.requests.size >= MAX_REQUESTS || inv.patchBytes + Buffer.byteLength(input) > MAX_INVOCATION_PATCH_BYTES) {
       throw new Error("Patch bridge invocation request budget exhausted.");
     }
-    inv.patchBytes += Buffer.byteLength(body);
-    const result = this.execute(inv, request, cwd, hash);
-    inv.requests.set(request.requestId, { hash: `${kind}:${hash}`, cwd, result });
+    inv.patchBytes += Buffer.byteLength(input);
+    const result = this.execute(inv, request, run, cwd, hash);
+    inv.requests.set(request.requestId, { hash: `${tool}:${hash}`, cwd, result });
     return result;
   }
 
-  private async execute(inv: BridgeInvocation, request: ReturnType<typeof parseRequest>, cwd: string, hash: string): Promise<Reply> {
+  private async execute(inv: BridgeInvocation, request: PatchBridgeRequest, run: Run, cwd: string, hash: string): Promise<Reply> {
     const startedAt = Date.now();
-    const kind = requestKind(request);
-    const subject = kind === "edit" ? "Edit" : "Patch";
+    const { tool } = request;
+    const { noun } = TOOLS[tool];
     const identity = {
       operationId: `${inv.id}:${request.requestId}`, sessionGeneration: this.generation,
       origin: { kind: "bash" as const, toolCallId: inv.id }, cwd,
-      patchHash: `sha256:${hash}` as const,
-      ...(kind === "edit" ? { kind } : {}),
+      patchHash: `sha256:${hash}` as const, tool,
     };
     // Failure here is an admission error, not an unknown filesystem mutation.
     inv.record?.({ version: 1, phase: "started", identity, startedAt });
@@ -273,17 +285,16 @@ export class PatchBridgeServer {
     }, OPERATION_TIMEOUT_MS);
     let operation: PatchOperationResult;
     try {
-      if (!inv.active || !inv.allowed(kind)) throw new Error("Patch bridge capability revoked before execution.");
+      if (!inv.active || !inv.allowed(tool)) throw new Error("Patch bridge capability revoked before execution.");
       const feedback = inv.feedback();
       // Participant preparation can run arbitrary extension code. Check again.
-      if (!inv.active || !inv.allowed(kind)) throw new Error("Patch bridge capability revoked before execution.");
-      operation = await executePatchOperation({
-        ...(kind === "edit" ? { edits: parseEditFiles(request.edits!) } : { input: { patch: request.patch } }),
+      if (!inv.active || !inv.allowed(tool)) throw new Error("Patch bridge capability revoked before execution.");
+      operation = await run({
         cwd, signal: controller.signal,
         operationId: `${inv.id}:${request.requestId}`, feedback, limits: LIMITS,
         capturePreview: true,
         authorize: () => {
-          if (!inv.active || !inv.allowed(kind)) throw new Error("Patch bridge capability revoked before mutation.");
+          if (!inv.active || !inv.allowed(tool)) throw new Error("Patch bridge capability revoked before mutation.");
         },
         onProgress: (message) => inv.progress?.(boundedText(message, 512), identity.operationId),
       });
@@ -298,26 +309,32 @@ export class PatchBridgeServer {
       clearTimeout(timer);
       inv.controller.signal.removeEventListener("abort", abort);
     }
-    if (controller.signal.aborted) operation.interruptedBy = interruption ?? "abort";
-    const receipt = buildPatchReceipt(operation, identity, startedAt, inv.evidenceBudget);
-    inv.receipts.push(receipt);
-    try { inv.record?.({ version: 1, phase: "settled", receipt }); }
-    catch {
-      receipt.warnings.push("Terminal operation record could not be saved; retain this result and inspect files before retrying.");
+    // Once started, never answer ok:false: the client reads that as "nothing ran".
+    try {
+      if (controller.signal.aborted) operation.interruptedBy = interruption ?? "abort";
+      const receipt = buildPatchReceipt(operation, identity, startedAt, inv.evidenceBudget);
+      inv.receipts.push(receipt);
+      try { inv.record?.({ version: 1, phase: "settled", receipt }); }
+      catch {
+        receipt.warnings.push("Terminal operation record could not be saved; retain this result and inspect files before retrying.");
+      }
+      try { inv.progress?.(`${noun} ${receipt.operationId}: ${receipt.mutation.outcome}`, identity.operationId); } catch {}
+      return {
+        version: VERSION, ok: true, requestId: request.requestId,
+        exitCode: patchMutationExitCode(operation.mutation.outcome),
+        text: boundedText([
+          `${noun} ${receipt.operationId}: ${operation.mutation.outcome}`,
+          ...patchToolResult(operation, noun).content.map((block) => block.text),
+          operation.interruptedBy ? `Interrupted by ${operation.interruptedBy}; mutation outcome above remains authoritative.` : "",
+          ...receipt.warnings,
+        ].filter(Boolean).join("\n")),
+      };
+    } catch (error) {
+      return {
+        version: VERSION, ok: true, requestId: request.requestId, exitCode: 1,
+        text: boundedText(`${noun} ${identity.operationId}: outcome unknown after a bridge error: ${errorText(error)}\n` +
+          "Inspect the files before retrying."),
+      };
     }
-    try { inv.progress?.(`${subject} ${receipt.operationId}: ${receipt.mutation.outcome}`, identity.operationId); } catch {}
-    return {
-      version: VERSION, ok: true, requestId: request.requestId,
-      exitCode: patchMutationExitCode(operation.mutation.outcome),
-      text: boundedText([
-        `${subject} ${receipt.operationId}: ${operation.mutation.outcome}`,
-        ...patchToolResult(operation, subject).content.map((block) => block.text),
-        // Per-file outputs carry the planner's messages; state the all-or-nothing verdict once.
-        kind === "edit" && operation.mutation.outcome !== "applied" && operation.mutation.results.length
-          ? operation.mutation.explanation ?? "" : "",
-        operation.interruptedBy ? `Interrupted by ${operation.interruptedBy}; mutation outcome above remains authoritative.` : "",
-        ...receipt.warnings,
-      ].filter(Boolean).join("\n")),
-    };
   }
 }

@@ -225,6 +225,8 @@ type ShellContextLike = {
   viaBash?: boolean;
   /** Bridge executable name(s) shown instead of "apply_patch". */
   title?: string;
+  /** Pre-styled status appended to the header, e.g. an outcome tally. */
+  status?: string;
 };
 
 function toolBackground(
@@ -594,6 +596,7 @@ export function renderApplyPatchCall(
 ) {
   let out = theme.fg("toolTitle", theme.bold(context?.title ?? "apply_patch"));
   if (context?.viaBash) out += " " + theme.fg("muted", theme.italic?.("via bash") ?? "via bash");
+  if (context?.status) out += " " + context.status;
   try {
     const oversized = oversizedPatchText(args);
     if (oversized) {
@@ -608,7 +611,7 @@ export function renderApplyPatchCall(
       out += " " + theme.fg("accent", headerPath);
       if (typeof headerLine === "number")
         out += theme.fg("warning", `:${headerLine}`);
-    } else if (operationCount > 0)
+    } else if (operationCount > 0 && !context?.status)
       out +=
         " " +
         theme.fg(

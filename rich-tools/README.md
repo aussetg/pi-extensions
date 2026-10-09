@@ -1,6 +1,6 @@
 # rich-tools
 
-Requires Pi 0.82.0 or newer.
+Requires Pi 0.99.0 or newer (tool results with `isError`); tested on 1.1.0.
 
 The native patch tool delegates to a [shared managed edit operation](PATCH-BRIDGE.md).
 When `code-feedback` is loaded, before/final snapshots and formatting share the
@@ -33,8 +33,9 @@ See [persistent rendering and validation](PATCH-BRIDGE.md#stage-5-persistent-chi
 
 ## Scripted exact replacements: `apply_edit`
 
-When the `edit` tool is active, managed Bash also provides `apply_edit`. It takes
-JSON as one argument or on stdin, with the `edit` tool's entry fields:
+When the `edit` tool is active, managed Bash also provides `apply_edit`. It is
+the `edit` tool's engine (`src/edit-operation.ts`) for many files at once, and
+takes JSON as one argument or on stdin, with the `edit` tool's entry fields:
 
 ```json
 [{"path": "src/a.rs", "edits": [{"oldText": "HashMap::new()", "newText": "HashMap::default()", "replaceAll": true, "expectedCount": 3}]}]
@@ -42,17 +43,26 @@ JSON as one argument or on stdin, with the `edit` tool's entry fields:
 
 - Same planner and failure messages as the `edit` tool (ambiguity with line
   numbers, closest candidates on a miss, overlaps). Unknown fields are rejected.
-- All-or-nothing across files: every file is planned inside the mutation
-  window before any write; one failing entry means no file changes. Two entries
-  for the same file (including through a symlinked directory) are rejected:
-  merge them into one entry.
-- Same operation as `apply_patch`: formatter and diagnostics in the mutation
-  window, receipts, session records, and an `apply_edit via bash` diff view.
+- Entries naming the same file, directly or through a symlinked directory, are
+  merged and planned together; their messages cite `files[i].edits[j]`.
+- All-or-nothing across files: every file is read and planned inside the
+  mutation window, new contents are written beside the targets, and then all
+  are swapped in with `renameat2(RENAME_EXCHANGE)` (`src/swap.ts`). Any failure
+  swaps the earlier files back.
+- Compare-and-swap: each swapped-out inode must be the one that was read (same
+  inode, mtime, and size). If another process wrote a file in between, the
+  request is rolled back and the other writer's content stays.
+- Same mutation window as `apply_patch` (`src/managed-mutation.ts`): formatter
+  and diagnostics, receipts, session records, and an `apply_edit via bash` diff view.
 - Exit status: 0 applied, 1 rejected or not fully applied, 2 usage or bridge
   failure (bad JSON, inactive `edit` tool, no bridge). `apply_edit --help`
   prints the format.
-- Unlike the native tool, it refuses to edit through a final-component symlink,
-  as `apply_patch` does.
+- A symlinked file is edited where it lives, and the link stays a link.
+  Read-only, non-regular, and non-UTF-8 files are refused.
+
+`apply_patch` updates use the same exchange and check. A patch that updates
+one file twice through different paths (a symlinked parent) is therefore
+rolled back instead of silently losing the first update.
 
 The name avoids `/usr/bin/edit` (ex-vi). Each executable follows its own native
 tool: `apply_edit` needs `edit`, `apply_patch` needs `apply_patch`.
@@ -70,14 +80,21 @@ Bridge operations do **not** dispatch arbitrary extensions' native
 `tool_call`/`tool_result` hooks. Disable the bridge if a safety policy depends
 on those hooks. Do not forward bridge environment variables or its launcher PATH
 to workers, remote processes, containers, or sandboxes. This is trusted local
-coordination, not sandbox confinement, crash atomicity, or protection from other
-filesystem writers.
+coordination, not sandbox confinement or crash atomicity. In-place updates
+detect another writer between read and commit; creates, deletes, moves, and
+writes after the commit are not protected.
 
 Run the complete patch acceptance suite with:
 
 ```fish
 npm --prefix rich-tools run test:patch-acceptance
 ```
+
+The exchange is a `bun:ffi` call into libc, with no `rename(2)` fallback.
+Tests that commit file updates live in `scripts/bun/` and run on Pi's own
+embedded Bun: `BUN_BE_BUN=1 pi test ./scripts/bun/` (part of `npm test`).
+Bun's `node:test` has no `t.mock` or `module.registerHooks`; use `mock.module`
+from `bun:test` there.
 
 See the [stage-6 evidence and limits](PATCH-BRIDGE.md#stage-6-acceptance-validation).
 Production extension changes require `/reload`; the integration tests start
@@ -101,8 +118,12 @@ One Pi extension for rich model-facing tools and richer built-in tool rendering:
   count). Matching stays literal against the original file and all-or-nothing. Failures name
   lines: ambiguous matches list occurrences, misses list close candidates (indentation- or
   whitespace-insensitive hints only), overlaps name both entries. Success lists replacement
-  lines per entry. `details` keeps Pi's numbered `diff`, `patch` and `firstChangedLine`, so the
-  Pierre preview and `code-feedback` hooks work unchanged.
+  lines per entry. It runs on the same engine as `apply_edit`: planned inside the file queue,
+  committed by the atomic compare-and-swap, formatted by `code-feedback` before the queue is
+  released, diagnosed after. `details` keeps Pi's numbered `diff` (the agent's change, before
+  formatting), `patch` and `firstChangedLine`, and adds the mutation and feedback outcomes.
+  Failures, and strict diagnostic errors, are `isError` results that keep these details.
+  Non-UTF-8 files are refused instead of having their bytes rewritten.
 - `write` / `edit` / `apply_patch`: renders `code-feedback` directly on the settled edit surface beneath the preview.
 - `bash`: uses provenance-aware shell analysis to render exact supported file and environment reads, lists, path-stream filters, searches, source ranges, result limits, literal printed section headings, narrow directory-qualified `wc` and `ls` wildcard operands, and nested `&&` / `||` exit-status branches as `Exploring` / `Explored`; `cd` and `pwd` only provide path context and do not add tree rows.
 - `bash`: visually coalesces adjacent exploratory bash calls into one UI block, including resumed session history, without changing stored tool history or model context.

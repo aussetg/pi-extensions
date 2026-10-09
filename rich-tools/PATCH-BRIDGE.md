@@ -2,37 +2,83 @@
 
 Status: **stage 6 validated, including live post-reload checks; bridge now enabled by default in trusted projects with an active native patch tool**.
 
-## apply_edit: scripted exact replacements
+## apply_edit and the native edit tool: one exact-replacement engine
 
-`bin/apply_edit.mjs` shares the client (`src/patch-bridge/client.mjs`), socket,
-admission, records and rendering with `apply_patch`. A request frame carries
-exactly one of `patch` or `edits`; `edits` is the submitted JSON text, so
-`patchHash` remains the SHA-256 of submitted bytes. Receipts and records add
-`kind: "edit"` (absent means `apply_patch`, so older records stay valid).
+Three layers, shared with `apply_patch` except for parsing and planning:
 
-- **Admission.** The invocation opens when either native tool is active. Each
-  request then checks its own tool: `edit` for `apply_edit`, `apply_patch`
-  for `apply_patch`, before admission, before execution and again inside the
-  file queues. Trust, capability, lifetime and bounds are unchanged; the JSON
-  text counts against the same 256 KiB / 2 MiB-per-invocation budgets.
-- **Validation.** The client and server both check the JSON shape strictly
-  (`parseEditFiles`); shape errors exit 2 before submission. Matching uses
-  `src/edit-plan.ts`, the same planner as the `edit` tool, against the file
-  read inside the queue window.
-- **Atomicity.** `executePatchOperation({ edits })` turns each file into an
-  `update_file` operation carrying `edits`, rejects duplicate files by
-  canonical queue key, and runs `applyOperations(..., atomic = true)`: any
-  preflight failure rejects every file before commit. Commit failures use the
-  existing rollback journal.
+```
+apply_patch text ─► patch envelope ─► applyOperations (hunks, create/delete/move) ─┐
+apply_edit JSON  ─► parseEditFiles ─┐                                               │
+edit tool call   ─► one file      ─┴► executeEditOperation (edit-plan planner)   ─┼─► swapIn ─► format ─► preview/receipt
+                    └──────── runManagedMutation (src/managed-mutation.ts) ────────┘
+```
 
-Scenario coverage: `scripts/apply-edit.test.mjs` (shape, semantics, multi-file
-atomicity with unchanged content and mtime, aliases, CLI exit codes, tool
-gating, queued cancellation by parent exit, lost reply with request-ID
-deduplication, records and rendering, launcher cleanup on shutdown) and the
-`edit` scenario of `scripts/patch-bridge.integration.mjs` (installed Pi:
-nested cwd, formatter settlement before return, rejected multi-file request,
-`apply_patch` refused while only `edit` is active, records, rendering).
+- **Native edit tool.** `src/edit-tool.ts` calls `executeEditOperation` with one
+  file. Formatting therefore runs inside the file queue, before the tool
+  returns, instead of in code-feedback's `tool_result` hook after the queue is
+  released. The tool announces its call ID in the feedback discovery
+  (`discoverPatchFeedback`); code-feedback then skips its own hooks for that
+  call. Pi's built-in `edit`, which announces nothing, keeps the hook path.
+  Failures and strict diagnostic errors are returned as `isError` results
+  (Pi ≥ 0.99), so `details` keep the mutation and feedback outcomes. The
+  native `apply_patch` tool does the same; partial patches are not errors.
+- **Symlinks.** The engine follows a final-component symlink (a chain, up to
+  40 hops) and edits the file it names; the link stays a link. Directory
+  symlinks stay in the path. A dangling link is “File not found”.
+
+- **Frame.** Protocol version 2: `{version, capability, requestId, tool, input}`,
+  where `tool` is `apply_patch` or `apply_edit` and `input` is the submitted text;
+  `patchHash` is its SHA-256. A version mismatch says to `/reload` Pi.
+  Receipts and records carry `tool` (absent means `apply_patch`).
+- **Client.** `src/patch-bridge/client.mjs` only sends bytes and prints the reply.
+  The server validates everything, so a client on disk can never disagree with
+  a running server about what is valid. `{ok: false}` always means nothing ran
+  (exit 2); a started request answers `ok: true` even after an internal error.
+- **Admission.** One table (`TOOL_GATES` in `protocol.ts`) maps each executable
+  to its native tool: `edit` for `apply_edit`, `apply_patch` for `apply_patch`.
+  The gate is checked before admission, before execution and inside the file
+  queues. Edit JSON is parsed at admission, so shape errors run nothing.
+  Trust, capability, lifetime and bounds are unchanged; the JSON text counts
+  against the same 256 KiB / 2 MiB-per-invocation budgets.
+- **Planning.** `src/edit-operation.ts` groups entries by canonical path (the
+  queue key), so aliases of one file are planned together and labelled
+  `files[i].edits[j]`. Inside the window it reads each file through one
+  descriptor (identity from `fstat` before reading) and runs `src/edit-plan.ts`,
+  the `edit` tool's planner. Any failure rejects every file.
+- **Commit.** `src/swap.ts`: all new contents are written to siblings first;
+  then each is exchanged with its target by `renameat2(RENAME_EXCHANGE)` (via
+  `bun:ffi`). The sibling then holds the replaced inode, which is the backup;
+  exchanging again is the rollback. If the replaced inode differs from the one
+  read (dev, inode, mtime, size; not ctime, which the exchange itself updates),
+  everything is swapped back. `apply_patch` updates use the same `swapIn`
+  inside the existing journal, replacing the reflink backup and `rename(2)`.
+
+Scenario coverage: `scripts/bun/apply-edit.test.mjs` (shape, semantics, mode,
+BOM and line endings, multi-file atomicity with unchanged content, inode and
+mtime, merging through aliases, symlinked files and link chains,
+dangling/binary/directory targets,
+compare-and-swap against an in-place append and an editor-style rename,
+exchange failure mid-commit, temp write failure, the `apply_patch` update
+check, CLI exit codes, tool gating, queued cancellation by parent exit, lost
+reply with request-ID deduplication, records and rendering, launcher cleanup)
+and the `edit` scenario of `scripts/patch-bridge.integration.mjs` (installed
+Pi: nested cwd, formatter settlement before return, rejected multi-file
+request, `apply_patch` refused while only `edit` is active, records, rendering).
 Reload uses the shared server lifecycle already covered by the `reload` scenario.
+`scripts/bun/edit-tool.test.mjs` covers the native tool (Pi's exact built-in
+`diff`/`patch`, inode replacement, symlinks, `isError` results, formatting
+inside the call, strict errors). `scripts/patch-feedback.integration.mjs`
+runs it in installed Pi beside `apply_patch`, in both registration orders,
+and asserts one formatter pass per file: with code-feedback's managed-call
+skip disabled, it fails deterministically.
+
+Tests that commit file updates run on Pi's embedded Bun
+(`BUN_BE_BUN=1 pi test ./scripts/bun/`, part of `npm test`), as does
+`code-feedback/tests/bun/patch-feedback.test.mjs`.
+
+The exchange is not a durability mechanism: as before, there is no fsync or
+crash recovery. A crash between exchanges leaves the displaced originals as
+hidden `.name.pi-*.tmp` siblings.
 
 The shared protocol is `src/patch-bridge/protocol.ts`, not `.mjs`: Pi's
 `/reload` re-evaluates `.ts` modules through jiti, but a natively imported
@@ -439,9 +485,10 @@ socket dependency; feedback is now injected through the stage-3 participant.
 The native parser, repairs, fuzzy matching, file application rules, and
 partial-success behavior remain in use. The result explicitly distinguishes
 `applied`, `rejected`, `partial`, `rolled-back`, and `unknown`. Incomplete rollback
-is `unknown`, not evidence that no changes remain. Native errors still throw
-`DiffError`, but a result hook restores structured mutation details while keeping
-the error flag, content, and unrelated extension details.
+is `unknown`, not evidence that no changes remain. Native failures are
+`isError` results (Pi ≥ 0.99) that carry the structured mutation details
+directly. (Until then they threw `DiffError`, and a `tool_result` hook restored
+the details that Pi dropped with the exception.)
 
 Queue keys are resolved before deduplication and ordering, preventing
 non-reentrant alias locks and inverted multi-file acquisition. Missing paths
@@ -472,7 +519,8 @@ npm --prefix rich-tools run typecheck
 Limits remain explicit:
 
 - Queue identities are snapshots; this does not prevent external filesystem
-  races, symlink swaps, or writes from other processes.
+  races, symlink swaps, or writes from other processes. (Since `apply_edit`,
+  in-place updates detect a write between read and commit; see the top section.)
 - Pi's built-in queue falls back to a lexical key for missing files. The
   canonical missing-path coordination added here covers patch requests; it
   cannot guarantee coordination with every missing-file alias used by another

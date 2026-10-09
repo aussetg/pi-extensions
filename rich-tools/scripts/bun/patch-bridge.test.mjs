@@ -7,11 +7,11 @@ import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
-import { PatchBridgeServer } from "../src/patch-bridge/server.ts";
-import { executePatchOperation } from "../src/patch-operation.ts";
-import { withMutationQueues } from "../src/apply.ts";
-import { parseRequest, MAX_PATCH_BYTES, MAX_FRAME_BYTES } from "../src/patch-bridge/protocol.ts";
-import { cleanBridgeEnvironment, registerPatchBridge } from "../src/patch-bridge/extension.ts";
+import { PatchBridgeServer } from "../../src/patch-bridge/server.ts";
+import { executePatchOperation } from "../../src/patch-operation.ts";
+import { withMutationQueues } from "../../src/apply.ts";
+import { parseRequest, MAX_PATCH_BYTES, MAX_FRAME_BYTES } from "../../src/patch-bridge/protocol.ts";
+import { cleanBridgeEnvironment, registerPatchBridge } from "../../src/patch-bridge/extension.ts";
 
 const exec = promisify(execFile);
 const envelope = (text) => `*** Begin Patch\n${text}\n*** End Patch\n`;
@@ -35,7 +35,7 @@ async function setup(t, feedback = () => undefined) {
 }
 function request(env, patch, requestId = randomUUID(), extra = {}) {
   return exchange(env, `${JSON.stringify({
-    version: 1, capability: env.PI_PATCH_BRIDGE_CAPABILITY, requestId, patch, ...extra,
+    version: 2, capability: env.PI_PATCH_BRIDGE_CAPABILITY, requestId, tool: "apply_patch", input: patch, ...extra,
   })}\n`);
 }
 function exchange(env, frame) {
@@ -54,13 +54,14 @@ function exchange(env, frame) {
 }
 
 test("bridge protocol rejects ambiguous, invalid UTF-8, oversized, and version-mismatched input", () => {
-  const valid = { version: 1, capability: "a".repeat(64), requestId: randomUUID(), patch: add("a") };
+  const valid = { version: 2, capability: "a".repeat(64), requestId: randomUUID(), tool: "apply_patch", input: add("a") };
   assert.deepEqual(parseRequest(valid), valid);
   for (const bad of [
-    { ...valid, version: 2 }, { ...valid, cwd: "/tmp" }, { ...valid, patch: "\ud800" },
-    { ...valid, patch: "a\0b" }, { ...valid, patch: "x".repeat(MAX_PATCH_BYTES + 1) },
+    { ...valid, cwd: "/tmp" }, { ...valid, input: "\ud800" }, { ...valid, tool: "edit" },
+    { ...valid, input: "a\0b" }, { ...valid, input: "x".repeat(MAX_PATCH_BYTES + 1) },
     { ...valid, requestId: "bad" }, { ...valid, capability: "bad" },
-  ]) assert.throws(() => parseRequest(bad));
+  ]) assert.throws(() => parseRequest(bad), /Invalid patch bridge request/);
+  assert.throws(() => parseRequest({ ...valid, version: 1 }), /protocol 1 does not match Pi's 2; \/reload Pi/);
 });
 
 test("actual CLI supports argument/stdin, shares formatting, and returns nonzero for partial patches", async (t) => {
@@ -141,7 +142,7 @@ test("lost client reply does not discard accepted work or apply it twice", async
   const socket = net.createConnection(env.PI_PATCH_BRIDGE_SOCKET);
   socket.on("error", () => {});
   socket.on("connect", () => socket.write(`${JSON.stringify({
-    version: 1, capability: inv.capability, requestId, patch: add("one"),
+    version: 2, capability: inv.capability, requestId, tool: "apply_patch", input: add("one"),
   })}\n`));
   await started.promise;
   socket.destroy();

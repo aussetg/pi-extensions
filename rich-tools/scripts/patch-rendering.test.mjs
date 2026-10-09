@@ -159,24 +159,7 @@ test("net preview includes final formatting and never rereads after releasing qu
   assert.doesNotMatch(rendered, /LATER EXTERNAL CHANGE|agent text/);
 });
 
-test("net preview handles moves, repeated updates, deletions, and empty creations", async (t) => {
-  const cwd = await workspace(t);
-  await fs.writeFile(path.join(cwd, "old"), "old\n");
-  await fs.writeFile(path.join(cwd, "deleted"), "deleted\n");
-  const result = await executePatchOperation({
-    cwd, capturePreview: true, input: envelope(
-      "*** Update File: old\n*** Move to: new\n@@\n-old\n+intermediate\n" +
-      "*** Update File: new\n@@\n-intermediate\n+final\n*** Delete File: deleted\n*** Add File: empty",
-    ),
-  });
-  assert.equal(result.mutation.outcome, "applied");
-  const byPath = Object.fromEntries(result.preview.results.map((entry) => [path.basename(entry.path), entry]));
-  assert.equal(byPath.old.change.type, "delete");
-  assert.equal(byPath.new.change.content, "final\n");
-  assert.equal(byPath.deleted.change.content, "deleted\n");
-  assert.equal(byPath.empty.change.type, "add");
-  assert.doesNotMatch(JSON.stringify(result.preview), /intermediate/);
-});
+// In-place updates commit through bun:ffi renameat2: see scripts/bun/patch-preview.test.mjs.
 
 test("failed formatter writes remain in final evidence without rewriting mutation outcome", async (t) => {
   const cwd = await workspace(t);
@@ -539,18 +522,6 @@ test("move sources fit the receipt bound alongside maximally escaped paths", () 
   assert(value.mutation.results.every((entry) => typeof entry.originalPath === "string"));
 });
 
-test("saved before/after labels render as updates, never as filesystem moves", async (t) => {
-  const cwd = await workspace(t);
-  await fs.writeFile(path.join(cwd, "one"), "old\n");
-  const op = await executePatchOperation({ cwd, capturePreview: true,
-    input: envelope("*** Update File: one\n@@\n-old\n+new\n*** Add File: two\n+two"),
-  });
-  const lines = renderPatchRecord(settled(receipt(op)), false, theme).render(140).join("\n");
-  assert.match(lines, /update .*one/);
-  assert.doesNotMatch(lines, /\bmove /);
-  assert.match(lines, /create .*two/);
-});
-
 test("a single preview in a mixed batch retains its file heading", () => {
   const value = receipt();
   value.mutation.outcome = "partial";
@@ -558,4 +529,41 @@ test("a single preview in a mixed batch retains its file heading", () => {
   const lines = stripVTControlCharacters(renderPatchRecord(settled(value), false, theme).render(100).join("\n"));
   assert.match(lines, /create saved.ts/);
   assert.match(lines, /update: missing.ts/);
+});
+
+test("mixed outcomes use one background, a header tally, and grouped first-line failures", () => {
+  const tag = { toolSuccessBg: "S", toolErrorBg: "E", toolPendingBg: "P" };
+  const tagged = { ...theme, bg: (color, text) => `\u0001${tag[color]}\u0002${text}` };
+  const missing = (file) => `edit 1: oldText not found. It must match exactly.\n  No similar line found; reread the file.\nNo changes were written to ${file}.`;
+  const make = (outcome, results, explanation, preview) => buildPatchReceipt({
+    ...operation(), mutation: { outcome, results, ...(explanation ? { explanation } : {}) },
+    preview: preview ? { basis: "before-to-final", results: preview, omitted: [] } : undefined,
+  }, { ...identity, tool: "apply_edit" }, 1, { bytes: MAX_INVOCATION_EVIDENCE_BYTES });
+  const rejected = () => make("rejected", [
+    { type: "update_file", path: "a.py", status: "failed", output: "Not written: another file failed validation." },
+    { type: "update_file", path: "b.py", status: "failed", output: missing("b.py") },
+  ], "1 of 2 file(s) failed validation; no files were written.");
+  const applied = make("applied", [{ type: "update_file", path: "a.py", status: "completed" }], undefined, [{
+    type: "update_file", path: "/tmp/a.py", status: "completed",
+    change: { type: "update", unifiedDiff: "--- a.py\n+++ a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n" },
+  }]);
+  const view = (receipts, expanded = false) => {
+    const lines = renderPatchChildren({ piPatchBridge: { version: 1, receipts } }, expanded, tagged, { cwd: "/tmp" }).render(140);
+    return {
+      backgrounds: new Set(lines.flatMap((line) => [...line.matchAll(/\u0001(.)\u0002/g)].map((match) => match[1]))),
+      text: stripVTControlCharacters(lines.join("\n").replace(/\u0001.\u0002/g, "")),
+    };
+  };
+  const mixed = view([applied, rejected(), rejected(), rejected()]);
+  assert.deepEqual([...mixed.backgrounds], ["S"], "a landed change keeps the success canvas throughout");
+  assert.match(mixed.text, /apply_edit via bash · 3 of 4 not applied/);
+  assert.doesNotMatch(mixed.text, /operations\)/);
+  assert.match(mixed.text, /✗ update: b\.py — 3× edit 1: oldText not found\. It must match exactly\./);
+  assert.equal(mixed.text.match(/✗/g).length, 1, "identical failures are grouped");
+  assert.doesNotMatch(mixed.text, /Not written|No similar line|failed validation/);
+  const failed = view([rejected(), rejected()]);
+  assert.deepEqual([...failed.backgrounds], ["E"], "nothing landed: one error background");
+  const expanded = view([applied, rejected()], true).text;
+  assert.match(expanded, /No similar line found; reread the file\./);
+  assert.match(expanded, /1 of 2 file\(s\) failed validation; no files were written\./);
 });

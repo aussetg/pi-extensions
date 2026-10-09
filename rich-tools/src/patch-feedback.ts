@@ -14,6 +14,8 @@ export interface PatchFeedbackResult {
 
 export interface PatchFeedbackContext {
   operationId: string;
+  /** Which engine mutated: exact replacements (edit, apply_edit) or patch envelopes. Default apply_patch. */
+  tool?: "apply_patch" | "edit";
   cwd: string;
   signal?: AbortSignal;
   tasks: readonly {
@@ -38,7 +40,23 @@ export interface PatchFeedbackParticipant {
 
 export interface PatchFeedbackDiscovery {
   isProjectTrusted(): boolean;
+  /**
+   * Native tool call that will settle feedback inside its own mutation window.
+   * The participant must then skip its tool_call/tool_result hooks for it.
+   */
+  toolCallId?: string;
   participant?: PatchFeedbackParticipant;
+}
+
+/** Ask the session's feedback participant (code-feedback) to join a managed mutation. */
+export function discoverPatchFeedback(
+  pi: { events: { emit(channel: string, data: unknown): void } },
+  ctx: { isProjectTrusted(): boolean },
+  toolCallId?: string,
+): PatchFeedbackParticipant | undefined {
+  const discovery: PatchFeedbackDiscovery = { isProjectTrusted: () => ctx.isProjectTrusted(), toolCallId };
+  pi.events.emit(PATCH_FEEDBACK_EVENT, discovery);
+  return discovery.participant;
 }
 
 export function skippedPatchFeedback(explanation: string): PatchFeedbackResult {

@@ -15,16 +15,18 @@ surface is the `/lsp` command and a compact footer status.
 - the human-facing `/lsp` command
 - CLI flags for disabling or tightening parts of the feedback loop
 - a footer item showing active LSP clients and recent diagnostic latency
-- a participant in `rich-tools`' shared patch operation
-- hooks around successful `write`, `edit`, applied LSP WorkspaceEdits, and `bash`
-  results
+- a participant in `rich-tools`' shared mutation (`apply_patch`, `edit`, `apply_edit`)
+- hooks around successful `write`, Pi's built-in `edit`, applied LSP WorkspaceEdits,
+  and `bash` results
 
 Formatting is deliberately **not** an LSP tool method. It runs automatically after a tracked
 mutation and before diagnostics.
 
-For `apply_patch`, snapshots and formatting run inside the shared operation's file
-queues, not its native tool hooks. A session-local discovery event supplies the
-participant regardless of extension load order. Repeated sections and move chains
+For `apply_patch` and `rich-tools`' `edit`, snapshots and formatting run inside the
+shared operation's file queues, not its native tool hooks. A session-local discovery
+event supplies the participant regardless of extension load order. A native tool call
+that announces its call ID there is skipped by the `tool_result` hook; Pi's built-in
+`edit` announces nothing and keeps the hook path. Repeated sections and move chains
 produce one feedback edit per net file identity; each final file is formatted at
 most once. Native hooks do not run a second patch pass.
 

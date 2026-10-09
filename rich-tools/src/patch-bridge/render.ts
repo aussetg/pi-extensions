@@ -6,6 +6,7 @@ import { renderApplyPatchCall, renderApplyPatchResult } from "../render.ts";
 import { relativePathFromCwd } from "../util.ts";
 import type { ShellContextLike, ThemeLike } from "../rich-tools/util.ts";
 import { patchReceipts } from "./records.ts";
+import { BRIDGE_TOOLS } from "./protocol.ts";
 
 /** File contents and filenames must never become terminal commands. */
 function safeText(value: string): string {
@@ -73,7 +74,7 @@ function feedbackFor(receipts: PatchOperationReceipt[]) {
   return { edits: [...edits.values()], inlineText: [...fallback].join("\n") };
 }
 
-interface RunningPatch { operationId: string; cwd: string; progress: string; kind?: string }
+interface RunningPatch { operationId: string; cwd: string; progress: string; tool?: string }
 
 function previewEntry(entry: ApplyPatchResultEntry): ApplyPatchResultEntry {
   if (entry.change?.type !== "update") return entry;
@@ -103,16 +104,29 @@ function patchView(
     return label(relativePathFromCwd(absolute, cwd) ?? absolute);
   };
   const results: ApplyPatchResultEntry[] = [];
+  // Identical failures across requests collapse into one line with a count.
+  const failures = new Map<string, { entry: ApplyPatchResultEntry; count: number }>();
   const notices = new Set<string>();
   const audits: string[] = [];
   for (const receipt of receipts) {
     const safe = safeData(receipt) as PatchOperationReceipt;
     const failed = safe.mutation.results.filter((entry) => entry.status === "failed");
     const observed = safe.preview?.results.map(previewEntry) ?? safe.mutation.results.filter((entry) => entry.status === "completed");
-    results.push(...observed.map((entry) => ({ ...entry, path: displayPath(entry.path, receipt.cwd) })),
-      ...failed.map((entry) => ({ ...entry, path: displayPath(entry.path, receipt.cwd) })));
+    results.push(...observed.map((entry) => ({ ...entry, path: displayPath(entry.path, receipt.cwd) })));
+    for (const entry of failed) {
+      // apply_edit is all-or-nothing: "Not written: …" only restates another file's failure.
+      if (entry.output?.startsWith("Not written: ")) continue;
+      const output = expanded ? entry.output : entry.output?.split("\n")[0];
+      const shown = { ...entry, path: displayPath(entry.path, receipt.cwd), output };
+      const key = `${shown.type}\0${shown.path}\0${output}`;
+      const seen = failures.get(key);
+      if (seen) seen.count++;
+      else failures.set(key, { entry: shown, count: 1 });
+    }
     const explanation = safe.mutation.explanation;
-    if (explanation && !failed.some((entry) => entry.output === explanation)) notices.add(explanation);
+    const restated = failed.some((entry) => entry.output === explanation) ||
+      (!expanded && /failed validation; no files were written\.$/.test(explanation ?? ""));
+    if (explanation && !restated) notices.add(explanation);
     if (safe.mutation.outcome === "unknown") notices.add("Patch outcome unknown; files may have changed.");
     if (safe.mutation.outcome === "rolled-back" && !explanation) notices.add("Patch rolled back.");
     if (safe.interruptedBy) notices.add(`Patch interrupted by ${safe.interruptedBy}; mutation ${safe.mutation.outcome}.`);
@@ -150,14 +164,26 @@ function patchView(
     notices.add("Patch outcome unknown: started without a saved terminal receipt. Files may have changed; inspect before retrying.");
     if (expanded) audits.push(`${label(record.identity.operationId)} · ${label(record.identity.cwd)} · ${record.identity.patchHash}`);
   }
+  for (const { entry, count } of failures.values()) {
+    results.push(count > 1 ? { ...entry, output: `${count}× ${entry.output ?? "failed"}` } : entry);
+  }
   const feedback = safeData(feedbackFor(receipts));
-  const isError = unfinished.length > 0 || receipts.some((receipt) => receipt.mutation.outcome !== "applied" ||
-    receipt.formatting.status === "failed" || receipt.diagnostics.status === "failed");
-  const kinds = new Set([...receipts.map((receipt) => receipt.kind ?? "patch"),
-    ...unfinished.flatMap((record) => record.phase === "started" ? [record.identity.kind ?? "patch"] : []),
-    ...running.map((item) => item.kind === "edit" ? "edit" : "patch")]);
-  const title = kinds.has("edit") ? kinds.has("patch") ? "apply_patch + apply_edit" : "apply_edit" : "apply_patch";
-  const viewContext = { ...context, cwd, isError, isPartial: running.length > 0, viaBash: true, title, lastComponent: undefined };
+  // One background for the whole view. Once a change has landed there is a
+  // diff, whose canvas is the success colour: failures then stay red text and
+  // a red tally in the header. Only a view where nothing landed is red.
+  const landed = results.some((entry) => entry.status === "completed");
+  const failedRequests = receipts.filter((receipt) => receipt.mutation.outcome !== "applied").length + unfinished.length;
+  const isError = !landed && (failedRequests > 0 ||
+    receipts.some((receipt) => receipt.formatting.status === "failed" || receipt.diagnostics.status === "failed"));
+  const requests = receipts.length + unfinished.length;
+  const status = failedRequests === 0 ? undefined
+    : requests > 1 ? theme.fg("error", `· ${failedRequests} of ${requests} not applied`)
+      : landed ? theme.fg("error", "· partially applied") : undefined;
+  const tools = new Set<string>([...receipts.map((receipt) => receipt.tool ?? "apply_patch"),
+    ...unfinished.flatMap((record) => record.phase === "started" ? [record.identity.tool ?? "apply_patch"] : []),
+    ...running.map((item) => item.tool ?? "apply_patch")]);
+  const title = BRIDGE_TOOLS.filter((tool) => tools.has(tool)).join(" + ") || "apply_patch";
+  const viewContext = { ...context, cwd, isError, isPartial: running.length > 0, viaBash: true, title, status, lastComponent: undefined };
   const args = { operations: results.map(({ type, path }) => ({ type, path })) };
   const result = { content: [], details: {
     stage: "done", fuzz: 0, results, warnings: [...notices], piCodeFeedback: feedback,

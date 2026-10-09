@@ -1,8 +1,8 @@
 import type { ApplyPatchResultEntry } from "./types.ts";
 import type { PatchFeedbackResult } from "./patch-feedback.ts";
 
-/** apply_patch envelopes or apply_edit exact replacements; gated by the matching native tool. */
-export type BridgeKind = "patch" | "edit";
+/** Bash executables backed by the managed mutation; each is gated by a native tool (protocol.ts). */
+export type BridgeTool = "apply_patch" | "apply_edit";
 
 /** Filesystem state, independent of shell/tool success. */
 export type PatchMutationOutcome =
@@ -49,7 +49,7 @@ export interface PatchOperationIdentity {
   /** SHA-256 of the submitted UTF-8 patch (or apply_edit JSON) bytes, before parser repairs. */
   patchHash: `sha256:${string}`;
   /** Bridge executable that submitted it. Absent means apply_patch (older receipts). */
-  kind?: BridgeKind;
+  tool?: BridgeTool;
 }
 
 export interface PatchOperationReceipt extends PatchOperationIdentity {

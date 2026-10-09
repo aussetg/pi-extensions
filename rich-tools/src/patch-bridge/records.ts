@@ -1,7 +1,7 @@
 import type {
   PatchOperationIdentity, PatchOperationReceipt, PatchOperationRecord, PatchOperationResult,
 } from "../patch-operation-contract.ts";
-import { boundedText } from "./protocol.ts";
+import { BRIDGE_TOOLS, boundedText } from "./protocol.ts";
 
 export const PATCH_RECORD_TYPE = "rich-tools:patch-operation-v1";
 export const MAX_RECEIPT_BYTES = 192 * 1024;
@@ -90,7 +90,7 @@ function identityValid(value: unknown): boolean {
   return isObject(value) && typeof value.operationId === "string" && typeof value.sessionGeneration === "string" &&
     typeof value.cwd === "string" && value.cwd.startsWith("/") && /^sha256:[a-f0-9]{64}$/.test(value.patchHash) &&
     isObject(value.origin) && value.origin.kind === "bash" && typeof value.origin.toolCallId === "string" &&
-    (value.kind === undefined || value.kind === "patch" || value.kind === "edit");
+    (value.tool === undefined || BRIDGE_TOOLS.includes(value.tool));
 }
 function resultsValid(value: unknown): boolean {
   return Array.isArray(value) && value.length <= 256 && value.every((entry) =>

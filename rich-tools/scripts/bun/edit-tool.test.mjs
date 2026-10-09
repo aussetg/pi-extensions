@@ -1,27 +1,14 @@
+// Runs under Pi's embedded Bun (`BUN_BE_BUN=1 pi test`): edits commit through bun:ffi renameat2.
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
-import { registerHooks } from "node:module";
+import { lstat, mkdtemp, readFile, readdir, readlink, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { createEditToolDefinition, planEdits, prepareEditArguments } from "../../src/edit-tool.ts";
+import { PATCH_FEEDBACK_EVENT } from "../../src/patch-feedback.ts";
+import { rangesFromToolDiff } from "../../../code-feedback/src/diagnostics/ranges.ts";
 
-const codingAgentStub = new URL("./test-pi-coding-agent.mjs", import.meta.url).href;
-const toolDependencyStub = new URL("./test-tool-dependencies.mjs", import.meta.url).href;
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "@earendil-works/pi-coding-agent" && context.parentURL?.includes("/rich-tools/src/")) {
-      return { shortCircuit: true, url: codingAgentStub };
-    }
-    if (specifier === "typebox" && context.parentURL?.includes("/rich-tools/src/")) {
-      return { shortCircuit: true, url: toolDependencyStub };
-    }
-    return nextResolve(specifier, context);
-  },
-});
-
-const { createEditToolDefinition, planEdits, prepareEditArguments } = await import("../src/edit-tool.ts");
-const { rangesFromToolDiff } = await import("../../code-feedback/src/diagnostics/ranges.ts");
-const builtIn = await import("../../workflows/node_modules/@earendil-works/pi-coding-agent/dist/index.js");
+const builtIn = await import("../../../workflows/node_modules/@earendil-works/pi-coding-agent/dist/index.js");
 
 const plan = (content, edits) => planEdits(content, edits, "f.txt");
 const failure = (content, edits) => {
@@ -44,9 +31,17 @@ async function withFile(content, fn) {
   }
 }
 
-async function run(dir, args) {
-  const tool = createEditToolDefinition(dir);
-  return tool.execute("call", prepareEditArguments(structuredClone(args)), undefined, undefined, { cwd: dir });
+async function run(dir, args, { pi, ctx } = {}) {
+  const tool = createEditToolDefinition(dir, pi);
+  return tool.execute("call", prepareEditArguments(structuredClone(args)), undefined, undefined, { cwd: dir, ...ctx });
+}
+
+/** Failures are isError results that keep their details, not exceptions. */
+async function failing(dir, args) {
+  const result = await run(dir, args);
+  assert.equal(result.isError, true, JSON.stringify(result));
+  assert.notEqual(result.details.mutation.outcome, "applied");
+  return result.content[0].text;
 }
 
 test("replaceAll without expectedCount replaces every occurrence", () => {
@@ -195,10 +190,10 @@ test("failure leaves content and mtime untouched", async () => {
   await withFile("x\nx\n", async (file, dir) => {
     const old = new Date("2020-01-01T00:00:00Z");
     await utimes(file, old, old);
-    await assert.rejects(run(dir, { path: "f.txt", edits: [{ oldText: "x", newText: "y" }] }), /occurs 2 times/);
-    await assert.rejects(
-      run(dir, { path: "f.txt", edits: [{ oldText: "x", newText: "y", replaceAll: true }, { oldText: "nope", newText: "" }] }),
-      /edit 2: oldText not found/,
+    assert.match(await failing(dir, { path: "f.txt", edits: [{ oldText: "x", newText: "y" }] }), /occurs 2 times/);
+    assert.match(
+      await failing(dir, { path: "f.txt", edits: [{ oldText: "x", newText: "y", replaceAll: true }, { oldText: "nope", newText: "" }] }),
+      /^edit 2: oldText not found/,
     );
     assert.equal(await readFile(file, "utf8"), "x\nx\n");
     assert.equal((await stat(file)).mtimeMs, old.getTime());
@@ -241,5 +236,96 @@ test("null optional fields from strict sampling are treated as absent", async ()
   await withFile("a b\n", async (file, dir) => {
     await run(dir, { path: "f.txt", edits: [{ oldText: "a", newText: "z", replaceAll: null, expectedCount: null }] });
     assert.equal(await readFile(file, "utf8"), "z b\n");
+  });
+});
+
+test("edits replace the inode atomically, keep the mode and leave no temporary files", async () => {
+  await withFile("a\n", async (file, dir) => {
+    const before = await stat(file);
+    await run(dir, { path: "f.txt", edits: [{ oldText: "a", newText: "b" }] });
+    const after = await stat(file);
+    assert.notEqual(after.ino, before.ino);
+    assert.equal(after.mode, before.mode);
+    assert.deepEqual(await readdir(dir), ["f.txt"]);
+  });
+});
+
+test("a symlinked file is edited through the link, which stays a link", async () => {
+  await withFile("target\n", async (file, dir) => {
+    await symlink("f.txt", path.join(dir, "link.txt"));
+    const result = await run(dir, { path: "link.txt", edits: [{ oldText: "target", newText: "edited" }] });
+    assert.equal(result.isError, false, JSON.stringify(result));
+    assert.equal(await readFile(file, "utf8"), "edited\n");
+    assert((await lstat(path.join(dir, "link.txt"))).isSymbolicLink());
+    assert.equal(await readlink(path.join(dir, "link.txt")), "f.txt");
+  });
+});
+
+test("missing files and unknown paths are isError results", async () => {
+  await withFile("a\n", async (_file, dir) => {
+    assert.match(await failing(dir, { path: "nope.txt", edits: [{ oldText: "a", newText: "b" }] }), /File not found at path 'nope\.txt'/);
+  });
+});
+
+function feedbackHarness({ strictError = false } = {}) {
+  const seen = { discovered: [], contexts: [], formattedBeforeReturn: false };
+  const participant = {
+    async begin(context) {
+      seen.contexts.push(context);
+      return {
+        async afterMutation(mutation) {
+          // Inside the mutation window, before the tool returns.
+          if (mutation.outcome === "applied") {
+            for (const task of context.tasks) await writeFile(task.path, (await readFile(task.path, "utf8")).toUpperCase());
+          }
+          return { formatting: { status: "completed" }, diagnostics: { status: "skipped" } };
+        },
+        async diagnose() {
+          return {
+            formatting: { status: "completed" }, diagnostics: { status: "completed" },
+            content: [{ type: "text", text: "code-feedback: 1 error" }],
+            details: { piCodeFeedback: { marker: true } }, strictError,
+          };
+        },
+      };
+    },
+  };
+  const pi = {
+    events: {
+      emit(channel, discovery) {
+        if (channel !== PATCH_FEEDBACK_EVENT) return;
+        seen.discovered.push(discovery.toolCallId);
+        discovery.participant = participant;
+      },
+    },
+  };
+  return { seen, pi, ctx: { isProjectTrusted: () => true } };
+}
+
+test("formatting runs inside the mutation window; feedback joins the result", async () => {
+  await withFile("value = 1\n", async (file, dir) => {
+    const { seen, pi, ctx } = feedbackHarness();
+    const result = await run(dir, { path: "f.txt", edits: [{ oldText: "1", newText: "2" }] }, { pi, ctx });
+    assert.equal(await readFile(file, "utf8"), "VALUE = 2\n", "formatted before the tool returned");
+    assert.deepEqual(seen.discovered, ["call"], "the tool call is announced as managed");
+    assert.equal(seen.contexts[0].tool, "edit");
+    assert.equal(result.isError, false);
+    assert.match(result.content[0].text, /^Edited f\.txt \(line numbers before any formatter\):\nedit 1: 1 replacement at line 1$/);
+    assert.equal(result.content[1].text, "code-feedback: 1 error");
+    assert.match(result.details.diff, /\+1 value = 2/, "the diff is the agent's change, not the formatter's");
+    assert.deepEqual(result.details.piCodeFeedback, { marker: true });
+    assert.equal(result.details.mutation.outcome, "applied");
+    assert.equal(result.details.feedback.formatting.status, "completed");
+  });
+});
+
+test("strict diagnostics mark an applied edit as an error without losing its details", async () => {
+  await withFile("x\n", async (file, dir) => {
+    const { pi, ctx } = feedbackHarness({ strictError: true });
+    const result = await run(dir, { path: "f.txt", edits: [{ oldText: "x", newText: "y" }] }, { pi, ctx });
+    assert.equal(result.isError, true);
+    assert.equal(result.details.mutation.outcome, "applied");
+    assert.match(result.details.diff, /\+1 y/);
+    assert.equal(await readFile(file, "utf8"), "Y\n");
   });
 });

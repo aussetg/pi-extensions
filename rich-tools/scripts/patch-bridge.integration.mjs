@@ -105,7 +105,7 @@ while not pathlib.Path("ready").exists(): time.sleep(0.01)
       assert.match(JSON.stringify(byId.edit.content), /LEFT 1\\nRIGHT 1/);
       assert.equal(await fs.readFile(path.join(root, "shared.go"), "utf8"), "LEFT 1\nRIGHT 1\n");
       const [applied] = byId.edit.details.piPatchBridge.receipts;
-      assert.equal(applied.kind, "edit");
+      assert.equal(applied.tool, "apply_edit");
       assert.equal(applied.mutation.outcome, "applied");
       assert.equal(applied.formatting.status, "completed");
       assert.match(JSON.stringify(byId["edit-rejected"].content), /exit=1/);
@@ -116,7 +116,7 @@ while not pathlib.Path("ready").exists(): time.sleep(0.01)
       assert.match(report.rendered.find((item) => item.id === "edit").lines, /apply_edit via bash/);
       const records = report.entries.filter((entry) => entry.customType === "rich-tools:patch-operation-v1");
       assert.deepEqual(records.map((entry) => entry.data.phase).sort(), ["settled", "settled", "started", "started"]);
-      assert(records.every((entry) => (entry.data.identity ?? entry.data.receipt).kind === "edit"));
+      assert(records.every((entry) => (entry.data.identity ?? entry.data.receipt).tool === "apply_edit"));
       assert.deepEqual(report.fallback, []);
       return;
     }

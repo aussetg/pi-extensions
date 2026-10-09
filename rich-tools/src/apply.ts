@@ -10,7 +10,7 @@ import type {
 import { applyPatchCreateBody, applyPatchUpdateWithRecovery } from "./apply-body.ts";
 import type { FuzzyMatchKind } from "./context-match.ts";
 import { generateDiffFromReplacements } from "./diff-generate.ts";
-import { generateDiffString, planEdits, successText, type EditEntry } from "./edit-plan.ts";
+import { identityOf, loadExchange, ReplaceError, siblingTempPath, swapIn, writeSiblingTemp, type FileIdentity } from "./swap.ts";
 import { unifiedPatchFromNumberedDiff } from "./unified-diff.ts";
 import type { PatchMutationResult } from "./patch-operation-contract.ts";
 import {
@@ -25,7 +25,6 @@ import {
   validatePatchPath,
 } from "./util.ts";
 
-let tempCounter = 0;
 const MAX_PERSISTED_CHANGE_BYTES = 1_000_000;
 
 type FileMutationQueue = <T>(
@@ -114,16 +113,6 @@ function waitForMutationQueue<T>(pending: Promise<T>, signal?: AbortSignal): Pro
   });
 }
 
-function nextSiblingTempPath(abs: string, tag: string): string {
-  const dir = path.dirname(abs);
-  const base = path.basename(abs);
-  tempCounter += 1;
-  return path.join(
-    dir,
-    `.${base}.apply-patch-${process.pid}-${Date.now()}-${tempCounter}-${Math.random().toString(16).slice(2)}.${tag}`,
-  );
-}
-
 function chmodMode(mode: number | undefined): number | undefined {
   return typeof mode === "number" ? mode & 0o7777 : undefined;
 }
@@ -164,7 +153,7 @@ async function lstatIfExists(abs: string): Promise<Stats | undefined> {
 
 async function reserveSiblingPath(abs: string, tag: string): Promise<string> {
   for (let attempt = 0; attempt < 10; attempt++) {
-    const candidate = nextSiblingTempPath(abs, tag);
+    const candidate = siblingTempPath(abs, tag);
     try {
       const handle = await fs.open(candidate, "wx");
       await handle.close();
@@ -177,29 +166,12 @@ async function reserveSiblingPath(abs: string, tag: string): Promise<string> {
   throw new DiffError(`Could not reserve temporary path near '${abs}'`);
 }
 
-async function writeTempSibling(
-  abs: string,
-  content: string,
-  mode?: number,
-): Promise<string> {
-  const tmp = nextSiblingTempPath(abs, "tmp");
-  try {
-    await fs.writeFile(tmp, content, { encoding: "utf8", flag: "wx" });
-    const nextMode = chmodMode(mode);
-    if (typeof nextMode === "number") await fs.chmod(tmp, nextMode);
-    return tmp;
-  } catch (err) {
-    await unlinkIfExists(tmp).catch(() => {});
-    throw err;
-  }
-}
-
 async function installCreatedFile(
   abs: string,
   content: string,
   mode?: number,
 ): Promise<void> {
-  const tmp = await writeTempSibling(abs, content, mode);
+  const tmp = await writeSiblingTemp(abs, content, mode);
   try {
     // link(2) fails if `abs` already exists, so create_file cannot race into
     // overwriting a file that appeared after preflight.
@@ -210,40 +182,6 @@ async function installCreatedFile(
   }
 
   await unlinkIfExists(tmp).catch(() => {});
-}
-
-async function installReplacementFile(
-  abs: string,
-  content: string,
-  mode?: number,
-): Promise<void> {
-  const tmp = await writeTempSibling(abs, content, mode);
-  try {
-    await fs.rename(tmp, abs);
-  } catch (err) {
-    await unlinkIfExists(tmp).catch(() => {});
-    throw err;
-  }
-}
-
-async function reflinkBackupFile(abs: string, mode?: number): Promise<string> {
-  const backup = nextSiblingTempPath(abs, "backup");
-  try {
-    await fs.copyFile(
-      abs,
-      backup,
-      fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE_FORCE,
-    );
-  } catch {
-    await unlinkIfExists(backup).catch(() => {});
-    await fs.copyFile(abs, backup, fs.constants.COPYFILE_EXCL);
-  }
-
-  const nextMode = chmodMode(mode);
-  if (typeof nextMode === "number") {
-    await fs.chmod(backup, nextMode).catch(() => {});
-  }
-  return backup;
 }
 
 export async function withMutationQueues<T>(
@@ -305,7 +243,6 @@ export interface PreparedApplyTask {
   displayPath: string;
   touchedPaths: string[];
   diff?: string;
-  edits?: EditEntry[];
   moveRel?: string;
   moveAbs?: string;
 }
@@ -318,6 +255,8 @@ interface VirtualFileState {
   isDirectory?: boolean;
   isSymlink?: boolean;
   size?: number;
+  /** Inode read from disk; absent for content planned earlier in this commit. */
+  identity?: FileIdentity;
 }
 
 type PlannedMutation =
@@ -327,6 +266,8 @@ type PlannedMutation =
       content: string;
       replace: boolean;
       mode?: number;
+      /** Replacement compare-and-swap: the inode the content was planned from. */
+      seen?: FileIdentity;
     }
   | {
       kind: "delete";
@@ -409,7 +350,6 @@ export function prepareApplyTasks(
       touchedPaths: [abs],
       diff:
         typeof op.diff === "string" ? normalizeLineEndings(op.diff) : undefined,
-      edits: type === "update_file" && Array.isArray(op.edits) ? op.edits : undefined,
     };
 
     if (
@@ -435,7 +375,7 @@ export function prepareApplyTasks(
 
     if (
       (type === "create_file" || type === "update_file") &&
-      typeof task.diff !== "string" && !task.edits
+      typeof task.diff !== "string"
     ) {
       presetResults[i] = {
         type,
@@ -500,7 +440,7 @@ function changeBytesText(change: ApplyPatchFileChange): string {
   }
 }
 
-function updateChangeFromNumberedDiff(options: {
+export function updateChangeFromNumberedDiff(options: {
   oldPath: string;
   newPath: string;
   diff: string;
@@ -528,8 +468,6 @@ export async function applyOperations(
     message: string,
     preview?: { path?: string; diff?: string },
   ) => void,
-  /** All-or-nothing: any preflight failure rejects every operation before commit. */
-  atomic = false,
 ): Promise<ApplyOperationsResult> {
   const { tasks, presetResults, failedTouchedPaths } = prepareApplyTasks(
     operations,
@@ -586,7 +524,14 @@ export async function applyOperations(
         size: st.size,
       };
       if (needContent && state.isFile) {
-        state.content = await fs.readFile(abs, "utf8");
+        // Identity before content: any later write changes mtime or size.
+        const handle = await fs.open(abs, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+        try {
+          state.identity = identityOf(await handle.stat({ bigint: true }));
+          state.content = await handle.readFile("utf8");
+        } finally {
+          await handle.close();
+        }
       }
       virtualFiles.set(abs, state);
       return state;
@@ -665,7 +610,7 @@ export async function applyOperations(
       }
 
       if (type === "update_file") {
-        if (typeof diff !== "string" && !task.edits)
+        if (typeof diff !== "string")
           throw new DiffError(`update_file missing diff for ${rel}`);
 
         const state = await getVirtualState(abs, true);
@@ -678,26 +623,17 @@ export async function applyOperations(
         const rawCurrent = state.content ?? "";
         const { bom, text: current } = stripBom(rawCurrent);
         const originalEnding = detectLineEnding(current);
-        let output: string;
-        let fuzz = 0;
-        let fuzzKinds: readonly FuzzyMatchKind[] = [];
-        let normalizedMarkers: string[] | undefined;
-        let generatedDiff: { diff: string; firstChangedLine?: number };
-        let editSummary: string | undefined;
-        if (task.edits) {
-          // Same planner and failure text as the edit tool; throws before any write.
-          const plan = planEdits(normalizeLineEndings(current), task.edits, rel);
-          output = plan.newContent;
-          generatedDiff = generateDiffString(plan.baseContent, plan.newContent);
-          editSummary = successText(rel, plan.entries);
-        } else {
-          const applied = applyPatchUpdateWithRecovery(current, diff!, rel);
-          ({ output, fuzz, fuzzKinds, normalizedMarkers } = applied);
-          if (!task.moveAbs && normalizeLineEndings(current) === output) {
-            throw new DiffError(`No changes made to ${rel}.`);
-          }
-          generatedDiff = generateDiffFromReplacements(current, output, applied.replacements);
+        const { output, fuzz, fuzzKinds, replacements, normalizedMarkers } =
+          applyPatchUpdateWithRecovery(current, diff, rel);
+        if (!task.moveAbs && normalizeLineEndings(current) === output) {
+          throw new DiffError(`No changes made to ${rel}.`);
         }
+
+        const generatedDiff = generateDiffFromReplacements(
+          current,
+          output,
+          replacements,
+        );
         const finalOutput = bom + restoreLineEndings(output, originalEnding);
         const warningLines: string[] = [];
         if (normalizedMarkers && normalizedMarkers.length > 0) {
@@ -762,7 +698,6 @@ export async function applyOperations(
             type,
             path: rel,
             status: "completed",
-            ...(editSummary ? { output: editSummary } : {}),
             change: updateChangeFromNumberedDiff({
               oldPath: rel,
               newPath: rel,
@@ -776,6 +711,7 @@ export async function applyOperations(
             content: finalOutput,
             replace: true,
             mode: state.mode,
+            seen: state.identity,
           },
           fuzz,
           warning,
@@ -838,25 +774,12 @@ export async function applyOperations(
   }
 
   if (signal?.aborted) return abortedPreflight();
-  if (atomic && planned.length < operations.length) {
-    const failed = operations.length - planned.length;
-    for (const { task } of planned) {
-      results[task.index] = skippedResult(task, "Not written: another file failed validation.");
-    }
-    return {
-      outcome: "rejected",
-      explanation: `${failed} of ${operations.length} file(s) failed validation; no files were written.`,
-      results: finalizeResults(),
-      fuzz: 0,
-      warnings: [],
-    };
-  }
   let fuzzTotal = 0;
   const warnings = new Set<string>();
 
-  // File-level transaction journal. Replacements keep a cheap reflink backup
-  // when the filesystem supports it; deletes/moves rename the old path aside so
-  // unreadable files and symlinks can still be restored on failure.
+  // File-level transaction journal. Replacements are renameat2 exchanges whose
+  // displaced inode is the backup (see swap.ts); deletes/moves rename the old
+  // path aside so unreadable files and symlinks can still be restored.
   const journal: JournalEntry[] = [];
   const journaledCreatedDirs = new Set<string>();
   const completedTasks: PlannedApplyTask[] = [];
@@ -920,14 +843,18 @@ export async function applyOperations(
     if (mutation.kind === "write") {
       await ensureDir(path.dirname(mutation.abs));
       if (mutation.replace) {
-        const st = await assertReplaceableFile(mutation.abs);
-        const backup = await reflinkBackupFile(mutation.abs, st.mode);
-        journal.push({ kind: "replaced", abs: mutation.abs, backup });
-        await installReplacementFile(
-          mutation.abs,
-          mutation.content,
-          mutation.mode,
-        );
+        await assertReplaceableFile(mutation.abs);
+        const swap = await loadExchange();
+        const temp = await writeSiblingTemp(mutation.abs, mutation.content, mutation.mode);
+        try {
+          swapIn(swap, temp, mutation.abs, mutation.seen);
+        } catch (err) {
+          // A failed swap back leaves our content in place: journal it for rollback.
+          if (err instanceof ReplaceError) journal.push({ kind: "replaced", abs: mutation.abs, backup: temp });
+          else await unlinkIfExists(temp).catch(() => {});
+          throw err;
+        }
+        journal.push({ kind: "replaced", abs: mutation.abs, backup: temp });
         return;
       }
 

@@ -1,10 +1,14 @@
 // Shared by the plain Node client and the embedded-Bun server. One JSON frame
 // per connection; no shell evaluation, tool dispatch, or automatic retries.
+// The client only sends bytes; every input check happens in the server.
 //
 // Deliberately .ts with erasable syntax only: Pi's /reload re-evaluates .ts
 // through jiti, but natively imported .mjs stays cached for the process
 // lifetime. /usr/bin/node (>= 22.18) strips the types for the client.
-export const VERSION = 1;
+import type { BridgeTool } from "../patch-operation-contract.ts";
+
+export type { BridgeTool };
+export const VERSION = 2;
 export const MAX_PATCH_BYTES = 256 * 1024;
 export const MAX_FRAME_BYTES = 2 * 1024 * 1024;
 export const MAX_RESPONSE_BYTES = 64 * 1024;
@@ -13,33 +17,42 @@ export const SOCKET_ENV = "PI_PATCH_BRIDGE_SOCKET";
 export const CAPABILITY_ENV = "PI_PATCH_BRIDGE_CAPABILITY";
 export const BIN_ENV = "PI_PATCH_BRIDGE_BIN";
 
-/** One frame carries exactly one of `patch` (envelope) or `edits` (apply_edit JSON text). */
-export type PatchBridgeRequest = {
+/** Each executable exists only while its native tool is active. */
+export const TOOL_GATES: Readonly<Record<BridgeTool, string>> = { apply_patch: "apply_patch", apply_edit: "edit" };
+export const BRIDGE_TOOLS = Object.keys(TOOL_GATES) as BridgeTool[];
+
+export interface PatchBridgeRequest {
   version: number;
   capability: string;
   requestId: string;
-} & ({ patch: string; edits?: never } | { edits: string; patch?: never });
-
-export interface EditFileInput {
-  path: string;
-  edits: Array<{ oldText: string; newText: string; replaceAll?: boolean; expectedCount?: number }>;
+  tool: BridgeTool;
+  /** Patch envelope (apply_patch) or edit JSON (apply_edit), exactly as submitted. */
+  input: string;
 }
 
+const REQUEST_KEYS = "capability,input,requestId,tool,version";
+
 export function parseRequest(value: any): PatchBridgeRequest {
-  const body = value && typeof value === "object" && !Array.isArray(value) &&
-    ("patch" in value ? "patch" : "edits" in value ? "edits" : undefined);
-  if (!body || Object.keys(value).sort().join(",") !== ["capability", body, "requestId", "version"].sort().join(",") ||
+  if (!value || typeof value !== "object" || Array.isArray(value) ||
+      Object.keys(value).sort().join(",") !== REQUEST_KEYS ||
       value.version !== VERSION ||
       typeof value.capability !== "string" || !/^[a-f0-9]{64}$/.test(value.capability) ||
       typeof value.requestId !== "string" ||
       !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value.requestId) ||
-      typeof value[body] !== "string" || !value[body].length ||
-      Buffer.byteLength(value[body]) > MAX_PATCH_BYTES ||
-      !(value[body] as string & { isWellFormed(): boolean }).isWellFormed() || value[body].includes("\0")) {
-    throw new Error("Invalid patch bridge request (version, fields, UTF-8, or size).");
+      !BRIDGE_TOOLS.includes(value.tool) ||
+      typeof value.input !== "string" || !value.input.length ||
+      Buffer.byteLength(value.input) > MAX_PATCH_BYTES ||
+      !(value.input as string & { isWellFormed(): boolean }).isWellFormed() || value.input.includes("\0")) {
+    throw new Error(value?.version !== undefined && value.version !== VERSION
+      ? `Patch bridge protocol ${value.version} does not match Pi's ${VERSION}; /reload Pi.`
+      : "Invalid patch bridge request (version, fields, tool, UTF-8, or size).");
   }
-  if (body === "edits") parseEditFiles(value.edits);
   return value;
+}
+
+export interface EditFileInput {
+  path: string;
+  edits: Array<{ oldText: string; newText: string; replaceAll?: boolean; expectedCount?: number }>;
 }
 
 const FILE_KEYS = new Set(["path", "edits"]);

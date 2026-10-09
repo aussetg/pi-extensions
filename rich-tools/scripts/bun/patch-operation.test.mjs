@@ -5,9 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
-import { withMutationQueues } from "../src/apply.ts";
-import { executePatchOperation } from "../src/patch-operation.ts";
-import { patchToolResult } from "../src/patch-tool-result.ts";
+import { withMutationQueues } from "../../src/apply.ts";
+import { executePatchOperation } from "../../src/patch-operation.ts";
+import { patchToolResult } from "../../src/patch-tool-result.ts";
 
 const patch = (...sections) => `*** Begin Patch\n${sections.join("\n")}\n*** End Patch\n`;
 const add = (name, text = name) => `*** Add File: ${name}\n+${text}`;

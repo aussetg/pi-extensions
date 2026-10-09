@@ -6,12 +6,12 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
-import { executePatchOperation } from "../../rich-tools/src/patch-operation.ts";
-import { withMutationQueues } from "../../rich-tools/src/apply.ts";
-import { createDefaultConfig } from "../src/config.ts";
-import { createPatchFeedbackParticipant } from "../src/patch-feedback.ts";
-import { createRuntime, setProjectRoot, cancelDelayedDiagnostics } from "../src/runtime.ts";
-import { inactiveLspService } from "./helpers/inactive-services.mjs";
+import { executePatchOperation } from "../../../rich-tools/src/patch-operation.ts";
+import { withMutationQueues } from "../../../rich-tools/src/apply.ts";
+import { createDefaultConfig } from "../../src/config.ts";
+import { createPatchFeedbackParticipant } from "../../src/patch-feedback.ts";
+import { createRuntime, setProjectRoot, cancelDelayedDiagnostics } from "../../src/runtime.ts";
+import { inactiveLspService } from "../helpers/inactive-services.mjs";
 
 const patch = (...sections) => `*** Begin Patch\n${sections.join("\n")}\n*** End Patch\n`;
 const add = (file, text = "one") => `*** Add File: ${file}\n+${text}`;
@@ -189,20 +189,22 @@ test("move followed by recreation retains distinct before identities", async (t)
     "A surviving source path must not be announced as deleted by the move");
 });
 
-test("parent aliases collapse feedback and formatting once", async (t) => {
+test("an update through a parent alias cannot silently discard an earlier one", async (t) => {
   const { run, root, formatted, runtime } = await setup(t);
   await mkdir(path.join(root, "real"));
   await symlink("real", path.join(root, "alias"));
   await run(patch(add("real/a.ts"), update("alias/a.ts", "one", "two")));
-  // The engine's virtual state remains lexical: use an existing file for two
-  // successful alias operations, instead of claiming alias-aware preflight.
+  // The engine's virtual state remains lexical, so both sections are planned
+  // from the same original. The commit's compare-and-swap refuses the second
+  // instead of silently discarding the first, and nothing is formatted.
   formatted.length = 0;
   runtime.completedEdits.length = 0;
   const result = await run(patch(update("real/a.ts", "ONE", "three"), update("alias/a.ts", "ONE", "four")));
-  assert.equal(result.mutation.outcome, "applied");
-  assert.equal(formatted.length, 1);
-  assert.equal(runtime.completedEdits.length, 1);
-  assert.equal(runtime.completedEdits[0].afterAgentContent, "four\n");
+  assert.equal(result.mutation.outcome, "rolled-back");
+  assert.match(result.mutation.explanation, /alias\/a\.ts changed after it was read/);
+  assert.equal(await readFile(path.join(root, "real/a.ts"), "utf8"), "ONE\n");
+  assert.equal(formatted.length, 0);
+  assert.equal(runtime.completedEdits.length, 0);
 });
 
 test("partial patches format successful net mutations only", async (t) => {

@@ -1,22 +1,32 @@
-import { constants } from "node:fs";
-import { access, readFile, writeFile } from "node:fs/promises";
-import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import { createTwoFilesPatch } from "diff";
 import { Type } from "typebox";
-import { generateDiffString, planEdits, successText, type EditEntry } from "./edit-plan.ts";
-import { detectLineEnding, normalizeLineEndings, restoreLineEndings, stripBom, toFsPath } from "./util.ts";
+import type { EditEntry } from "./edit-plan.ts";
+import { executeEditOperation, type EditOperationResult } from "./edit-operation.ts";
+import { discoverPatchFeedback } from "./patch-feedback.ts";
+import type { PatchMutationResult, PatchOperationReceipt } from "./patch-operation-contract.ts";
 
 // Exact-match edit tool. Owns Pi's `edit` so entries can replace every
-// occurrence and assert a count. Planning lives in edit-plan.ts, shared with
-// the apply_edit bridge executable.
+// occurrence and assert a count. It is a thin adapter over the engine it
+// shares with apply_edit (edit-operation.ts): planned inside the file queue,
+// committed by an atomic compare-and-swap, formatted before the queue is
+// released, diagnosed after.
 
 export { generateDiffString, planEdits, type EditEntry, type EditEntryOutcome, type EditPlan } from "./edit-plan.ts";
 
 export interface EditToolDetails {
+  /** Pi's numbered diff of the agent's change, before any formatter. */
   diff: string;
   patch: string;
   firstChangedLine?: number;
   replacements: Array<{ count: number; lines: number[] }>;
+  mutation: Omit<PatchMutationResult, "results">;
+  feedback: Pick<PatchOperationReceipt, "formatting" | "diagnostics">;
+  interruptedBy?: PatchOperationReceipt["interruptedBy"];
+}
+
+interface EditToolContext {
+  cwd?: string;
+  isProjectTrusted?(): boolean;
 }
 
 
@@ -41,7 +51,8 @@ const editSchema = Type.Object({
   }),
 });
 
-export function createEditToolDefinition(cwd: string) {
+/** Without `pi` (tests, embedders) there is no feedback discovery: edits commit unformatted. */
+export function createEditToolDefinition(cwd: string, pi?: Parameters<typeof discoverPatchFeedback>[0]) {
   return {
     name: "edit",
     label: "edit",
@@ -60,51 +71,52 @@ export function createEditToolDefinition(cwd: string) {
     parameters: editSchema,
     constrainedSampling: { type: "json_schema", strict: "prefer" },
     prepareArguments: prepareEditArguments,
-    async execute(_toolCallId: string, input: unknown, signal?: AbortSignal, _onUpdate?: unknown, ctx?: { cwd?: string }) {
+    async execute(toolCallId: string, input: unknown, signal?: AbortSignal, _onUpdate?: unknown, ctx?: EditToolContext) {
       const { path, edits } = validateEditInput(input);
-      const absolutePath = resolveEditPath(path, ctx?.cwd || cwd);
-      return withFileMutationQueue(absolutePath, async () => {
-        // Check after every await instead of rejecting from an abort listener,
-        // so the queue stays locked until in-flight filesystem work settles.
-        const throwIfAborted = () => {
-          if (signal?.aborted) throw new Error("Operation aborted");
-        };
-        throwIfAborted();
-        try {
-          await access(absolutePath, constants.R_OK | constants.W_OK);
-        } catch (error) {
-          throwIfAborted();
-          const code = error instanceof Error && "code" in error ? `Error code: ${String(error.code)}` : String(error);
-          throw new Error(`Could not edit file: ${path}. ${code}.`);
-        }
-        const raw = (await readFile(absolutePath)).toString("utf-8");
-        throwIfAborted();
-
-        const { bom, text } = stripBom(raw);
-        const ending = detectLineEnding(text);
-        const plan = planEdits(normalizeLineEndings(text), edits, path);
-        throwIfAborted();
-
-        await writeFile(absolutePath, bom + restoreLineEndings(plan.newContent, ending), "utf-8");
-        throwIfAborted();
-
-        const { diff, firstChangedLine } = generateDiffString(plan.baseContent, plan.newContent);
-        const patch = createTwoFilesPatch(path, path, plan.baseContent, plan.newContent, undefined, undefined, {
-          context: 4,
-          headerOptions: { includeIndex: false, includeUnderline: false, includeFileHeaders: true },
-        });
-        const details: EditToolDetails = {
-          diff,
-          patch,
-          firstChangedLine,
-          replacements: plan.entries.map((entry) => ({ count: entry.lines.length, lines: entry.lines })),
-        };
-        return {
-          content: [{ type: "text", text: successText(path, plan.entries) }],
-          details,
-        };
+      const operation = await executeEditOperation({
+        cwd: ctx?.cwd || cwd, signal, operationId: toolCallId, files: [{ path, edits }],
+        feedback: pi && ctx?.isProjectTrusted ? discoverPatchFeedback(pi, ctx as { isProjectTrusted(): boolean }, toolCallId) : undefined,
       });
+      return editToolResult(path, operation);
     },
+  };
+}
+
+/**
+ * Failures are results with isError, not exceptions, so details keep the
+ * mutation outcome. Strict diagnostics mark an applied edit as an error.
+ */
+export function editToolResult(path: string, operation: EditOperationResult) {
+  const { mutation, feedback, warnings, interruptedBy } = operation;
+  const status = {
+    mutation: { outcome: mutation.outcome, ...(mutation.explanation ? { explanation: mutation.explanation } : {}) },
+    feedback: { formatting: feedback.formatting, diagnostics: feedback.diagnostics },
+    ...(interruptedBy ? { interruptedBy } : {}),
+  };
+  const file = operation.files[0];
+  if (!file) {
+    const text = mutation.results[0]?.output ?? mutation.explanation ?? "Edit failed.";
+    return { content: [{ type: "text" as const, text: [text, ...warnings].join("\n") }], details: status, isError: true };
+  }
+  const patch = createTwoFilesPatch(path, path, file.baseContent, file.newContent, undefined, undefined, {
+    context: 4,
+    headerOptions: { includeIndex: false, includeUnderline: false, includeFileHeaders: true },
+  });
+  const details: EditToolDetails = {
+    ...feedback.details,
+    diff: file.diff,
+    patch,
+    firstChangedLine: file.firstChangedLine,
+    replacements: file.entries.map((entry) => ({ count: entry.lines.length, lines: entry.lines })),
+    ...status,
+  };
+  return {
+    content: [
+      { type: "text" as const, text: [mutation.results[0]!.output!, ...warnings].join("\n") },
+      ...(feedback.content ?? []),
+    ],
+    details,
+    isError: feedback.strictError === true,
   };
 }
 
@@ -149,10 +161,6 @@ function validateEditInput(input: unknown): { path: string; edits: EditEntry[] }
     };
   });
   return { path: input.path, edits };
-}
-
-function resolveEditPath(path: string, cwd: string): string {
-  return toFsPath(cwd, path.startsWith("@") ? path.slice(1) : path);
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {

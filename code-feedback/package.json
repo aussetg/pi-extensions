@@ -7,13 +7,14 @@
   "main": "index.ts",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/*.test.mjs",
+    "test": "node --test tests/*.test.mjs && npm run test:bun",
     "check": "npm run typecheck && npm test",
     "perf": "node --expose-gc scripts/perf-bench.mjs",
     "perf:live": "node --expose-gc scripts/perf-bench.mjs --live",
     "smoke:lsp": "node scripts/real-lsp-smoke.mjs",
     "release:check": "npm run check && node --expose-gc scripts/release-gate.mjs",
-    "release:check:live": "npm run release:check && npm run smoke:lsp"
+    "release:check:live": "npm run release:check && npm run smoke:lsp",
+    "test:bun": "BUN_BE_BUN=1 /usr/bin/pi test ./tests/bun/"
   },
   "devDependencies": {
     "@types/node": "^22.15.21"

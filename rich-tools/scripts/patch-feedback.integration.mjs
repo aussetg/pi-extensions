@@ -21,6 +21,8 @@ for (const order of ["feedback-first", "patch-first", "cancel"]) {
       compaction: { enabled: false }, retry: { enabled: false }, toolExecution: "parallel",
     }));
     const log = path.join(root, "format.log");
+    await fs.writeFile(path.join(root, "edit.go"), "value one\n");
+    await fs.writeFile(path.join(root, "untouched.go"), "untouched\n");
     const cancelled = order === "cancel";
     await fs.writeFile(path.join(bin, "gofmt"), `#!/usr/bin/node
 const fs = require("node:fs");
@@ -67,7 +69,23 @@ setInterval(() => fs.appendFileSync(${JSON.stringify(path.join(root, "heartbeat"
       t.diagnostic("Pi cancellation drained the formatter; applied mutation and failure feedback survived.");
       return;
     }
-    assert.equal(results.length, 3);
+    assert.equal(results.length, 5);
+    // The native edit tool shares the managed window: formatted once, inside the call.
+    const edited = results.find((item) => item.toolCallId === "edit");
+    assert.equal(edited.isError, false, JSON.stringify(edited));
+    assert.equal(edited.details.mutation.outcome, "applied");
+    assert.equal(edited.details.feedback.formatting.status, "completed");
+    assert.equal(edited.details.composed, true);
+    assert.match(edited.details.diff, /\+1 value two/);
+    assert.equal(edited.details.piCodeFeedback.edits.length, 1);
+    assert.equal(edited.details.piCodeFeedback.edits[0].toolName, "edit");
+    assert.equal(edited.details.piCodeFeedback.edits[0].formatter.changed, true);
+    assert.equal(await fs.readFile(path.join(root, "edit.go"), "utf8"), "VALUE TWO\n");
+    const refused = results.find((item) => item.toolCallId === "edit-rejected");
+    assert.equal(refused.isError, true);
+    assert.equal(refused.details.mutation.outcome, "rejected");
+    assert.match(refused.content[0].text, /^edit 1: oldText not found/);
+    assert.equal(await fs.readFile(path.join(root, "untouched.go"), "utf8"), "untouched\n");
     for (const id of ["applied", "partial", "rejected"]) {
       const result = results.find((item) => item.toolCallId === id);
       assert.equal(result.details.mutation.outcome, id);
@@ -81,7 +99,7 @@ setInterval(() => fs.appendFileSync(${JSON.stringify(path.join(root, "heartbeat"
       }
     }
     const formatted = (await fs.readFile(log, "utf8")).trim().split("\n").sort();
-    assert.deepEqual(formatted, [path.join(root, "final.go"), path.join(root, "partial.go")].sort(),
+    assert.deepEqual(formatted, [path.join(root, "edit.go"), path.join(root, "final.go"), path.join(root, "partial.go")].sort(),
       "No second formatter pass from tool-result hooks");
     assert.equal(await fs.readFile(path.join(root, "final.go"), "utf8"), "THREE\n");
     assert.equal(await fs.readFile(path.join(root, "partial.go"), "utf8"), "PARTIAL\n");

@@ -10,9 +10,12 @@ export interface EditEntry {
   newText: string;
   replaceAll?: boolean | null;
   expectedCount?: number | null;
+  /** Name in messages; defaults to `edit N`. apply_edit uses `files[i].edits[j]` for merged entries. */
+  label?: string;
 }
 
 export interface EditEntryOutcome {
+  label: string;
   /** 1-based lines in the edited file where each replacement starts. */
   lines: number[];
 }
@@ -32,7 +35,7 @@ const MAX_LINE_PREVIEW = 120;
 // ---------------------------------------------------------------------------
 // Planning: pure, testable, all-or-nothing.
 
-type Span = { entry: number; start: number; end: number; newText: string };
+type Span = { entry: number; label: string; start: number; end: number; newText: string };
 
 /** Plan all edits against LF-normalized content. Throws one error listing every problem. */
 export function planEdits(content: string, rawEdits: readonly EditEntry[], path: string): EditPlan {
@@ -42,7 +45,7 @@ export function planEdits(content: string, rawEdits: readonly EditEntry[], path:
   const spans: Span[] = [];
 
   rawEdits.forEach((raw, index) => {
-    const label = `edit ${index + 1}`;
+    const label = raw.label ?? `edit ${index + 1}`;
     const oldText = normalizeLineEndings(raw.oldText);
     const newText = normalizeLineEndings(raw.newText);
     const replaceAll = raw.replaceAll === true;
@@ -71,7 +74,7 @@ export function planEdits(content: string, rawEdits: readonly EditEntry[], path:
       problems.push(countMismatchMessage(label, starts, want, replaceAll, lines));
       return;
     }
-    for (const start of starts) spans.push({ entry: index, start, end: start + oldText.length, newText });
+    for (const start of starts) spans.push({ entry: index, label, start, end: start + oldText.length, newText });
   });
 
   if (problems.length === 0) {
@@ -97,7 +100,7 @@ export function planEdits(content: string, rawEdits: readonly EditEntry[], path:
   }
 
   const newLines = new LineIndex(out);
-  const entries: EditEntryOutcome[] = rawEdits.map(() => ({ lines: [] }));
+  const entries: EditEntryOutcome[] = rawEdits.map((raw, index) => ({ label: raw.label ?? `edit ${index + 1}`, lines: [] }));
   for (const { entry, offset } of newStarts) entries[entry]!.lines.push(newLines.lineOf(offset));
   return { baseContent: content, newContent: out, entries };
 }
@@ -122,7 +125,7 @@ function findOverlaps(spans: Span[], lines: LineIndex): string[] {
       if (!seen.has(key)) {
         seen.add(key);
         problems.push(
-          `edit ${a.entry + 1} (line ${lines.lineOf(a.start)}) and edit ${b.entry + 1} (line ${lines.lineOf(b.start)}) overlap. ` +
+          `${a.label} (line ${lines.lineOf(a.start)}) and ${b.label} (line ${lines.lineOf(b.start)}) overlap. ` +
             "Merge them into one entry or target disjoint text.",
         );
       }
@@ -214,14 +217,14 @@ function failureText(path: string, problems: string[]): string {
 }
 
 export function successText(path: string, entries: EditEntryOutcome[]): string {
-  const rows = entries.map((entry, index) => {
+  const rows = entries.map((entry) => {
     const count = entry.lines.length;
     const groups = groupLines(entry.lines);
     const shown = groups.slice(0, MAX_SUCCESS_LINES)
       .map(({ line, count }) => (count > 1 ? `${line} (${count}×)` : `${line}`))
       .join(", ");
     const more = groups.length > MAX_SUCCESS_LINES ? `, … +${groups.length - MAX_SUCCESS_LINES} more lines` : "";
-    return `edit ${index + 1}: ${plural(count, "replacement")} at ${groups.length === 1 ? "line" : "lines"} ${shown}${more}`;
+    return `${entry.label}: ${plural(count, "replacement")} at ${groups.length === 1 ? "line" : "lines"} ${shown}${more}`;
   });
   return `Edited ${path} (line numbers before any formatter):\n${rows.join("\n")}`;
 }

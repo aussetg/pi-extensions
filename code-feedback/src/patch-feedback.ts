@@ -267,7 +267,7 @@ export function createPatchFeedbackParticipant(
           (beforeContent === undefined && edit.before.read.skippedReason !== "missing"
             ? fileReadSkippedReason(edit.before.read) : undefined);
         const range = afterAgentContent === undefined || skippedReason ? undefined : timing.measure("patch.touched_ranges", () => computeTouchedRanges({
-          filePath: edit.filePath, beforeContent, afterContent: afterAgentContent, toolName: "apply_patch",
+          filePath: edit.filePath, beforeContent, afterContent: afterAgentContent, toolName: context.tool ?? "apply_patch",
         }));
         let touchedRanges = range?.ranges ?? [];
         let formatting: FormatterResult | undefined;
@@ -312,7 +312,7 @@ export function createPatchFeedbackParticipant(
         if (finalContent === undefined) observeLsp(() => lsp.forgetFile(edit.filePath));
         const completed: CompletedEdit = {
           id: `${context.operationId}:file:${edits.length}`,
-          toolName: "apply_patch", filePath: edit.filePath, originalPath: edit.originalPath,
+          toolName: context.tool ?? "apply_patch", filePath: edit.filePath, originalPath: edit.originalPath,
           beforeContent, afterAgentContent, afterContent: finalContent, touchedRanges,
           turnIndex: runtime.turnIndex, writeIndex, startedAt, completedAt: Date.now(),
           rangeComputation: range?.computation, formatter: summarizeFormatter(formatting),

@@ -3,21 +3,12 @@ import { existsSync, mkdirSync, readlinkSync, symlinkSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { registerHooks } from "node:module";
 import test from "node:test";
-import { applyOperations } from "../src/apply.ts";
+import { applyOperations } from "../../src/apply.ts";
+import { registerApplyPatchTool } from "../../src/tool.ts";
 
-const toolDependencyStub = new URL("./test-tool-dependencies.mjs", import.meta.url).href;
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "@earendil-works/pi-ai" || specifier === "typebox") {
-      return { shortCircuit: true, url: toolDependencyStub };
-    }
-    return nextResolve(specifier, context);
-  },
-});
-
-const { registerApplyPatchTool } = await import("../src/tool.ts");
+// No module mocks: Bun's mock.module is process-wide and would leak into the
+// other files of `pi test ./scripts/bun/`. tool.ts only needs the real typebox.
 
 async function tempDir(t) {
   const dir = await mkdtemp(join(tmpdir(), "apply-patch-test-"));
@@ -56,7 +47,6 @@ test("apply_patch advertises one grammar-constrained patch string", () => {
 
 test("strict diagnostic feedback marks the native tool as failed without erasing its applied mutation", async (t) => {
   const cwd = await tempDir(t);
-  const handlers = new Map();
   const feedback = {
     formatting: { status: "skipped" },
     diagnostics: { status: "completed" },
@@ -64,51 +54,33 @@ test("strict diagnostic feedback marks the native tool as failed without erasing
     content: [{ type: "text", text: "code-feedback: type mismatch" }],
     details: { piCodeFeedback: { version: 1, inlineText: "type mismatch", edits: [] } },
   };
-  const tool = applyPatchTool(handlers, {
+  const tool = applyPatchTool(new Map(), {
     async begin() {
       return { async afterMutation() { return feedback; }, async diagnose() { return feedback; } };
     },
   });
-  await assert.rejects(tool.execute("strict", {
+  const result = await tool.execute("strict", {
     patch: "*** Begin Patch\n*** Add File: strict.ts\n+const x = 1;\n*** End Patch\n",
-  }, undefined, undefined, { cwd }), /type mismatch/);
-  const event = { toolName: "apply_patch", toolCallId: "strict", isError: true };
-  for (const handler of handlers.get("tool_result")) Object.assign(event, await handler(event));
-  assert.equal(event.isError, true);
-  assert.equal(event.details.mutation.outcome, "applied");
-  assert.equal(event.details.piCodeFeedback.inlineText, "type mismatch");
-  assert.equal(event.details.feedback.strictError, true);
+  }, undefined, undefined, { cwd });
+  assert.equal(result.isError, true);
+  assert.match(result.content.map((block) => block.text).join("\n"), /type mismatch/);
+  assert.equal(result.details.mutation.outcome, "applied");
+  assert.equal(result.details.piCodeFeedback.inlineText, "type mismatch");
+  assert.equal(result.details.feedback.strictError, true);
   assert.equal(await readFile(join(cwd, "strict.ts"), "utf8"), "const x = 1;\n");
 });
 
-test("apply_patch throws when every operation fails", async (t) => {
+test("apply_patch returns an isError result with details when every operation fails", async (t) => {
   const cwd = await tempDir(t);
   const tool = applyPatchTool();
-
-  await assert.rejects(
-    tool.execute(
-      "all-failed",
-      {
-        operations: [
-          {
-            type: "update_file",
-            path: "missing.txt",
-            diff: "@@\n-missing\n+found\n",
-          },
-        ],
-      },
-      undefined,
-      undefined,
-      { cwd },
-    ),
-    (error) => {
-      assert.equal(error?.name, "DiffError");
-      assert.match(error?.message ?? "", /^Patch was not applied:/);
-      assert.match(error?.message ?? "", /✗ update missing\.txt/);
-      assert.match(error?.message ?? "", /File not found/);
-      return true;
-    },
-  );
+  const result = await tool.execute("all-failed", {
+    operations: [{ type: "update_file", path: "missing.txt", diff: "@@\n-missing\n+found\n" }],
+  }, undefined, undefined, { cwd });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /^Patch was not applied:\n✗ update missing\.txt — .*File not found/);
+  assert.equal(result.details.stage, "done");
+  assert.equal(result.details.mutation.outcome, "rejected");
+  assert.equal(result.details.results[0].status, "failed");
 });
 
 test("apply_patch returns normally when an independent operation succeeds", async (t) => {
@@ -139,42 +111,24 @@ test("apply_patch returns normally when an independent operation succeeds", asyn
   assert.equal(await readFile(join(cwd, "created.txt"), "utf8"), "created\n");
 });
 
-test("native errors recover mutation details without overwriting other result fields", async (t) => {
+test("failures need no result hook: apply_patch registers only its context hook", async (t) => {
   const cwd = await tempDir(t);
   const handlers = new Map();
   const tool = applyPatchTool(handlers);
-  await assert.rejects(tool.execute("failed", {
-    patch: "*** Begin Patch\n*** Update File: missing\n@@\n-old\n+new\n*** End Patch\n",
-  }, undefined, undefined, { cwd }), /Patch was not applied/);
-  const event = {
-    toolName: "apply_patch", toolCallId: "failed", isError: true,
-    content: [{ type: "text", text: "original error" }],
-    details: { previousHandler: "preserved" },
-  };
-  const patches = handlers.get("tool_result").map((handler) => handler(event));
-  const result = patches.find(Boolean);
-  assert.equal(result.details.previousHandler, "preserved");
+  const result = await tool.execute("failed", {}, undefined, undefined, { cwd });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /complete patch envelope/);
   assert.equal(result.details.mutation.outcome, "rejected");
-  assert.equal(result.details.results[0].status, "failed");
-  assert.equal(result.content, undefined);
-  assert.equal(result.isError, undefined);
-  assert.deepEqual(handlers.get("tool_result").map((handler) => handler(event)), [undefined]);
-});
-
-test("native failure bookkeeping is cleared on shutdown", async (t) => {
-  const cwd = await tempDir(t);
-  const handlers = new Map();
-  const tool = applyPatchTool(handlers);
-  await assert.rejects(tool.execute("failed", {}, undefined, undefined, { cwd }), /complete patch envelope/);
-  for (const handler of handlers.get("session_shutdown")) handler();
-  assert.deepEqual(handlers.get("tool_result").map((handler) =>
-    handler({ toolName: "apply_patch", toolCallId: "failed" })), [undefined]);
+  assert.deepEqual([...handlers.keys()], ["context"]);
 });
 
 test("native progress flush failures do not turn successful edits into errors", async (t) => {
   const cwd = await tempDir(t);
   const tool = applyPatchTool();
-  t.mock.method(Date, "now", () => 1); // All updates after the first wait for flush.
+  // All updates after the first wait for flush. (Bun's node:test has no t.mock.)
+  const now = Date.now;
+  Date.now = () => 1;
+  t.after(() => { Date.now = now; });
   let updates = 0;
   const result = await tool.execute("progress-failed", {
     patch: "*** Begin Patch\n*** Add File: a\n+hello\n*** End Patch\n",
