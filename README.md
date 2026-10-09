@@ -20,7 +20,6 @@ Every top-level extension is a directory with an `index.ts` entry point:
 | `helpers` | Runtime profiling and small TUI fixes |
 | `latex-fonts` | Font styling (`\mathbf`, `\mathcal`, …) layered on the built-in LaTeX renderer |
 | `rich-tools` | Rich tool rendering, web tools, patching, and image support |
-| `wayland-surface` | Wayland surface sharing and screenshots |
 | `workflows` | Durable named workflows with isolated agents and exact apply approval |
 
 ----
