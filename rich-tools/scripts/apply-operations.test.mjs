@@ -44,6 +44,7 @@ function applyPatchTool(handlers = new Map(), participant) {
 
 test("apply_patch advertises one grammar-constrained patch string", () => {
   const tool = applyPatchTool();
+  assert.ok(tool.promptSnippet?.trim(), "apply_patch must appear in Pi's generated tool list");
   assert.deepEqual(Object.keys(tool.parameters.properties), ["patch"]);
   assert.equal(tool.parameters.additionalProperties, false);
   assert.equal(tool.constrainedSampling.type, "grammar");

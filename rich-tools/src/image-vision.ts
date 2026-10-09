@@ -1,6 +1,4 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-// @ts-ignore The pi runtime provides the compat entrypoint to extensions.
-import { complete, type Message } from "@earendil-works/pi-ai/compat";
 import { Type } from "typebox";
 import { Text } from "@earendil-works/pi-tui";
 import * as fs from "node:fs";
@@ -14,14 +12,13 @@ type BinaryBuffer = any;
 /**
  * Extension for image vision support.
  *
- * When the current model doesn't support vision:
- * 1. Activates the `read_image` tool (deactivates it when vision is available)
- * 2. Intercepts `read` tool results containing images and tells the model to use `read_image`
+ * Tool profiles expose `analyze_image` instead of `view_image` when the current
+ * model doesn't support vision. Activation is owned by policy.ts.
  *
  * Configuration via $PI_CODING_AGENT_DIR/vision-config.json (default: ~/.pi/agent/vision-config.json):
  * {
- *   "model": "GLM-5V",           // Vision model ID to use
- *   "provider": "zai",          // Provider (optional, inferred from model)
+ *   "model": "glm-5.3-flash",   // Vision model ID to use (default)
+ *   "provider": "zai",          // Provider (default)
  *   "imagePreset": "high",      // local resize policy: low, high, auto, or preserve; default high
  *   "apiDetail": "auto",        // optional API hint: low, high, auto, or omit; omitted by default
  *   "maxRawBytes": 104857600,    // hard local input cap; default 100 MiB
@@ -75,12 +72,6 @@ interface PreparedImage {
   note?: string;
 }
 
-interface VisionModelInfo {
-  id: string;
-  provider: string;
-  input: string[];
-}
-
 interface ToolResultEvent {
   toolName: string;
   toolCallId: string;
@@ -90,7 +81,7 @@ interface ToolResultEvent {
   isError?: boolean;
 }
 
-interface ReadImageDetails {
+interface AnalyzeImageDetails {
   ok?: boolean;
   error?: string;
   visionModel: string;
@@ -108,7 +99,9 @@ interface ReadImageDetails {
   imageNote?: string;
 }
 
-const TOOL_NAME = "read_image";
+const TOOL_NAME = "analyze_image";
+const DEFAULT_VISION_MODEL = "glm-5.3-flash";
+const DEFAULT_VISION_PROVIDER = "zai";
 const CONFIG_FILE_NAME = "vision-config.json";
 const DEFAULT_LOCAL_IMAGE_PRESET: LocalImagePreset = "high";
 const RAW_IMAGE_HARD_LIMIT_BYTES = 100 * 1024 * 1024;
@@ -467,7 +460,7 @@ function formatDimensions(dimensions: ImageDimensions | undefined): string | und
   return dimensions ? `${dimensions.width}×${dimensions.height}` : undefined;
 }
 
-function imageDetails(base: ReadImageDetails, image?: PreparedImage): ReadImageDetails {
+function imageDetails(base: AnalyzeImageDetails, image?: PreparedImage): AnalyzeImageDetails {
   if (!image) return base;
   return {
     ...base,
@@ -482,19 +475,19 @@ function imageDetails(base: ReadImageDetails, image?: PreparedImage): ReadImageD
   };
 }
 
-function readImageErrorResult(text: string, details: Omit<ReadImageDetails, "ok" | "error">) {
+function analyzeImageErrorResult(text: string, details: Omit<AnalyzeImageDetails, "ok" | "error">) {
   return {
     content: [{ type: "text" as const, text }],
-    details: { ...details, ok: false, error: text } as ReadImageDetails,
+    details: { ...details, ok: false, error: text } as AnalyzeImageDetails,
     isError: true,
   };
 }
 
-function isReadImageErrorDetails(details: unknown): details is ReadImageDetails & { ok: false } {
+function isAnalyzeImageErrorDetails(details: unknown): details is AnalyzeImageDetails & { ok: false } {
   return Boolean(details && typeof details === "object" && (details as { ok?: unknown }).ok === false);
 }
 
-function imagePreparationSummary(details: ReadImageDetails | undefined): string {
+function imagePreparationSummary(details: AnalyzeImageDetails | undefined): string {
   if (!details) return "";
   const localPreset = details.imagePreset ?? legacyLocalPreset(details.detail);
   if (!localPreset) return "";
@@ -525,51 +518,19 @@ function firstLines(text: string, maxLines: number): { text: string; truncated: 
   return { text, truncated: false };
 }
 
-async function findVisionModel(ctx: ExtensionContext): Promise<{ provider: string; model: string } | null> {
-  // Load config from file
-  const config = loadConfig();
-
-  // getAvailable() returns Model[] directly, each model has a provider property
-  const available = ctx.modelRegistry.getAvailable() as VisionModelInfo[];
-
-  if (config.model) {
-    // Find the model in the registry
-    const found = available.find((m) => m.id === config.model && m.input.includes("image"));
-    if (found) {
-      return { provider: config.provider ?? found.provider, model: found.id };
-    }
-    // Fall through to auto-detect if config model not found
-  }
-
-  // Find first available vision model (prefer GLM-5V, then faster/cheaper models)
-  const preferredPatterns = ["GLM-5V", "claude-3-5-haiku", "gpt-4o-mini", "gemini-2.0-flash", "haiku", "flash"];
-  for (const pattern of preferredPatterns) {
-    const found = available.find((m) => m.id.includes(pattern) && m.input.includes("image"));
-    if (found) {
-      return { provider: found.provider, model: found.id };
-    }
-  }
-
-  // Fall back to any vision model
-  const anyVision = available.find((m) => m.input.includes("image"));
-  if (anyVision) {
-    return { provider: anyVision.provider, model: anyVision.id };
-  }
-
-  return null;
-}
-
 export function registerImageVision(pi: ExtensionAPI): void {
   // Register the tool once at startup
   pi.registerTool({
     name: TOOL_NAME,
-    label: "Read Image",
+    label: "Analyze Image",
     description:
-      "Analyze an image file using a vision-capable model. Use this when you need to understand, describe, or answer questions about an image.",
+      "Ask a vision-capable model to analyze an image and return a text answer to your prompt. You cannot see the image directly; include the specific questions or details you need checked.",
+    promptSnippet: "Analyze an image through a vision model, using a path and a prompt.",
     parameters: Type.Object(
       {
         path: Type.String({ description: "Path to the image file (relative or absolute)" }),
         prompt: Type.String({
+          minLength: 1,
           description: 'What you want to know about the image, e.g., "Describe this image" or "What text is shown?"',
         }),
       },
@@ -584,25 +545,13 @@ export function registerImageVision(pi: ExtensionAPI): void {
       _onUpdate: unknown,
       ctx: ExtensionContext,
     ) {
-      const visionConfig = await findVisionModel(ctx);
-
-      if (!visionConfig) {
-        return readImageErrorResult(
-          `No vision-capable model available. Configure a vision model in ${visionConfigPath()} or switch to a model that supports images using /model.`,
-          {
-            visionModel: "none",
-            visionProvider: "none",
-            imagePath: params.path,
-            prompt: params.prompt,
-          },
-        );
-      }
-
-      const { provider, model: visionModelId } = visionConfig;
+      const config = loadConfig();
+      const visionModelId = config.model ?? DEFAULT_VISION_MODEL;
+      const provider = config.provider ?? DEFAULT_VISION_PROVIDER;
       const model = ctx.modelRegistry.find(provider, visionModelId);
 
-      if (!model) {
-        return readImageErrorResult(`Vision model ${provider}/${visionModelId} not found in registry.`, {
+      if (!model || !model.input.includes("image")) {
+        return analyzeImageErrorResult(`Vision model ${provider}/${visionModelId} ${model ? "does not support images" : "not found in registry"}. Check ${visionConfigPath()}.`, {
           visionModel: visionModelId,
           visionProvider: provider,
           imagePath: params.path,
@@ -616,7 +565,7 @@ export function registerImageVision(pi: ExtensionAPI): void {
 
       // Check file exists
       if (!fs.existsSync(absolutePath)) {
-        return readImageErrorResult(`Image file not found: ${params.path}`, {
+        return analyzeImageErrorResult(`Image file not found: ${params.path}`, {
           visionModel: visionModelId,
           visionProvider: provider,
           imagePath: params.path,
@@ -624,30 +573,14 @@ export function registerImageVision(pi: ExtensionAPI): void {
         });
       }
 
-      // Get API key & headers before doing potentially expensive local resize work.
-      const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-      if (!auth.ok || !auth.apiKey) {
-        return readImageErrorResult(
-          auth.ok
-            ? `No API key available for vision model ${provider}/${visionModelId}. Run /login or set the appropriate environment variable.`
-            : `Auth error for vision model ${provider}/${visionModelId}: ${auth.error}`,
-          {
-            visionModel: visionModelId,
-            visionProvider: provider,
-            imagePath: params.path,
-            prompt: params.prompt,
-          },
-        );
-      }
-
       // Prepare image payload. The model would resize server-side, but doing the
       // same obvious resize locally avoids giant base64 bodies and slow uploads.
       let preparedImage: PreparedImage;
 
       try {
-        preparedImage = await prepareImageForVision(absolutePath, loadConfig(), signal);
+        preparedImage = await prepareImageForVision(absolutePath, config, signal);
       } catch (err) {
-        return readImageErrorResult(`Failed to prepare image: ${err instanceof Error ? err.message : String(err)}`, {
+        return analyzeImageErrorResult(`Failed to prepare image: ${err instanceof Error ? err.message : String(err)}`, {
           visionModel: visionModelId,
           visionProvider: provider,
           imagePath: params.path,
@@ -665,8 +598,8 @@ export function registerImageVision(pi: ExtensionAPI): void {
       if (preparedImage.apiDetail) imageContent.detail = preparedImage.apiDetail;
 
       // Build message for vision model
-      const userMessage: Message = {
-        role: "user",
+      const userMessage = {
+        role: "user" as const,
         content: [
           { type: "text", text: params.prompt },
           imageContent as any,
@@ -676,24 +609,29 @@ export function registerImageVision(pi: ExtensionAPI): void {
 
       // Call vision model
       try {
-        const response = await complete(model, { messages: [userMessage] }, { apiKey: auth.apiKey, headers: auth.headers, signal });
+        // Use the session's provider runtime, including its authentication,
+        // endpoint overrides and custom transports, rather than compat dispatch.
+        const response = await ctx.modelRegistry.complete(model, { messages: [userMessage] }, {
+          signal,
+          // Raw complete() does not supply the output limit that Pi's normal
+          // streamSimple() path adds. Z.ai rejects these image requests with
+          // a misleading 429/1305 when max_tokens is omitted.
+          maxTokens: model.maxTokens,
+        });
 
         if (response.stopReason === "aborted") {
-          return {
-            content: [{ type: "text", text: "Image analysis was cancelled." }],
-            details: imageDetails({
-              visionModel: visionModelId,
-              visionProvider: provider,
-              imagePath: params.path,
-              prompt: params.prompt,
-            }, preparedImage) as ReadImageDetails,
-          };
+          return analyzeImageErrorResult("Image analysis was cancelled.", imageDetails({
+            visionModel: visionModelId,
+            visionProvider: provider,
+            imagePath: params.path,
+            prompt: params.prompt,
+          }, preparedImage));
         }
 
         // Handle error stop reason
         if (response.stopReason === "error") {
           const errorMsg = response.errorMessage || "Unknown error from vision model";
-          return readImageErrorResult(`Vision model error: ${errorMsg}`, imageDetails({
+          return analyzeImageErrorResult(`Vision model error: ${errorMsg}`, imageDetails({
             visionModel: visionModelId,
             visionProvider: provider,
             imagePath: params.path,
@@ -714,11 +652,11 @@ export function registerImageVision(pi: ExtensionAPI): void {
             visionProvider: provider,
             imagePath: params.path,
             prompt: params.prompt,
-          }, preparedImage) as ReadImageDetails,
+          }, preparedImage) as AnalyzeImageDetails,
         };
       } catch (err) {
         const errorMsg = err instanceof Error ? err.message : String(err);
-        return readImageErrorResult(`Vision model error: ${errorMsg}`, imageDetails({
+        return analyzeImageErrorResult(`Vision model error: ${errorMsg}`, imageDetails({
           visionModel: visionModelId,
           visionProvider: provider,
           imagePath: params.path,
@@ -728,10 +666,12 @@ export function registerImageVision(pi: ExtensionAPI): void {
     },
 
     renderCall(args: { path: string; prompt: string }, theme: any) {
-      const pathPreview = args.path.length > 50 ? `...${args.path.slice(-47)}` : args.path;
-      const promptPreview = args.prompt.length > 60 ? `${args.prompt.slice(0, 60)}...` : args.prompt;
+      const imagePath = args.path ?? "";
+      const prompt = args.prompt ?? "";
+      const pathPreview = imagePath.length > 50 ? `...${imagePath.slice(-47)}` : imagePath;
+      const promptPreview = prompt.length > 60 ? `${prompt.slice(0, 60)}...` : prompt;
       return new Text(
-        theme.fg("toolTitle", theme.bold("read_image ")) +
+        theme.fg("toolTitle", theme.bold("analyze_image ")) +
           theme.fg("accent", pathPreview) +
           "\n  " +
           theme.fg("dim", promptPreview),
@@ -741,10 +681,10 @@ export function registerImageVision(pi: ExtensionAPI): void {
     },
 
     renderResult(result: any, { expanded }: { expanded: boolean }, theme: any, context: any) {
-      const details = result.details as ReadImageDetails | undefined;
+      const details = result.details as AnalyzeImageDetails | undefined;
       const text = result.content[0]?.type === "text" ? result.content[0].text : "(no output)";
 
-      if (context?.isError || result.isError || isReadImageErrorDetails(details)) {
+      if (context?.isError || result.isError || isAnalyzeImageErrorDetails(details)) {
         return new Text(theme.fg("error", "✗ ") + theme.fg("toolOutput", text), 0, 0);
       }
 
@@ -764,71 +704,7 @@ export function registerImageVision(pi: ExtensionAPI): void {
     },
   });
 
-  // Helper to update tool activation based on model
-  const updateToolActivation = (ctx: ExtensionContext, silent = false) => {
-    const model = ctx.model;
-    if (!model) return;
-
-    const supportsVision = model.input.includes("image");
-    const activeTools = pi.getActiveTools();
-    const toolInActive = activeTools.includes(TOOL_NAME);
-
-    if (!supportsVision && !toolInActive) {
-      // Non-vision model and tool not active - activate it
-      pi.setActiveTools([...activeTools, TOOL_NAME]);
-      if (!silent) ctx.ui.notify("read_image tool enabled (non-vision model)", "info");
-    } else if (supportsVision && toolInActive) {
-      // Vision model and tool is active - deactivate it
-      pi.setActiveTools(activeTools.filter((t: string) => t !== TOOL_NAME));
-      if (!silent) ctx.ui.notify("read_image tool disabled (vision model active)", "info");
-    }
-  };
-
-  // Check on session start
-  pi.on("session_start", async (_event: unknown, ctx: ExtensionContext) => {
-    updateToolActivation(ctx, true); // silent on startup
-  });
-
-  // Check when model changes
-  pi.on("model_select", async (_event: unknown, ctx: ExtensionContext) => {
-    updateToolActivation(ctx);
-  });
-
-  // Also check before each agent turn to ensure correct state
-  pi.on("before_agent_start", async (_event: unknown, ctx: ExtensionContext) => {
-    updateToolActivation(ctx, true);
-  });
-
-  // Intercept read tool results with images
-  pi.on("tool_result", async (event: ToolResultEvent, ctx: ExtensionContext) => {
-    if (event.toolName === TOOL_NAME && isReadImageErrorDetails(event.details)) return { isError: true };
-
-    // Only interested in read tool results
-    if (event.toolName !== "read") return;
-
-    // Check if result contains an image
-    const hasImage = event.content.some((c) => c.type === "image");
-    if (!hasImage) return;
-
-    // Check if current model supports images
-    const model = ctx.model;
-    if (!model) return;
-
-    const supportsImages = model.input.includes("image");
-    if (supportsImages) return;
-
-    // Model doesn't support images - tell the model to use read_image
-    const imagePath = (event.input.path as string) || "the image file";
-
-    // Remove image content and replace with instructions
-    event.content = [
-      {
-        type: "text",
-        text: `[The current model (${model.provider}/${model.id}) cannot view images. The image has been loaded but cannot be displayed to this model.\n\nTo analyze this image, use the read_image tool:\n\nread_image(path: "${imagePath}", prompt: "Your question about the image")\n\nThe read_image tool will use a vision-capable model to analyze the image and return the result to you.]`,
-      },
-    ];
-
-    // Return the modified content
-    return { content: event.content };
+  pi.on("tool_result", async (event: ToolResultEvent) => {
+    if (event.toolName === TOOL_NAME && isAnalyzeImageErrorDetails(event.details)) return { isError: true };
   });
 }

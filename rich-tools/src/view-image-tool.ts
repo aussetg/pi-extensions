@@ -25,8 +25,7 @@ export function registerViewImageTool(pi: ExtensionAPI): void {
     name: "view_image",
     label: "view_image",
     description: "View an image file. Supports png, jpg, jpeg, gif, and webp images.",
-    promptSnippet: "View an image file",
-    promptGuidelines: ["Use view_image when you need to inspect an image file."],
+    promptSnippet: "Inspect a local image.",
     parameters: VIEW_IMAGE_PARAMS,
     constrainedSampling: { type: "json_schema", strict: "prefer" },
     renderShell: "self",
@@ -51,6 +50,9 @@ export function registerViewImageTool(pi: ExtensionAPI): void {
       onUpdate: AgentToolUpdateCallback<unknown> | undefined,
       ctx: ExtensionContext,
     ) {
+      if (!ctx.model?.input?.includes("image")) {
+        throw new Error("This model cannot view images directly. Use analyze_image with a path and a prompt instead.");
+      }
       const imagePath = typeof params.path === "string" ? params.path : "";
       const extension = path.extname(imagePath).toLowerCase();
       if (!IMAGE_EXTENSIONS.has(extension)) {

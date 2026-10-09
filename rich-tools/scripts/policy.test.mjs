@@ -27,8 +27,9 @@ function fakePi(initialTools) {
   };
 }
 
-const openaiCtx = { model: { id: "gpt-5.2" } };
-const normalCtx = { model: { id: "claude-sonnet-4-5" } };
+const openaiCtx = { model: { id: "gpt-5.2", input: ["text", "image"] } };
+const normalCtx = { model: { id: "claude-sonnet-4-5", input: ["text", "image"] } };
+const textOnlyCtx = { model: { provider: "zai", id: "glm-5", input: ["text"] } };
 
 test("openai profile restores pre-profile baseline after extension reload", () => {
   resetPolicyState();
@@ -45,7 +46,7 @@ test("openai profile restores pre-profile baseline after extension reload", () =
   afterReloadPolicy.captureBaseline("reload");
   afterReloadPolicy.apply(normalCtx);
 
-  assert.deepEqual(afterReloadPi.activeTools, ["read", "edit", "write", "bash"]);
+  assert.deepEqual(afterReloadPi.activeTools, ["edit", "write", "bash", "view_image"]);
 });
 
 test("openai profile captures a fresh baseline when active tools are not the previous profile shape", () => {
@@ -85,12 +86,12 @@ test("openai profile preserves tools activated after baseline capture", () => {
 
   policy.apply(normalCtx);
   assert.deepEqual(pi.activeTools, [
-    "read",
     "edit",
     "write",
     "bash",
     "workflow_draft",
     "workflow",
+    "view_image",
   ]);
 });
 
@@ -107,7 +108,7 @@ test("openai profile preserves existing capability after a hidden tool is activa
 
   assert.deepEqual(pi.activeTools, ["bash", "view_image", "apply_patch"]);
   policy.apply(normalCtx);
-  assert.deepEqual(pi.activeTools, ["read", "edit", "write", "bash"]);
+  assert.deepEqual(pi.activeTools, ["edit", "write", "bash", "view_image"]);
 });
 
 test("openai profile preserves late tool activation across extension reload", () => {
@@ -124,7 +125,7 @@ test("openai profile preserves late tool activation across extension reload", ()
   afterReloadPolicy.captureBaseline("reload");
   afterReloadPolicy.apply(normalCtx);
 
-  assert.deepEqual(afterReloadPi.activeTools, ["read", "edit", "write", "bash", "workflow"]);
+  assert.deepEqual(afterReloadPi.activeTools, ["edit", "write", "bash", "workflow", "view_image"]);
 });
 
 test("openai profile preserves existing capability when a hidden tool is activated before reload", () => {
@@ -143,7 +144,7 @@ test("openai profile preserves existing capability when a hidden tool is activat
 
   assert.deepEqual(afterReloadPi.activeTools, ["bash", "view_image", "apply_patch"]);
   afterReloadPolicy.apply(normalCtx);
-  assert.deepEqual(afterReloadPi.activeTools, ["read", "edit", "write", "bash"]);
+  assert.deepEqual(afterReloadPi.activeTools, ["edit", "write", "bash", "view_image"]);
 });
 
 test("openai profile does not restore mutation capability removed before reapply", () => {
@@ -213,7 +214,7 @@ test("read-only profile survives extension reload without stale mutation capabil
   assert.deepEqual(afterReloadPi.activeTools, ["bash"]);
 });
 
-test("tool policy keeps injected tools hidden outside openai profile", () => {
+test("non-openai profiles replace read but keep native edit tools", () => {
   resetPolicyState();
 
   const pi = fakePi(["read", "apply_patch", "view_image", "edit"]);
@@ -221,7 +222,7 @@ test("tool policy keeps injected tools hidden outside openai profile", () => {
   policy.captureBaseline("startup");
   policy.apply(normalCtx);
 
-  assert.deepEqual(pi.activeTools, ["read", "edit"]);
+  assert.deepEqual(pi.activeTools, ["edit", "view_image"]);
 });
 
 test("openai profile drops file convenience tools and keeps non-core helpers", () => {
@@ -270,7 +271,7 @@ test("gpt-6 receives the Codex-style tools including apply_patch", () => {
   const pi = fakePi(["read", "grep", "find", "ls", "edit", "write", "bash", "lsp"]);
   const policy = createToolProfilePolicy(pi);
   policy.captureBaseline("startup");
-  policy.apply({ model: { provider: "openrouter", id: "gpt-6" } });
+  policy.apply({ model: { provider: "openrouter", id: "gpt-6", input: ["text", "image"] } });
 
   assert.deepEqual(pi.activeTools, ["bash", "lsp", "view_image", "apply_patch"]);
 });
@@ -279,4 +280,86 @@ test("model identity wins over OpenAI-compatible transport", () => {
   assert.equal(resolveModelToolFamily({ api: "openai-responses", provider: "openrouter", id: "anthropic/claude-sonnet-4.5" }), "anthropic");
   assert.equal(resolveModelToolFamily({ api: "openai-responses", provider: "openrouter", id: "google/gemini-3-pro" }), "google");
   assert.equal(resolveModelToolFamily({ api: "openai-responses", provider: "openrouter", id: "mistral/codestral-latest" }), "mistral");
+});
+
+test("all families hide read and select exactly one image tool by capability", () => {
+  for (const profile of ["openai", "anthropic", "google", "mistral"]) {
+    for (const vision of [true, false]) {
+      const tools = toolsForProfile(profile, ["read", "edit", "write", "grep", "find", "ls", "bash"], vision);
+      assert.ok(!tools.includes("read"));
+      assert.equal(tools.includes("view_image"), vision);
+      assert.equal(tools.includes("analyze_image"), !vision);
+      for (const native of ["edit", "write", "grep", "find", "ls"]) {
+        assert.equal(tools.includes(native), profile !== "openai");
+      }
+      assert.deepEqual(toolsForProfile(profile, ["bash"], vision), ["bash"]);
+    }
+  }
+});
+
+test("switching family and vision capability preserves tools across reload and reapply", () => {
+  resetPolicyState();
+  const pi = fakePi(["read", "edit", "write", "bash", "view_image", "analyze_image"]);
+  let policy = createToolProfilePolicy(pi);
+  policy.captureBaseline("startup");
+
+  for (const ctx of [textOnlyCtx, normalCtx, openaiCtx, textOnlyCtx]) {
+    policy.apply(ctx);
+    const expected = ctx === openaiCtx
+      ? ["bash", "view_image", "apply_patch"]
+      : ["edit", "write", "bash", ctx === textOnlyCtx ? "analyze_image" : "view_image"];
+    assert.deepEqual(pi.activeTools, expected);
+    policy = createToolProfilePolicy(pi);
+    policy.captureBaseline("reload");
+    policy.apply(ctx);
+    policy.apply(ctx);
+    assert.deepEqual(pi.activeTools, expected);
+  }
+});
+
+test("removing image capability survives model switches and reloads", () => {
+  for (const initial of [normalCtx, textOnlyCtx, openaiCtx]) {
+    resetPolicyState();
+    const pi = fakePi(["read", "bash"]);
+    let policy = createToolProfilePolicy(pi);
+    policy.captureBaseline("startup");
+    policy.apply(initial);
+    pi.setActiveTools(["bash", "workflow"]);
+    policy = createToolProfilePolicy(pi);
+    policy.captureBaseline("reload");
+    for (const ctx of [normalCtx, textOnlyCtx, openaiCtx]) {
+      policy.apply(ctx);
+      assert.deepEqual(pi.activeTools, ["bash", "workflow"]);
+    }
+  }
+});
+
+test("text-only and unknown models never receive direct vision, even with GPT identity", () => {
+  for (const model of [
+    { id: "gpt-oss", input: ["text"] },
+    { id: "unknown", input: ["text"] },
+    { id: "unknown" },
+    undefined,
+  ]) {
+    resetPolicyState();
+    const pi = fakePi(["read", "bash"]);
+    const policy = createToolProfilePolicy(pi);
+    policy.captureBaseline("startup");
+    policy.apply({ model });
+    assert.deepEqual(pi.activeTools, ["bash", "analyze_image"]);
+  }
+});
+
+test("non-openai profile reconciles late activation and replacement baselines", () => {
+  resetPolicyState();
+  const pi = fakePi(["read", "edit", "bash"]);
+  const policy = createToolProfilePolicy(pi);
+  policy.captureBaseline("startup");
+  policy.apply(textOnlyCtx);
+  pi.setActiveTools([...pi.activeTools, "read", "workflow"]);
+  policy.apply(textOnlyCtx);
+  assert.deepEqual(pi.activeTools, ["edit", "bash", "workflow", "analyze_image"]);
+  pi.setActiveTools(["read", "bash"]);
+  policy.apply(normalCtx);
+  assert.deepEqual(pi.activeTools, ["bash", "view_image"]);
 });

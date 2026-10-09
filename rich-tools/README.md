@@ -61,13 +61,14 @@ fresh isolated Pi processes and therefore test the files on disk immediately.
 
 One Pi extension for rich model-facing tools and richer built-in tool rendering:
 
-- model-aware tool profiles: OpenAI-family models, including open-ended numbered GPT releases such as `gpt-6`, get the Codex-style `bash` / `apply_patch` / `view_image` profile, while other families keep Pi's native tools.
+- model-aware tool profiles: all models use `bash` instead of `read` for text files. OpenAI-family models, including open-ended numbered GPT releases such as `gpt-6`, also use `apply_patch` instead of `edit` / `write` and shell commands instead of `grep` / `find` / `ls`. Other families keep those native tools.
 - `web_search`: searches the web through Kagi Search, with result workflows, lenses, filters, personalizations, pagination, and optional inline extraction.
-- `read_image`: delegates image analysis to a vision-capable model when the active model cannot see images.
+- `view_image`: exposes image files directly, only when the active model supports vision.
+- `analyze_image`: replaces `view_image` for text-only models. Requires `path` and `prompt`, and returns text analysis from `zai/glm-5.3-flash`. Uses the session's model registry for provider routing and authentication. Override the model/provider and image preparation settings in `~/.pi/agent/vision-config.json`; an unavailable model produces an error rather than silently switching providers.
 - `apply_patch`: grammar-constrained patch-envelope edits on capable OpenAI models, with a JSON
   function-tool fallback elsewhere and Pierre diff previews. Historical calls are normalized during
   replay so existing sessions remain resumable.
-- `read`: Pierre line-numbered code view with tree-sitter/TextMate highlighting.
+- Historical `read` results retain their Pierre line-numbered code view with tree-sitter/TextMate highlighting.
 - `write`: Pierre create/update diff preview.
 - `edit`: Pierre diff preview from the built-in numbered diff.
 - `write` / `edit` / `apply_patch`: renders `code-feedback` directly on the settled edit surface beneath the preview.
@@ -82,7 +83,7 @@ One Pi extension for rich model-facing tools and richer built-in tool rendering:
 
 - Collapsed views follow Pi's built-in 10-line preview behavior; `read` counts rendered terminal lines, and expanding the tool row shows the full rendered content.
 
-Pi currently customizes built-in tool rendering by re-registering the tool name. This extension does that with delegating overrides: it starts from Pi's own `createBashTool`, `createReadToolDefinition`, `createWriteToolDefinition`, and `createEditToolDefinition`, preserves their argument/prompt metadata, and replaces rendering. Bash execution first applies the documented default timeout when needed, then delegates to Pi through a small spawn hook for PTY color capture.
+Pi currently customizes built-in tool rendering by re-registering the tool name. This extension does that with delegating overrides: it starts from Pi's own `createBashTool`, `createReadToolDefinition`, `createWriteToolDefinition`, and `createEditToolDefinition`, preserves their argument metadata and operational guidance, and replaces rendering. Bash gets a shorter prompt summary. Its execution first applies the documented default timeout when needed, then delegates to Pi through a small spawn hook for PTY color capture.
 
 For replay compatibility, historical `patchText` and `operations[]` arguments are converted to the
 current patch-envelope shape before provider serialization. Pi 0.82.1 also preserves historical

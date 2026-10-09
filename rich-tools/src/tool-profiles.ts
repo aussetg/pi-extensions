@@ -20,12 +20,13 @@ export function registerToolProfileTools(pi: ExtensionAPI): void {
 
   pi.on("before_agent_start", async (event, ctx) => {
     policy.apply(ctx);
-    if (!usesOpenAIToolProfile(ctx)) return;
 
     const activeTools = new Set(pi.getActiveTools());
     const lines = [
-      "\n\n# OpenAI tool profile",
-      "- The file convenience tools read/edit/write/grep/find/ls are intentionally hidden for this model family.",
+      "\n\n# Tool profile",
+      usesOpenAIToolProfile(ctx)
+        ? "- The file convenience tools read/edit/write/grep/find/ls are intentionally hidden for this model family."
+        : "- The read tool is intentionally hidden. Use bash to read text files.",
     ];
 
     if (activeTools.has("bash")) {
@@ -34,6 +35,10 @@ export function registerToolProfileTools(pi: ExtensionAPI): void {
 
     if (activeTools.has("view_image")) {
       lines.push("- Use view_image to inspect image files.");
+    }
+
+    if (activeTools.has("analyze_image")) {
+      lines.push("- Use analyze_image with a path and a specific prompt to analyze images through a vision model. You cannot view images directly.");
     }
 
     if (activeTools.has("apply_patch")) {

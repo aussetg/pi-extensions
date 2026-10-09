@@ -298,3 +298,40 @@ test("view_image renders its image inside the self-painted tool shell", (t) => {
   assert.match(rendered, /Read image file \[image\/png\]/);
   assert.match(rendered, /\x1b_G/);
 });
+
+test("view_image rejects text-only models before reading a file", async () => {
+  let tool;
+  registerViewImageTool({ registerTool(value) { tool = value; } });
+  for (const model of [{ input: ["text"] }, undefined]) {
+    await assert.rejects(
+      tool.execute("test", { path: "/tmp/image.png" }, undefined, undefined, { model }),
+      /Use analyze_image with a path and a prompt/,
+    );
+  }
+});
+
+test("tool guidance describes text reading and delegated image analysis for non-OpenAI models", async () => {
+  const key = "__piRichToolsToolProfilePolicyState";
+  const previous = globalThis[key];
+  delete globalThis[key];
+  try {
+    let active = ["read", "edit", "bash"];
+    const hooks = new Map();
+    registerToolProfileTools({
+      on(name, handler) { hooks.set(name, [...(hooks.get(name) ?? []), handler]); },
+      registerTool() {},
+      getActiveTools() { return active; },
+      setActiveTools(value) { active = value; },
+    });
+    const ctx = { model: { id: "glm-5", input: ["text"] } };
+    for (const handler of hooks.get("session_start") ?? []) await handler({ reason: "startup" }, ctx);
+    const result = await hooks.get("before_agent_start").at(-1)({ systemPrompt: "base" }, ctx);
+    assert.deepEqual(active, ["edit", "bash", "analyze_image"]);
+    assert.match(result.systemPrompt, /Use bash to read text files/);
+    assert.match(result.systemPrompt, /Use analyze_image with a path and a specific prompt/);
+    assert.doesNotMatch(result.systemPrompt, /Use view_image|OpenAI|native apply_patch/);
+  } finally {
+    if (previous === undefined) delete globalThis[key];
+    else globalThis[key] = previous;
+  }
+});

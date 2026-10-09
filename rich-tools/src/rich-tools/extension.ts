@@ -85,6 +85,7 @@ function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
   const executeBash = bash.execute;
   pi.registerTool({
     ...bash,
+    promptSnippet: "Run shell commands.",
     description:
       `${bash.description} Commands time out after ${DEFAULT_BASH_TIMEOUT_SECONDS} seconds when timeout is omitted.`,
     parameters: bashParametersWithDefaultTimeout(bash.parameters),

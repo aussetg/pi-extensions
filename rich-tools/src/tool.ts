@@ -39,6 +39,7 @@ export function registerApplyPatchTool(pi: ExtensionAPI): void {
     label: "apply_patch",
     description:
       "Apply file edits with one complete apply_patch patch (*** Begin Patch ... *** End Patch).",
+    promptSnippet: "Add, update, or delete files using a patch.",
     parameters: Type.Object(
       {
         patch: Type.String({

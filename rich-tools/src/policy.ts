@@ -26,14 +26,17 @@ type ModelLike = {
   name?: string;
   api?: string;
   baseUrl?: string;
+  input?: string[];
 };
 
 interface ToolProfilePolicyState {
   baselineTools: string[] | null;
   policyMode: PolicyMode;
+  supportsVision?: boolean;
 }
 
-const PROFILE_INJECTED_TOOLS = new Set(["apply_patch", "view_image"]);
+const PROFILE_INJECTED_TOOLS = new Set(["apply_patch", "view_image", "analyze_image"]);
+const HIDDEN_BASELINE_TOOLS = new Set(["read"]);
 
 const OPENAI_HIDDEN_BASELINE_TOOLS = new Set([
   // OpenAI-style agents are best with shell for inspection and patch for edits.
@@ -46,7 +49,7 @@ const OPENAI_HIDDEN_BASELINE_TOOLS = new Set([
 ]);
 
 const MUTATING_BASELINE_TOOLS = new Set(["edit", "write", "apply_patch"]);
-const IMAGE_VIEW_BASELINE_TOOLS = new Set(["read", "view_image"]);
+const IMAGE_VIEW_BASELINE_TOOLS = new Set(["read", "view_image", "analyze_image"]);
 
 // Keep numbered GPT generations open-ended: gpt-6, gpt-6-codex, and later
 // releases should inherit the Codex-style profile without a model allowlist.
@@ -147,13 +150,6 @@ export function resolveToolProfileName(ctx: ExtensionContext | { model?: ModelLi
   return resolveModelToolFamily(ctx.model as ModelLike | null | undefined);
 }
 
-function sameTools(left: string[], right: string[]): boolean {
-  return (
-    left.length === right.length &&
-    left.every((tool, index) => tool === right[index])
-  );
-}
-
 function appendMissingTools(baselineTools: string[], activeTools: string[]): string[] {
   return [...new Set([...baselineTools, ...activeTools])];
 }
@@ -162,14 +158,17 @@ function withoutProfileInjectedTools(tools: string[]): string[] {
   return tools.filter((tool) => !PROFILE_INJECTED_TOOLS.has(tool));
 }
 
-function reconcileOpenAIBaseline(
+function reconcileBaseline(
   baselineTools: string[],
   activeTools: string[],
+  profile: ToolProfileName,
+  supportsVision: boolean,
 ): string[] {
   const active = new Set(activeTools);
-  const visibleProfile = toolsForProfile("openai", baselineTools);
+  const hidden = profile === "openai" ? OPENAI_HIDDEN_BASELINE_TOOLS : HIDDEN_BASELINE_TOOLS;
+  const visibleProfile = toolsForProfile(profile, baselineTools, supportsVision);
   if (
-    activeTools.some((tool) => OPENAI_HIDDEN_BASELINE_TOOLS.has(tool))
+    activeTools.some((tool) => hidden.has(tool))
     && !visibleProfile.every((tool) => active.has(tool))
   ) {
     // A tool preset or another extension exposed the native tools explicitly.
@@ -180,9 +179,9 @@ function reconcileOpenAIBaseline(
 
   const reconciled = baselineTools.filter((tool) => {
     if (PROFILE_INJECTED_TOOLS.has(tool)) return false;
-    if (MUTATING_BASELINE_TOOLS.has(tool) && !active.has("apply_patch")) return false;
-    if (IMAGE_VIEW_BASELINE_TOOLS.has(tool) && !active.has("view_image")) return false;
-    if (OPENAI_HIDDEN_BASELINE_TOOLS.has(tool)) return true;
+    if (profile === "openai" && MUTATING_BASELINE_TOOLS.has(tool) && !active.has("apply_patch")) return false;
+    if (IMAGE_VIEW_BASELINE_TOOLS.has(tool) && !active.has(supportsVision ? "view_image" : "analyze_image")) return false;
+    if (hidden.has(tool)) return true;
     return active.has(tool);
   });
 
@@ -200,12 +199,11 @@ function hasImageViewCapability(tools: string[]): boolean {
   return tools.some((tool) => IMAGE_VIEW_BASELINE_TOOLS.has(tool));
 }
 
-export function toolsForProfile(profile: ToolProfileName, baselineTools: string[]): string[] {
-  if (profile !== "openai") return withoutProfileInjectedTools(baselineTools);
-
-  const next = baselineTools.filter((tool) => !OPENAI_HIDDEN_BASELINE_TOOLS.has(tool) && tool !== "apply_patch");
-  if (hasImageViewCapability(baselineTools) && !next.includes("view_image")) next.push("view_image");
-  if (hasMutationCapability(baselineTools)) next.push("apply_patch");
+export function toolsForProfile(profile: ToolProfileName, baselineTools: string[], supportsVision = true): string[] {
+  const hidden = profile === "openai" ? OPENAI_HIDDEN_BASELINE_TOOLS : HIDDEN_BASELINE_TOOLS;
+  const next = withoutProfileInjectedTools(baselineTools).filter((tool) => !hidden.has(tool));
+  if (hasImageViewCapability(baselineTools)) next.push(supportsVision ? "view_image" : "analyze_image");
+  if (profile === "openai" && hasMutationCapability(baselineTools)) next.push("apply_patch");
   return next;
 }
 
@@ -231,42 +229,24 @@ export function createToolProfilePolicy(pi: ExtensionAPI) {
   // real baseline so switching models can restore it cleanly.
   function apply(ctx: ExtensionContext): void {
     const profile = resolveToolProfileName(ctx);
+    const supportsVision = ctx.model?.input?.includes("image") === true;
 
-    if (profile === "openai") {
-      if (state.policyMode !== "openai") {
-        state.baselineTools = withoutProfileInjectedTools(pi.getActiveTools());
-      } else if (state.baselineTools) {
-        // Other extensions may register and activate tools after session_start.
-        // Reconcile the visible profile instead of blindly unioning it with the
-        // baseline: additions survive, while removing apply_patch also removes
-        // the hidden mutation capability that produced it.
-        state.baselineTools = reconcileOpenAIBaseline(
-          state.baselineTools,
-          pi.getActiveTools(),
-        );
-      }
-
-      const baseline = state.baselineTools ?? withoutProfileInjectedTools(pi.getActiveTools());
-      state.baselineTools = baseline;
-      state.policyMode = profile;
-      setActiveToolsIfChanged(toolsForProfile(profile, baseline));
-      return;
-    }
-
-    if (state.policyMode === "openai" && state.baselineTools) {
-      state.baselineTools = reconcileOpenAIBaseline(
+    if (state.policyMode && state.baselineTools) {
+      // Reconcile against the previous profile before switching family or
+      // image capability. Removed tools stay removed; late additions survive.
+      state.baselineTools = reconcileBaseline(
         state.baselineTools,
         pi.getActiveTools(),
+        state.policyMode,
+        state.supportsVision ?? true,
       );
-      state.policyMode = profile;
-      setActiveToolsIfChanged(toolsForProfile(profile, state.baselineTools));
-      return;
+    } else {
+      state.baselineTools = withoutProfileInjectedTools(pi.getActiveTools());
     }
 
-    const normalTools = withoutProfileInjectedTools(pi.getActiveTools());
-    state.baselineTools = normalTools;
     state.policyMode = profile;
-    setActiveToolsIfChanged(toolsForProfile(profile, normalTools));
+    state.supportsVision = supportsVision;
+    setActiveToolsIfChanged(toolsForProfile(profile, state.baselineTools, supportsVision));
   }
 
   function captureBaseline(reason: ToolProfileSessionStartReason): void {
@@ -279,29 +259,18 @@ export function createToolProfilePolicy(pi: ExtensionAPI) {
       return;
     }
 
-    if (
-      state.policyMode &&
-      state.baselineTools &&
-      sameTools(activeTools, toolsForProfile(state.policyMode, state.baselineTools))
-    ) {
-      // Hot reload while a profile is selected leaves Pi's active tools in the
-      // reduced profile shape. Keep the real pre-policy baseline so switching
-      // away can restore hidden tools such as read/edit/write.
-      return;
-    }
-
-    if (state.policyMode === "openai" && state.baselineTools) {
-      // A hot reload can retain the reduced OpenAI profile with additions or
-      // removals. Reconstruct its baseline capabilities from that exact visible
-      // set rather than inheriting stale edit/write authority.
-      state.baselineTools = reconcileOpenAIBaseline(
+    if (state.policyMode && state.baselineTools) {
+      state.baselineTools = reconcileBaseline(
         state.baselineTools,
         activeTools,
+        state.policyMode,
+        state.supportsVision ?? true,
       );
       return;
     }
 
     state.baselineTools = withoutProfileInjectedTools(activeTools);
+    state.policyMode = null;
   }
 
   return { apply, captureBaseline };

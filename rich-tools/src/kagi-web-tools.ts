@@ -110,14 +110,10 @@ export function registerKagiWebTools(pi: ExtensionAPI): void {
     name: "web_search",
     label: "Web Search",
     description: `Search the web using Kagi Search API. Returns Kagi result categories with titles, URLs, snippets, dates, image URLs, and metadata. Supports Kagi lenses, inline lens constraints, region/date filters, and per-request personalizations. Output is truncated to ${DEFAULT_MAX_LINES} lines or ${formatSize(DEFAULT_MAX_BYTES)} (whichever is hit first). If truncated, full output is saved to a temp file.`,
-    promptSnippet: "Search the web with Kagi.",
+    promptSnippet: "Search the web for current or external information.",
     promptGuidelines: [
-      "Use web_search when current or external web information is needed.",
-      "Use web_search workflow='news' for current events and reporting; use workflow='search' for general web results.",
-      "Use web_search includeDomains for trusted-source searches and after/before/timeRelative for freshness constraints.",
-      "Use web_search lensId for Kagi lenses, or inline lens fields such as includeDomains, excludeDomains, includeKeywords, excludeKeywords, fileType, and searchRegion.",
-      "Use web_search domainPersonalizations or regexPersonalizations when the user wants this request to pin, raise, lower, block, or rewrite specific sources beyond their account defaults.",
-      "Use web_search extractCount only when search snippets are insufficient, because it consumes extra Kagi Extract API units.",
+      "Use web_search workflow=\"news\" for current events and reporting; use \"search\" for general web research.",
+      "Use web_search extractCount only when search snippets are insufficient; extraction consumes extra Kagi Extract API units.",
     ],
     parameters: WebSearchParams,
 
