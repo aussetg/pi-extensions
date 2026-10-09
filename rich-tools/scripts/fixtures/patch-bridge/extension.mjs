@@ -95,8 +95,10 @@ export default function (pi) {
         `/usr/bin/node ${JSON.stringify(path.resolve(import.meta.dirname, "../../../bin/apply_patch.mjs"))} ` +
         `'*** Begin Patch\n*** Add File: forbidden-unmanaged\n+never\n*** End Patch\n'`;
       // A real unwrapped Pi tool and pi.exec both lack bridge authority.
-      await assert.rejects(createBashTool(root).execute("unmanaged", { command }),
-        /requires an active|No active|code 2|exited with code 2/);
+      // Pi <= 0.85 rejects a failed command; Pi 1.x resolves it with isError.
+      const unmanaged = await createBashTool(root).execute("unmanaged", { command })
+        .then((result) => { assert.equal(result.isError, true); return JSON.stringify(result.content); }, (error) => error.message);
+      assert.match(unmanaged, /No active[^]*code 2/);
       const child = await pi.exec("/usr/bin/python", ["-c",
         'import os,shutil; assert not any(k.startswith("PI_PATCH_BRIDGE_") for k in os.environ); assert shutil.which("apply_patch") is None; print("unmanaged child has no bridge")',
       ]);

@@ -10,7 +10,7 @@ const exec = promisify(execFile);
 const fixture = fileURLToPath(new URL("./fixtures/patch-bridge/extension.mjs", import.meta.url));
 const peerSource = fileURLToPath(new URL("./fixtures/patch-bridge-spike/peer.c", import.meta.url));
 
-for (const scenario of ["normal", "deadline", "abort", "parent-exit", "off", "disabled-tool", "untrusted",
+for (const scenario of process.env.ONLY ? [process.env.ONLY] : ["normal", "deadline", "abort", "parent-exit", "off", "disabled-tool", "untrusted",
   "queued", "applying", "reload", "lost-client", "late-client", "overlap", "overwhelmed", "isolation"]) {
   test(`installed Pi: production patch bridge (${scenario})`, { timeout: 35_000 }, async (t) => {
     const root = await fs.mkdtemp("/tmp/pi-patch-bridge-integration-");
