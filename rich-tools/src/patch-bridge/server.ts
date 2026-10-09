@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { executePatchOperation } from "../patch-operation.ts";
 import { executeEditOperation } from "../edit-operation.ts";
 import type { ManagedMutationOptions } from "../managed-mutation.ts";
+import type { QueueLease } from "../apply.ts";
 import { patchToolResult } from "../patch-tool-result.ts";
 import { skippedPatchFeedback, type PatchFeedbackParticipant } from "../patch-feedback.ts";
 import { patchMutationExitCode, type BridgeTool, type PatchOperationReceipt, type PatchOperationResult, type PatchOperationRecord } from "../patch-operation-contract.ts";
@@ -57,6 +58,8 @@ export interface BridgeInvocation {
   /** Started persistence must succeed before execution. Settled failures never undo edits. */
   record?(record: PatchOperationRecord): void;
   evidenceBudget: { bytes: number };
+  /** Queues the parent holds for its declared files, lent to its children. */
+  lease?: QueueLease;
 }
 
 interface Reply {
@@ -73,7 +76,7 @@ function errorText(error: unknown): string {
 
 /** Explicitly trusted local capability, NOT a sandbox-preserving RPC service. */
 export class PatchBridgeServer {
-  private readonly generation = randomUUID();
+  readonly generation = randomUUID();
   private readonly invocations = new Map<string, BridgeInvocation>();
   private readonly sockets = new Set<net.Socket>();
   private server?: net.Server;
@@ -135,13 +138,23 @@ export class PatchBridgeServer {
     await this.start();
     if (this.closing || !options.allowed()) throw new Error("Patch bridge authority unavailable.");
     if (this.invocations.size >= MAX_INVOCATIONS) throw new Error("Too many active patch bridge invocations.");
-    const inv: BridgeInvocation = {
-      ...options, capability: randomBytes(32).toString("hex"), active: true,
+    const inv = this.detached(options);
+    inv.capability = randomBytes(32).toString("hex");
+    inv.active = true;
+    this.invocations.set(inv.capability, inv);
+    return inv;
+  }
+
+  /**
+   * Receipts, cancellation and lifetime without socket admission: a Bash call
+   * that declares files while the bridge is off. Never pass it to environment().
+   */
+  detached(options: Pick<BridgeInvocation, "id" | "allowed" | "feedback" | "progress" | "record">): BridgeInvocation {
+    return {
+      ...options, capability: "", active: false,
       controller: new AbortController(), receipts: [], requests: new Map(), pending: new Set(), patchBytes: 0,
       evidenceBudget: { bytes: MAX_INVOCATION_EVIDENCE_BYTES },
     };
-    this.invocations.set(inv.capability, inv);
-    return inv;
   }
 
   environment(inv: BridgeInvocation): Record<string, string> {
@@ -292,7 +305,7 @@ export class PatchBridgeServer {
       operation = await run({
         cwd, signal: controller.signal,
         operationId: `${inv.id}:${request.requestId}`, feedback, limits: LIMITS,
-        capturePreview: true,
+        capturePreview: true, lease: inv.lease,
         authorize: () => {
           if (!inv.active || !inv.allowed(tool)) throw new Error("Patch bridge capability revoked before mutation.");
         },

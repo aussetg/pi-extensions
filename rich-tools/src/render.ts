@@ -13,7 +13,7 @@ import type {
 import { prepareApplyPatchArguments } from "./patch-envelope.ts";
 import { firstChangedLineFromDiff } from "./diff-lines.ts";
 import { PierreInlineDiffComponent } from "./pierre/component.ts";
-import { getPierreRendererConfig } from "./pierre/config.ts";
+import { getPierreRendererConfig, type PierreCanvas } from "./pierre/config.ts";
 import {
   buildPierreCreatePayload,
   buildPierreDeletePayload,
@@ -364,6 +364,7 @@ class ApplyPatchPierreResultComponent implements Component {
   private invalidateView: (() => void) | undefined;
   private footerParts: ResultPart[] = [];
   private footerBg: ((text: string) => string) | undefined;
+  private canvas: PierreCanvas;
   private renderedWidth: number | undefined;
   private renderedLines: string[] | undefined;
 
@@ -374,16 +375,18 @@ class ApplyPatchPierreResultComponent implements Component {
       footerParts: ResultPart[];
       expanded: boolean;
       showFileHeaders: boolean;
+      canvas: PierreCanvas;
       invalidate?: () => void;
     },
   ) {
+    this.canvas = options.canvas;
     this.payloads = payloads;
     this.theme = theme;
     this.expanded = options.expanded;
     this.showFileHeaders = options.showFileHeaders;
     this.invalidateView = options.invalidate;
     this.footerParts = options.footerParts;
-    this.footerBg = toolBackground(theme, { isPartial: false, isError: false });
+    this.footerBg = toolBackground(theme, { isPartial: false, isError: this.canvas === "error" });
     this.diff = new PierreInlineDiffComponent(
       this.payloads,
       theme,
@@ -398,10 +401,11 @@ class ApplyPatchPierreResultComponent implements Component {
       footerParts: ResultPart[];
       expanded: boolean;
       showFileHeaders: boolean;
+      canvas: PierreCanvas;
       invalidate?: () => void;
     },
   ): void {
-    const themeSame = this.theme === theme;
+    const themeSame = this.theme === theme && this.canvas === options.canvas;
     const payloadsSame = sameArrayItems(this.payloads, payloads);
     const footerSame = sameArrayItems(this.footerParts, options.footerParts);
     const diffSame =
@@ -415,6 +419,7 @@ class ApplyPatchPierreResultComponent implements Component {
     if (diffSame && footerSame) return;
 
     this.theme = theme;
+    this.canvas = options.canvas;
     this.expanded = options.expanded;
     this.showFileHeaders = options.showFileHeaders;
 
@@ -427,7 +432,7 @@ class ApplyPatchPierreResultComponent implements Component {
     if (!themeSame) {
       this.footerBg = toolBackground(theme, {
         isPartial: false,
-        isError: false,
+        isError: this.canvas === "error",
       });
     }
     this.clearRenderedCache();
@@ -469,6 +474,7 @@ class ApplyPatchPierreResultComponent implements Component {
       showFileHeaders: this.showFileHeaders || payloads.length > 1,
       expandCollapsedHunks: this.expanded,
       suppressLeadingSpacing: true,
+      canvas: this.canvas,
       onInvalidate: () => {
         this.clearRenderedCache();
         this.invalidateView?.();
@@ -491,6 +497,8 @@ function renderPierrePayloads(
     footerParts,
     expanded,
     showFileHeaders,
+    // A failed call's diff sits on the error colour, like the rest of its box.
+    canvas: (context?.isError ? "error" : "success") as PierreCanvas,
     invalidate: context?.invalidate,
   };
   const component =

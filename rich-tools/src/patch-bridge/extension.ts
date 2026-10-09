@@ -1,12 +1,19 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
+import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { PatchBridgeServer, type BridgeInvocation } from "./server.ts";
 import { discoverPatchFeedback } from "../patch-feedback.ts";
 import { BIN_ENV, BRIDGE_TOOLS, CAPABILITY_ENV, SOCKET_ENV, TOOL_GATES, boundedText } from "./protocol.ts";
 import { effectiveBashTimeoutSeconds } from "../rich-tools/bash-timeout.ts";
-import { PATCH_RECORD_TYPE, PatchHistory, readPatchRecord } from "./records.ts";
+import {
+  buildPatchReceipt, PATCH_RECORD_TYPE, PatchHistory, readPatchRecord,
+} from "./records.ts";
 import { renderPatchRecords } from "./render.ts";
-import type { BridgeTool, PatchOperationRecord } from "../patch-operation-contract.ts";
+import type {
+  BridgeTool, ChildTool, PatchOperationIdentity, PatchOperationReceipt, PatchOperationRecord, PatchOperationResult,
+} from "../patch-operation-contract.ts";
+import { declaredFiles, observeDeclaredFiles, type DeclaredFiles } from "../declared-files.ts";
 import type { Component } from "@earendil-works/pi-tui";
 
 interface Update {
@@ -42,6 +49,8 @@ export function registerPatchBridge(pi: ExtensionAPI) {
   let shuttingDown = false;
   const current = new AsyncLocalStorage<BridgeInvocation>();
   const finished = new Map<string, BridgeInvocation>();
+  // Each Bash call's declared-files outcome, added to its result in tool_result.
+  const filesOutcomes = new Map<string, FilesOutcome>();
   const history = new PatchHistory();
   const restore = (ctx: ExtensionContext) =>
     history.restore(ctx.sessionManager.getBranch(), ctx.sessionManager.buildContextEntries());
@@ -110,9 +119,12 @@ export function registerPatchBridge(pi: ExtensionAPI) {
     const inv = finished.get(event.toolCallId);
     finished.delete(event.toolCallId);
     history.finishParent(event.toolCallId);
+    const files = filesOutcomes.get(event.toolCallId);
+    filesOutcomes.delete(event.toolCallId);
     if (!inv?.receipts.length) return;
     history.deliver(inv.receipts);
-    const summary = boundedText(inv.receipts.map((receipt) =>
+    const children = inv.receipts.filter((receipt) => receipt.tool !== "bash");
+    const summary = boundedText(children.map((receipt) =>
       `${receipt.tool ?? "apply_patch"} ${receipt.operationId}: ${receipt.mutation.outcome}; formatting ${receipt.formatting.status}; diagnostics ${receipt.diagnostics.status}` +
       (receipt.interruptedBy ? `; interrupted by ${receipt.interruptedBy}` : "") +
       `\n  ${receipt.mutation.results.slice(0, 8).map((entry) => `${entry.status}: ${entry.path}`).join("; ")}` +
@@ -121,7 +133,16 @@ export function registerPatchBridge(pi: ExtensionAPI) {
       (receipt.warnings.length ? `\n  ${receipt.warnings.slice(0, 2).join("\n  ")}` : ""),
     ).join("\n"), 8192);
     return {
-      content: [...event.content, { type: "text", text: `Patch operations:\n${summary}` }],
+      content: [
+        ...event.content,
+        ...(children.length ? [{ type: "text" as const, text: `Patch operations:\n${summary}` }] : []),
+        ...(files ? [{ type: "text" as const, text: files.declared_files.report }] : []),
+      ],
+      // Replacing content drops structuredContent unless it is passed on.
+      // Scripts (codemode) read the declared files from it, not from content.
+      ...(isObject(event.structuredContent) ? {
+        structuredContent: { ...event.structuredContent, ...(files ?? {}) },
+      } : {}),
       details: {
         ...(event.details && typeof event.details === "object" ? event.details : {}),
         piPatchBridge: { version: 1, hasOperations: true, receipts: inv.receipts },
@@ -143,16 +164,17 @@ export function registerPatchBridge(pi: ExtensionAPI) {
       execute: (signal: AbortSignal | undefined, update: OnUpdate | undefined) => Promise<unknown>,
     ): Promise<unknown> {
       if (shuttingDown) throw new Error("Patch bridge session is shutting down.");
-      if (!enabled() || !toolActive() || !ctx.isProjectTrusted()) {
-        return execute(signal, update);
-      }
+      // Invalid files/format: a tool error before anything runs.
+      const declared = declaredFiles(params);
+      const bridged = enabled() && toolActive() && ctx.isProjectTrusted();
+      if (!bridged && !declared) return execute(signal, update);
       const seconds = effectiveBashTimeoutSeconds(params);
       if (seconds === undefined || !Number.isFinite(seconds) || seconds <= 0 || seconds * 1000 > 2_147_483_647) {
         throw new Error("Invalid Bash timeout for patch bridge invocation.");
       }
       if (signal?.aborted) throw new Error("Command aborted");
       let shell: Update = { content: [] };
-      const running = new Map<string, { operationId: string; cwd: string; progress: string; tool: BridgeTool }>();
+      const running = new Map<string, { operationId: string; cwd: string; progress: string; tool: ChildTool }>();
       let hasOperations = false;
       let updateFailed = false;
       let lastUpdate = 0;
@@ -175,49 +197,113 @@ export function registerPatchBridge(pi: ExtensionAPI) {
           });
         } catch { updateFailed = true; }
       };
-      const inv = await server.open({
-        id,
-        allowed: (tool) => enabled() && toolActive(tool) && ctx.isProjectTrusted(),
+      const record = (record: PatchOperationRecord) => {
+        // No mutation may start if appending its start record throws.
+        pi.appendEntry(PATCH_RECORD_TYPE, record);
+        history.observe(record);
+        hasOperations = true;
+        if (record.phase === "settled") running.delete(record.receipt.operationId);
+        else if (!running.has(record.identity.operationId)) running.set(record.identity.operationId, {
+          operationId: record.identity.operationId, cwd: record.identity.cwd, tool: record.identity.tool ?? "apply_patch",
+          progress: `Queued for ${record.identity.tool ?? "apply_patch"}`,
+        });
+        emit();
+      };
+      const progress = (message: string, operationId?: string) => {
+        const item = operationId && running.get(operationId);
+        if (!item) return;
+        item.progress = message;
+        const wait = Math.max(0, 40 - (Date.now() - lastUpdate));
+        if (wait === 0) emit();
+        else updateTimer ??= setTimeout(emit, wait);
+      };
+      const options = {
+        id, record, progress,
+        allowed: (tool?: BridgeTool) => bridged && enabled() && toolActive(tool) && ctx.isProjectTrusted(),
         feedback: () => discoverPatchFeedback(pi, ctx),
-        record: (record) => {
-          // No mutation may start if appending its start record throws.
-          pi.appendEntry(PATCH_RECORD_TYPE, record);
-          history.observe(record);
-          hasOperations = true;
-          if (record.phase === "started") running.set(record.identity.operationId, {
-            operationId: record.identity.operationId, cwd: record.identity.cwd, tool: record.identity.tool ?? "apply_patch",
-            progress: `Queued for ${record.identity.tool ?? "apply_patch"}`,
-          });
-          else running.delete(record.receipt.operationId);
-          emit();
-        },
-        progress: (message, operationId) => {
-          const item = operationId && running.get(operationId);
-          if (!item) return;
-          item.progress = message;
-          const wait = Math.max(0, 40 - (Date.now() - lastUpdate));
-          if (wait === 0) emit();
-          else updateTimer ??= setTimeout(emit, wait);
-        },
-      });
+      };
+      // Without the bridge, the invocation only carries the declared-files receipt.
+      const inv = bridged ? await server.open(options) : server.detached(options);
       history.beginParent(id);
       const abort = () => server.cancel(inv, "abort");
       signal?.addEventListener("abort", abort, { once: true });
       if (signal?.aborted) abort();
-      const timer = setTimeout(() => server.cancel(inv, "deadline"), seconds * 1000);
-      try {
-        return await current.run(inv, () => execute(inv.controller.signal, (value) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const runShell = async () => {
+        timer = setTimeout(() => server.cancel(inv, "deadline"), seconds * 1000);
+        const command = () => execute(inv.controller.signal, (value) => {
           shell = value;
           emit();
-        }));
+        });
+        try {
+          return await (bridged ? current.run(inv, command) : command());
+        } finally {
+          // A builtin timeout, normal shell exit, and Pi abort all close admission
+          // and drain server-side operations before files are compared or the
+          // tool result hook can run.
+          await server.finish(inv);
+        }
+      };
+
+      /**
+       * The command runs inside the declared-files window; its receipt settles
+       * after the bridge children it spawned. Returns or rethrows the command's
+       * own result, whatever happened to the files.
+       */
+      const observe = async (declared: DeclaredFiles) => {
+        const startedAt = Date.now();
+        const identity: PatchOperationIdentity = {
+          operationId: `${id}:files`, sessionGeneration: server.generation,
+          origin: { kind: "bash", toolCallId: id }, cwd: ctx.cwd, tool: "bash",
+          patchHash: `sha256:${createHash("sha256").update(JSON.stringify({
+            command: (params as { command?: unknown }).command, files: declared.files, format: declared.format,
+          })).digest("hex")}`,
+        };
+        running.set(identity.operationId, {
+          operationId: identity.operationId, cwd: ctx.cwd, tool: "bash", progress: "Expanding declared files...",
+        });
+        let observation;
+        try {
+          observation = await observeDeclaredFiles({
+            cwd: ctx.cwd, declared, signal, operationId: identity.operationId,
+            feedback: discoverPatchFeedback(pi, ctx),
+            started: () => record({ version: 1, phase: "started", identity, startedAt }),
+            progress: (message) => progress(boundedText(message, 512), identity.operationId),
+          }, (lease) => {
+            inv.lease = lease;
+            return runShell();
+          });
+        } catch (error) {
+          // Nothing ran: no receipt, and the call fails with the reason.
+          running.delete(identity.operationId);
+          throw error;
+        }
+        const { command, operation, matched } = observation;
+        const failure = command.status === "rejected" ? String((command.reason as Error)?.message ?? command.reason) : "";
+        operation.interruptedBy = signal?.aborted || inv.interruptedBy === "abort" ? "abort"
+          : inv.interruptedBy === "deadline" || /Command timed out after/.test(failure) ? "deadline" : undefined;
+        const exitCode = command.status === "fulfilled" ? commandExitCode(command.value) : undefined;
+        const receipt = buildPatchReceipt(operation, identity, startedAt, inv.evidenceBudget);
+        receipt.command = { matched, ...(exitCode !== undefined ? { exitCode } : {}) };
+        if (!operation.interruptedBy) delete receipt.interruptedBy;
+        inv.receipts.push(receipt);
+        try { record({ version: 1, phase: "settled", receipt }); }
+        catch {
+          receipt.warnings.push("Terminal record could not be saved; this result is the only evidence of these changes.");
+        }
+        filesOutcomes.set(id, filesOutcome(receipt, operation));
+        if (command.status === "rejected") throw command.reason;
+        return command.value;
+      };
+
+      try {
+        return declared ? await observe(declared) : await runShell();
       } catch (error) {
         if (inv.interruptedBy === "deadline") {
           throw new Error(`${error instanceof Error ? error.message : String(error)}\nCommand timed out after ${seconds} seconds`);
         }
         throw error;
       } finally {
-        // A builtin timeout, normal shell exit, and Pi abort all close admission
-        // and drain server-side operations before the tool result hook can run.
         await server.finish(inv);
         if (updateTimer) clearTimeout(updateTimer);
         clearTimeout(timer);
@@ -225,6 +311,54 @@ export function registerPatchBridge(pi: ExtensionAPI) {
         if (!shuttingDown && inv.receipts.length) finished.set(id, inv);
         else history.finishParent(id);
       }
+    },
+  };
+}
+
+/** Pi 1.x reports it in structuredContent; older results in details. */
+function commandExitCode(result: unknown): number | undefined {
+  const value = result as { structuredContent?: { exit_code?: unknown }; details?: { exitCode?: unknown }; isError?: boolean } | undefined;
+  const code = value?.structuredContent?.exit_code ?? value?.details?.exitCode;
+  return Number.isSafeInteger(code) ? code as number : value?.isError ? undefined : 0;
+}
+
+type FilesOutcome = { declared_files: ReturnType<typeof filesOutcome>["declared_files"] };
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * The declared files' outcome: `report` is what the model reads after the
+ * shell output; the rest is for scripts, beside exit_code and output.
+ */
+function filesOutcome(receipt: PatchOperationReceipt, operation: PatchOperationResult) {
+  const shown = (file: string) => {
+    const relative = path.relative(receipt.cwd, file);
+    return relative && !relative.startsWith("..") && !path.isAbsolute(relative) ? relative : file;
+  };
+  const results = operation.mutation.results;
+  const verbs = { create_file: "create", update_file: "update", delete_file: "delete" } as const;
+  const { formatting, diagnostics } = operation.feedback;
+  const lines = [
+    `Declared files: ${results.length} changed of ${receipt.command?.matched ?? 0} compared` +
+      (results.length ? `; formatting ${formatting.status}; diagnostics ${diagnostics.status}` : "") + ".",
+    ...results.slice(0, 64).map((entry) => `  ${verbs[entry.type]} ${shown(entry.path)}`),
+    ...(results.length > 64 ? [`  … ${results.length - 64} more`] : []),
+    ...(operation.mutation.explanation ? [operation.mutation.explanation] : []),
+    ...(formatting.status === "failed" && formatting.explanation ? [`Formatting failed: ${formatting.explanation}`] : []),
+    ...receipt.warnings,
+    ...(operation.feedback.content ?? []).map((block) => block.text),
+  ];
+  return {
+    declared_files: {
+      compared: receipt.command?.matched ?? 0,
+      changed: results.map((entry) => ({ path: shown(entry.path), change: verbs[entry.type] })),
+      /** False when some declared paths could not be compared (see report). */
+      complete: operation.mutation.outcome === "applied",
+      formatting: formatting.status,
+      diagnostics: diagnostics.status,
+      report: boundedText(lines.join("\n")),
     },
   };
 }

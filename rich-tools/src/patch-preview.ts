@@ -59,46 +59,72 @@ export async function beginPatchPreview(paths: string[]): Promise<() => Promise<
     if (!before.has(file)) before.set(file, await snapshot(file, budget));
   }
   return async () => {
-    const preview: PatchOperationPreview = { basis: "before-to-final", results: [], omitted: [] };
     const afterBudget = { bytes: MAX_SNAPSHOT_BYTES };
-    let remaining = MAX_PREVIEW_BYTES;
-    const deadline = Date.now() + 500;
-    for (const [file, old] of before) {
-      const next = await snapshot(file, afterBudget);
-      if ("reason" in old || "reason" in next) {
-        preview.omitted.push({ path: file, reason: "reason" in old ? old.reason : (next as { reason: string }).reason });
+    const pairs: Pair[] = [];
+    for (const [file, old] of before) pairs.push({ path: file, old, next: await snapshot(file, afterBudget) });
+    return previewPairs(pairs);
+  };
+}
+
+/**
+ * The same bounded evidence when the before state was saved elsewhere (a
+ * Bash command's declared files): `before` is the snapshot file, or null
+ * when the file did not exist. Reads the final state at `path`.
+ */
+export async function previewChanges(changes: Array<{ path: string; before: string | null }>): Promise<PatchOperationPreview> {
+  const beforeBudget = { bytes: MAX_SNAPSHOT_BYTES };
+  const afterBudget = { bytes: MAX_SNAPSHOT_BYTES };
+  const pairs: Pair[] = [];
+  for (const change of changes) {
+    pairs.push({
+      path: change.path,
+      old: change.before === null ? { content: null } : await snapshot(change.before, beforeBudget),
+      next: await snapshot(change.path, afterBudget),
+    });
+  }
+  return previewPairs(pairs);
+}
+
+type Pair = { path: string; old: Snapshot; next: Snapshot };
+
+function previewPairs(pairs: Pair[]): PatchOperationPreview {
+  const preview: PatchOperationPreview = { basis: "before-to-final", results: [], omitted: [] };
+  let remaining = MAX_PREVIEW_BYTES;
+  const deadline = Date.now() + 500;
+  for (const { path: file, old, next } of pairs) {
+    if ("reason" in old || "reason" in next) {
+      preview.omitted.push({ path: file, reason: "reason" in old ? old.reason : (next as { reason: string }).reason });
+      continue;
+    }
+    if (old.content === next.content) continue;
+    let entry: ApplyPatchResultEntry;
+    if (old.content === null) {
+      entry = { type: "create_file", path: file, status: "completed", change: { type: "add", content: next.content! } };
+    } else if (next.content === null) {
+      entry = { type: "delete_file", path: file, status: "completed", change: { type: "delete", content: old.content } };
+    } else {
+      if (Date.now() >= deadline) {
+        preview.omitted.push({ path: file, reason: "diff computation limit" });
         continue;
       }
-      if (old.content === next.content) continue;
-      let entry: ApplyPatchResultEntry;
-      if (old.content === null) {
-        entry = { type: "create_file", path: file, status: "completed", change: { type: "add", content: next.content! } };
-      } else if (next.content === null) {
-        entry = { type: "delete_file", path: file, status: "completed", change: { type: "delete", content: old.content } };
-      } else {
-        if (Date.now() >= deadline) {
-          preview.omitted.push({ path: file, reason: "diff computation limit" });
-          continue;
-        }
-        // Stable labels: filesystem paths are stored separately, not interpolated
-        // into a diff header where tabs/newlines could change its interpretation.
-        const unifiedDiff = createTwoFilesPatch("before", "after", old.content, next.content, "", "", {
-          context: 3, timeout: 100, maxEditLength: 10_000,
-        });
-        if (unifiedDiff === undefined) {
-          preview.omitted.push({ path: file, reason: "diff computation limit" });
-          continue;
-        }
-        entry = { type: "update_file", path: file, status: "completed", change: { type: "update", unifiedDiff } };
+      // Stable labels: filesystem paths are stored separately, not interpolated
+      // into a diff header where tabs/newlines could change its interpretation.
+      const unifiedDiff = createTwoFilesPatch("before", "after", old.content, next.content, "", "", {
+        context: 3, timeout: 100, maxEditLength: 10_000,
+      });
+      if (unifiedDiff === undefined) {
+        preview.omitted.push({ path: file, reason: "diff computation limit" });
+        continue;
       }
-      const size = Buffer.byteLength(JSON.stringify(entry));
-      if (size > remaining) {
-        preview.omitted.push({ path: file, reason: "diff size limit" });
-      } else {
-        preview.results.push(entry);
-        remaining -= size;
-      }
+      entry = { type: "update_file", path: file, status: "completed", change: { type: "update", unifiedDiff } };
     }
-    return preview;
-  };
+    const size = Buffer.byteLength(JSON.stringify(entry));
+    if (size > remaining) {
+      preview.omitted.push({ path: file, reason: "diff size limit" });
+    } else {
+      preview.results.push(entry);
+      remaining -= size;
+    }
+  }
+  return preview;
 }

@@ -15,7 +15,7 @@ import {
   type Component,
 } from "@earendil-works/pi-tui";
 import { PierreInlineDiffComponent } from "../pierre/index.ts";
-import { getPierreRendererConfig } from "../pierre/config.ts";
+import { getPierreRendererConfig, type PierreCanvas } from "../pierre/config.ts";
 import type { PierreDiffPayload } from "../pierre/types.ts";
 import {
   renderCodeFeedbackFromDetails,
@@ -346,7 +346,7 @@ class RichPierreResultComponent implements Component {
   update(payloads: PierreDiffPayload[], theme: ThemeLike, options: PierreRenderOptions): void {
     this.diff.update(payloads, theme, pierreOptions(options));
     this.footerParts = options.footerParts;
-    this.footerBg = toolBackground(theme, { isPartial: false, isError: false });
+    this.footerBg = toolBackground(theme, { isPartial: false, isError: options.canvas === "error" });
   }
 
   render(width: number): string[] {
@@ -387,7 +387,7 @@ class RichReadPierreResultComponent implements Component {
     this.expanded = options.expanded;
     this.diff.update(payloads, theme, pierreOptions(options));
     this.footerParts = options.footerParts;
-    this.footerBg = toolBackground(theme, { isPartial: false, isError: false });
+    this.footerBg = toolBackground(theme, { isPartial: false, isError: options.canvas === "error" });
   }
 
   render(width: number): string[] {
@@ -419,6 +419,7 @@ interface PierreRenderOptions {
   footerParts: FooterPart[];
   invalidate?: () => void;
   showFileHeaders?: boolean;
+  canvas?: PierreCanvas;
 }
 
 function renderPierre(
@@ -434,6 +435,8 @@ function renderPierre(
     footerParts: footerPartsValue,
     invalidate: context?.invalidate,
     showFileHeaders: options.showFileHeaders ?? payloads.length > 1,
+    // A failed call's diff sits on the error colour, like the rest of its box.
+    canvas: context?.isError ? "error" : "success",
   };
   const component =
     context?.lastComponent instanceof RichPierreResultComponent
@@ -470,6 +473,7 @@ function pierreOptions(options: PierreRenderOptions) {
     showFileHeaders: options.showFileHeaders,
     expandCollapsedHunks: options.expanded,
     suppressLeadingSpacing: true,
+    canvas: options.canvas,
     onInvalidate: options.invalidate,
   };
 }

@@ -1,9 +1,16 @@
 import type { PierreAppearance } from "./types.ts";
 import {
   DEFAULT_PIERRE_RENDERER_CONFIG,
+  type PierreCanvas,
   type PierreColorValue,
   type PierreRendererConfig,
 } from "./config.ts";
+
+/** Roles painted with the canvas colour: everything that is not an addition or deletion. */
+const CANVAS_ROLES = [
+  "editorBg", "headerBg", "contextRowBg", "lineNumberBg", "gutterBg", "contextBarBg", "hunkBg", "metadataBg",
+] as const;
+const DELETION_ROLES = ["deletionRowBg", "deletionLineNumberBg", "deletionBarBg"] as const;
 
 export interface PiThemeLike {
   name?: string;
@@ -71,16 +78,28 @@ export function getPierreAppearance(theme: PiThemeLike): PierreAppearance {
 export function getPierrePalette(
   theme: PiThemeLike,
   config: PierreRendererConfig = DEFAULT_PIERRE_RENDERER_CONFIG,
+  canvas: PierreCanvas = "success",
 ): PierreTerminalPalette {
-  return buildPalette(theme, getPierreAppearance(theme), config);
+  return buildPalette(theme, getPierreAppearance(theme), canvasColors(config.colors, canvas));
+}
+
+/**
+ * A failed call's diff sits on the error colour, like the rest of its box.
+ * Deletions, normally that same colour, then take their own saturated red.
+ */
+function canvasColors(colors: PierreRendererConfig["colors"], canvas: PierreCanvas): PierreRendererConfig["colors"] {
+  if (canvas === "success") return colors;
+  const next = { ...colors };
+  for (const role of CANVAS_ROLES) next[role] = colors.errorBg;
+  for (const role of DELETION_ROLES) next[role] = colors.deletionOnErrorBg;
+  return next;
 }
 
 function buildPalette(
   theme: PiThemeLike,
   appearance: PierreAppearance,
-  config: PierreRendererConfig,
+  colors: PierreRendererConfig["colors"],
 ): PierreTerminalPalette {
-  const colors = config.colors;
   const successBg = bg(
     theme,
     pickColor(colors.successBg, appearance),

@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync } from "node:fs";
 import path from "node:path";
+import { Type } from "typebox";
 import {
   createBashTool,
   createReadToolDefinition,
@@ -48,11 +49,14 @@ import { DEFAULT_BASH_TIMEOUT_SECONDS } from "./bash-timeout.ts";
 import {
   cleanShellFullOutputFile,
   contextShellText,
+  plainShellText,
 } from "./shell-full-output.ts";
 import { isRecord, type ShellContextLike, type ThemeLike, type ToolResultLike } from "./util.ts";
 import { registerPatchBridge } from "../patch-bridge/extension.ts";
 import { createEditToolDefinition } from "../edit-tool.ts";
 import { hasPatchChildren } from "../patch-bridge/records.ts";
+import { MAX_DECLARED_FILES } from "../declared-files.ts";
+import { registerNestedViews } from "../nested-tools.ts";
 
 type RenderOptions = { expanded: boolean; isPartial: boolean };
 const DEFAULT_BASH = "/bin/bash";
@@ -63,6 +67,7 @@ export function registerRichToolRenderers(pi: ExtensionAPI): void {
   registerWriteSnapshotCapture(pi);
   registerBashAnsiSanitizer(pi);
   registerBashCoalescing(pi);
+  registerNestedViews(pi);
 }
 
 function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
@@ -85,22 +90,30 @@ function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
   const executeBash = bash.execute;
   pi.registerTool({
     ...bash,
-    promptSnippet: "Run shell commands.",
+    promptSnippet: "Run shell commands; declare `files` when a command edits files.",
     description:
-      `${bash.description} Commands time out after ${DEFAULT_BASH_TIMEOUT_SECONDS} seconds when timeout is omitted.`,
-    parameters: bashParametersWithDefaultTimeout(bash.parameters),
+      `${bash.description} Commands time out after ${DEFAULT_BASH_TIMEOUT_SECONDS} seconds when timeout is omitted. ` +
+      "When a command edits files (ast-grep -U, comby -i, sed -i, scripts, generators, cargo fmt), declare them in `files`: " +
+      "Pi snapshots them, then shows the user the net diff, formats the changed files unless `format` is false, " +
+      "and reports their diagnostics, even if the command fails, times out or is aborted. Limits: writes to undeclared " +
+      "files are not captured; other programs writing declared files during the call are attributed to it; " +
+      `if the declaration matches more than ${MAX_DECLARED_FILES} files, nothing runs; native edits to declared files ` +
+      "wait until the command ends; there is no rollback.",
+    parameters: bashParameters(bash.parameters),
+    outputSchema: bashOutputSchema(bash.outputSchema),
     async execute(toolCallId: unknown, params: unknown, ...rest: unknown[]) {
       const prepared = await prepareBashExecution(
         params,
         contextCwd(rest[2]) ?? cwd,
         asAbortSignal(rest[0]),
       );
+      // The bridge reads files/format; Pi's own Bash only sees its parameters.
       return patchBridge.run(
         toolCallId as string, withDefaultBashTimeout(params), asAbortSignal(rest[0]),
         rest[1] as Parameters<typeof patchBridge.run>[3],
         rest[2] as Parameters<typeof patchBridge.run>[4],
         async (signal, update) => preparedBashExecution.run(prepared, () =>
-          executeBash.call(bash, toolCallId, withDefaultBashTimeout(params), signal, update, ...rest.slice(2)),
+          executeBash.call(bash, toolCallId, withDefaultBashTimeout(shellParams(params)), signal, update, ...rest.slice(2)),
         ),
       );
     },
@@ -173,6 +186,11 @@ function registerBashAnsiSanitizer(pi: ExtensionAPI): void {
       event.toolCallId,
       withInferredSuccessfulBashExitCode(event.details, event.isError),
     );
+    // Replacing content drops structuredContent (what codemode scripts get)
+    // unless it is passed on; its output is cleaned like the model text.
+    const structured = isRecord(event.structuredContent) && typeof event.structuredContent.output === "string"
+      ? { structuredContent: { ...event.structuredContent, output: plainShellText(event.structuredContent.output) } }
+      : isRecord(event.structuredContent) ? { structuredContent: event.structuredContent } : {};
     const rawText = firstTextContent(event.content);
     if (rawText === undefined) {
       rememberBashAnsiOutput(event.toolCallId, undefined);
@@ -183,6 +201,7 @@ function registerBashAnsiSanitizer(pi: ExtensionAPI): void {
       }
       return {
         content: replaceFirstTextContent(event.content, modelText),
+        ...structured,
         details,
       };
     }
@@ -193,10 +212,12 @@ function registerBashAnsiSanitizer(pi: ExtensionAPI): void {
     await cleanShellFullOutputFile(details);
 
     const cleanedText = bashModelContextText(contextShellText(rawText), details);
-    if (cleanedText === rawText && details === event.details) return;
+    if (cleanedText === rawText && details === event.details &&
+      (structured.structuredContent?.output ?? "") === (event.structuredContent?.output ?? "")) return;
 
     return {
       content: replaceFirstTextContent(event.content, cleanedText),
+      ...structured,
       details,
     };
   });
@@ -328,7 +349,46 @@ function withDefaultBashTimeout(params: unknown): unknown {
   return { ...params, timeout: DEFAULT_BASH_TIMEOUT_SECONDS };
 }
 
-function bashParametersWithDefaultTimeout(parameters: unknown): unknown {
+/** Drop the declared-files parameters before delegating to Pi's Bash. */
+function shellParams(params: unknown): unknown {
+  if (!isRecord(params) || (!("files" in params) && !("format" in params))) return params;
+  const { files: _files, format: _format, ...rest } = params;
+  return rest;
+}
+
+const DECLARED_FILES_PARAMETERS = {
+  files: Type.Array(Type.String(), {
+    description: "Files this command may create, change or delete: paths or globs relative to the working directory " +
+      "(globs follow .gitignore like `rg --files -g`, include hidden files, and `!glob` excludes; a directory means its " +
+      "non-ignored files; a path that does not exist yet is a file the command may create). Their net changes are " +
+      "shown, formatted and diagnosed.",
+  }),
+  format: Type.Boolean({
+    description: "With files: run the project formatter on changed files (default true). " +
+      "Set false for generated output or fixtures that must stay byte-exact.",
+  }),
+};
+
+const DECLARED_FILES_OUTPUT = Type.Object({
+  compared: Type.Number({ description: "Declared paths compared, before and after the command" }),
+  changed: Type.Array(Type.Object({
+    path: Type.String(),
+    change: Type.Union([Type.Literal("create"), Type.Literal("update"), Type.Literal("delete")]),
+  })),
+  complete: Type.Boolean({ description: "False when some declared paths could not be compared (see report)" }),
+  formatting: Type.String({ description: "completed, skipped or failed" }),
+  diagnostics: Type.String({ description: "completed, skipped, failed or pending" }),
+  report: Type.String({ description: "The changes, formatter results and diagnostics, as the model reads them" }),
+}, { description: "Only with files: what happened to the declared files" });
+
+/** Pi's Bash output, plus what happened to the declared files. */
+function bashOutputSchema(schema: unknown): unknown {
+  if (!isRecord(schema) || !isRecord(schema.properties)) return schema;
+  return { ...schema, properties: { ...schema.properties, declared_files: DECLARED_FILES_OUTPUT } };
+}
+
+/** Pi's Bash parameters, with our default timeout and the declared-files mode. */
+function bashParameters(parameters: unknown): unknown {
   if (!isRecord(parameters) || !isRecord(parameters.properties)) return parameters;
   const timeout = parameters.properties.timeout;
   if (!isRecord(timeout)) return parameters;
@@ -342,6 +402,7 @@ function bashParametersWithDefaultTimeout(parameters: unknown): unknown {
         description:
           `Timeout in seconds (optional, defaults to ${DEFAULT_BASH_TIMEOUT_SECONDS})`,
       },
+      ...DECLARED_FILES_PARAMETERS,
     },
   };
 }
@@ -532,7 +593,10 @@ function isToolCallEvent(
 function isToolResultEvent(
   value: unknown,
   toolName: string,
-): value is { toolName: string; toolCallId: string; content: unknown; details?: unknown; isError?: boolean } {
+): value is {
+  toolName: string; toolCallId: string; content: unknown; details?: unknown; isError?: boolean;
+  structuredContent?: Record<string, unknown> & { output?: unknown };
+} {
   return (
     isRecord(value) &&
     value.toolName === toolName &&

@@ -68,7 +68,10 @@ export function createPatchFeedbackParticipant(
           for (const filePath of [task.path, task.movePath]) {
             if (!filePath || snapshots.has(filePath)) continue;
             const timing = createTimingRecorder();
-            const read = timing.measure("patch.read_before", () => readSnapshot(filePath));
+            // A Bash command already changed the file: its snapshot holds the before state.
+            const source = filePath === task.path ? task.snapshotPath : undefined;
+            const read = timing.measure("patch.read_before", (): ReadUtf8Result => source === null
+              ? { skippedReason: "missing" } : readSnapshot(source ?? filePath));
             const tracked = shouldTrackFile(filePath, runtime.projectRoot);
             const diagnostics = tracked && runtime.config.lsp.enabled && read.content !== undefined
               ? timing.measure("patch.before_diagnostics_cache", () => lsp.cachedDiagnosticsIfKnown(filePath, undefined, scope)) : undefined;
@@ -272,12 +275,14 @@ export function createPatchFeedbackParticipant(
         let touchedRanges = range?.ranges ?? [];
         let formatting: FormatterResult | undefined;
         if (afterAgentContent !== undefined && !skippedReason && touchedRanges.length > 0) {
-          if (!runtime.config.autoFormat || !runtime.config.enabled || !runtime.projectTrusted || context.signal?.aborted) {
+          if (context.format === false || !runtime.config.autoFormat || !runtime.config.enabled ||
+            !runtime.projectTrusted || context.signal?.aborted) {
             if (feedback.formatting.status !== "failed") feedback.formatting = {
               status: "skipped",
-              explanation: context.signal?.aborted
-                ? "Remaining formatting cancelled; earlier files may have been formatted."
-                : "Automatic formatting disabled or project trust revoked.",
+              explanation: context.format === false ? "Formatting disabled for this call (format: false)."
+                : context.signal?.aborted
+                  ? "Remaining formatting cancelled; earlier files may have been formatted."
+                  : "Automatic formatting disabled or project trust revoked.",
             };
           } else {
             try {

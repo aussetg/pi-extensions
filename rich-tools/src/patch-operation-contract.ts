@@ -3,6 +3,8 @@ import type { PatchFeedbackResult } from "./patch-feedback.ts";
 
 /** Bash executables backed by the managed mutation; each is gated by a native tool (protocol.ts). */
 export type BridgeTool = "apply_patch" | "apply_edit";
+/** Children of a Bash call: bridge executables, or the command itself observing its declared files. */
+export type ChildTool = BridgeTool | "bash";
 
 /** Filesystem state, independent of shell/tool success. */
 export type PatchMutationOutcome =
@@ -46,10 +48,13 @@ export interface PatchOperationIdentity {
     | { kind: "bash"; toolCallId: string };
   /** Absolute execution cwd, established by the adapter, not a display path. */
   cwd: string;
-  /** SHA-256 of the submitted UTF-8 patch (or apply_edit JSON) bytes, before parser repairs. */
+  /**
+   * SHA-256 of the submitted UTF-8 patch (or apply_edit JSON) bytes, before
+   * parser repairs; for "bash", of the JSON `{command, files, format}`.
+   */
   patchHash: `sha256:${string}`;
-  /** Bridge executable that submitted it. Absent means apply_patch (older receipts). */
-  tool?: BridgeTool;
+  /** What submitted it. Absent means apply_patch (older receipts). */
+  tool?: ChildTool;
 }
 
 export interface PatchOperationReceipt extends PatchOperationIdentity {
@@ -68,6 +73,11 @@ export interface PatchOperationReceipt extends PatchOperationIdentity {
   };
   /** Cancellation is a cause, not a claim that no files changed. */
   interruptedBy?: "abort" | "deadline" | "parent-exit" | "shutdown";
+  /**
+   * tool "bash": the command's own outcome (no exit code after a timeout or
+   * abort) and how many declared files were compared.
+   */
+  command?: { exitCode?: number; matched: number };
   warnings: string[];
   /** Optional presentation evidence. Old mutation-only receipts remain readable. */
   preview?: PatchOperationPreview;

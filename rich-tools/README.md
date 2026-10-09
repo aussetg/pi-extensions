@@ -67,6 +67,70 @@ rolled back instead of silently losing the first update.
 The name avoids `/usr/bin/edit` (ex-vi). Each executable follows its own native
 tool: `apply_edit` needs `edit`, `apply_patch` needs `apply_patch`.
 
+## Declared files: Bash `files`
+
+Commands that write files themselves (`ast-grep -U`, `comby -i`, `sed -i`,
+scripts, generators, `cargo fmt`) declare those files, and their changes then
+get the same treatment as a native edit:
+
+```json
+{ "command": "ast-grep run -l rust -p 'HashMap::new()' -r 'HashMap::default()' -U crates/", "files": ["crates/**/*.rs"] }
+```
+
+- `files`: paths or globs relative to the working directory. Globs are
+  `rg --files -g` globs: `.gitignore` applies, hidden files are included,
+  `.git` is not, and `!glob` excludes. A literal path is taken as given, even
+  if ignored; a directory means its non-ignored files; a path that does not
+  exist yet is a file the command may create. Globs may not leave the
+  working directory (`..`, `/`): declare a directory or a literal path.
+- `format` (default `true`): `false` leaves the bytes exactly as the command
+  wrote them (generated output, fixtures).
+- Before the command, the declared files' queues are taken (native edits to
+  them wait; `apply_edit`/`apply_patch` run by the command itself borrow the
+  queues) and each file is snapshotted with a btrfs reflink: metadata only,
+  any size. Off btrfs (tmpfs, another filesystem) snapshots are copies, up to
+  16 MiB per file and 128 MiB per call; beyond that a change is still
+  reported, without its before content.
+- After the command, whatever its outcome (exit status, failure, timeout,
+  abort), the declaration is expanded again (new matches are created files)
+  and each path is compared: an unchanged `(inode, size, mtime, ctime)` means
+  an unchanged file, otherwise the bytes decide. Renames are a delete and a
+  create. code-feedback formats the changed files (unless `format: false` or
+  the call was aborted), announces them to language servers as one batch, and
+  diagnoses them after the queues are released.
+- One `files via bash` diff view (before → final) appears under the Bash
+  output, with the command's outcome in its header. Its background, diff
+  included, matches the command's status: red when it exits non-zero, times
+  out or is aborted. Binary, oversized and
+  symlink changes are listed with sizes and hashes or link targets. The
+  model reads a summary and the diagnostics after the shell output.
+  Started/settled records (`tool: "bash"`) let reload and resume render the
+  saved diff without reading current files.
+- Limits: writes to undeclared files are not captured; other programs
+  writing declared files during the call are attributed to it; more than
+  2,000 matched files refuses the call before the command runs; there is no
+  rollback. Snapshots live in `~/.cache/pi/bash-files/` while the call runs.
+- From codemode, the script receives Pi's structured Bash result plus
+  `declared_files`: `{compared, changed: [{path, change}], complete,
+  formatting, diagnostics, report}`, where `report` is the text the model
+  would read. The diff view is drawn inside the codemode box.
+
+## Codemode: nested edits are drawn in its box
+
+Pi keeps no results for the calls a codemode script makes, so their diffs
+would never be seen. The views of nested `edit`, `write` and `apply_patch`
+calls (each with the tool's own renderer: diff, code feedback, errors) and
+of nested Bash calls that changed files are saved in the codemode result's
+details and drawn inside the codemode box, below the script's output: live
+while the script runs, and after a resume. Codemode's box is drawn by
+rich-tools (`renderShell: "self"`, same frame and colours as Pi's), so
+each view spans its full width; a failed nested call is a red band. Limits: 192 KiB per saved view and
+1 MiB per script; beyond that the path and the tool's text are kept. A
+nested `write` shows its diff live only, like a direct `write` (its before
+state is an in-memory snapshot).
+
+Without `files` (or with an empty list), Bash behaves exactly as before.
+
 The bridge requires project trust and an active native patch or edit tool.
 Use `pi --no-patch-bridge` to disable it; `--patch-bridge` remains accepted but
 is no longer necessary. The opt-out wins if both flags are supplied.
@@ -130,6 +194,7 @@ One Pi extension for rich model-facing tools and richer built-in tool rendering:
 - `bash`: captures TTY colors for the live UI through a PTY, then strips ANSI/PTY artifacts from tool results and full-output logs before they can reach model context.
 - `bash`: squashes binary-looking output lines and visualizes terminal control characters instead of letting them leak into the TUI/model context.
 - `bash`: appends the structured `exitCode` to model-visible output, while keeping the TUI view compact.
+- `bash`: passes Pi's structured result (`{output, truncated, exit_code, …}`) through its output hooks, with colour-PTY artifacts and ANSI escapes removed from `output`, so codemode scripts get data, also for non-zero exits.
 - `bash`: runs tool commands through `/bin/bash -c`, regardless of the user's login shell.
 - `bash`: defaults commands to a 300-second timeout while preserving explicit timeouts; when a timeout is explicitly passed, normal Bash command rows show a right-aligned live `runtime / timeout` status only after 30 seconds, and retain `Took …` only for calls that ran at least that long.
 - `bash`: uses PTY/color capture only for complete, exact, read-only shell analyses; uncertain or side-effecting commands run in plain non-interactive mode to avoid unbounded TTY spinner/control output.

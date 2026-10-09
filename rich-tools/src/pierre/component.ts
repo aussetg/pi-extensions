@@ -39,6 +39,7 @@ import {
 } from "./metadata-hash.ts";
 import {
   getPierreRendererConfig,
+  type PierreCanvas,
   type PierreRendererConfig,
 } from "./config.ts";
 import {
@@ -78,6 +79,8 @@ export interface PierreInlineDiffOptions {
   showFileHeaders?: boolean;
   expandCollapsedHunks?: boolean;
   suppressLeadingSpacing?: boolean;
+  /** The status of the call the diff belongs to; default success. */
+  canvas?: PierreCanvas;
   onInvalidate?: () => void;
 }
 
@@ -142,6 +145,7 @@ export class PierreInlineDiffComponent implements Component {
   private explicitShowFileHeaders: boolean | undefined;
   private expandCollapsedHunks: boolean;
   private suppressLeadingSpacing: boolean;
+  private canvas: PierreCanvas;
   private invalidateView: (() => void) | undefined;
   private highlightedByKey = new Map<string, HighlightedDiffSet>();
   private piHighlightFallbacksByKey = new Set<string>();
@@ -161,9 +165,10 @@ export class PierreInlineDiffComponent implements Component {
     this.explicitShowFileHeaders = options.showFileHeaders;
     this.expandCollapsedHunks = Boolean(options.expandCollapsedHunks);
     this.suppressLeadingSpacing = Boolean(options.suppressLeadingSpacing);
+    this.canvas = options.canvas ?? "success";
     this.invalidateView = options.onInvalidate;
     this.config = getPierreRendererConfig();
-    this.palette = getPierrePalette(theme, this.config);
+    this.palette = getPierrePalette(theme, this.config, this.canvas);
     this.showFileHeaders = resolveShowFileHeaders(
       this.config,
       options.showFileHeaders,
@@ -183,6 +188,7 @@ export class PierreInlineDiffComponent implements Component {
     const nextConfig = getPierreRendererConfig();
     const nextExpanded = Boolean(options.expandCollapsedHunks);
     const nextSuppressSpacing = Boolean(options.suppressLeadingSpacing);
+    const nextCanvas = options.canvas ?? "success";
     const payloadsSame = samePayloadRefs(this.payloads, nextPayloads);
     const renderInputsSame =
       payloadsSame &&
@@ -191,7 +197,8 @@ export class PierreInlineDiffComponent implements Component {
       this.config === nextConfig &&
       this.explicitShowFileHeaders === options.showFileHeaders &&
       this.expandCollapsedHunks === nextExpanded &&
-      this.suppressLeadingSpacing === nextSuppressSpacing;
+      this.suppressLeadingSpacing === nextSuppressSpacing &&
+      this.canvas === nextCanvas;
 
     this.invalidateView = options.onInvalidate;
 
@@ -204,8 +211,9 @@ export class PierreInlineDiffComponent implements Component {
     this.explicitShowFileHeaders = options.showFileHeaders;
     this.expandCollapsedHunks = nextExpanded;
     this.suppressLeadingSpacing = nextSuppressSpacing;
+    this.canvas = nextCanvas;
     this.config = nextConfig;
-    this.palette = getPierrePalette(theme, this.config);
+    this.palette = getPierrePalette(theme, this.config, this.canvas);
     this.showFileHeaders = resolveShowFileHeaders(
       this.config,
       options.showFileHeaders,
@@ -236,7 +244,7 @@ export class PierreInlineDiffComponent implements Component {
     const currentConfig = getPierreRendererConfig();
     if (currentConfig !== this.config) {
       this.config = currentConfig;
-      this.palette = getPierrePalette(this.theme, this.config);
+      this.palette = getPierrePalette(this.theme, this.config, this.canvas);
       this.showFileHeaders = resolveShowFileHeaders(
         this.config,
         this.explicitShowFileHeaders,
@@ -373,6 +381,7 @@ export class PierreInlineDiffComponent implements Component {
       this.showFileHeaders ? "headers" : "no-headers",
       this.expandCollapsedHunks ? "expanded" : "collapsed",
       this.suppressLeadingSpacing ? "tight" : "spaced",
+      this.canvas,
       this.palette.appearance,
       rendererConfigKey(this.config),
       this.payloadsKey,

@@ -62,11 +62,14 @@ export async function cleanShellFullOutputFilePath(
 }
 
 export function contextShellText(rawText: string): string {
-  return safeBashModelText(
-    stripAnsiEscapes(cleanShellPtyArtifacts(rawText))
-      .replace(/\r\n/g, "\n")
-      .replace(/\r/g, "\n"),
-  );
+  return safeBashModelText(plainShellText(rawText));
+}
+
+/** Output without colour-PTY artifacts or ANSI escapes: the data scripts receive. */
+export function plainShellText(rawText: string): string {
+  return stripAnsiEscapes(cleanShellPtyArtifacts(rawText))
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n");
 }
 
 async function cleanWithReflink(

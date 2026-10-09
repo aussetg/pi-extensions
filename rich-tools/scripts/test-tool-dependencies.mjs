@@ -12,6 +12,12 @@ export const Type = {
   Integer(options = {}) {
     return { ...options, type: "integer" };
   },
+  Literal(value, options = {}) {
+    return { ...options, const: value, type: typeof value };
+  },
+  Union(anyOf, options = {}) {
+    return { ...options, anyOf };
+  },
   Number(options = {}) {
     return { ...options, type: "number" };
   },

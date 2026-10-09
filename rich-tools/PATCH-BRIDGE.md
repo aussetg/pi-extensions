@@ -2,6 +2,112 @@
 
 Status: **stage 6 validated, including live post-reload checks; bridge now enabled by default in trusted projects with an active native patch tool**.
 
+## Bash `files`: the command as a managed mutation
+
+A Bash call that declares `files` is one more child operation of that call,
+like an `apply_edit` request, except that its mutation step is the shell
+command itself (`src/declared-files.ts`). Usage is in the README.
+
+```
+expand (rg) ─► take queues ─► reflink stash ─► started record ─► shell + bridge children (lease) ─┐
+   ┌─────────────────────────────────────────────────────────────────────────────────┘
+   └► expand again ─► compare ─► format + one LSP batch ─► preview ─► drop stash ─► release ─► diagnose ─► receipt
+```
+
+- **Before state.** `copyFile(COPYFILE_FICLONE_FORCE)` into
+  `~/.cache/pi/bash-files/<pid>-*/`, on the same btrfs filesystem as projects
+  under the home directory: 2,001 files including a 64 MiB one take about
+  60 ms, the 64 MiB clone alone 0.15 ms, with every extent shared. `EXDEV`
+  or `EOPNOTSUPP` (tmpfs, another filesystem) falls back to a bounded copy.
+  Symlinks are mirrored as symlinks. Stashes of dead processes are removed
+  on first use; the stash root is never part of a declaration.
+- **Change detection.** `(dev, ino, mode, size, mtime_ns, ctime_ns)` equal
+  means unchanged: with the kernel's multigrain timestamps, 20,000 same-size
+  in-place writes right after a `stat` all changed the key. Otherwise the
+  SHA-256 of the snapshot and of the file decide, so a rewrite with identical
+  bytes is no change. Only changed files are read.
+- **Feedback.** The participant contract gained `tool: "bash"`,
+  `format?: boolean` and `tasks[].snapshotPath` (`null`: did not exist):
+  code-feedback reads the before state from the snapshot with its usual
+  bounds. `begin()` runs after the command, still inside the window; its
+  cached before-diagnostics are still those of the old content, because
+  language servers learn about disk changes only through code-feedback.
+  The participant receives the Bash call's own signal, not the bridge
+  controller's (which aborts on every parent exit): only a real abort
+  cancels formatting and diagnostics. Changes whose before state was not
+  kept get no formatter or diagnostics.
+- **Queues.** All matched files and missing literal paths are taken in
+  sorted order for the whole command. Native edits wait. The call's own
+  bridge children get a `QueueLease`: the held keys are served by a private
+  per-call queue instead of Pi's, so `generate | apply_edit` on a declared
+  file serializes with its siblings instead of deadlocking on its parent.
+- **Outcomes.** Expansion, the match limit, the queue wait, the stash and
+  the started record fail before the command runs: the call errors with
+  "The command did not run." and leaves no record. After the command runs,
+  every failure becomes part of the receipt and the command's own result
+  is returned or rethrown unchanged. `applied` means every path was
+  compared (zero changes included); `unknown` names the paths that could
+  not be. The receipt carries `command: {exitCode?, matched}`; a timeout or
+  abort is `interruptedBy`.
+- **Rendering.** `files` joins the header title (`apply_edit + files via
+  bash`); the command outcome (`exit 3`, `timed out`, `aborted`) is in the
+  header status. The declared-files diff replaces children's diffs of the
+  same paths: its snapshot predates them, so it is the true net change.
+  More than eight preview omissions are grouped by kind when collapsed.
+  Receipts cut at 128 results now say how many are not listed.
+- **Colours.** One background per view, diff included, matching return
+  statuses: red when a child did not fully apply (its executable exits
+  non-zero), a declared-files command failed, or an operation never
+  settled. Formatting and diagnostics never change it. Pierre diffs take a
+  `canvas` (`success` or `error`, from the call's `isError`, also for native
+  `edit`/`apply_patch` results); on the error canvas, deletion rows use
+  `deletionOnErrorBg`, additionRowBg mirrored, so they stay distinct.
+- **Codemode.** Nested calls (`ctx.executeTool`) have no transcript result.
+  `src/nested-tools.ts` collects, per codemode call, the receipts of its
+  nested Bash calls and the views of its nested `edit`/`write`/`apply_patch`
+  calls (arguments and final result, 192 KiB each, 1 MiB per script), and
+  saves them in the codemode result's `details.piNestedViews` (never sent to
+  the model). A codemode renderer wrapper (`pi.registerToolRenderer`) draws
+  them inside the codemode box below its own result: from memory while the
+  script runs, from details after a resume. The wrapper switches codemode to
+  `renderShell: "self"` and draws Pi's frame itself (pending/success/error
+  colour, `outputPad`), because views drawn inside Pi's padded box cannot
+  reach its edges. Views keep their own padding rows; where two blank rows
+  of one colour meet, one is kept. Restore treats those receipts as
+  delivered, so their records draw no separate fallback cards; if the
+  codemode result was never saved (a crash), the records still show as
+  fallback cards. The Bash tool_result hooks pass `structuredContent` on
+  (replacing `content` alone drops it), adding `declared_files` for scripts.
+
+The bridge flag does not gate `files`: with the bridge off, the Bash call
+uses a detached invocation (receipts, records, cancellation, no socket).
+
+```fish
+npm --prefix rich-tools run test:bash-files
+```
+
+`scripts/bun/declared-files.test.mjs` covers parameters, rg expansion
+(.gitignore, hidden files, exclusions, literals, refusals, the limit), all
+change kinds with a verified reflink, the copy fallback and its limit, the
+feedback batch and snapshot reads, failure and abort, refusals, queues and
+the lease, rendering and receipt validation, and the Bash `run()` path.
+`scripts/bash-files.integration.mjs` runs installed Pi offline with real
+`ast-grep -U` + rustfmt, `comby -i`, `sed -i`, Python (create, delete,
+rename, undeclared write), `cargo fmt`, `format: false`, exit 3, a timeout,
+an `apply_edit` child, the match limit, a native edit during the call, an
+abort, and restores from a full session and from records only.
+
+Live session after `/reload`, in a disposable directory inside the trusted
+project: `sed -i` with Ruff formatting (once a `ruff.toml` existed; without
+one, "no configured formatter"), a Python script creating, deleting and
+renaming files, a TypeScript type error reported by the language server on
+the changed line, `format: false` keeping the SHA-256, exit 3 and a 2 s
+timeout still reporting changes, an `apply_edit` child, a native `edit`
+started 0.7 s into a 3 s call (it waited 2.3 s and stayed out of the call's
+diff), and the match-limit refusal (no command, no record). A setup command
+run in parallel with a declared-files call was attributed to it, as the
+documented limit says.
+
 ## apply_edit and the native edit tool: one exact-replacement engine
 
 Three layers, shared with `apply_patch` except for parsing and planning:

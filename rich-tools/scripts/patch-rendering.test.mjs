@@ -402,7 +402,7 @@ test("hidden receipt entries contribute zero host spacer rows, while orphan evid
   registerPatchBridge({
     on(name, handler) { hooks.set(name, handler); },
     registerFlag() {},
-    registerEntryRenderer(_name, handler) { renderer = handler; },
+    registerEntryRenderer(name, handler) { if (name === "rich-tools:patch-operation-v1") renderer = handler; },
   });
   const receipts = Array.from({ length: 3 }, (_, i) => {
     const value = receipt();
@@ -531,7 +531,7 @@ test("a single preview in a mixed batch retains its file heading", () => {
   assert.match(lines, /update: missing.ts/);
 });
 
-test("mixed outcomes use one background, a header tally, and grouped first-line failures", () => {
+test("one background matches the return statuses: any child that exits non-zero makes the whole view red", () => {
   const tag = { toolSuccessBg: "S", toolErrorBg: "E", toolPendingBg: "P" };
   const tagged = { ...theme, bg: (color, text) => `\u0001${tag[color]}\u0002${text}` };
   const missing = (file) => `edit 1: oldText not found. It must match exactly.\n  No similar line found; reread the file.\nNo changes were written to ${file}.`;
@@ -554,8 +554,10 @@ test("mixed outcomes use one background, a header tally, and grouped first-line 
       text: stripVTControlCharacters(lines.join("\n").replace(/\u0001.\u0002/g, "")),
     };
   };
+  assert.deepEqual([...view([applied]).backgrounds], ["S"], "every request applied: success throughout");
   const mixed = view([applied, rejected(), rejected(), rejected()]);
-  assert.deepEqual([...mixed.backgrounds], ["S"], "a landed change keeps the success canvas throughout");
+  assert.deepEqual([...mixed.backgrounds], ["E"], "a request that exits non-zero: error throughout, diff included");
+  assert.match(mixed.text, /┃ 1 +x = 2/, "the landed change is still shown");
   assert.match(mixed.text, /apply_edit via bash · 3 of 4 not applied/);
   assert.doesNotMatch(mixed.text, /operations\)/);
   assert.match(mixed.text, /✗ update: b\.py — 3× edit 1: oldText not found\. It must match exactly\./);
@@ -566,4 +568,18 @@ test("mixed outcomes use one background, a header tally, and grouped first-line 
   const expanded = view([applied, rejected()], true).text;
   assert.match(expanded, /No similar line found; reread the file\./);
   assert.match(expanded, /1 of 2 file\(s\) failed validation; no files were written\./);
+  // A declared-files receipt carries the command's own status.
+  const files = (exitCode) => {
+    const receipt = buildPatchReceipt({
+      ...operation(), mutation: { outcome: "applied", results: [{ type: "update_file", path: "/tmp/a.py", status: "completed" }] },
+      preview: { basis: "before-to-final", results: applied.preview.results, omitted: [] },
+    }, { ...identity, tool: "bash" }, 1, { bytes: MAX_INVOCATION_EVIDENCE_BYTES });
+    receipt.command = { matched: 1, exitCode };
+    return receipt;
+  };
+  assert.deepEqual([...view([files(0)]).backgrounds], ["S"]);
+  const exit3 = view([files(3)]);
+  assert.deepEqual([...exit3.backgrounds], ["E"], "a failed command: error throughout, diff included");
+  assert.match(exit3.text, /files via bash · exit 3/);
+  assert.doesNotMatch(exit3.text, /not applied|partially applied/, "the command status is not a mutation tally");
 });

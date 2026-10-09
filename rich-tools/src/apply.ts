@@ -33,7 +33,21 @@ type FileMutationQueue = <T>(
 ) => Promise<T>;
 
 let piFileMutationQueue: FileMutationQueue | null | undefined;
-const localMutationQueues = new Map<string, Promise<void>>();
+const localWithFileMutationQueue = localQueue();
+
+/**
+ * Queue keys held by a Bash call that declared the files its command changes.
+ * Its own bridge children (apply_edit/apply_patch run by that command) take
+ * these keys from a private queue instead of Pi's, which the parent holds.
+ */
+export interface QueueLease {
+  keys: ReadonlySet<string>;
+  queue: FileMutationQueue;
+}
+
+export function createQueueLease(keys: Iterable<string>): QueueLease {
+  return { keys: new Set(keys), queue: localQueue() };
+}
 
 async function getFileMutationQueue(): Promise<FileMutationQueue> {
   if (piFileMutationQueue !== undefined) {
@@ -55,24 +69,22 @@ async function getFileMutationQueue(): Promise<FileMutationQueue> {
   return piFileMutationQueue ?? localWithFileMutationQueue;
 }
 
-async function localWithFileMutationQueue<T>(
-  filePath: string,
-  fn: () => Promise<T>,
-): Promise<T> {
-  const previous = localMutationQueues.get(filePath) ?? Promise.resolve();
-  let release!: () => void;
-  const next = new Promise<void>((resolve) => { release = resolve; });
-  const queued = previous.then(() => next);
-  localMutationQueues.set(filePath, queued);
-  await previous;
-  try {
-    return await fn();
-  } finally {
-    release();
-    if (localMutationQueues.get(filePath) === queued) {
-      localMutationQueues.delete(filePath);
+function localQueue(): FileMutationQueue {
+  const queues = new Map<string, Promise<void>>();
+  return async (filePath, fn) => {
+    const previous = queues.get(filePath) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => { release = resolve; });
+    const queued = previous.then(() => next);
+    queues.set(filePath, queued);
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (queues.get(filePath) === queued) queues.delete(filePath);
     }
-  }
+  };
 }
 
 /**
@@ -188,6 +200,7 @@ export async function withMutationQueues<T>(
   touchedPaths: string[],
   fn: () => Promise<T>,
   signal?: AbortSignal,
+  lease?: QueueLease,
 ): Promise<T> {
   checkAbort(signal);
   const withFileMutationQueue = await getFileMutationQueue();
@@ -211,7 +224,8 @@ export async function withMutationQueues<T>(
     const next = run;
     run = async () => {
       checkAbort(signal);
-      const pending = withFileMutationQueue(filePath, next);
+      const queue = lease?.keys.has(filePath) ? lease.queue : withFileMutationQueue;
+      const pending = queue(filePath, next);
       try {
         return await waitForMutationQueue(pending, signal);
       } catch (error) {

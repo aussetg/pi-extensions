@@ -680,13 +680,16 @@ function bashCallRenderState(
       theme,
       context,
     )
-    : renderPlainCommandCallLines(
-      summary.command,
-      active,
-      timeout,
-      timeout === undefined ? undefined : bashTimingForContext(context),
-      context?.toolCallId,
-    );
+    : [
+      ...renderPlainCommandCallLines(
+        summary.command,
+        active,
+        timeout,
+        timeout === undefined ? undefined : bashTimingForContext(context),
+        context?.toolCallId,
+      ),
+      ...[declaredFilesLine(record?.args ?? args, theme)].filter((line): line is string => line !== undefined),
+    ];
   return {
     hidden: false,
     lines,
@@ -1171,7 +1174,7 @@ function summarizeBashArgs(
   const command = bashCommandArg(args);
   const analysisCwd = path.resolve(cwd ?? process.cwd());
   const analysis = analyzedBashCommand(command, toolCallId, analysisCwd);
-  const hasPatchOperations = toolCallId && bashCallRecordById.get(toolCallId)?.hasPatchOperations;
+  const hasPatchOperations = declaresFiles(args) || (toolCallId && bashCallRecordById.get(toolCallId)?.hasPatchOperations);
   return {
     command,
     analysis,
@@ -1208,8 +1211,24 @@ function refreshBashRecordAnalysis(
     env: process.env,
   }) ?? conservativeShellAnalysis(record.command);
   record.analysisCwd = analysisCwd;
-  record.summarizable = !record.hasPatchOperations && canSummarizeShellAnalysis(record.analysis);
-  record.coalescible = !record.hasPatchOperations && canCoalesceShellAnalysis(record.analysis);
+  const mutating = record.hasPatchOperations || declaresFiles(record.args);
+  record.summarizable = !mutating && canSummarizeShellAnalysis(record.analysis);
+  record.coalescible = !mutating && canCoalesceShellAnalysis(record.analysis);
+}
+
+/** A command that declares the files it edits is never an exploration. */
+function declaresFiles(args: unknown): boolean {
+  return isRecord(args) && Array.isArray(args.files) && args.files.length > 0;
+}
+
+const MAX_SHOWN_DECLARED_FILES = 6;
+
+function declaredFilesLine(args: unknown, theme: ThemeLike): string | undefined {
+  if (!declaresFiles(args)) return;
+  const { files, format } = args as { files: unknown[]; format?: unknown };
+  const shown = files.slice(0, MAX_SHOWN_DECLARED_FILES).map((entry) => visualizeShellControlChars(String(entry)));
+  const more = files.length > shown.length ? ` +${files.length - shown.length} more` : "";
+  return theme.fg("muted", `files: ${shown.join("  ")}${more}${format === false ? " · no formatting" : ""}`);
 }
 
 function createBashCallGroup(leaderId: string, generation: number): BashCallGroup {

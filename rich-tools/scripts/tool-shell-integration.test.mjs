@@ -218,7 +218,7 @@ test("Bash result interception preserves model-visible text apart from the exist
   });
 
   const toolResultHandlers = handlers.get("tool_result") ?? [];
-  assert.equal(toolResultHandlers.length, 2);
+  assert.equal(toolResultHandlers.length, 3);
 
   const trailingContent = { type: "text", text: "second content block" };
   const event = {
@@ -232,6 +232,7 @@ test("Bash result interception preserves model-visible text apart from the exist
     isError: true,
   };
   assert.equal(await toolResultHandlers[0](event), undefined, "Inactive bridge leaves ordinary Bash results unchanged");
+  assert.equal(await toolResultHandlers[2](event), undefined, "Codemode's nested views leave Bash results unchanged");
   const transformed = await toolResultHandlers[1](event);
 
   assert.deepEqual(transformed, {

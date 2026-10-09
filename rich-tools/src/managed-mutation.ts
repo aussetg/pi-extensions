@@ -1,7 +1,7 @@
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { lstat } from "node:fs/promises";
-import { withMutationQueues, type ApplyOperationsResult } from "./apply.ts";
+import { withMutationQueues, type ApplyOperationsResult, type QueueLease } from "./apply.ts";
 import type { PatchOperationResult } from "./patch-operation-contract.ts";
 import type { ApplyPatchOpType } from "./types.ts";
 import {
@@ -22,6 +22,8 @@ export interface ManagedMutationOptions {
   limits?: { maxOperations: number; maxFileBytes: number; maxTotalFileBytes: number };
   /** Adapter-owned authority check, also run after waiting for file queues. */
   authorize?: () => void;
+  /** Queue keys lent by the parent Bash call that holds them (declared files). */
+  lease?: QueueLease;
   /** Capture bounded net diffs including formatter changes, for persisted UI. */
   capturePreview?: boolean;
   /** Observational only: throwing must not discard a mutation result. */
@@ -158,7 +160,7 @@ export async function runManagedMutation(
         catch { warnings.push("Warning: final-state preview capture failed."); }
       }
       return applied;
-    }, signal);
+    }, signal, options.lease);
     if (feedbackSession) {
       report("Collecting patch diagnostics...");
       try {

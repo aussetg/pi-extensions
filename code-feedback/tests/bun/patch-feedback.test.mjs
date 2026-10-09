@@ -416,3 +416,41 @@ function freshError(file) {
     }]]]) },
   };
 }
+
+test("a Bash command's changes read before-states from snapshots; format: false never formats", async (t) => {
+  const { root, runtime, formatted, notifications, participant } = await setup(t);
+  runtime.config.lsp.enabled = true;
+  const snapshots = await mkdtemp(path.join(os.tmpdir(), "pi-patch-feedback-snapshots-"));
+  t.after(() => rm(snapshots, { recursive: true, force: true }));
+  // The command already ran: a.ts changed, b.ts is new, c.ts is gone.
+  await writeFile(path.join(root, "a.ts"), "changed\n");
+  await writeFile(path.join(root, "b.ts"), "created\n");
+  await writeFile(path.join(snapshots, "a"), "before\n");
+  await writeFile(path.join(snapshots, "c"), "deleted\n");
+  const tasks = [
+    { index: 0, type: "update_file", path: path.join(root, "a.ts"), snapshotPath: path.join(snapshots, "a") },
+    { index: 1, type: "create_file", path: path.join(root, "b.ts"), snapshotPath: null },
+    { index: 2, type: "delete_file", path: path.join(root, "c.ts"), snapshotPath: path.join(snapshots, "c") },
+  ];
+  const mutation = { outcome: "applied", results: tasks.map(({ type, path: file }) => ({ type, path: file, status: "completed" })) };
+  const exact = await participant.begin({ operationId: "bash-1", tool: "bash", format: false, cwd: root, tasks });
+  const result = await exact.afterMutation(mutation);
+  assert.deepEqual(formatted, []);
+  assert.equal(result.formatting.status, "skipped");
+  assert.match(result.formatting.explanation, /format: false/);
+  assert.equal(await readFile(path.join(root, "a.ts"), "utf8"), "changed\n", "bytes stay exactly as the command wrote them");
+  const [a, b] = runtime.completedEdits;
+  assert.equal(a.toolName, "bash");
+  assert.equal(a.beforeContent, "before\n");
+  assert.equal(a.afterContent, "changed\n");
+  assert.equal(b.beforeContent, undefined);
+  assert.deepEqual(notifications.map(({ type, filePath }) => [type, path.basename(filePath)]),
+    [["changed", "a.ts"], ["created", "b.ts"], ["deleted", "c.ts"]]);
+  await exact.diagnose();
+
+  const formatting = await participant.begin({ operationId: "bash-2", tool: "bash", cwd: root, tasks: tasks.slice(0, 1) });
+  assert.equal((await formatting.afterMutation({ ...mutation, results: mutation.results.slice(0, 1) })).formatting.status, "completed");
+  assert.deepEqual(formatted, [path.join(root, "a.ts")]);
+  assert.equal(await readFile(path.join(root, "a.ts"), "utf8"), "CHANGED\n");
+  await formatting.diagnose();
+});

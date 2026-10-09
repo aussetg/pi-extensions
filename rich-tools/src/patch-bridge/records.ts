@@ -3,7 +3,16 @@ import type {
 } from "../patch-operation-contract.ts";
 import { BRIDGE_TOOLS, boundedText } from "./protocol.ts";
 
+const CHILD_TOOLS: readonly string[] = [...BRIDGE_TOOLS, "bash"];
+const MAX_RECEIPT_RESULTS = 128;
+
 export const PATCH_RECORD_TYPE = "rich-tools:patch-operation-v1";
+/**
+ * Result details key of a tool that ran other tools (codemode): the views of
+ * its nested calls, which have no transcript result of their own. Written by
+ * nested-tools.ts; Bash views carry receipts: `{toolName: "bash", receipts}`.
+ */
+export const NESTED_VIEWS_KEY = "piNestedViews";
 export const MAX_RECEIPT_BYTES = 192 * 1024;
 const MAX_FEEDBACK_BYTES = 32 * 1024;
 export const MAX_INVOCATION_EVIDENCE_BYTES = 1024 * 1024;
@@ -28,7 +37,7 @@ export function buildPatchReceipt(
     mutation: {
       outcome: operation.mutation.outcome,
       explanation: operation.mutation.explanation && short(operation.mutation.explanation, 1024),
-      results: operation.mutation.results.slice(0, 128).map(({ type, path, originalPath, status, output }) => ({
+      results: operation.mutation.results.slice(0, MAX_RECEIPT_RESULTS).map(({ type, path, originalPath, status, output }) => ({
         // Edit failures carry multi-line planner messages; keep them readable.
         type, path: short(path, 512), status, ...(output ? { output: short(output, 2048) } : {}),
         ...(originalPath !== undefined ? { originalPath: short(originalPath, 512) } : {}),
@@ -42,6 +51,8 @@ export function buildPatchReceipt(
   for (const phase of [receipt.formatting, receipt.diagnostics]) {
     if (phase.explanation) phase.explanation = short(phase.explanation, 1024);
   }
+  const unlisted = operation.mutation.results.length - MAX_RECEIPT_RESULTS;
+  if (unlisted > 0) receipt.warnings.push(`${unlisted} more file results are not listed in this receipt.`);
   const evidence: Pick<PatchOperationReceipt, "preview" | "codeFeedback"> = {};
   if (operation.preview) {
     evidence.preview = {
@@ -90,7 +101,7 @@ function identityValid(value: unknown): boolean {
   return isObject(value) && typeof value.operationId === "string" && typeof value.sessionGeneration === "string" &&
     typeof value.cwd === "string" && value.cwd.startsWith("/") && /^sha256:[a-f0-9]{64}$/.test(value.patchHash) &&
     isObject(value.origin) && value.origin.kind === "bash" && typeof value.origin.toolCallId === "string" &&
-    (value.tool === undefined || BRIDGE_TOOLS.includes(value.tool));
+    (value.tool === undefined || CHILD_TOOLS.includes(value.tool));
 }
 function resultsValid(value: unknown): boolean {
   return Array.isArray(value) && value.length <= 256 && value.every((entry) =>
@@ -119,6 +130,9 @@ export function readPatchReceipt(value: unknown): PatchOperationReceipt | undefi
     if (field.explanation !== undefined && typeof field.explanation !== "string") return;
   }
   if (value.codeFeedback !== undefined && !isObject(value.codeFeedback)) return;
+  if (value.command !== undefined && (!isObject(value.command) ||
+    !(Number.isSafeInteger(value.command.matched) && value.command.matched >= 0) ||
+    (value.command.exitCode !== undefined && !Number.isSafeInteger(value.command.exitCode)))) return;
   if (value.interruptedBy !== undefined && !["abort", "deadline", "parent-exit", "shutdown"].includes(value.interruptedBy)) return;
   try { if (Buffer.byteLength(JSON.stringify(value)) > MAX_RECEIPT_BYTES) return; } catch { return; }
   return value as PatchOperationReceipt;
@@ -141,6 +155,14 @@ export function patchReceipts(details: unknown): PatchOperationReceipt[] {
 export function hasPatchChildren(details: unknown): boolean {
   return isObject(details) && isObject(details.piPatchBridge) && details.piPatchBridge.version === 1 &&
     (details.piPatchBridge.hasOperations === true || patchReceipts(details).length > 0);
+}
+
+/** Receipts of the Bash calls a tool ran (codemode), saved in that tool's result. */
+export function nestedPatchReceipts(details: unknown): PatchOperationReceipt[] {
+  const views = isObject(details) && isObject(details[NESTED_VIEWS_KEY]) ? details[NESTED_VIEWS_KEY].views : undefined;
+  if (!Array.isArray(views)) return [];
+  return views.flatMap((view) => isObject(view) && view.toolName === "bash" && Array.isArray(view.receipts)
+    ? view.receipts.slice(0, 32).map(readPatchReceipt).filter((value): value is PatchOperationReceipt => !!value) : []);
 }
 
 /** Session-local projection. Rebuilt from the selected branch, never other branches or disk files. */
@@ -169,9 +191,9 @@ export class PatchHistory {
       if (record) this.observe(record);
     }
     const visit = (message: unknown) => {
-      if (isObject(message) && message.role === "toolResult" && message.toolName === "bash") {
-        this.deliver(patchReceipts(message.details));
-      }
+      if (!isObject(message) || message.role !== "toolResult") return;
+      if (message.toolName === "bash") this.deliver(patchReceipts(message.details));
+      this.deliver(nestedPatchReceipts(message.details));
     };
     for (const entry of visibleEntries) {
       if (!isObject(entry)) continue;

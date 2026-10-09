@@ -94,8 +94,13 @@ export interface PierreRendererConfig {
     successBg: PierreColorValue;
     errorFg: PierreColorValue;
     errorBg: PierreColorValue;
+    /** Deletion rows on a failed call's canvas, where errorBg is the canvas itself. */
+    deletionOnErrorBg: PierreColorValue;
   };
 }
+
+/** Which status the diff sits on: the call it belongs to succeeded or failed. */
+export type PierreCanvas = "success" | "error";
 
 export const PIERRE_CONFIG_PATH = join(
   AGENT_DIR,
@@ -185,6 +190,8 @@ export const DEFAULT_PIERRE_RENDERER_CONFIG: PierreRendererConfig = {
     successBg: "toolSuccessBg",
     errorFg: "error",
     errorBg: "toolErrorBg",
+    // additionRowBg mirrored: the saturated red of the error canvas.
+    deletionOnErrorBg: { dark: "#3b222a", light: "#f4dfe7" },
   },
 };
 

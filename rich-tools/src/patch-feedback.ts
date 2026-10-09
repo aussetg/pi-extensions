@@ -14,8 +14,13 @@ export interface PatchFeedbackResult {
 
 export interface PatchFeedbackContext {
   operationId: string;
-  /** Which engine mutated: exact replacements (edit, apply_edit) or patch envelopes. Default apply_patch. */
-  tool?: "apply_patch" | "edit";
+  /**
+   * Which engine mutated: exact replacements (edit, apply_edit), patch envelopes,
+   * or a Bash command that declared its files. Default apply_patch.
+   */
+  tool?: "apply_patch" | "edit" | "bash";
+  /** false: never run the formatter (Bash `format: false`). Default true. */
+  format?: boolean;
   cwd: string;
   signal?: AbortSignal;
   tasks: readonly {
@@ -23,6 +28,12 @@ export interface PatchFeedbackContext {
     type: "create_file" | "update_file" | "delete_file";
     path: string;
     movePath?: string;
+    /**
+     * The mutation already happened outside the window (a Bash command): read
+     * the before state from this snapshot instead of `path`; null means the
+     * file did not exist. Absent: read `path` in begin().
+     */
+    snapshotPath?: string | null;
   }[];
 }
 

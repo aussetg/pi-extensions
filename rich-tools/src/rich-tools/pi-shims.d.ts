@@ -68,6 +68,14 @@ declare module "@earendil-works/pi-tui" {
     invalidate(): void;
   }
 
+  export class Box implements Component {
+    constructor(paddingX?: number, paddingY?: number, bgFn?: (text: string) => string);
+    addChild(component: Component): void;
+    clear(): void;
+    render(width: number): string[];
+    invalidate(): void;
+  }
+
   export class Image implements Component {
     constructor(
       data: string,

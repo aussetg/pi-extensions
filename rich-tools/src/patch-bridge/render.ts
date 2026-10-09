@@ -8,6 +8,19 @@ import type { ShellContextLike, ThemeLike } from "../rich-tools/util.ts";
 import { patchReceipts } from "./records.ts";
 import { BRIDGE_TOOLS } from "./protocol.ts";
 
+/** Header names, in display order; "bash" is a command that declared its files. */
+const TITLES: ReadonlyArray<[string, string]> = [...BRIDGE_TOOLS.map((tool): [string, string] => [tool, tool]), ["bash", "files"]];
+const MAX_OMISSION_LINES = 8;
+
+/** The command's own outcome for a declared-files receipt, or nothing. */
+function commandStatus(receipt: PatchOperationReceipt): string | undefined {
+  if (receipt.tool !== "bash") return;
+  if (receipt.interruptedBy === "deadline") return "timed out";
+  if (receipt.interruptedBy === "abort") return "aborted";
+  const code = receipt.command?.exitCode;
+  return code === undefined || code === 0 ? undefined : `exit ${code}`;
+}
+
 /** File contents and filenames must never become terminal commands. */
 function safeText(value: string): string {
   return value.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, (char) => {
@@ -107,11 +120,22 @@ function patchView(
   // Identical failures across requests collapse into one line with a count.
   const failures = new Map<string, { entry: ApplyPatchResultEntry; count: number }>();
   const notices = new Set<string>();
+  const omissions: Array<{ path: string; reason: string }> = [];
   const audits: string[] = [];
+  const commands = new Set<string>();
+  let unchanged: number | undefined;
+  // A declared-files receipt is the net before → final of its paths, taken
+  // before any child of the same call ran: it replaces their diffs there.
+  const declared = new Set(receipts.filter((receipt) => receipt.tool === "bash").flatMap((receipt) => {
+    const safe = safeData(receipt) as PatchOperationReceipt;
+    return [...safe.mutation.results, ...safe.preview?.results ?? [], ...safe.preview?.omitted ?? []]
+      .map((entry) => path.resolve(receipt.cwd, entry.path));
+  }));
   for (const receipt of receipts) {
     const safe = safeData(receipt) as PatchOperationReceipt;
     const failed = safe.mutation.results.filter((entry) => entry.status === "failed");
-    const observed = safe.preview?.results.map(previewEntry) ?? safe.mutation.results.filter((entry) => entry.status === "completed");
+    const observed = (safe.preview?.results.map(previewEntry) ?? safe.mutation.results.filter((entry) => entry.status === "completed"))
+      .filter((entry) => safe.tool === "bash" || !declared.has(path.resolve(receipt.cwd, entry.path)));
     results.push(...observed.map((entry) => ({ ...entry, path: displayPath(entry.path, receipt.cwd) })));
     for (const entry of failed) {
       // apply_edit is all-or-nothing: "Not written: …" only restates another file's failure.
@@ -127,9 +151,17 @@ function patchView(
     const restated = failed.some((entry) => entry.output === explanation) ||
       (!expanded && /failed validation; no files were written\.$/.test(explanation ?? ""));
     if (explanation && !restated) notices.add(explanation);
-    if (safe.mutation.outcome === "unknown") notices.add("Patch outcome unknown; files may have changed.");
-    if (safe.mutation.outcome === "rolled-back" && !explanation) notices.add("Patch rolled back.");
-    if (safe.interruptedBy) notices.add(`Patch interrupted by ${safe.interruptedBy}; mutation ${safe.mutation.outcome}.`);
+    const command = commandStatus(safe);
+    if (command) commands.add(command);
+    if (safe.tool === "bash") {
+      // The header states the command's outcome; the explanation names any gaps.
+      if (safe.mutation.outcome === "unknown" && !explanation) notices.add("Some declared files could not be compared; they may have changed.");
+      if (!safe.mutation.results.length && !safe.preview?.omitted.length) unchanged = (unchanged ?? 0) + (safe.command?.matched ?? 0);
+    } else {
+      if (safe.mutation.outcome === "unknown") notices.add("Patch outcome unknown; files may have changed.");
+      if (safe.mutation.outcome === "rolled-back" && !explanation) notices.add("Patch rolled back.");
+      if (safe.interruptedBy) notices.add(`Patch interrupted by ${safe.interruptedBy}; mutation ${safe.mutation.outcome}.`);
+    }
     const formatErrors = Array.isArray(safe.codeFeedback?.edits) &&
       safe.codeFeedback.edits.some((edit: any) => Array.isArray(edit?.formatter?.errors) && edit.formatter.errors.length);
     for (const phase of ["formatting", "diagnostics"] as const) {
@@ -145,7 +177,7 @@ function patchView(
     }
     if (safe.preview) {
       for (const entry of safe.preview.omitted) {
-        notices.add(`Preview omitted: ${displayPath(entry.path, receipt.cwd)} — ${entry.reason}`);
+        omissions.push({ path: displayPath(entry.path, receipt.cwd), reason: entry.reason });
       }
     } else if (!["rejected", "rolled-back"].includes(safe.mutation.outcome)) {
       notices.add("Saved diff unavailable for some patch operations.");
@@ -153,6 +185,7 @@ function patchView(
     if (expanded) {
       audits.push(
         `${label(safe.operationId)} · ${safe.mutation.outcome} · formatting ${safe.formatting.status} · diagnostics ${safe.diagnostics.status}`,
+        ...(safe.command ? [`command ${command ?? "exit 0"} · ${safe.command.matched} declared files compared`] : []),
         `${label(receipt.cwd)} · ${new Date(safe.settledAt).toISOString()} · ${safe.patchHash}`,
         ...(["formatting", "diagnostics"] as const).flatMap((phase) =>
           safe[phase].status === "skipped" && safe[phase].explanation ? [`${phase}: ${safe[phase].explanation}`] : []),
@@ -161,31 +194,46 @@ function patchView(
   }
   for (const record of unfinished) {
     if (record.phase !== "started") continue;
-    notices.add("Patch outcome unknown: started without a saved terminal receipt. Files may have changed; inspect before retrying.");
+    notices.add(`${record.identity.tool === "bash" ? "Command" : "Patch"} outcome unknown: started without a saved terminal receipt. ` +
+      "Files may have changed; inspect before retrying.");
     if (expanded) audits.push(`${label(record.identity.operationId)} · ${label(record.identity.cwd)} · ${record.identity.patchHash}`);
   }
   for (const { entry, count } of failures.values()) {
     results.push(count > 1 ? { ...entry, output: `${count}× ${entry.output ?? "failed"}` } : entry);
   }
   const feedback = safeData(feedbackFor(receipts));
-  // One background for the whole view. Once a change has landed there is a
-  // diff, whose canvas is the success colour: failures then stay red text and
-  // a red tally in the header. Only a view where nothing landed is red.
+  // One background for the whole view, diff included, matching the return
+  // statuses it shows: red when a child did not fully apply (its executable
+  // exits non-zero), a declared-files command failed, or an operation never
+  // settled. Formatting and diagnostics never change an exit status.
   const landed = results.some((entry) => entry.status === "completed");
-  const failedRequests = receipts.filter((receipt) => receipt.mutation.outcome !== "applied").length + unfinished.length;
-  const isError = !landed && (failedRequests > 0 ||
-    receipts.some((receipt) => receipt.formatting.status === "failed" || receipt.diagnostics.status === "failed"));
-  const requests = receipts.length + unfinished.length;
-  const status = failedRequests === 0 ? undefined
+  const children = receipts.filter((receipt) => receipt.tool !== "bash");
+  const failedRequests = children.filter((receipt) => receipt.mutation.outcome !== "applied").length + unfinished.length;
+  const isError = failedRequests > 0 || commands.size > 0;
+  const requests = children.length + unfinished.length;
+  const tally = failedRequests === 0 ? undefined
     : requests > 1 ? theme.fg("error", `· ${failedRequests} of ${requests} not applied`)
       : landed ? theme.fg("error", "· partially applied") : undefined;
+  const status = [tally, ...[...commands].map((text) => theme.fg("error", `· ${text}`))].filter(Boolean).join(" ") || undefined;
   const tools = new Set<string>([...receipts.map((receipt) => receipt.tool ?? "apply_patch"),
     ...unfinished.flatMap((record) => record.phase === "started" ? [record.identity.tool ?? "apply_patch"] : []),
     ...running.map((item) => item.tool ?? "apply_patch")]);
-  const title = BRIDGE_TOOLS.filter((tool) => tools.has(tool)).join(" + ") || "apply_patch";
+  const title = TITLES.filter(([tool]) => tools.has(tool)).map(([, name]) => name).join(" + ") || "apply_patch";
+  if (expanded || omissions.length <= MAX_OMISSION_LINES) {
+    for (const { path: file, reason } of omissions) notices.add(`Preview omitted: ${file} — ${reason}`);
+  } else {
+    // Per-file reasons may carry sizes and hashes; group by their kind.
+    const kinds = new Map<string, number>();
+    for (const { reason } of omissions) {
+      const kind = reason.split(" · ")[0]!;
+      kinds.set(kind, (kinds.get(kind) ?? 0) + 1);
+    }
+    for (const [kind, count] of kinds) notices.add(`Preview omitted for ${count} files: ${kind} (expand for paths)`);
+  }
   const viewContext = { ...context, cwd, isError, isPartial: running.length > 0, viaBash: true, title, status, lastComponent: undefined };
   const args = { operations: results.map(({ type, path }) => ({ type, path })) };
-  const result = { content: [], details: {
+  const quiet = !results.length && unchanged !== undefined;
+  const result = { content: quiet ? [{ type: "text", text: `No declared file changed (${unchanged} compared).` }] : [], details: {
     stage: "done", fuzz: 0, results, warnings: [...notices], piCodeFeedback: feedback,
   } };
   const header = renderApplyPatchCall(args, theme, viewContext);
