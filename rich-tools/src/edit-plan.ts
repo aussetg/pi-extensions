@@ -1,7 +1,7 @@
 import { diffLines } from "diff";
 import { normalizeLineEndings } from "./util.ts";
 
-// Pure exact-replacement planner for the edit tool.
+// Pure exact-replacement planner shared by the edit tool and apply_edit.
 // Matching is literal against the original file; whitespace-insensitive
 // matching only ever appears as a failure hint.
 

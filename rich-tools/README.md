@@ -31,7 +31,33 @@ See [persistent rendering and validation](PATCH-BRIDGE.md#stage-5-persistent-chi
   still applies: files outside the session project root or in excluded directories
   are not automatically formatted just because a patch changed them.
 
-The bridge requires project trust and an active native patch tool.
+## Scripted exact replacements: `apply_edit`
+
+When the `edit` tool is active, managed Bash also provides `apply_edit`. It takes
+JSON as one argument or on stdin, with the `edit` tool's entry fields:
+
+```json
+[{"path": "src/a.rs", "edits": [{"oldText": "HashMap::new()", "newText": "HashMap::default()", "replaceAll": true, "expectedCount": 3}]}]
+```
+
+- Same planner and failure messages as the `edit` tool (ambiguity with line
+  numbers, closest candidates on a miss, overlaps). Unknown fields are rejected.
+- All-or-nothing across files: every file is planned inside the mutation
+  window before any write; one failing entry means no file changes. Two entries
+  for the same file (including through a symlinked directory) are rejected:
+  merge them into one entry.
+- Same operation as `apply_patch`: formatter and diagnostics in the mutation
+  window, receipts, session records, and an `apply_edit via bash` diff view.
+- Exit status: 0 applied, 1 rejected or not fully applied, 2 usage or bridge
+  failure (bad JSON, inactive `edit` tool, no bridge). `apply_edit --help`
+  prints the format.
+- Unlike the native tool, it refuses to edit through a final-component symlink,
+  as `apply_patch` does.
+
+The name avoids `/usr/bin/edit` (ex-vi). Each executable follows its own native
+tool: `apply_edit` needs `edit`, `apply_patch` needs `apply_patch`.
+
+The bridge requires project trust and an active native patch or edit tool.
 Use `pi --no-patch-bridge` to disable it; `--patch-bridge` remains accepted but
 is no longer necessary. The opt-out wins if both flags are supplied.
 It is session-local, not a global installation. Abort, timeout, parent

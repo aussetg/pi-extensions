@@ -73,7 +73,7 @@ function feedbackFor(receipts: PatchOperationReceipt[]) {
   return { edits: [...edits.values()], inlineText: [...fallback].join("\n") };
 }
 
-interface RunningPatch { operationId: string; cwd: string; progress: string }
+interface RunningPatch { operationId: string; cwd: string; progress: string; kind?: string }
 
 function previewEntry(entry: ApplyPatchResultEntry): ApplyPatchResultEntry {
   if (entry.change?.type !== "update") return entry;
@@ -153,7 +153,11 @@ function patchView(
   const feedback = safeData(feedbackFor(receipts));
   const isError = unfinished.length > 0 || receipts.some((receipt) => receipt.mutation.outcome !== "applied" ||
     receipt.formatting.status === "failed" || receipt.diagnostics.status === "failed");
-  const viewContext = { ...context, cwd, isError, isPartial: running.length > 0, viaBash: true, lastComponent: undefined };
+  const kinds = new Set([...receipts.map((receipt) => receipt.kind ?? "patch"),
+    ...unfinished.flatMap((record) => record.phase === "started" ? [record.identity.kind ?? "patch"] : []),
+    ...running.map((item) => item.kind === "edit" ? "edit" : "patch")]);
+  const title = kinds.has("edit") ? kinds.has("patch") ? "apply_patch + apply_edit" : "apply_edit" : "apply_patch";
+  const viewContext = { ...context, cwd, isError, isPartial: running.length > 0, viaBash: true, title, lastComponent: undefined };
   const args = { operations: results.map(({ type, path }) => ({ type, path })) };
   const result = { content: [], details: {
     stage: "done", fuzz: 0, results, warnings: [...notices], piCodeFeedback: feedback,

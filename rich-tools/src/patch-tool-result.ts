@@ -3,16 +3,16 @@ import type { ApplyPatchDetails } from "./types.ts";
 import { shortenPathForDisplay } from "./util.ts";
 
 /** Native-tool presentation only. Mutation semantics live in patch-operation. */
-export function patchToolResult(operation: PatchOperationResult): {
+export function patchToolResult(operation: PatchOperationResult, subject = "Patch"): {
   content: Array<{ type: "text"; text: string }>;
   details: Extract<ApplyPatchDetails, { stage: "done" }>;
 } {
   const { mutation, fuzz, warnings, interruptedBy } = operation;
   const { outcome, results, explanation } = mutation;
-  const prefix = outcome === "partial" ? "Patch partially applied:"
-    : outcome === "unknown" ? "Patch state is unknown; changes may remain:"
-      : outcome === "rolled-back" ? "Patch rolled back:"
-        : outcome === "rejected" && results.length > 0 ? "Patch was not applied:"
+  const prefix = outcome === "partial" ? `${subject} partially applied:`
+    : outcome === "unknown" ? `${subject} state is unknown; changes may remain:`
+      : outcome === "rolled-back" ? `${subject} rolled back:`
+        : outcome === "rejected" && results.length > 0 ? `${subject} was not applied:`
           : undefined;
   const lines = results.map((result) => {
     const action = result.type === "create_file" ? "create"

@@ -11,7 +11,7 @@ const fixture = fileURLToPath(new URL("./fixtures/patch-bridge/extension.mjs", i
 const peerSource = fileURLToPath(new URL("./fixtures/patch-bridge-spike/peer.c", import.meta.url));
 
 for (const scenario of process.env.ONLY ? [process.env.ONLY] : ["normal", "deadline", "abort", "parent-exit", "off", "disabled-tool", "untrusted",
-  "queued", "applying", "reload", "lost-client", "late-client", "overlap", "overwhelmed", "isolation"]) {
+  "queued", "applying", "reload", "lost-client", "late-client", "overlap", "overwhelmed", "isolation", "edit"]) {
   test(`installed Pi: production patch bridge (${scenario})`, { timeout: 35_000 }, async (t) => {
     const root = await fs.mkdtemp("/tmp/pi-patch-bridge-integration-");
     t.after(() => process.env.BRIDGE_KEEP === "1" ? t.diagnostic(`Retained ${root}`) : fs.rm(root, { recursive: true, force: true }));
@@ -96,6 +96,28 @@ while not pathlib.Path("ready").exists(): time.sleep(0.01)
         await assert.rejects(fs.access(path.join(root, "forbidden-unmanaged")));
         await assert.rejects(fs.access(path.join(root, "forbidden-worker")));
       }
+      return;
+    }
+    if (scenario === "edit") {
+      assert.equal(results.length, 3);
+      // Returned after the (uppercasing) formatter settled; nested cwd resolved.
+      assert.equal(byId.edit.isError, false, JSON.stringify(byId.edit.content));
+      assert.match(JSON.stringify(byId.edit.content), /LEFT 1\\nRIGHT 1/);
+      assert.equal(await fs.readFile(path.join(root, "shared.go"), "utf8"), "LEFT 1\nRIGHT 1\n");
+      const [applied] = byId.edit.details.piPatchBridge.receipts;
+      assert.equal(applied.kind, "edit");
+      assert.equal(applied.mutation.outcome, "applied");
+      assert.equal(applied.formatting.status, "completed");
+      assert.match(JSON.stringify(byId["edit-rejected"].content), /exit=1/);
+      assert.match(JSON.stringify(byId["edit-rejected"].content), /Edit was not applied/);
+      assert.equal(byId["edit-rejected"].details.piPatchBridge.receipts[0].mutation.outcome, "rejected");
+      assert.match(JSON.stringify(byId["edit-no-patch"].content), /apply_patch needs the apply_patch tool[^]*exit=2/);
+      await assert.rejects(fs.access(path.join(root, "forbidden-patch")));
+      assert.match(report.rendered.find((item) => item.id === "edit").lines, /apply_edit via bash/);
+      const records = report.entries.filter((entry) => entry.customType === "rich-tools:patch-operation-v1");
+      assert.deepEqual(records.map((entry) => entry.data.phase).sort(), ["settled", "settled", "started", "started"]);
+      assert(records.every((entry) => (entry.data.identity ?? entry.data.receipt).kind === "edit"));
+      assert.deepEqual(report.fallback, []);
       return;
     }
     if (["queued", "applying"].includes(scenario)) {

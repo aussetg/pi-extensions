@@ -81,7 +81,7 @@ export default function (pi) {
     sessionContext = ctx;
     reloaded = event.reason === "reload";
     await fs.appendFile(path.join(root, "lifecycle.log"), `start:${event.reason}\n`);
-    pi.setActiveTools(scenario === "disabled-tool" ? ["bash"] : ["bash", "apply_patch"]);
+    pi.setActiveTools(scenario === "disabled-tool" ? ["bash"] : scenario === "edit" ? ["bash", "edit"] : ["bash", "apply_patch"]);
     if (scenario === "queued") {
       let entered;
       const ready = new Promise((resolve) => { entered = resolve; });
@@ -175,6 +175,14 @@ export default function (pi) {
     ["partial", `apply_patch ${patch("*** Add File: partial.go\n+partial\n*** Update File: missing.go\n@@\n-old\n+new")} && touch should-not-exist`],
     ["restricted", `${quote(path.join(root, "restricted-client"))} /usr/bin/node ${cli} ${patch("*** Add File: forbidden\n+never")}`],
     ["invalid", `PI_PATCH_BRIDGE_CAPABILITY=${"f".repeat(64)} apply_patch ${patch("*** Add File: invalid\n+never")}`],
+  ] : scenario === "edit" ? [
+    // apply_edit follows the edit tool; apply_patch stays unavailable without its tool.
+    ["edit", `cd nested && printf '%s' ${quote(JSON.stringify([{ path: "../shared.go", edits: [
+      { oldText: " 0", newText: " 1", replaceAll: true, expectedCount: 2 }] }]))} | apply_edit && cat ../shared.go`],
+    ["edit-rejected", `apply_edit ${quote(JSON.stringify([
+      { path: "shared.go", edits: [{ oldText: "LEFT", newText: "never" }] },
+      { path: "shared.go.missing", edits: [{ oldText: "a", newText: "b" }] }]))}; echo "exit=$?"`],
+    ["edit-no-patch", `apply_patch ${patch("*** Add File: forbidden-patch\n+never")}; echo "exit=$?"`],
   ] : scenario === "isolation" ? [
     ["isolation", "test -n \"$PI_PATCH_BRIDGE_CAPABILITY\" && test -n \"$PI_PATCH_BRIDGE_SOCKET\" && test -n \"$PI_PATCH_BRIDGE_BIN\" && printf 'managed bridge available\\n'"],
   ] : ["off", "disabled-tool", "untrusted"].includes(scenario) ? [

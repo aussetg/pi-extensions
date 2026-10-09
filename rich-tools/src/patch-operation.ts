@@ -1,7 +1,8 @@
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { lstat } from "node:fs/promises";
-import { applyOperations, prepareApplyTasks, withMutationQueues, type ApplyOperationsResult } from "./apply.ts";
+import { applyOperations, mutationQueueKey, prepareApplyTasks, withMutationQueues, type ApplyOperationsResult } from "./apply.ts";
+import type { EditEntry } from "./edit-plan.ts";
 import { prepareApplyPatchToolArguments } from "./apply-patch-compat.ts";
 import { prepareApplyPatchArguments, takePreparedApplyPatchWarnings } from "./patch-envelope.ts";
 import type { PatchOperationResult } from "./patch-operation-contract.ts";
@@ -10,9 +11,19 @@ import { shortenPathForDisplay } from "./util.ts";
 import { skippedPatchFeedback, type PatchFeedbackParticipant, type PatchFeedbackSession } from "./patch-feedback.ts";
 import { beginPatchPreview } from "./patch-preview.ts";
 
+export interface EditFileRequest {
+  path: string;
+  edits: EditEntry[];
+}
+
 export interface PatchOperationRequest {
   /** Same argument preparation as the native tool, including historical calls. */
-  input: unknown;
+  input?: unknown;
+  /**
+   * Instead of input: exact replacements per file (apply_edit). All-or-nothing
+   * across every file; planned with the edit tool's rules inside the queues.
+   */
+  edits?: EditFileRequest[];
   /** Explicit absolute cwd. This service does not establish caller authority. */
   cwd: string;
   signal?: AbortSignal;
@@ -76,25 +87,45 @@ export async function executePatchOperation(request: PatchOperationRequest): Pro
       return reject("apply_patch requires an absolute execution cwd.");
     }
     if (signal?.aborted) return reject("Aborted before patch preparation; no patch changes were applied.");
-    const params = prepareApplyPatchToolArguments(request.input) as { patch?: unknown } | undefined;
-    if (typeof params?.patch !== "string") {
-      return reject("apply_patch requires a complete patch envelope.");
+    const atomic = request.edits !== undefined;
+    if (request.edits) {
+      operations = request.edits.map(({ path, edits }) => ({ type: "update_file", path, edits }));
+      if (operations.length === 0) return reject("apply_edit requires at least one file.");
+    } else {
+      const params = prepareApplyPatchToolArguments(request.input) as { patch?: unknown } | undefined;
+      if (typeof params?.patch !== "string") {
+        return reject("apply_patch requires a complete patch envelope.");
+      }
+      const prepared = prepareApplyPatchArguments({ patch: params.patch }) as { operations?: unknown };
+      if (!Array.isArray(prepared.operations)) {
+        return reject(
+          "Invalid apply_patch patch envelope. Use a full envelope beginning with '*** Begin Patch' and ending with '*** End Patch'.",
+        );
+      }
+      operations = prepared.operations as ApplyPatchOperation[];
+      if (operations.length === 0) return reject("apply_patch requires at least one operation.");
+      warnings.push(...takePreparedApplyPatchWarnings(prepared));
     }
-    const prepared = prepareApplyPatchArguments({ patch: params.patch }) as { operations?: unknown };
-    if (!Array.isArray(prepared.operations)) {
-      return reject(
-        "Invalid apply_patch patch envelope. Use a full envelope beginning with '*** Begin Patch' and ending with '*** End Patch'.",
-      );
-    }
-    operations = prepared.operations as ApplyPatchOperation[];
-    if (operations.length === 0) return reject("apply_patch requires at least one operation.");
     if (request.limits && operations.length > request.limits.maxOperations) {
-      return reject(`Patch exceeds ${request.limits.maxOperations} operations.`);
+      return reject(`Request exceeds ${request.limits.maxOperations} operations.`);
     }
-    warnings.push(...takePreparedApplyPatchWarnings(prepared));
 
     const { tasks, failedTouchedPaths } = prepareApplyTasks(operations, cwd);
     const queuePaths = [...tasks.flatMap((task) => task.touchedPaths), ...failedTouchedPaths.flat()];
+    if (atomic) {
+      if (tasks.length < operations.length) return reject("Invalid edit path; no files were written.");
+      // Every entry is planned against the original file. Two entries reaching
+      // one file (directly or through an alias) would silently overwrite each other.
+      const seen = new Map<string, string>();
+      for (const task of tasks) {
+        const key = await mutationQueueKey(task.abs);
+        const other = seen.get(key);
+        if (other !== undefined) {
+          return reject(`${other} and ${task.rel} name the same file. Merge their edits into one entry; no files were written.`);
+        }
+        seen.set(key, task.rel);
+      }
+    }
     const progressPreview = operations.find((operation) => operation.type === "update_file" && operation.diff);
     report("Applying patch operations...", progressPreview ? { path: shortenPathForDisplay(progressPreview.path) } : undefined);
     const result = await withMutationQueues(queuePaths, async () => {
@@ -139,7 +170,7 @@ export async function executePatchOperation(request: PatchOperationRequest): Pro
       applying = true;
       let applied: ApplyOperationsResult;
       try {
-        applied = await applyOperations(operations, cwd, signal, report);
+        applied = await applyOperations(operations, cwd, signal, report, atomic);
       } catch (error) {
         // Reconcile uncertain mutations too, but never format uncertain files.
         const unknown = reject(`Patch state is unknown after an unexpected application failure: ${errorMessage(error)}`);

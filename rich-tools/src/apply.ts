@@ -10,6 +10,7 @@ import type {
 import { applyPatchCreateBody, applyPatchUpdateWithRecovery } from "./apply-body.ts";
 import type { FuzzyMatchKind } from "./context-match.ts";
 import { generateDiffFromReplacements } from "./diff-generate.ts";
+import { generateDiffString, planEdits, successText, type EditEntry } from "./edit-plan.ts";
 import { unifiedPatchFromNumberedDiff } from "./unified-diff.ts";
 import type { PatchMutationResult } from "./patch-operation-contract.ts";
 import {
@@ -80,7 +81,7 @@ async function localWithFileMutationQueue<T>(
  * nearest existing ancestor so parent-directory aliases share a patch queue.
  * This is coordination, not protection against concurrent symlink swaps.
  */
-async function mutationQueueKey(filePath: string): Promise<string> {
+export async function mutationQueueKey(filePath: string): Promise<string> {
   const suffix: string[] = [];
   let current = path.resolve(filePath);
   for (;;) {
@@ -304,6 +305,7 @@ export interface PreparedApplyTask {
   displayPath: string;
   touchedPaths: string[];
   diff?: string;
+  edits?: EditEntry[];
   moveRel?: string;
   moveAbs?: string;
 }
@@ -407,6 +409,7 @@ export function prepareApplyTasks(
       touchedPaths: [abs],
       diff:
         typeof op.diff === "string" ? normalizeLineEndings(op.diff) : undefined,
+      edits: type === "update_file" && Array.isArray(op.edits) ? op.edits : undefined,
     };
 
     if (
@@ -432,7 +435,7 @@ export function prepareApplyTasks(
 
     if (
       (type === "create_file" || type === "update_file") &&
-      typeof task.diff !== "string"
+      typeof task.diff !== "string" && !task.edits
     ) {
       presetResults[i] = {
         type,
@@ -525,6 +528,8 @@ export async function applyOperations(
     message: string,
     preview?: { path?: string; diff?: string },
   ) => void,
+  /** All-or-nothing: any preflight failure rejects every operation before commit. */
+  atomic = false,
 ): Promise<ApplyOperationsResult> {
   const { tasks, presetResults, failedTouchedPaths } = prepareApplyTasks(
     operations,
@@ -660,7 +665,7 @@ export async function applyOperations(
       }
 
       if (type === "update_file") {
-        if (typeof diff !== "string")
+        if (typeof diff !== "string" && !task.edits)
           throw new DiffError(`update_file missing diff for ${rel}`);
 
         const state = await getVirtualState(abs, true);
@@ -673,17 +678,26 @@ export async function applyOperations(
         const rawCurrent = state.content ?? "";
         const { bom, text: current } = stripBom(rawCurrent);
         const originalEnding = detectLineEnding(current);
-        const { output, fuzz, fuzzKinds, replacements, normalizedMarkers } =
-          applyPatchUpdateWithRecovery(current, diff, rel);
-        if (!task.moveAbs && normalizeLineEndings(current) === output) {
-          throw new DiffError(`No changes made to ${rel}.`);
+        let output: string;
+        let fuzz = 0;
+        let fuzzKinds: readonly FuzzyMatchKind[] = [];
+        let normalizedMarkers: string[] | undefined;
+        let generatedDiff: { diff: string; firstChangedLine?: number };
+        let editSummary: string | undefined;
+        if (task.edits) {
+          // Same planner and failure text as the edit tool; throws before any write.
+          const plan = planEdits(normalizeLineEndings(current), task.edits, rel);
+          output = plan.newContent;
+          generatedDiff = generateDiffString(plan.baseContent, plan.newContent);
+          editSummary = successText(rel, plan.entries);
+        } else {
+          const applied = applyPatchUpdateWithRecovery(current, diff!, rel);
+          ({ output, fuzz, fuzzKinds, normalizedMarkers } = applied);
+          if (!task.moveAbs && normalizeLineEndings(current) === output) {
+            throw new DiffError(`No changes made to ${rel}.`);
+          }
+          generatedDiff = generateDiffFromReplacements(current, output, applied.replacements);
         }
-
-        const generatedDiff = generateDiffFromReplacements(
-          current,
-          output,
-          replacements,
-        );
         const finalOutput = bom + restoreLineEndings(output, originalEnding);
         const warningLines: string[] = [];
         if (normalizedMarkers && normalizedMarkers.length > 0) {
@@ -748,6 +762,7 @@ export async function applyOperations(
             type,
             path: rel,
             status: "completed",
+            ...(editSummary ? { output: editSummary } : {}),
             change: updateChangeFromNumberedDiff({
               oldPath: rel,
               newPath: rel,
@@ -823,6 +838,19 @@ export async function applyOperations(
   }
 
   if (signal?.aborted) return abortedPreflight();
+  if (atomic && planned.length < operations.length) {
+    const failed = operations.length - planned.length;
+    for (const { task } of planned) {
+      results[task.index] = skippedResult(task, "Not written: another file failed validation.");
+    }
+    return {
+      outcome: "rejected",
+      explanation: `${failed} of ${operations.length} file(s) failed validation; no files were written.`,
+      results: finalizeResults(),
+      fuzz: 0,
+      warnings: [],
+    };
+  }
   let fuzzTotal = 0;
   const warnings = new Set<string>();
 

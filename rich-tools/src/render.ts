@@ -223,6 +223,8 @@ type ShellContextLike = {
   cwd?: string;
   /** Presentation only: never creates or dispatches a tool call. */
   viaBash?: boolean;
+  /** Bridge executable name(s) shown instead of "apply_patch". */
+  title?: string;
 };
 
 function toolBackground(
@@ -590,7 +592,7 @@ export function renderApplyPatchCall(
   theme: ThemeLike,
   context?: ShellContextLike,
 ) {
-  let out = theme.fg("toolTitle", theme.bold("apply_patch"));
+  let out = theme.fg("toolTitle", theme.bold(context?.title ?? "apply_patch"));
   if (context?.viaBash) out += " " + theme.fg("muted", theme.italic?.("via bash") ?? "via bash");
   try {
     const oversized = oversizedPatchText(args);

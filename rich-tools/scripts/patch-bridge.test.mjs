@@ -10,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { PatchBridgeServer } from "../src/patch-bridge/server.ts";
 import { executePatchOperation } from "../src/patch-operation.ts";
 import { withMutationQueues } from "../src/apply.ts";
-import { parseRequest, MAX_PATCH_BYTES, MAX_FRAME_BYTES } from "../src/patch-bridge/protocol.mjs";
+import { parseRequest, MAX_PATCH_BYTES, MAX_FRAME_BYTES } from "../src/patch-bridge/protocol.ts";
 import { cleanBridgeEnvironment, registerPatchBridge } from "../src/patch-bridge/extension.ts";
 
 const exec = promisify(execFile);
@@ -261,7 +261,8 @@ test("bridge defaults on, honors explicit opt-out, and still requires the native
   assert.match(prompt(), /parent exit, and reload/);
   assert.match(prompt(), /do not dispatch arbitrary extensions/);
   assert.match(prompt(), /lost reply may follow a committed edit/);
-  assert.match(prompt(), /Prefer the native apply_patch tool for directly authored patches/);
+  assert.match(prompt(), /Prefer the native apply_patch tool for directly authored changes/);
+  assert.doesNotMatch(prompt(), /apply_edit/);
   trusted = false;
   assert.equal(prompt(), undefined);
   trusted = true; flags.set("no-patch-bridge", true);
@@ -272,6 +273,12 @@ test("bridge defaults on, honors explicit opt-out, and still requires the native
   assert.equal(prompt(), undefined);
   flags.set("patch-bridge", true); active = ["bash"];
   assert.equal(prompt(), undefined);
+  active = ["bash", "edit"];
+  assert.match(prompt(), /apply_edit executable for script-computed exact replacements/);
+  assert.doesNotMatch(prompt(), /apply_patch/);
+  assert.match(prompt(), /Prefer the native edit tool/);
+  active = ["bash", "edit", "apply_patch"];
+  assert.match(prompt(), /apply_patch and apply_edit return after formatting settles/);
 });
 
 test("bounded pending admission rejects extra clients while accepted work still drains", async (t) => {

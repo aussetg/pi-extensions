@@ -1,7 +1,7 @@
 import type {
   PatchOperationIdentity, PatchOperationReceipt, PatchOperationRecord, PatchOperationResult,
 } from "../patch-operation-contract.ts";
-import { boundedText } from "./protocol.mjs";
+import { boundedText } from "./protocol.ts";
 
 export const PATCH_RECORD_TYPE = "rich-tools:patch-operation-v1";
 export const MAX_RECEIPT_BYTES = 192 * 1024;
@@ -29,7 +29,8 @@ export function buildPatchReceipt(
       outcome: operation.mutation.outcome,
       explanation: operation.mutation.explanation && short(operation.mutation.explanation, 1024),
       results: operation.mutation.results.slice(0, 128).map(({ type, path, originalPath, status, output }) => ({
-        type, path: short(path, 512), status, ...(output ? { output: short(output, 256) } : {}),
+        // Edit failures carry multi-line planner messages; keep them readable.
+        type, path: short(path, 512), status, ...(output ? { output: short(output, 2048) } : {}),
         ...(originalPath !== undefined ? { originalPath: short(originalPath, 512) } : {}),
       })),
     },
@@ -88,7 +89,8 @@ function isObject(value: unknown): value is Record<string, any> {
 function identityValid(value: unknown): boolean {
   return isObject(value) && typeof value.operationId === "string" && typeof value.sessionGeneration === "string" &&
     typeof value.cwd === "string" && value.cwd.startsWith("/") && /^sha256:[a-f0-9]{64}$/.test(value.patchHash) &&
-    isObject(value.origin) && value.origin.kind === "bash" && typeof value.origin.toolCallId === "string";
+    isObject(value.origin) && value.origin.kind === "bash" && typeof value.origin.toolCallId === "string" &&
+    (value.kind === undefined || value.kind === "patch" || value.kind === "edit");
 }
 function resultsValid(value: unknown): boolean {
   return Array.isArray(value) && value.length <= 256 && value.every((entry) =>

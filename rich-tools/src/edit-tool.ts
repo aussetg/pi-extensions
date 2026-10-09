@@ -7,7 +7,8 @@ import { generateDiffString, planEdits, successText, type EditEntry } from "./ed
 import { detectLineEnding, normalizeLineEndings, restoreLineEndings, stripBom, toFsPath } from "./util.ts";
 
 // Exact-match edit tool. Owns Pi's `edit` so entries can replace every
-// occurrence and assert a count. Planning lives in edit-plan.ts.
+// occurrence and assert a count. Planning lives in edit-plan.ts, shared with
+// the apply_edit bridge executable.
 
 export { generateDiffString, planEdits, type EditEntry, type EditEntryOutcome, type EditPlan } from "./edit-plan.ts";
 

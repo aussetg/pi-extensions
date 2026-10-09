@@ -12,6 +12,8 @@ export interface ApplyPatchOperation {
    * - update_file: Update File hunks; @@ sections with +/-/space lines
    */
   diff?: string;
+  /** update_file only, instead of diff: exact replacements planned like the edit tool. */
+  edits?: import("./edit-plan.ts").EditEntry[];
   /** Optional move target, equivalent to the `*** Move to:` subheader. */
   move_path?: string;
 }

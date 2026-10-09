@@ -2,6 +2,46 @@
 
 Status: **stage 6 validated, including live post-reload checks; bridge now enabled by default in trusted projects with an active native patch tool**.
 
+## apply_edit: scripted exact replacements
+
+`bin/apply_edit.mjs` shares the client (`src/patch-bridge/client.mjs`), socket,
+admission, records and rendering with `apply_patch`. A request frame carries
+exactly one of `patch` or `edits`; `edits` is the submitted JSON text, so
+`patchHash` remains the SHA-256 of submitted bytes. Receipts and records add
+`kind: "edit"` (absent means `apply_patch`, so older records stay valid).
+
+- **Admission.** The invocation opens when either native tool is active. Each
+  request then checks its own tool: `edit` for `apply_edit`, `apply_patch`
+  for `apply_patch`, before admission, before execution and again inside the
+  file queues. Trust, capability, lifetime and bounds are unchanged; the JSON
+  text counts against the same 256 KiB / 2 MiB-per-invocation budgets.
+- **Validation.** The client and server both check the JSON shape strictly
+  (`parseEditFiles`); shape errors exit 2 before submission. Matching uses
+  `src/edit-plan.ts`, the same planner as the `edit` tool, against the file
+  read inside the queue window.
+- **Atomicity.** `executePatchOperation({ edits })` turns each file into an
+  `update_file` operation carrying `edits`, rejects duplicate files by
+  canonical queue key, and runs `applyOperations(..., atomic = true)`: any
+  preflight failure rejects every file before commit. Commit failures use the
+  existing rollback journal.
+
+Scenario coverage: `scripts/apply-edit.test.mjs` (shape, semantics, multi-file
+atomicity with unchanged content and mtime, aliases, CLI exit codes, tool
+gating, queued cancellation by parent exit, lost reply with request-ID
+deduplication, records and rendering, launcher cleanup on shutdown) and the
+`edit` scenario of `scripts/patch-bridge.integration.mjs` (installed Pi:
+nested cwd, formatter settlement before return, rejected multi-file request,
+`apply_patch` refused while only `edit` is active, records, rendering).
+Reload uses the shared server lifecycle already covered by the `reload` scenario.
+
+The shared protocol is `src/patch-bridge/protocol.ts`, not `.mjs`: Pi's
+`/reload` re-evaluates `.ts` modules through jiti, but a natively imported
+`.mjs` module stays cached for the life of the process. The first live
+`apply_edit` call ran a reloaded server against the old patch-only protocol
+and was refused (exit 2, nothing written). The client runs it with
+`/usr/bin/node`'s built-in type stripping (Node >= 22.18), so it keeps to
+erasable TypeScript syntax.
+
 ## Stage 6: acceptance validation
 
 Validated on CachyOS with installed Pi **0.85.1**, embedded Bun **1.3.14**,
