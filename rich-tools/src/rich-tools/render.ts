@@ -77,11 +77,16 @@ export function renderWriteCall(args: unknown, theme: ThemeLike, context?: Shell
 
 export function renderEditCall(args: unknown, theme: ThemeLike, context?: ShellContextLike): Component {
   const path = stringArg(args, "path") ?? "";
-  const edits = isRecord(args) && Array.isArray(args.edits) ? args.edits.length : 0;
+  const entries = isRecord(args) && Array.isArray(args.edits) ? args.edits : [];
+  const replaceAll = entries.filter((entry) => isRecord(entry) && entry.replaceAll === true).length;
 
   let out = theme.fg("toolTitle", theme.bold("edit"));
   if (path) out += " " + theme.fg("accent", shortenPathForDisplay(path));
-  if (edits > 1) out += " " + theme.fg("muted", `(${plural(edits, "replacement")})`);
+  const notes = [
+    entries.length > 1 ? plural(entries.length, "edit") : undefined,
+    replaceAll > 0 ? (entries.length > 1 ? `${replaceAll} replace all` : "replace all") : undefined,
+  ].filter(Boolean);
+  if (notes.length > 0) out += " " + theme.fg("muted", `(${notes.join(", ")})`);
   return new Text(out, 1, 1, toolBackground(theme, context));
 }
 
@@ -188,7 +193,14 @@ export function renderEditResult(
   if (options.isPartial) return renderText("Editing...", theme, { ...context, isPartial: true }, "pending");
 
   const output = textContent(result) ?? "";
-  if (isToolError(result, context)) return renderText(theme.fg("error", firstLine(output || "Edit failed")), theme, context);
+  if (isToolError(result, context)) {
+    // The first line of a multi-entry failure is only a header; the located details follow.
+    const display = collapseTextForDisplay(output || "Edit failed", options.expanded, false);
+    return renderTextParts(footerParts([
+      theme.fg("error", display.text),
+      display.collapsed ? collapseNotice(display.collapsed, theme, false) : undefined,
+    ]), theme, context);
+  }
 
   const path = stringArg(context?.args, "path") ?? "file";
   const diff = detailsDiff(result.details);

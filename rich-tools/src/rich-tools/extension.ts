@@ -3,7 +3,6 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import {
   createBashTool,
-  createEditToolDefinition,
   createReadToolDefinition,
   createWriteToolDefinition,
   type ExtensionAPI,
@@ -52,6 +51,7 @@ import {
 } from "./shell-full-output.ts";
 import { isRecord, type ShellContextLike, type ThemeLike, type ToolResultLike } from "./util.ts";
 import { registerPatchBridge } from "../patch-bridge/extension.ts";
+import { createEditToolDefinition } from "../edit-tool.ts";
 import { hasPatchChildren } from "../patch-bridge/records.ts";
 
 type RenderOptions = { expanded: boolean; isPartial: boolean };
@@ -137,7 +137,8 @@ function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
     },
   });
 
-  const edit = createEditToolDefinition(cwd) as DelegatingToolDefinition;
+  // Owned implementation (replaceAll, expectedCount, located failures); same details shape as Pi's.
+  const edit = createEditToolDefinition(cwd);
   pi.registerTool({
     ...edit,
     renderShell: "self",

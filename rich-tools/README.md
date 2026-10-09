@@ -70,7 +70,13 @@ One Pi extension for rich model-facing tools and richer built-in tool rendering:
   replay so existing sessions remain resumable.
 - Historical `read` results retain their Pierre line-numbered code view with tree-sitter/TextMate highlighting.
 - `write`: Pierre create/update diff preview.
-- `edit`: Pierre diff preview from the built-in numbered diff.
+- `edit`: owned exact-replacement implementation (`src/edit-tool.ts`). Entries accept
+  `replaceAll` (every non-overlapping occurrence) and `expectedCount` (required occurrence
+  count). Matching stays literal against the original file and all-or-nothing. Failures name
+  lines: ambiguous matches list occurrences, misses list close candidates (indentation- or
+  whitespace-insensitive hints only), overlaps name both entries. Success lists replacement
+  lines per entry. `details` keeps Pi's numbered `diff`, `patch` and `firstChangedLine`, so the
+  Pierre preview and `code-feedback` hooks work unchanged.
 - `write` / `edit` / `apply_patch`: renders `code-feedback` directly on the settled edit surface beneath the preview.
 - `bash`: uses provenance-aware shell analysis to render exact supported file and environment reads, lists, path-stream filters, searches, source ranges, result limits, literal printed section headings, narrow directory-qualified `wc` and `ls` wildcard operands, and nested `&&` / `||` exit-status branches as `Exploring` / `Explored`; `cd` and `pwd` only provide path context and do not add tree rows.
 - `bash`: visually coalesces adjacent exploratory bash calls into one UI block, including resumed session history, without changing stored tool history or model context.
