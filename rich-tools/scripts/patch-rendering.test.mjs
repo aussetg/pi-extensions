@@ -304,6 +304,20 @@ test("concurrent live progress keeps completed receipts and shell output", () =>
   assert.equal((lines.match(/apply_patch via bash/g) ?? []).length, 1);
 });
 
+test("live progress sits between blank rows", () => {
+  const running = [{ operationId: "op", cwd: "/tmp", progress: "Running; 1 declared file snapshotted." }];
+  for (const receipts of [[], [receipt()]]) {
+    const details = { piPatchBridge: { version: 1, hasOperations: true, receipts, running } };
+    const lines = renderPatchChildren(details, false, theme, { isPartial: true }).render(100)
+      .map((line) => stripVTControlCharacters(line).trim());
+    const at = lines.findIndex((line) => line.includes("snapshotted"));
+    assert.equal(lines[at - 1], "", lines.join("\n"));
+    assert.notEqual(lines[at - 2], "", lines.join("\n"));
+    assert.equal(lines.at(-1), "", lines.join("\n"));
+    assert.equal(at, lines.length - 2);
+  }
+});
+
 test("patch operations prevent exploratory coalescing and output suppression on live and restored calls", async () => {
   clearBashCoalescingState();
   startBashCoalescingRun();

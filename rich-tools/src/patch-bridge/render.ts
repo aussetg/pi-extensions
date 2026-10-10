@@ -248,12 +248,18 @@ function patchView(
     render(width) {
       // Native diff folding remains responsible for compact/expanded rendering.
       // Do not impose an extra per-receipt crop that can hide errors or feedback.
+      // The block above already ends on a blank row; progress and audits each
+      // drop their top padding when something padded precedes them.
+      const progressLines = progress.length
+        ? new Text(theme.fg("warning", progress.join("\n")), 1, 1, background).render(width).slice(1) : [];
+      const auditLines = expanded && audits.length ? new Text(theme.fg("dim",
+        `Saved per-operation before → final evidence\n${audits.join("\n")}`), 1, 1, background).render(width)
+        .slice(progressLines.length ? 1 : 0) : [];
       return [
         ...header.render(width),
         ...(body?.render(width) ?? []),
-        ...(progress.length ? new Text(theme.fg("warning", progress.join("\n")), 1, 0, background).render(width) : []),
-        ...(expanded && audits.length ? new Text(theme.fg("dim",
-          `Saved per-operation before → final evidence\n${audits.join("\n")}`), 1, 1, background).render(width) : []),
+        ...progressLines,
+        ...auditLines,
       ].map((line) => truncateToWidth(line, Math.max(1, width), ""));
     },
     invalidate() { header.invalidate(); body?.invalidate(); },
