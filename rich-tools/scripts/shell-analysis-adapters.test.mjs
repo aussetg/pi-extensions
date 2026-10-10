@@ -192,6 +192,33 @@ test("literal printf headings become exact section events and bare echo is ignor
   }
 });
 
+test("echo separators are neutral, literal echo text is a heading, and options fail closed", () => {
+  const separated = analyzeShellCommand(
+    "sed -n 1,2p a; echo ----; sed -n 5,6p a; echo; printf '%s\\n' '===='; echo -- x",
+    options,
+  );
+  assert.equal(separated.completeness, "complete");
+  assert.deepEqual(
+    separated.events.map((event) => [event.kind, event.observedRanges ?? event.text]),
+    [["read", [[1, 2], [5, 6]]], ["print", "-- x\n"]],
+  );
+
+  assert.deepEqual(
+    analyzeShellCommand("echo '== world.rs =='", options).events.map((event) => event.text),
+    ["== world.rs ==\n"],
+  );
+
+  for (const command of [
+    "echo -n heading",
+    "echo -neE heading",
+    "echo 'a\\tb'",
+    "echo \"$x\"",
+    "echo heading | cat",
+  ]) {
+    assert.equal(analyzeShellCommand(command, options).completeness, "unknown", command);
+  }
+});
+
 test("bare pwd is neutral while unsupported pwd forms fail closed", () => {
   assert.deepEqual(
     analyzeShellCommand("pwd", options),

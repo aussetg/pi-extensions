@@ -138,7 +138,7 @@ export function applyShellAssignment(
   return {
     ok: true,
     value: {
-      cwd: state.cwd,
+      ...state,
       variables: {
         ...state.variables,
         [assignment.name]: value,
@@ -345,6 +345,7 @@ export function resolveLiteralCd(
     ok: true,
     target: cwd,
     state: {
+      ...state,
       cwd,
       variables: {
         ...state.variables,

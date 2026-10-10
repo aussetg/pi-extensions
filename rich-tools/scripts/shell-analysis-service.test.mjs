@@ -15,6 +15,7 @@ import {
   shellAnalysisEnvironmentsMatch,
   shellAnalysisServiceStats,
 } from "../src/shell-analysis/service.ts";
+import { shellEventCwd } from "../src/shell-analysis/normalize.ts";
 
 test("prepared analyses are reused only across semantically equivalent environments", () => {
   assert.equal(
@@ -107,6 +108,35 @@ test("shell analysis worker preserves symbolic ls scopes and cached certainty", 
   });
   assert.deepEqual(await requestShellAnalysis(command), analysis);
   assert.equal(shellAnalysisServiceStats().workerJobs, 1);
+});
+
+test("shell analysis worker results keep the cwd of every event", async (t) => {
+  resetShellAnalysisServiceForTests();
+  t.after(resetShellAnalysisServiceForTests);
+
+  const analysis = await requestShellAnalysis(
+    "cat a; cd sub && cat b; cat c",
+    { cwd: "/workspace", env: { HOME: "/home/test" } },
+  );
+  assert.equal(shellAnalysisServiceStats().workerJobs, 1);
+  assert.deepEqual(
+    analysis.events.map((event) => [event.path, shellEventCwd(event), event.assumes]),
+    [
+      ["a", "/workspace", undefined],
+      ["b", "/workspace/sub", undefined],
+      ["c", "/workspace/sub", ["cd sub"]],
+    ],
+  );
+  const flowEvents = [];
+  const visit = (nodes) => {
+    for (const node of nodes) {
+      if (node.kind === "action") flowEvents.push(node.event);
+      else visit([...node.left, ...node.right]);
+    }
+  };
+  visit(analysis.controlFlow);
+  assert.ok(flowEvents.length > 0);
+  assert.ok(flowEvents.every((event) => shellEventCwd(event) !== undefined));
 });
 
 test("shell analysis worker failure resolves conservatively", async (t) => {

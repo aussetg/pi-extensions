@@ -10,12 +10,17 @@ import type {
   SearchDescription,
   SearchEvent,
   SearchScope,
+  ShellAnalysis,
   ShellControlFlowNode,
   ShellEvent,
   ShellExecution,
   ShellPath,
+  ShellState,
   StreamLineSelection,
 } from "./types.ts";
+
+/** Where an event ran: its cwd and the `cd` commands that cwd assumes. */
+export type ShellEventOrigin = Pick<ShellState, "cwd" | "cdAssumptions">;
 
 const eventCwd = new WeakMap<object, string>();
 
@@ -29,7 +34,7 @@ const eventCwd = new WeakMap<object, string>();
 export function shellEventsFromStream(
   stream: AbstractShellStream,
   execution: ShellExecution,
-  cwd?: string,
+  origin?: ShellEventOrigin,
 ): ShellEvent[] {
   let events: ShellEvent[];
   switch (stream.type) {
@@ -88,19 +93,66 @@ export function shellEventsFromStream(
       return [];
   }
 
-  return rememberShellEventCwd(events, cwd);
+  return rememberShellEventOrigin(events, origin);
 }
 
 /**
  * Retain the cwd used to interpret relative paths without adding private
- * fields to the serializable event IR.
+ * fields to the serializable event IR, and record which unconfirmed `cd`
+ * commands those relative paths depend on.
  */
-export function rememberShellEventCwd(
+export function rememberShellEventOrigin(
   events: ShellEvent[],
-  cwd: string | undefined,
+  origin: ShellEventOrigin | undefined,
 ): ShellEvent[] {
-  if (cwd === undefined) return events;
-  for (const event of events) eventCwd.set(event, cwd);
+  if (origin === undefined) return events;
+  const assumes = [...new Set((origin.cdAssumptions ?? []).map((item) => item.command))];
+  for (const event of events) {
+    eventCwd.set(event, origin.cwd);
+    if (
+      assumes.length > 0 &&
+      (event.kind === "read" || event.kind === "search" || event.kind === "list") &&
+      event.assumes === undefined &&
+      !eventPaths(event).every(isAbsoluteShellPath)
+    ) {
+      event.assumes = assumes;
+    }
+  }
+  return events;
+}
+
+/**
+ * The cwd side table does not survive the analysis worker's IPC. Export it
+ * in a stable event order so the receiving side can restore it.
+ */
+export function shellAnalysisEventCwds(analysis: ShellAnalysis): Array<string | null> {
+  return analysisEvents(analysis).map((event) => eventCwd.get(event) ?? null);
+}
+
+export function restoreShellAnalysisEventCwds(
+  analysis: ShellAnalysis,
+  cwds: unknown,
+): void {
+  if (!Array.isArray(cwds)) return;
+  analysisEvents(analysis).forEach((event, index) => {
+    const cwd = cwds[index];
+    if (typeof cwd === "string") eventCwd.set(event, cwd);
+  });
+}
+
+function analysisEvents(analysis: ShellAnalysis): ShellEvent[] {
+  const events = [...analysis.events];
+  const visit = (nodes: ShellControlFlowNode[]) => {
+    for (const node of nodes) {
+      if (node.kind === "action") {
+        events.push(node.event);
+      } else {
+        visit(node.left);
+        visit(node.right);
+      }
+    }
+  };
+  if (analysis.controlFlow) visit(analysis.controlFlow);
   return events;
 }
 
@@ -148,6 +200,21 @@ export function normalizeShellEvents(events: ShellEvent[]): ShellEvent[] {
   }
 
   return normalized;
+}
+
+/**
+ * Normalize events from a call known to have run every action, such as a
+ * successful pure `&&` chain. Conditional markers then carry no information
+ * and would only keep reads of one file apart.
+ */
+export function normalizeExecutedShellEvents(events: ShellEvent[]): ShellEvent[] {
+  return normalizeShellEvents(events.map((event) => {
+    if (event.execution === "always") return event;
+    const executed = { ...event, execution: "always" as const };
+    const cwd = eventCwd.get(event);
+    if (cwd !== undefined) eventCwd.set(executed, cwd);
+    return executed;
+  }));
 }
 
 /**
@@ -338,12 +405,26 @@ function mergeEvents(left: ShellEvent, right: ShellEvent): ShellEvent {
 
 function readsCanMerge(left: ReadEvent, right: ReadEvent): boolean {
   return (
-    sameShellPath(left.path, right.path) &&
+    sameValue(left.assumes, right.assumes) &&
     (left.role ?? "content") === (right.role ?? "content") &&
     left.execution === right.execution &&
     left.outputMapping === right.outputMapping &&
-    eventOriginsAreCompatible(left, right)
+    (
+      sameResolvedPath(left, right) ||
+      (sameShellPath(left.path, right.path) && eventOriginsAreCompatible(left, right))
+    )
   );
+}
+
+/** `f` after `cd sub` and `sub/f` name the same file. */
+function sameResolvedPath(left: ReadEvent, right: ReadEvent): boolean {
+  const leftCwd = eventCwd.get(left);
+  const rightCwd = eventCwd.get(right);
+  return typeof left.path === "string" &&
+    typeof right.path === "string" &&
+    leftCwd !== undefined &&
+    rightCwd !== undefined &&
+    path.resolve(leftCwd, left.path) === path.resolve(rightCwd, right.path);
 }
 
 function searchesCanMerge(left: SearchEvent, right: SearchEvent): boolean {
@@ -501,6 +582,7 @@ function eventOriginsAreCompatible(
   left: ReadEvent | SearchEvent | ListEvent,
   right: ReadEvent | SearchEvent | ListEvent,
 ): boolean {
+  if (!sameValue(left.assumes, right.assumes)) return false;
   const leftCwd = eventCwd.get(left);
   const rightCwd = eventCwd.get(right);
   if (leftCwd === rightCwd) return true;
@@ -520,7 +602,8 @@ function eventPaths(event: ReadEvent | SearchEvent | ListEvent): ShellPath[] {
 }
 
 function isAbsoluteShellPath(value: ShellPath): boolean {
-  return typeof value === "string" && path.isAbsolute(value);
+  return typeof value === "string" &&
+    (path.isAbsolute(value) || value === "~" || value.startsWith("~/"));
 }
 
 function sameValue(left: unknown, right: unknown): boolean {

@@ -28,7 +28,7 @@ import type {
 import {
   normalizeLineRanges,
   observedLineRangesFromSelection,
-  rememberShellEventCwd,
+  rememberShellEventOrigin,
   shellEventsFromStream,
 } from "./normalize.ts";
 import {
@@ -232,18 +232,44 @@ export function adaptShellCommand(
 }
 
 /**
- * A bare echo is commonly used only to put whitespace between two reads.
- * Ignore that visual spacer, but reject argument-bearing forms because Bash's
- * echo option and escape behavior is environment-dependent.
+ * Agents use echo for blank lines, separators, and plain headings between
+ * reads. Bash's builtin echo takes only leading `-[neE]+` words as options and
+ * expands backslashes only under `xpg_echo`, which this static view cannot
+ * see; every other literal word is printed as is.
  */
 function adaptEcho(
   input: CommandAdapterInput,
   argv: string[],
 ): CommandAdapterResult {
-  if (input.pipelineStage || argv.length !== 1) {
+  const args = argv.slice(1);
+  if (
+    input.pipelineStage ||
+    /^-[neE]+$/.test(args[0] ?? "") ||
+    args.some((arg) => arg.includes("\\"))
+  ) {
     return unknownResult(input, "ambiguous_semantics");
   }
-  return result(EMPTY_STREAM, [], "complete", "read_only");
+  return printedText(input, `${args.join(" ")}\n`);
+}
+
+/**
+ * Whitespace and punctuation-only lines (`----`, `====`, `###`) only space
+ * out the real output. They are neutral for the summary and never become
+ * section headings.
+ */
+function printedText(
+  input: CommandAdapterInput,
+  text: string,
+): CommandAdapterResult {
+  if (/^[\s\p{P}\p{S}]*$/u.test(text)) {
+    return result(EMPTY_STREAM, [], "complete", "read_only");
+  }
+  return result(EMPTY_STREAM, [{
+    kind: "print",
+    text,
+    execution: input.execution,
+    certainty: "exact",
+  }], "complete", "read_only");
 }
 
 /**
@@ -267,19 +293,10 @@ function adaptPrintf(
 
   const text = decodeLiteralPrintfFormat(args[0]!, args[1]);
   if (text === undefined) return unknownResult(input, "ambiguous_semantics");
-  if (text.trim().length === 0) {
-    return result(EMPTY_STREAM, [], "complete", "read_only");
-  }
-  if (!text.endsWith("\n")) {
+  if (text.trim().length > 0 && !text.endsWith("\n")) {
     return unknownResult(input, "ambiguous_semantics");
   }
-
-  return result(EMPTY_STREAM, [{
-    kind: "print",
-    text,
-    execution: input.execution,
-    certainty: "exact",
-  }], "complete", "read_only");
+  return printedText(input, text);
 }
 
 function decodeLiteralPrintfFormat(
@@ -377,13 +394,13 @@ function finishPreparedCommand(
   adapted: CommandAdapterResult,
 ): CommandAdapterResult {
   const redirectedEvents = prepared.redirectsStdout
-    ? shellEventsFromStream(adapted.stdout, input.execution, input.state.cwd)
+    ? shellEventsFromStream(adapted.stdout, input.execution, input.state)
     : [];
   return {
     stdout: prepared.redirectsStdout ? EMPTY_STREAM : adapted.stdout,
-    events: rememberShellEventCwd(
+    events: rememberShellEventOrigin(
       [...adapted.events, ...redirectedEvents],
-      input.state.cwd,
+      input.state,
     ),
     completeness: combineCompleteness(prepared.completeness, adapted.completeness),
     effects: combineEffects(prepared.effects, adapted.effects),

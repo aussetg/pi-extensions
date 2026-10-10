@@ -6,6 +6,7 @@ import {
   conservativeShellAnalysis,
   resolveShellAnalysisLimits,
 } from "./analyze.ts";
+import { restoreShellAnalysisEventCwds } from "./normalize.ts";
 import type {
   ShellAnalysis,
   ShellAnalysisLimits,
@@ -35,6 +36,8 @@ type WorkerJob = {
 type WorkerResponse = {
   id?: number;
   analyses?: ShellAnalysis[];
+  /** Per-analysis event cwds; the cwd side table does not survive IPC. */
+  eventCwds?: unknown[];
   error?: string;
 };
 
@@ -367,6 +370,9 @@ function getWorkerClient(): WorkerClient {
     if (response.error || response.analyses?.length !== pending.jobs.length) {
       resolveTransportFallback(pending);
     } else {
+      response.analyses.forEach((analysis, index) =>
+        restoreShellAnalysisEventCwds(analysis, response.eventCwds?.[index])
+      );
       pending.resolve({ analyses: response.analyses, cacheable: true });
     }
     maybeUnrefWorker(client);

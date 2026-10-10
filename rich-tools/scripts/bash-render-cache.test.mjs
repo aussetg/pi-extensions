@@ -24,6 +24,7 @@ const {
   rememberToolExecutionEnd,
   rememberToolExecutionStart,
   renderBashCall,
+  rememberBashCdOutcome,
   renderBashResult,
   restoreBashCoalescingGroupsFromMessages,
   startBashCoalescingRun,
@@ -466,6 +467,185 @@ test("coalesced Bash exploration merges compatible source ranges", () => {
 
   endBashCoalescingRun();
   clearBashCoalescingState();
+});
+
+test("successful final && chains merge reads across operands and calls", () => {
+  clearBashCoalescingState();
+
+  const single = plainAnsi(renderBashCall(
+    {
+      command: [
+        "cat Cargo.toml 2>/dev/null; cat package.json | head -40; cd crates/core",
+        "cat examples/army.rs",
+        "sed -n 1,60p examples/bench.rs",
+        "sed -n 110,175p examples/bench.rs",
+        "sed -n 280,320p examples/bench.rs",
+      ].join(" && "),
+    },
+    theme,
+    callContext({ cwd: "/workspace", isPartial: false, toolCallId: "bash-and-chain-merge" }),
+  ).render(160).join("\n"));
+  assert.match(single, /Read crates\/core\/examples\/bench\.rs:1–60,110–175,280–320/);
+  assert.equal((single.match(/bench\.rs/g) ?? []).length, 1);
+  assert.doesNotMatch(single, /On successful exit/);
+
+  const trailing = plainAnsi(renderBashCall(
+    { command: "cd sub && sed -n 1,2p f; sed -n 5,6p f" },
+    theme,
+    callContext({ cwd: "/workspace", isPartial: false, toolCallId: "bash-and-chain-trailing" }),
+  ).render(160).join("\n"));
+  assert.match(trailing, /On successful exit of `cd sub`/);
+
+  startBashCoalescingRun();
+  for (const [toolCallId, command] of [
+    ["bash-and-chain-first", "cd sub && sed -n 1,10p f"],
+    ["bash-and-chain-second", "cd sub && sed -n 11,20p f"],
+    ["bash-and-chain-third", "sed -n 30,40p sub/f"],
+  ]) {
+    rememberToolExecutionStart("bash", toolCallId, { command });
+    rememberToolExecutionEnd("bash", toolCallId, false);
+  }
+  const coalesced = plainAnsi(renderBashCall(
+    { command: "cd sub && sed -n 1,10p f" },
+    theme,
+    callContext({ cwd: "/workspace", isPartial: false, toolCallId: "bash-and-chain-first" }),
+  ).render(160).join("\n"));
+  assert.match(coalesced, /Read sub\/f:1–20,30–40/);
+  assert.equal((coalesced.match(/Read sub\/f/g) ?? []).length, 1);
+
+  endBashCoalescingRun();
+  clearBashCoalescingState();
+});
+
+test("paths after an unconfirmed cd carry a note until the output confirms it", () => {
+  clearBashCoalescingState();
+  const command = "cd core && cat a.rs; sed -n 1,5p b.rs";
+  const render = (toolCallId, overrides = {}) => plainAnsi(renderBashCall(
+    { command },
+    theme,
+    callContext({ cwd: "/workspace", isPartial: false, toolCallId, ...overrides }),
+  ).render(120).join("\n"));
+  const note = /paths after `cd core` may be wrong if it failed/;
+
+  assert.doesNotMatch(render("bash-cd-running", { isPartial: true }), note);
+  assert.match(render("bash-cd-unchecked"), note);
+
+  rememberBashCdOutcome("bash-cd-clean", "fn main() {}\n", { exitCode: 0 });
+  const clean = render("bash-cd-clean");
+  assert.doesNotMatch(clean, note);
+  assert.match(clean, /Read core\/b\.rs:1–5/);
+
+  const failedOutput = "bash: ligne 1 : cd: core: Aucun fichier ou dossier de ce nom\n";
+  rememberBashCdOutcome("bash-cd-failed", failedOutput, { exitCode: 0 });
+  const failed = render("bash-cd-failed");
+  assert.doesNotMatch(failed, note);
+  assert.match(failed, /`cd core` failed: paths after it are wrong/);
+  const failedResult = renderBashResult(
+    { content: [{ type: "text", text: failedOutput }], details: { exitCode: 0 } },
+    { expanded: false, isPartial: false },
+    theme,
+    callContext({ args: { command }, cwd: "/workspace", isPartial: false, toolCallId: "bash-cd-failed" }),
+  );
+  assert.match(plainAnsi(failedResult.render(120).join("\n")), /cd: core: Aucun fichier/);
+
+  rememberBashCdOutcome("bash-cd-clean-result", "fn main() {}\n", { exitCode: 0 });
+  assert.deepEqual(renderBashResult(
+    { content: [{ type: "text", text: "fn main() {}\n" }], details: { exitCode: 0 } },
+    { expanded: false, isPartial: false },
+    theme,
+    callContext({ args: { command }, cwd: "/workspace", isPartial: false, toolCallId: "bash-cd-clean-result" }),
+  ).render(120), []);
+
+  rememberBashCdOutcome("bash-cd-truncated", "tail\n", {
+    truncation: { truncated: true },
+    fullOutputPath: "/tmp/bash-output",
+  });
+  assert.match(render("bash-cd-truncated"), note);
+
+  rememberBashCdOutcome("bash-cd-binary", "[Binary output omitted: 80 decoded chars]\n", {});
+  assert.match(render("bash-cd-binary"), note);
+});
+
+test("restored sessions recheck cd outcomes from tool results", () => {
+  clearBashCoalescingState();
+  const call = (id) => ({
+    role: "assistant",
+    content: [{ type: "toolCall", id, name: "bash", arguments: { command: "cd core; cat a" } }],
+  });
+  restoreBashCoalescingGroupsFromMessages([
+    call("bash-restored-cd-clean"),
+    {
+      role: "toolResult",
+      toolCallId: "bash-restored-cd-clean",
+      toolName: "bash",
+      content: [{ type: "text", text: "contents" }],
+      details: { exitCode: 0 },
+    },
+    { role: "user", content: "next" },
+    call("bash-restored-cd-failed"),
+    {
+      role: "toolResult",
+      toolCallId: "bash-restored-cd-failed",
+      toolName: "bash",
+      content: [{ type: "text", text: "bash: line 1: cd: core: No such file or directory\ncontents" }],
+      details: { exitCode: 0 },
+    },
+  ], "/workspace");
+
+  const render = (toolCallId) => plainAnsi(renderBashCall(
+    { command: "cd core; cat a" },
+    theme,
+    callContext({ cwd: "/workspace", isPartial: false, toolCallId }),
+  ).render(120).join("\n"));
+  assert.doesNotMatch(render("bash-restored-cd-clean"), /may be wrong/);
+  assert.match(render("bash-restored-cd-failed"), /`cd core` failed: paths after it are wrong/);
+  clearBashCoalescingState();
+});
+
+test("a call whose cd failed leaves its exploration group", () => {
+  clearBashCoalescingState();
+  startBashCoalescingRun();
+  // Parallel calls: all three are grouped before any result arrives.
+  const calls = [
+    ["bash-cd-group-first", "sed -n 1,5p README.md"],
+    ["bash-cd-group-failed", "cd core; sed -n 1,5p a"],
+    ["bash-cd-group-after", "sed -n 6,9p README.md"],
+  ];
+  for (const [toolCallId, command] of calls) {
+    rememberToolExecutionStart("bash", toolCallId, { command });
+  }
+  rememberBashCdOutcome("bash-cd-group-first", "readme\n", {});
+  rememberToolExecutionEnd("bash", "bash-cd-group-first", false);
+  rememberBashCdOutcome("bash-cd-group-failed", "bash: line 1: cd: core: No such file or directory\n", {});
+  rememberToolExecutionEnd("bash", "bash-cd-group-failed", false);
+  rememberBashCdOutcome("bash-cd-group-after", "readme\n", {});
+  rememberToolExecutionEnd("bash", "bash-cd-group-after", false);
+
+  const render = (toolCallId, command) => plainAnsi(renderBashCall(
+    { command },
+    theme,
+    callContext({ cwd: "/workspace", isPartial: false, toolCallId }),
+  ).render(120).join("\n"));
+  const leader = render(...calls[0]);
+  assert.match(leader, /Read README\.md:1–5 *$/m);
+  assert.doesNotMatch(leader, /core|6–9/);
+  const failed = render(...calls[1]);
+  assert.match(failed, /Read core\/a:1–5[\s\S]*`cd core` failed: paths after it are wrong/);
+  assert.match(render(...calls[2]), /Read README\.md:6–9/);
+
+  endBashCoalescingRun();
+  clearBashCoalescingState();
+});
+
+test("reads after an unconfirmed cd never merge with confirmed reads", () => {
+  clearBashCoalescingState();
+  const rendered = plainAnsi(renderBashCall(
+    { command: "sed -n 1,5p sub/f; cd sub; sed -n 6,9p f" },
+    theme,
+    callContext({ cwd: "/workspace", isPartial: false, toolCallId: "bash-cd-no-merge" }),
+  ).render(120).join("\n"));
+  assert.match(rendered, /Read sub\/f:1–5[\s\S]*Read sub\/f:6–9/);
+  assert.match(rendered, /paths after `cd sub` may be wrong if it failed/);
 });
 
 test("Bash exploration resolves relative paths from analyzed cd state", () => {

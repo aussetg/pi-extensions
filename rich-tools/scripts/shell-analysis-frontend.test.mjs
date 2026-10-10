@@ -294,3 +294,77 @@ function projectFailure(result) {
   assert.equal(result.ok, false);
   return { reason: result.reason, detail: result.detail };
 }
+
+test("strict shell frontend binds trailing redirections to the last command", () => {
+  for (const [command, kind, rightSource] of [
+    ["cd /ab && cat x 2>/dev/null", "and_or", "cat x 2>/dev/null"],
+    ["cat a && cat x >out 2>&1", "and_or", "cat x >out 2>&1"],
+    ["cat a && ! cat x 2>/dev/null", "and_or", "! cat x 2>/dev/null"],
+  ]) {
+    const root = success(command).body[0];
+    assert.equal(root.kind, kind, command);
+    assert.equal(root.left.kind, "command", command);
+    assert.equal(root.right.source, rightSource, command);
+  }
+
+  const doubled = success("cat a && cat x >out 2>&1").body[0].right;
+  assert.equal(doubled.kind, "redirected");
+  assert.deepEqual(doubled.redirections.map((item) => item.source), [">out", "2>&1"]);
+
+  const pipeline = success("cat a | cat x 2>/dev/null").body[0];
+  assert.equal(pipeline.kind, "pipeline");
+  assert.deepEqual(pipeline.stages.map((stage) => stage.kind), ["command", "redirected"]);
+
+  // Braces are real grouping: the redirection stays on the group.
+  const group = success("{ cat a && cat b; } 2>/dev/null").body[0];
+  assert.equal(group.kind, "redirected");
+  assert.equal(group.body.kind, "group");
+
+  const analysis = analyzeShellCommand("cd sub && cat x 2>/dev/null", {
+    cwd: "/workspace",
+    env: { HOME: "/home/test" },
+  });
+  assert.equal(analysis.completeness, "complete");
+  assert.equal(analysis.effects, "read_only");
+});
+
+test("success proves every action ran only for a final pure && chain", () => {
+  const options = { cwd: "/workspace", env: { HOME: "/home/test" } };
+  for (const [command, expected] of [
+    ["cat a && cat b", true],
+    ["cat a; cd x && cat b && cat c 2>/dev/null", true],
+    ["cat a | head && cat b", true],
+    ["{ cat a && cat b; } && cat c", true],
+    ["cd x && cat a; cat b", undefined],
+    ["cat a && cat b; true", undefined],
+    ["cat a || cat b", undefined],
+    ["! { cat a && cat b; }", undefined],
+  ]) {
+    assert.equal(analyzeShellCommand(command, options).successRunsAll, expected, command);
+  }
+});
+
+test("relative paths record the cd commands they assume succeeded", () => {
+  const options = { cwd: "/w", env: { HOME: "/h" } };
+  const project = (command) => {
+    const analysis = analyzeShellCommand(command, options);
+    return {
+      completeness: analysis.completeness,
+      reads: analysis.events.map((event) => [event.path, event.assumes ?? []]),
+    };
+  };
+
+  assert.deepEqual(project("cd x; cat f").reads, [["f", ["cd x"]]]);
+  assert.deepEqual(project("cd x && cat f").reads, [["f", []]]);
+  assert.deepEqual(project("cd x && cat a; cat b").reads, [["a", []], ["b", ["cd x"]]]);
+  assert.deepEqual(project("{ cd x && cat a; } && cat b").reads, [["a", []], ["b", []]]);
+  assert.deepEqual(project("cd x; cd y && cat f").reads, [["f", ["cd x"]]]);
+  assert.deepEqual(project("(cd x && cat a); cat b").reads, [["a", []], ["b", []]]);
+  assert.deepEqual(project("cd x; cat /abs; cat ~/r").reads, [["/abs", []], ["/h/r", []]]);
+
+  // These branches run after a failure, possibly of the cd itself.
+  assert.deepEqual(project("cd x || cat f").reads, [["f", ["cd x"]]]);
+  assert.deepEqual(project("! cd x && cat f").reads, [["f", ["cd x"]]]);
+  assert.deepEqual(project("cd x && cat a || cat b").reads, [["a", []], ["b", ["cd x"]]]);
+  assert.equal(project("cd x && cat a || true").completeness, "complete");
+});

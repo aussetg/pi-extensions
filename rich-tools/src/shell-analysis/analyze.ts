@@ -166,7 +166,11 @@ type Interpretation = {
   controlFlow?: ShellControlFlowNode[];
   completeness: ShellCompleteness;
   effects: ShellEffects;
+  /** `cd` assumptions that exit status 0 of this statement confirms. */
+  confirms?: number[];
 };
+
+let nextCdAssumptionId = 0;
 
 type TreeSitterNode = {
   type: string;
@@ -369,9 +373,64 @@ export function analyzeShellCommand(
     completeness: interpreted.completeness,
     effects: interpreted.effects,
     ...(controlFlow.some(controlFlowContainsBranch)
-      ? { controlFlow }
+      ? {
+        controlFlow,
+        ...(sequenceSuccessRunsAll(parsed.script.body)
+          ? { successRunsAll: true as const }
+          : {}),
+      }
       : {}),
   };
+}
+
+/**
+ * A sequence's status is its last statement's status, so only that
+ * statement may contain `&&`: in `a && b; c`, success of `c` says nothing
+ * about `b`. This works on syntax because statements without events
+ * (`a && b; true`) still decide the status.
+ */
+function sequenceSuccessRunsAll(body: ShellStatementSyntax[]): boolean {
+  const last = body.at(-1);
+  return last !== undefined &&
+    body.slice(0, -1).every(isUnconditional) &&
+    successRunsAll(last);
+}
+
+function successRunsAll(statement: ShellStatementSyntax): boolean {
+  switch (statement.kind) {
+    case "and_or":
+      return statement.operator === "&&" &&
+        successRunsAll(statement.left) &&
+        successRunsAll(statement.right);
+    case "redirected":
+      return statement.body === undefined || successRunsAll(statement.body);
+    case "group":
+    case "subshell":
+      return sequenceSuccessRunsAll(statement.body);
+    default:
+      // Pipeline stages all run whatever their status; `! (a && b)`
+      // succeeds exactly when the chain stopped early.
+      return isUnconditional(statement);
+  }
+}
+
+function isUnconditional(statement: ShellStatementSyntax): boolean {
+  switch (statement.kind) {
+    case "assignment":
+    case "command":
+      return true;
+    case "and_or":
+      return false;
+    case "pipeline":
+      return statement.stages.every(isUnconditional);
+    case "group":
+    case "subshell":
+      return statement.body.every(isUnconditional);
+    case "redirected":
+      return statement.body === undefined || isUnconditional(statement.body);
+    case "negated":
+      return isUnconditional(statement.body);
+  }
 }
 
 function cachedShellScript(
@@ -445,6 +504,7 @@ function interpretSequence(
   const controlFlow: ShellControlFlowNode[] = [];
   let completeness: ShellCompleteness = "complete";
   let effects: ShellEffects = "read_only";
+  let confirms: number[] | undefined;
 
   for (const statement of statements) {
     const interpreted = interpretStatement(
@@ -454,10 +514,11 @@ function interpretSequence(
       budget,
     );
     state = interpreted.state;
+    confirms = interpreted.confirms;
     const streamEvents = shellEventsFromStream(
       interpreted.stdout,
       interpreted.streamExecution,
-      interpreted.state.cwd,
+      interpreted.state,
     );
     const statementEvents = [...interpreted.events, ...streamEvents];
     events.push(...statementEvents);
@@ -481,6 +542,7 @@ function interpretSequence(
     controlFlow,
     completeness,
     effects,
+    confirms,
   };
 }
 
@@ -508,12 +570,16 @@ function interpretStatement(
         execution,
         budget,
       );
-      return { ...interpreted, state };
+      return { ...interpreted, state, confirms: undefined };
     }
     case "redirected":
       return interpretRedirected(statement, state, execution, budget);
     case "negated":
-      return interpretStatement(statement.body, state, execution, budget);
+      // `!` inverts the status, so success no longer confirms a `cd`.
+      return {
+        ...interpretStatement(statement.body, state, execution, budget),
+        confirms: undefined,
+      };
   }
 }
 
@@ -598,13 +664,30 @@ function interpretCommand(
         resolved.reason,
       );
     }
+    if (execution !== "always") {
+      return {
+        state,
+        stdout: { type: "empty" },
+        streamExecution: execution,
+        events: [],
+        completeness: "partial",
+        effects: "read_only",
+      };
+    }
+    // `cd` can fail. Later relative paths assume it did not until an `&&`
+    // makes their execution depend on its success.
+    const assumption = { id: nextCdAssumptionId++, command: command.source };
     return {
-      state: execution === "always" ? resolved.state : state,
+      state: {
+        ...resolved.state,
+        cdAssumptions: [...(state.cdAssumptions ?? []), assumption],
+      },
       stdout: { type: "empty" },
       streamExecution: execution,
       events: [],
-      completeness: execution === "always" ? "complete" : "partial",
+      completeness: "complete",
       effects: "read_only",
+      confirms: [assumption.id],
     };
   }
 
@@ -725,21 +808,32 @@ function interpretAndOr(
     budget,
   );
   const conditional: ShellExecution = "conditional";
+  // The right side of `&&` runs only after the left side succeeded, which
+  // confirms the left side's `cd` commands for it. The right side of `||`
+  // runs after a failure, so its paths keep assuming those `cd` commands.
+  const leftConfirms = new Set(left.confirms ?? []);
+  const rightState: ShellState = statement.operator === "&&" && leftConfirms.size > 0
+    ? {
+      ...left.state,
+      cdAssumptions: (left.state.cdAssumptions ?? [])
+        .filter((item) => !leftConfirms.has(item.id)),
+    }
+    : left.state;
   const right = interpretStatement(
     statement.right,
-    left.state,
+    rightState,
     conditional,
     budget,
   );
   const leftStreamEvents = shellEventsFromStream(
     left.stdout,
     left.streamExecution,
-    left.state.cwd,
+    left.state,
   );
   const rightStreamEvents = shellEventsFromStream(
     right.stdout,
     right.streamExecution,
-    right.state.cwd,
+    right.state,
   );
   const leftEvents = [...left.events, ...leftStreamEvents];
   const rightEvents = [...right.events, ...rightStreamEvents];
@@ -767,6 +861,9 @@ function interpretAndOr(
     }],
     completeness: combineCompleteness(left.completeness, right.completeness),
     effects: combineEffects(left.effects, right.effects),
+    ...(statement.operator === "&&"
+      ? { confirms: [...leftConfirms, ...(right.confirms ?? [])] }
+      : {}),
   };
 }
 
@@ -1133,34 +1230,24 @@ function parsePipeline(
    *
    *   a && b 2>/dev/null | c
    *
-   * Bash instead parses that as `a && (b 2>/dev/null | c)`. Restore Bash's
-   * precedence so a harmless stderr suppression does not hide the pipeline.
+   * `parseRedirectedStatement` has already moved the redirection back onto
+   * `b`; Bash also parses the pipe tighter than `&&`, as
+   * `a && (b 2>/dev/null | c)`. A Bash pipeline stage cannot be a bare
+   * and/or list, so a leading one is always this parser artifact.
    */
   const first = parsed.stages[0];
-  if (
-    first?.kind !== "redirected" ||
-    first.body?.kind !== "and_or"
-  ) {
-    return parsed;
-  }
+  if (first?.kind !== "and_or") return parsed;
 
-  const conditional = first.body;
-  const rightStart = conditional.right.span.start;
-  const redirectedRight: ShellRedirectedStatementSyntax = {
-    ...first,
-    source: context.source.slice(rightStart, first.span.end),
-    span: { start: rightStart, end: first.span.end },
-    body: conditional.right,
-  };
+  const rightStart = first.right.span.start;
   const rightPipeline: ShellPipelineSyntax = {
     kind: "pipeline",
     source: context.source.slice(rightStart, node.endIndex),
     span: { start: rightStart, end: node.endIndex },
-    stages: [redirectedRight, ...parsed.stages.slice(1)],
+    stages: [first.right, ...parsed.stages.slice(1)],
     operators: parsed.operators,
   };
   return {
-    ...conditional,
+    ...first,
     source: node.text,
     span: spanOf(node),
     right: rightPipeline,
@@ -1220,7 +1307,7 @@ function prependPipelineStages(
 function parseRedirectedStatement(
   node: TreeSitterNode,
   context: FrontendContext,
-): ShellRedirectedStatementSyntax {
+): ShellStatementSyntax {
   const bodyNode = node.childForFieldName("body")
     ?? node.namedChildren.find((child) => !REDIRECTION_NODE_TYPES.has(child.type));
   const redirections = node.namedChildren
@@ -1231,12 +1318,65 @@ function parseRedirectedStatement(
     throw unsupported(node, "redirected statement has no redirections");
   }
 
+  const body = bodyNode ? parseStatement(bodyNode, context) : undefined;
+  if (body?.kind === "and_or" || body?.kind === "pipeline") {
+    // tree-sitter-bash attaches trailing redirections to a whole unbraced
+    // list or pipeline (`a && b 2>/dev/null`, `a | b 2>/dev/null`). Bash
+    // binds them to the last simple command; braces and parentheses parse
+    // as group and subshell bodies and keep the outer redirection.
+    return attachTrailingRedirections(body, redirections, node.endIndex, context);
+  }
   return {
     kind: "redirected",
     ...sourceNode(node),
-    body: bodyNode ? parseStatement(bodyNode, context) : undefined,
+    body,
     redirections,
   };
+}
+
+function attachTrailingRedirections(
+  statement: ShellStatementSyntax,
+  redirections: ShellRedirectionSyntax[],
+  end: number,
+  context: FrontendContext,
+): ShellStatementSyntax {
+  const span = { start: statement.span.start, end };
+  const source = context.source.slice(span.start, end);
+  switch (statement.kind) {
+    case "and_or":
+      return {
+        ...statement,
+        source,
+        span,
+        right: attachTrailingRedirections(statement.right, redirections, end, context),
+      };
+    case "pipeline":
+      return {
+        ...statement,
+        source,
+        span,
+        stages: [
+          ...statement.stages.slice(0, -1),
+          attachTrailingRedirections(statement.stages.at(-1)!, redirections, end, context),
+        ],
+      };
+    case "negated":
+      return {
+        ...statement,
+        source,
+        span,
+        body: attachTrailingRedirections(statement.body, redirections, end, context),
+      };
+    case "redirected":
+      return {
+        ...statement,
+        source,
+        span,
+        redirections: [...statement.redirections, ...redirections],
+      };
+    default:
+      return { kind: "redirected", source, span, body: statement, redirections };
+  }
 }
 
 function parseNegated(

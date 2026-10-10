@@ -53,6 +53,11 @@ export type ShellPath = ShellValue;
 interface KnownShellEvent {
   execution: ShellExecution;
   certainty: KnownEventCertainty;
+  /**
+   * `cd` commands whose success this event's relative paths assume. Present
+   * only when the event can run after a failed `cd`, as in `cd x; cat f`.
+   */
+  assumes?: string[];
 }
 
 export interface ReadEvent extends KnownShellEvent {
@@ -241,6 +246,12 @@ export interface ShellAnalysis {
    * which exit status controls an action.
    */
   controlFlow?: ShellControlFlowNode[];
+  /**
+   * Present with `controlFlow` when exit status 0 proves that every action
+   * ran: the script's status-determining statement is a pure `&&` chain and
+   * nothing before it is conditional.
+   */
+  successRunsAll?: true;
 }
 
 /**
@@ -323,6 +334,13 @@ export type AbstractShellStream =
 export interface ShellState {
   cwd: string;
   variables: Record<string, ShellValue>;
+  /** Earlier `cd` commands that `cwd` assumes succeeded. */
+  cdAssumptions?: CdAssumption[];
+}
+
+export interface CdAssumption {
+  id: number;
+  command: string;
 }
 
 export type ShellWordExpansionContext =

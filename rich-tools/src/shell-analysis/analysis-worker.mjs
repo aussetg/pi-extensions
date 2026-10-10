@@ -2,6 +2,7 @@ import {
   analyzeShellCommand,
   conservativeShellAnalysis,
 } from "./analyze.ts";
+import { shellAnalysisEventCwds } from "./normalize.ts";
 
 let queue = Promise.resolve();
 
@@ -32,7 +33,7 @@ function handleRequest(message) {
       }
       return analyzeShellCommand(job.command, job.options);
     });
-    process.send?.({ id, analyses });
+    process.send?.({ id, analyses, eventCwds: analyses.map(shellAnalysisEventCwds) });
   } catch (error) {
     process.send?.({
       id,

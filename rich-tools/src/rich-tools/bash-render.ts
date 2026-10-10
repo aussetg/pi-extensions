@@ -21,6 +21,7 @@ import {
   requestShellAnalyses,
 } from "../shell-analysis/service.ts";
 import {
+  normalizeExecutedShellEvents,
   normalizeShellEvents,
   shellEventCwd,
 } from "../shell-analysis/normalize.ts";
@@ -116,6 +117,9 @@ let bashGroupSequence = 0;
 let bashCoalescingGeneration = 0;
 let bashCoalescingActive = false;
 let currentAssistantStartGroupId: string | undefined;
+// toolCallId → what the finished output proves about the call's `cd` commands.
+type CdOutcome = "confirmed" | "unknown" | "failed";
+const bashCdOutcomeById = new Map<string, CdOutcome>();
 
 type BashCallRecord = {
   toolCallId: string;
@@ -211,6 +215,104 @@ export function clearBashCoalescingState(): void {
   bashCoalescingGeneration = 0;
   bashCallRecordById.clear();
   bashCallGroupById.clear();
+  bashCdOutcomeById.clear();
+}
+
+/**
+ * Pi's bash tool feeds stdout and stderr into one buffer, and a failed `cd`
+ * always prints `…: cd: …` there: summarized commands never redirect a cd's
+ * stderr. Complete output without such a line therefore proves every `cd`
+ * succeeded. Truncated output may have lost the line, and a binary-output
+ * notice may have swallowed it with the stdout text it was appended to.
+ *
+ * A failed call whose paths depended on a `cd` leaves its exploration group
+ * and keeps its output visible: the summary is wrong and the error explains
+ * by how much. Parallel calls may already sit in the group behind it; those
+ * move to a new group below it so no row merges across the failure.
+ */
+export function rememberBashCdOutcome(
+  toolCallId: string,
+  output: string,
+  details: unknown,
+): { detached: boolean; tailGroupId?: string } {
+  const outcome: CdOutcome = /\bcd: /.test(output)
+    ? "failed"
+    : hasStructuredBashTruncationNotice(details) || output.includes("[Binary output omitted:")
+    ? "unknown"
+    : "confirmed";
+  bashCdOutcomeById.delete(toolCallId);
+  bashCdOutcomeById.set(toolCallId, outcome);
+  while (bashCdOutcomeById.size > MAX_REMEMBERED_BASH_CALLS) {
+    const oldest = bashCdOutcomeById.keys().next().value;
+    if (typeof oldest !== "string") break;
+    bashCdOutcomeById.delete(oldest);
+  }
+
+  const record = bashCallRecordById.get(toolCallId);
+  if (outcome !== "failed" || !record || cdAssumptions(record.analysis).length === 0) {
+    return { detached: false };
+  }
+  record.coalescible = false;
+  const group = record.groupId ? bashCallGroupById.get(record.groupId) : undefined;
+  if (!group) return { detached: true };
+
+  const index = group.ids.indexOf(toolCallId);
+  const tailIds = index < 0 ? [] : group.ids.slice(index + 1);
+  const wasActive = activeBashGroupId === group.id;
+  removeBashRecordFromGroup(toolCallId, group);
+  record.groupId = undefined;
+
+  let tail: BashCallGroup | undefined;
+  if (tailIds.length > 0) {
+    tail = createBashCallGroup(tailIds[0]!, group.generation);
+    for (const id of tailIds) {
+      const tailRecord = bashCallRecordById.get(id);
+      if (tailRecord) moveBashRecordToGroup(tailRecord, tail);
+    }
+  }
+  if (wasActive) activeBashGroupId = tail?.id;
+  group.invalidate?.();
+  return { detached: true, tailGroupId: tail?.id };
+}
+
+function cdAssumptions(analysis: ShellAnalysis): string[] {
+  return [...new Set(analysis.events.flatMap((event) =>
+    event.kind === "read" || event.kind === "search" || event.kind === "list"
+      ? event.assumes ?? []
+      : []
+  ))];
+}
+
+/** `cd` commands that displayed paths of a finished call still assume. */
+function unconfirmedCdAssumptions(analysis: ShellAnalysis, toolCallId: string | undefined): string[] {
+  if (toolCallId !== undefined && bashCdOutcomeById.get(toolCallId) === "confirmed") return [];
+  return cdAssumptions(analysis);
+}
+
+function cdFailedFor(analysis: ShellAnalysis, toolCallId: string | undefined): boolean {
+  return toolCallId !== undefined &&
+    bashCdOutcomeById.get(toolCallId) === "failed" &&
+    cdAssumptions(analysis).length > 0;
+}
+
+function cdAssumptionNote(
+  commands: string[],
+  failed: boolean,
+  theme: ThemeLike,
+): string | undefined {
+  const unique = [...new Set(commands)];
+  if (unique.length === 0) return undefined;
+  const list = unique.map(displayControlCommand).join(", ");
+  if (failed) {
+    return theme.fg(
+      "warning",
+      unique.length === 1
+        ? `   ${list} failed: paths after it are wrong`
+        : `   a cd failed: paths after ${list} may be wrong`,
+    );
+  }
+  const subject = unique.length === 1 ? "it" : "one";
+  return theme.fg("dim", `   paths after ${list} may be wrong if ${subject} failed`);
 }
 
 export function startBashCoalescingRun(): void {
@@ -318,6 +420,8 @@ function restorePreparedBashCoalescingGroupsFromMessages(
       if (record) {
         record.done = true;
         record.isError ||= message.isError === true;
+        const cd = rememberBashCdOutcome(message.toolCallId, messageText(message.content), message.details);
+        if (cd.detached) groupId = cd.tailGroupId;
         const durationMs = bashDurationMs(message.details);
         if (durationMs !== undefined) record.durationMs = durationMs;
         if (hasPatchChildren(message.details)) markBashPatchOperations(message.toolCallId);
@@ -657,6 +761,14 @@ function bashCallRenderState(
       || context?.isPartial === true
       || (bashCoalescingActive && activeBashGroupId === group.id);
     const allFailed = records.length > 0 && records.every((item) => item.done && item.isError);
+    // Shown once a call has finished: its output may still confirm the cd.
+    const note = cdAssumptionNote(
+      records
+        .filter((item) => item.done)
+        .flatMap((item) => unconfirmedCdAssumptions(item.analysis, item.toolCallId)),
+      false,
+      theme,
+    );
     return {
       hidden: false,
       lines: renderExploringCallLines(
@@ -664,6 +776,7 @@ function bashCallRenderState(
         active,
         theme,
         context,
+        note,
       ),
       context: { ...context, isPartial: active, isError: allFailed },
     };
@@ -679,6 +792,13 @@ function bashCallRenderState(
       active,
       theme,
       context,
+      active
+        ? undefined
+        : cdAssumptionNote(
+          unconfirmedCdAssumptions(summary.analysis, context?.toolCallId),
+          cdFailedFor(summary.analysis, context?.toolCallId),
+          theme,
+        ),
     )
     : [
       ...renderPlainCommandCallLines(
@@ -1402,6 +1522,7 @@ function forgetBashCallRecord(toolCallId: string): void {
   const record = bashCallRecordById.get(toolCallId);
   if (!record) return;
   bashCallRecordById.delete(toolCallId);
+  bashCdOutcomeById.delete(toolCallId);
 
   if (!record.groupId) return;
   const group = bashCallGroupById.get(record.groupId);
@@ -1453,10 +1574,22 @@ function renderExploringCallLines(
   active: boolean,
   theme: ThemeLike,
   context?: ShellContextLike,
+  note?: string,
 ): BashCallLine[] {
   const lines: BashCallLine[] = [bulletLine(active ? "Exploring" : "Explored", theme)];
   appendExploringTreeLines(lines, nodes, "", theme, context);
+  if (note) lines.push(note);
   return lines;
+}
+
+function messageText(content: unknown): string {
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((item): item is { type: "text"; text: string } =>
+      isRecord(item) && item.type === "text" && typeof item.text === "string"
+    )
+    .map((item) => item.text)
+    .join("\n");
 }
 
 function appendExploringTreeLines(
@@ -1532,27 +1665,14 @@ function exploringTreesForAnalysis(
   analysis: ShellAnalysis,
   isError: boolean,
 ): ExploringTreeNode[] {
-  if (
-    !isError &&
-    analysis.controlFlow?.every(controlFlowUsesOnlyAnd)
-  ) {
-    // A successful pure `&&` list necessarily ran every visible action.
-    // Retain the conditions for failed calls, where later actions may have
-    // been skipped, and for `||`, which represents a genuine fallback.
-    return actionTrees(analysis.events, isError);
+  if (!analysis.controlFlow) return actionTrees(analysis.events, isError);
+  if (!isError && analysis.successRunsAll) {
+    // Exit status 0 proves every action ran. Keep the conditions for failed
+    // calls, where later actions may have been skipped, and for `||`, which
+    // represents a genuine fallback.
+    return actionTrees(normalizeExecutedShellEvents(analysis.events), isError);
   }
-  return analysis.controlFlow
-    ? exploringTreesFromControlFlow(analysis.controlFlow, isError)
-    : actionTrees(analysis.events, isError);
-}
-
-function controlFlowUsesOnlyAnd(node: ShellControlFlowNode): boolean {
-  return node.kind === "action" ||
-    (
-      node.operator === "&&" &&
-      node.left.every(controlFlowUsesOnlyAnd) &&
-      node.right.every(controlFlowUsesOnlyAnd)
-    );
+  return exploringTreesFromControlFlow(analysis.controlFlow, isError);
 }
 
 function coalescedExploringTrees(records: BashCallRecord[]): ExploringTreeNode[] {
@@ -1567,6 +1687,12 @@ function coalescedExploringTrees(records: BashCallRecord[]): ExploringTreeNode[]
   };
 
   for (const record of records) {
+    if (record.analysis.controlFlow && record.done && !record.isError && record.analysis.successRunsAll) {
+      if (batch.length > 0 && batchError) flush();
+      batchError = false;
+      batch.push(...normalizeExecutedShellEvents(record.analysis.events));
+      continue;
+    }
     if (record.analysis.controlFlow) {
       flush();
       nodes.push(
@@ -1982,7 +2108,7 @@ function shouldSuppressBashOutput(context?: ShellContextLike): boolean {
     context?.toolCallId,
     cwd,
   );
-  return canSuppressShellOutput(analysis);
+  return canSuppressShellOutput(analysis) && !cdFailedFor(analysis, context?.toolCallId);
 }
 
 function bashTimingForContext(context?: ShellContextLike): BashTiming | undefined {
