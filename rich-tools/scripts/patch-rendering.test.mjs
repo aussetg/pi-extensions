@@ -531,7 +531,7 @@ test("a single preview in a mixed batch retains its file heading", () => {
   assert.match(lines, /update: missing.ts/);
 });
 
-test("one background matches the return statuses: any child that exits non-zero makes the whole view red", () => {
+test("one background states whether the writes landed: a child that did not apply makes the whole view red", () => {
   const tag = { toolSuccessBg: "S", toolErrorBg: "E", toolPendingBg: "P" };
   const tagged = { ...theme, bg: (color, text) => `\u0001${tag[color]}\u0002${text}` };
   const missing = (file) => `edit 1: oldText not found. It must match exactly.\n  No similar line found; reread the file.\nNo changes were written to ${file}.`;
@@ -579,7 +579,11 @@ test("one background matches the return statuses: any child that exits non-zero 
   };
   assert.deepEqual([...view([files(0)]).backgrounds], ["S"]);
   const exit3 = view([files(3)]);
-  assert.deepEqual([...exit3.backgrounds], ["E"], "a failed command: error throughout, diff included");
+  assert.deepEqual([...exit3.backgrounds], ["S"], "a failed command whose files landed: the writes are a success");
+  assert.match(exit3.text, /exit 3/, "the header still states the command's failure");
+  const unknown = files(3);
+  unknown.mutation = { outcome: "unknown", results: [], explanation: "Some declared files could not be compared: a.py" };
+  assert.deepEqual([...view([unknown]).backgrounds], ["E"], "uncompared declared files: error");
   assert.match(exit3.text, /files via bash · exit 3/);
   assert.doesNotMatch(exit3.text, /not applied|partially applied/, "the command status is not a mutation tally");
 });

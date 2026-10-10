@@ -202,14 +202,15 @@ function patchView(
     results.push(count > 1 ? { ...entry, output: `${count}× ${entry.output ?? "failed"}` } : entry);
   }
   const feedback = safeData(feedbackFor(receipts));
-  // One background for the whole view, diff included, matching the return
-  // statuses it shows: red when a child did not fully apply (its executable
-  // exits non-zero), a declared-files command failed, or an operation never
-  // settled. Formatting and diagnostics never change an exit status.
+  // One background for the whole view, diff included, stating whether the
+  // writes landed: red when a child did not fully apply, declared files could
+  // not be compared, or an operation never settled. A failed command keeps its
+  // red exit status in the header and its own Bash box; the files it wrote are
+  // still a success. Formatting and diagnostics never change the background.
   const landed = results.some((entry) => entry.status === "completed");
   const children = receipts.filter((receipt) => receipt.tool !== "bash");
   const failedRequests = children.filter((receipt) => receipt.mutation.outcome !== "applied").length + unfinished.length;
-  const isError = failedRequests > 0 || commands.size > 0;
+  const isError = failedRequests > 0 || receipts.some((receipt) => receipt.mutation.outcome !== "applied");
   const requests = children.length + unfinished.length;
   const tally = failedRequests === 0 ? undefined
     : requests > 1 ? theme.fg("error", `· ${failedRequests} of ${requests} not applied`)
