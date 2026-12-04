@@ -15,6 +15,8 @@ type BackendWindow = {
 };
 
 type BackendRateLimit = {
+	allowed?: boolean;
+	limit_reached?: boolean;
 	primary_window?: BackendWindow | null;
 	secondary_window?: BackendWindow | null;
 };
@@ -59,6 +61,10 @@ type QuotaSummary = {
 	url: string;
 	planType?: string;
 	rateLimitReachedType?: string;
+	rateLimit?: {
+		allowed?: boolean;
+		limitReached?: boolean;
+	};
 	limits: LimitSummary[];
 	credits?: {
 		hasCredits: boolean;
@@ -67,12 +73,16 @@ type QuotaSummary = {
 	};
 };
 
+/** Whether the ChatGPT plan can still serve Codex requests, and when that changes. */
+export type QuotaAssessment = {
+	out: boolean;
+	reason?: string;
+	/** Epoch seconds of the earliest exhausted-window reset, when known. */
+	resetAt?: number;
+};
+
 function isCodexModel(model: unknown): model is { provider: string; id?: string; baseUrl?: string } {
 	return !!model && typeof model === "object" && (model as { provider?: unknown }).provider === CODEX_PROVIDER;
-}
-
-function headerValue(headers: Headers, name: string): string | null {
-	return headers.get(name);
 }
 
 function applyAuthHeaders(headers: Headers, extra: HeaderMap, apiKey?: string) {
@@ -86,11 +96,11 @@ function applyAuthHeaders(headers: Headers, extra: HeaderMap, apiKey?: string) {
 		}
 	}
 
-	if (!headerValue(headers, "authorization") && apiKey) {
+	if (!headers.get("authorization") && apiKey) {
 		headers.set("authorization", apiKey.toLowerCase().startsWith("bearer ") ? apiKey : `Bearer ${apiKey}`);
 	}
 
-	if (!headerValue(headers, "user-agent")) headers.set("user-agent", "pi-codex-quota-extension");
+	if (!headers.get("user-agent")) headers.set("user-agent", "pi-codex-quota-extension");
 }
 
 function backendBaseUrl(model: { baseUrl?: string }): string {
@@ -165,6 +175,12 @@ function summarize(payload: BackendPayload, provider: string, model: string, url
 		url,
 		planType: payload.plan_type,
 		rateLimitReachedType: payload.rate_limit_reached_type?.type,
+		rateLimit: payload.rate_limit
+			? {
+					allowed: payload.rate_limit.allowed,
+					limitReached: payload.rate_limit.limit_reached,
+				}
+			: undefined,
 		limits,
 		credits: payload.credits
 			? {
@@ -176,20 +192,46 @@ function summarize(payload: BackendPayload, provider: string, model: string, url
 	};
 }
 
-async function fetchQuota(ctx: { model: { provider: string; id?: string; baseUrl?: string }; modelRegistry: any }): Promise<QuotaSummary> {
+/**
+ * Out of quota when the backend says so outright (`rate_limit_reached_type`,
+ * `limit_reached`, `allowed: false`) or when any metered window is full.
+ */
+export function assessQuota(quota: QuotaSummary): QuotaAssessment {
+	const reasons: string[] = [];
+	let resetAt: number | undefined;
+
+	if (quota.rateLimitReachedType) reasons.push(quota.rateLimitReachedType);
+	if (quota.rateLimit?.limitReached) reasons.push("limit_reached");
+	if (quota.rateLimit?.allowed === false) reasons.push("not_allowed");
+
+	for (const limit of quota.limits) {
+		for (const window of [limit.primary, limit.secondary]) {
+			if (!window || window.usedPercent < 100) continue;
+			reasons.push(`${limit.limitName || limit.limitId} window full`);
+			if (window.resetAt && (resetAt === undefined || window.resetAt < resetAt)) resetAt = window.resetAt;
+		}
+	}
+
+	return { out: reasons.length > 0, reason: reasons[0], resetAt };
+}
+
+export async function fetchQuota(
+	ctx: { model: { provider: string; id?: string; baseUrl?: string }; modelRegistry: any },
+	timeoutMs = 15_000,
+): Promise<QuotaSummary> {
 	const auth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model);
 	if (!auth?.ok) throw new Error(auth?.error || "could not resolve openai-codex auth");
 
 	const headers = new Headers();
 	applyAuthHeaders(headers, auth.headers, auth.apiKey);
 
-	if (!headerValue(headers, "authorization")) {
+	if (!headers.get("authorization")) {
 		throw new Error("openai-codex auth did not provide a bearer token; /quota needs ChatGPT subscription auth");
 	}
 
 	const url = usageUrl(backendBaseUrl(ctx.model));
 	const controller = new AbortController();
-	const timeout = setTimeout(() => controller.abort(), 15_000);
+	const timeout = setTimeout(() => controller.abort(), timeoutMs);
 	let response: Response;
 	try {
 		response = await fetch(url, { method: "GET", headers, signal: controller.signal });
@@ -204,6 +246,8 @@ async function fetchQuota(ctx: { model: { provider: string; id?: string; baseUrl
 	const payload = (await response.json()) as BackendPayload;
 	return summarize(payload, ctx.model.provider, ctx.model.id ?? "unknown", url);
 }
+
+export type { LimitSummary, QuotaSummary, WindowSummary };
 
 function percent(value: number): string {
 	return Math.abs(value - Math.round(value)) < 0.05 ? String(Math.round(value)) : value.toFixed(1);
@@ -241,13 +285,24 @@ function resetText(window: WindowSummary): string {
 	return `, resets ${parts.join(" · ")}`;
 }
 
+/** Human-readable reset hint for an epoch-seconds timestamp. */
+export function describeReset(resetAt?: number): string {
+	if (resetAt === undefined) return "";
+	const seconds = Math.round(resetAt - Date.now() / 1000);
+	return `resets ${durationSeconds(seconds)} (${new Date(resetAt * 1000).toLocaleString()})`;
+}
+
 function formatWindow(label: string, window: WindowSummary): string {
 	return `  ${windowLabel(window, label)}: ${percent(window.remainingPercent)}% left (${percent(window.usedPercent)}% used${resetText(window)})`;
 }
 
 function formatQuota(quota: QuotaSummary): string {
 	const plan = quota.planType ? ` · plan ${quota.planType}` : "";
-	const lines = [`Codex quota for ${quota.provider}/${quota.model}${plan}`];
+	const assessment = assessQuota(quota);
+	const headline = assessment.out
+		? `OUT OF QUOTA (${assessment.reason}${assessment.resetAt ? ` · ${describeReset(assessment.resetAt)}` : ""})`
+		: "quota available";
+	const lines = [`Codex quota for ${quota.provider}/${quota.model}${plan}: ${headline}`];
 
 	for (const limit of quota.limits) {
 		const label = limit.limitName || limit.limitId;
@@ -268,13 +323,17 @@ function formatQuota(quota: QuotaSummary): string {
 
 export default function (pi: ExtensionAPI) {
 	pi.registerCommand("quota", {
-		description: "Show OpenAI Codex quota when the active provider is openai-codex",
+		description: "Show OpenAI Codex quota (ChatGPT plan usage and reset)",
 		handler: async (_args: string, ctx: any) => {
-			if (!isCodexModel(ctx.model)) return;
+			// Auth resolves through a codex model; any registered one works, so /quota
+			// also answers "has it reset yet?" while the session runs on the fallback.
+			const codexModels = ctx.modelRegistry.getAvailable() as Array<{ provider: string; id?: string; baseUrl?: string }>;
+			const model = isCodexModel(ctx.model) ? ctx.model : codexModels.find((m) => isCodexModel(m));
+			if (!model) return;
 
 			ctx.ui.setStatus("quota", "quota…");
 			try {
-				const quota = await fetchQuota({ model: ctx.model, modelRegistry: ctx.modelRegistry });
+				const quota = await fetchQuota({ model, modelRegistry: ctx.modelRegistry });
 				pi.sendMessage({
 					customType: "quota",
 					content: formatQuota(quota),
