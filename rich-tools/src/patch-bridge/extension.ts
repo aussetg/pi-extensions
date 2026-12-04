@@ -125,10 +125,11 @@ export function registerPatchBridge(pi: ExtensionAPI) {
     history.deliver(inv.receipts);
     const children = inv.receipts.filter((receipt) => receipt.tool !== "bash");
     const summary = boundedText(children.map((receipt) =>
-      `${receipt.tool ?? "apply_patch"} ${receipt.operationId}: ${receipt.mutation.outcome}; formatting ${receipt.formatting.status}; diagnostics ${receipt.diagnostics.status}` +
+      `${receipt.tool ?? "apply_patch"} ${receipt.mutation.outcome}${phaseStatus(receipt)}` +
       (receipt.interruptedBy ? `; interrupted by ${receipt.interruptedBy}` : "") +
-      `\n  ${receipt.mutation.results.slice(0, 8).map((entry) => `${entry.status}: ${entry.path}`).join("; ")}` +
-      (receipt.mutation.results.length > 8 ? "; additional operations in receipt" : "") +
+      (receipt.mutation.results.length ? `: ${receipt.mutation.results.slice(0, 8)
+        .map((entry) => `${entry.status === "completed" ? "" : `${entry.status} `}${entry.path}`).join(", ")}` : "") +
+      (receipt.mutation.results.length > 8 ? `, … ${receipt.mutation.results.length - 8} more` : "") +
       (receipt.mutation.explanation ? `\n  ${receipt.mutation.explanation}` : "") +
       (receipt.warnings.length ? `\n  ${receipt.warnings.slice(0, 2).join("\n  ")}` : ""),
     ).join("\n"), 8192);
@@ -332,6 +333,14 @@ function isObject(value: unknown): value is Record<string, unknown> {
  * The declared files' outcome: `report` is what the model reads after the
  * shell output; the rest is for scripts, beside exit_code and output.
  */
+/** Model-facing phase statuses; "skipped" carries no information, so it is left out. */
+function phaseStatus(phases: Pick<PatchOperationReceipt, "formatting" | "diagnostics">): string {
+  return (["formatting", "diagnostics"] as const)
+    .filter((phase) => phases[phase].status !== "skipped")
+    .map((phase) => `; ${phase} ${phases[phase].status}`)
+    .join("");
+}
+
 function filesOutcome(receipt: PatchOperationReceipt, operation: PatchOperationResult) {
   const shown = (file: string) => {
     const relative = path.relative(receipt.cwd, file);
@@ -342,7 +351,7 @@ function filesOutcome(receipt: PatchOperationReceipt, operation: PatchOperationR
   const { formatting, diagnostics } = operation.feedback;
   const lines = [
     `Declared files: ${results.length} changed of ${receipt.command?.matched ?? 0} compared` +
-      (results.length ? `; formatting ${formatting.status}; diagnostics ${diagnostics.status}` : "") + ".",
+      (results.length ? phaseStatus(operation.feedback) : "") + ".",
     ...results.slice(0, 64).map((entry) => `  ${verbs[entry.type]} ${shown(entry.path)}`),
     ...(results.length > 64 ? [`  … ${results.length - 64} more`] : []),
     ...(operation.mutation.explanation ? [operation.mutation.explanation] : []),

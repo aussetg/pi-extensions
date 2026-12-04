@@ -195,7 +195,7 @@ while not pathlib.Path("ready").exists(): time.sleep(0.01)
       const records = report.entries.filter((entry) => entry.type === "custom" && entry.customType === "rich-tools:patch-operation-v1");
       assert.deepEqual(records.map((entry) => entry.data.phase), ["started", "settled"]);
       assert.match(report.rendered[0].lines, /changed-before-cancellation/);
-      assert.match(report.rendered[0].lines, /formatting failed/);
+      assert.match(report.rendered[0].lines, /format failed cancel\.go/);
       assert.deepEqual(report.fallback, [], "No duplicate record cards when the parent result contains its receipt.");
       if (scenario === "deadline") assert.match(JSON.stringify(result.content), /timed out/);
       t.diagnostic(`Formatter drained on ${scenario} before Bash result settlement.`);

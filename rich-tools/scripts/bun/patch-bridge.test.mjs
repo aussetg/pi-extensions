@@ -85,11 +85,11 @@ test("actual CLI supports argument/stdin, shares formatting, and returns nonzero
   const options = { cwd, env: { PATH: "/usr/bin:/bin", ...env }, timeout: 5000 };
   const one = exec(cli, [add("one")], options);
   one.child.stdin.end();
-  assert.match((await one).stdout, /applied/);
+  assert.equal((await one).stdout, "✓ create one\n");
   assert.equal(await fs.readFile(path.join(cwd, "one"), "utf8"), "formatted\n");
   const two = exec(cli, [], options);
   two.child.stdin.end(add("two"));
-  assert.match((await two).stdout, /applied/);
+  assert.equal((await two).stdout, "✓ create two\n");
   assert.equal(formatted, 2);
   const partial = exec(cli, [envelope("*** Add File: partial\n+ok\n*** Update File: missing\n@@\n-a\n+b")], options);
   partial.child.stdin.end();

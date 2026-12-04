@@ -331,12 +331,12 @@ export class PatchBridgeServer {
       catch {
         receipt.warnings.push("Terminal operation record could not be saved; retain this result and inspect files before retrying.");
       }
-      try { inv.progress?.(`${noun} ${receipt.operationId}: ${receipt.mutation.outcome}`, identity.operationId); } catch {}
+      try { inv.progress?.(`${noun} ${receipt.mutation.outcome}`, identity.operationId); } catch {}
       return {
         version: VERSION, ok: true, requestId: request.requestId,
         exitCode: patchMutationExitCode(operation.mutation.outcome),
+        // The result lines state the outcome; an operation id means nothing to the reader.
         text: boundedText([
-          `${noun} ${receipt.operationId}: ${operation.mutation.outcome}`,
           ...patchToolResult(operation, noun).content.map((block) => block.text),
           operation.interruptedBy ? `Interrupted by ${operation.interruptedBy}; mutation outcome above remains authoritative.` : "",
           ...receipt.warnings,

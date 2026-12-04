@@ -106,7 +106,7 @@ test("installed Pi: Bash files with real editing tools, outcomes, children, limi
     assert(receipt, `${id}: ${text(results[id])}`);
     assert.equal(receipt.mutation.outcome, "applied", id);
     assert.equal(results[id].isError, false, `${id}: ${text(results[id])}`);
-    assert.match(text(results[id]), /Declared files: \d+ changed of \d+ compared; formatting \w+; diagnostics \w+\./, id);
+    assert.match(text(results[id]), /Declared files: \d+ changed of \d+ compared(; formatting (completed|pending|failed))?(; diagnostics (completed|pending|failed))?\./, id);
     assert.match(rendered[id], /files via bash/, id);
   }
   assert.equal(filesReceipt(results["ast-grep"]).formatting.status, "completed");

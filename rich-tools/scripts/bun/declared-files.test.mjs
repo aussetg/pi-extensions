@@ -291,7 +291,6 @@ test("bash receipts render as files via bash, with the command outcome and group
   assert.match(render(many), /files via bash · timed out/);
   assert.match(render(many), /Preview omitted for 12 files: binary content \(expand for paths\)/);
   assert.match(render(many, true), /Preview omitted: bin11 — binary content · 11 B/);
-  assert.match(render(many, true), /command timed out · 12 declared files compared/);
   assert.equal(readPatchReceipt({ ...many.receipt, command: { matched: -1 } }), undefined);
   assert.equal(readPatchReceipt({ ...many.receipt, tool: "sh" }), undefined);
 });

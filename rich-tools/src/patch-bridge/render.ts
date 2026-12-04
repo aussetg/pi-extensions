@@ -121,7 +121,6 @@ function patchView(
   const failures = new Map<string, { entry: ApplyPatchResultEntry; count: number }>();
   const notices = new Set<string>();
   const omissions: Array<{ path: string; reason: string }> = [];
-  const audits: string[] = [];
   const commands = new Set<string>();
   let unchanged: number | undefined;
   // A declared-files receipt is the net before → final of its paths, taken
@@ -182,21 +181,11 @@ function patchView(
     } else if (!["rejected", "rolled-back"].includes(safe.mutation.outcome)) {
       notices.add("Saved diff unavailable for some patch operations.");
     }
-    if (expanded) {
-      audits.push(
-        `${label(safe.operationId)} · ${safe.mutation.outcome} · formatting ${safe.formatting.status} · diagnostics ${safe.diagnostics.status}`,
-        ...(safe.command ? [`command ${command ?? "exit 0"} · ${safe.command.matched} declared files compared`] : []),
-        `${label(receipt.cwd)} · ${new Date(safe.settledAt).toISOString()} · ${safe.patchHash}`,
-        ...(["formatting", "diagnostics"] as const).flatMap((phase) =>
-          safe[phase].status === "skipped" && safe[phase].explanation ? [`${phase}: ${safe[phase].explanation}`] : []),
-      );
-    }
   }
   for (const record of unfinished) {
     if (record.phase !== "started") continue;
     notices.add(`${record.identity.tool === "bash" ? "Command" : "Patch"} outcome unknown: started without a saved terminal receipt. ` +
       "Files may have changed; inspect before retrying.");
-    if (expanded) audits.push(`${label(record.identity.operationId)} · ${label(record.identity.cwd)} · ${record.identity.patchHash}`);
   }
   for (const { entry, count } of failures.values()) {
     results.push(count > 1 ? { ...entry, output: `${count}× ${entry.output ?? "failed"}` } : entry);
@@ -240,26 +229,20 @@ function patchView(
   const header = renderApplyPatchCall(args, theme, viewContext);
   const body = receipts.length || unfinished.length
     ? renderApplyPatchResult(result, { expanded, isPartial: false }, theme, viewContext) : undefined;
-  const progress = [...new Set(running.map((item) =>
-    expanded ? `${label(item.operationId)} · ${label(item.cwd)} · ${label(item.progress)}` : label(item.progress)))];
+  const progress = [...new Set(running.map((item) => label(item.progress)))];
   const background = theme.bg ? (text: string) =>
     theme.bg!(running.length ? "toolPendingBg" : isError ? "toolErrorBg" : "toolSuccessBg", text) : undefined;
   return {
     render(width) {
       // Native diff folding remains responsible for compact/expanded rendering.
       // Do not impose an extra per-receipt crop that can hide errors or feedback.
-      // The block above already ends on a blank row; progress and audits each
-      // drop their top padding when something padded precedes them.
+      // The block above already ends on a blank row: progress drops its top padding.
       const progressLines = progress.length
         ? new Text(theme.fg("warning", progress.join("\n")), 1, 1, background).render(width).slice(1) : [];
-      const auditLines = expanded && audits.length ? new Text(theme.fg("dim",
-        `Saved per-operation before → final evidence\n${audits.join("\n")}`), 1, 1, background).render(width)
-        .slice(progressLines.length ? 1 : 0) : [];
       return [
         ...header.render(width),
         ...(body?.render(width) ?? []),
         ...progressLines,
-        ...auditLines,
       ].map((line) => truncateToWidth(line, Math.max(1, width), ""));
     },
     invalidate() { header.invalidate(); body?.invalidate(); },

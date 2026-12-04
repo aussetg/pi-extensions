@@ -152,7 +152,7 @@ test("multiple entries mixing unique and replaceAll; success text lists lines", 
     assert.equal(await readFile(file, "utf8"), "use a;\ny();\nfn f() {\n    // body\n}\ny();\ny();\n");
     assert.equal(
       result.content[0].text,
-      "Edited f.txt (line numbers before any formatter):\n" +
+      "Edited f.txt:\n" +
         "edit 1: 3 replacements at lines 2, 6, 7\n" +
         "edit 2: 1 replacement at line 3",
     );
@@ -310,7 +310,7 @@ test("formatting runs inside the mutation window; feedback joins the result", as
     assert.deepEqual(seen.discovered, ["call"], "the tool call is announced as managed");
     assert.equal(seen.contexts[0].tool, "edit");
     assert.equal(result.isError, false);
-    assert.match(result.content[0].text, /^Edited f\.txt \(line numbers before any formatter\):\nedit 1: 1 replacement at line 1$/);
+    assert.match(result.content[0].text, /^Edited f\.txt:\nedit 1: 1 replacement at line 1$/);
     assert.equal(result.content[1].text, "code-feedback: 1 error");
     assert.match(result.details.diff, /\+1 value = 2/, "the diff is the agent's change, not the formatter's");
     assert.deepEqual(result.details.piCodeFeedback, { marker: true });

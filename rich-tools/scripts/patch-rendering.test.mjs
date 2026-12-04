@@ -363,7 +363,7 @@ test("a Bash batch uses one native header and feedback panel without routine rec
   assert.equal((lines.match(/with test formatter/g) ?? []).length, 1);
   assert.doesNotMatch(lines, /formatting skipped|diagnostics skipped|Before → final|sha256:|parent:second/);
   assert.equal(JSON.stringify(details), original, "Projection must never mutate persisted receipts");
-  assert.match(renderPatchChildren(details, true, theme).render(180).join("\n"), /parent:second/);
+  assert.doesNotMatch(renderPatchChildren(details, true, theme).render(180).join("\n"), /parent:second|sha256:|Before → final/);
 });
 
 test("rejected patches display their error once, without a misleading missing-snapshot warning", () => {

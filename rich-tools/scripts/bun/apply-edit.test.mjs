@@ -300,7 +300,7 @@ test("apply_edit CLI: argument and stdin, shared formatting, exit 0/1/2", async 
   });
   const one = await cli(env, cwd, [JSON.stringify([{ path: "a.py", edits: [{ oldText: "1", newText: "10" }] }])]);
   assert.equal(one.code, 0, one.stderr);
-  assert.match(one.stdout, /^Edit parent:[0-9a-f-]+: applied\n✓ update a.py — Edited a.py .*\nedit 1: 1 replacement at line 1/);
+  assert.match(one.stdout, /^✓ update a.py\nedit 1: 1 replacement at line 1/);
   assert.equal(await fs.readFile(path.join(cwd, "a.py"), "utf8"), "x = 10\n", "returns after formatting settles");
 
   const two = await cli(env, cwd, [], JSON.stringify({ path: "b.py", edits: [{ oldText: "2", newText: "20" }] }));

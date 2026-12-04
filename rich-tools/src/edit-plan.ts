@@ -226,7 +226,7 @@ export function successText(path: string, entries: EditEntryOutcome[]): string {
     const more = groups.length > MAX_SUCCESS_LINES ? `, … +${groups.length - MAX_SUCCESS_LINES} more lines` : "";
     return `${entry.label}: ${plural(count, "replacement")} at ${groups.length === 1 ? "line" : "lines"} ${shown}${more}`;
   });
-  return `Edited ${path} (line numbers before any formatter):\n${rows.join("\n")}`;
+  return `Edited ${path}:\n${rows.join("\n")}`;
 }
 
 class LineIndex {

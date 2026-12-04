@@ -18,7 +18,10 @@ export function patchToolResult(operation: PatchOperationResult, subject = "Patc
     const action = result.type === "create_file" ? "create"
       : result.type === "update_file" ? "update" : "delete";
     const status = result.status === "completed" ? "✓" : "✗";
-    return `${status} ${action} ${shortenPathForDisplay(result.path)}${result.output ? ` — ${result.output}` : ""}`;
+    // An edit's own "Edited <path>:" header repeats this line.
+    const output = result.output?.replace(/^Edited [^\n]*:\n/, "");
+    const sep = output && output !== result.output ? "\n" : " — ";
+    return `${status} ${action} ${shortenPathForDisplay(result.path)}${output ? `${sep}${output}` : ""}`;
   });
   const text = [
     prefix,
