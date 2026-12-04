@@ -1,4 +1,4 @@
-import { truncateToWidth } from "@earendil-works/pi-tui";
+import { truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { isRecord } from "../types.ts";
 import { formatSize, type LspToolTruncation } from "./tool-output.ts";
 
@@ -358,7 +358,9 @@ function dedupeAdjacent(lines: string[]): string[] {
 function linesComponent(lines: string[]): ComponentLike {
   return {
     render(width: number) {
-      return lines.map((line) => truncateToWidth(line, Math.max(1, width), "…"));
+      const safeWidth = Math.max(1, Math.trunc(width));
+      return lines.flatMap((line) => wrapTextWithAnsi(line, safeWidth)
+        .map((segment) => truncateToWidth(segment, safeWidth, "")));
     },
     invalidate() {},
   };

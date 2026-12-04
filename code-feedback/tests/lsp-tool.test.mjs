@@ -1080,6 +1080,76 @@ test("lsp call renderer shows file rename source and destination", () => {
   assert.equal(rendered, "lsp workspace/renameFile src/old.ts → src/new.ts");
 });
 
+test("lsp call renderer wraps long paths and rename targets after resizing", () => {
+  const theme = {
+    fg: (_color, text) => text,
+    bold: (text) => text,
+  };
+  const component = renderLspToolCall({
+    method: "textDocument/rename",
+    path: "crates/formation-core/src/world/formation.rs",
+    line: 120,
+    symbol: "Formation",
+    newName: "Unit",
+  }, theme);
+  const full = component.render(500);
+  assert.equal(full.length, 1);
+  for (const width of [46, 24, 80]) {
+    const rendered = component.render(width);
+    assert.ok(rendered.length > 1);
+    assert.ok(rendered.every((line) => visibleWidth(line) <= width));
+    assert.equal(rendered.join("").replace(/\s/g, ""), full[0].replace(/\s/g, ""));
+  }
+  assert.deepEqual(component.render(500), full);
+});
+
+test("lsp error renderer wraps the full message and recovery hint on narrow screens", () => {
+  const theme = {
+    fg: (_color, text) => text,
+    bold: (text) => text,
+  };
+  const error = "lsp textDocument/rename failed: textDocument/rename: rust-analyzer is still indexing the workspace";
+  const hint = "Wait for indexing to finish, then retry the rename.";
+  for (const expanded of [false, true]) {
+    const rendered = renderLspToolResult({
+      content: [{ type: "text", text: JSON.stringify({ ok: false, error, hint }, null, 2) }],
+      details: { ok: false, method: "textDocument/rename", error, hint },
+    }, { expanded }, theme, { args: { method: "textDocument/rename" } }).render(46);
+
+    assert.ok(rendered.length > 2);
+    assert.ok(rendered.every((line) => visibleWidth(line) <= 46));
+    const full = rendered.join("").replace(/\s/g, "");
+    assert.ok(full.includes(error.replace(/\s/g, "")));
+    assert.ok(full.includes(hint.replace(/\s/g, "")));
+    assert.doesNotMatch(full, /…/);
+  }
+});
+
+test("lsp rename preview wraps its edit and file counts on narrow screens", () => {
+  const theme = {
+    fg: (_color, text) => text,
+    bold: (text) => text,
+  };
+  const workspaceEdit = {
+    id: "we_0001",
+    title: "rename → Unit",
+    editSummary: "29 text edits in 8 files",
+    applyable: true,
+  };
+  for (const expanded of [false, true]) {
+    const rendered = renderLspToolResult({
+      content: [{ type: "text", text: JSON.stringify({ workspaceEdit }, null, 2) }],
+      details: { method: "textDocument/rename" },
+    }, { expanded }, theme, { args: { method: "textDocument/rename" } }).render(46);
+
+    assert.ok(rendered.length > 1);
+    assert.ok(rendered.every((line) => visibleWidth(line) <= 46));
+    assert.ok(rendered.join("").replace(/\s/g, "").includes(
+      "WorkspaceEdit preview we_0001 · rename → Unit · 29 text edits in 8 files".replace(/\s/g, ""),
+    ));
+  }
+});
+
 test("lsp collapsed expand hint uses the normal hint color", () => {
   const theme = {
     fg: (color, text) => `<${color}>${text}</${color}>`,
@@ -1117,13 +1187,30 @@ test("lsp custom rendering obeys terminal width for Unicode and ANSI text", () =
     fg: (color, text) => `\x1b[3${color === "toolOutput" ? "2" : "6"}m${text}\x1b[0m`,
     bold: (text) => `\x1b[1m${text}\x1b[22m`,
   };
-  const rendered = renderLspToolResult({
-    content: [{ type: "text", text: "A👩‍💻漢字étail" }],
-  }, { expanded: false }, theme, { args: { method: "textDocument/hover" } }).render(6);
+  const text = "A👩‍💻漢字étail";
+  const component = renderLspToolResult({
+    content: [{ type: "text", text }],
+  }, { expanded: false }, theme, { args: { method: "textDocument/hover" } });
 
-  assert.equal(rendered.length, 1);
-  assert.ok(visibleWidth(rendered[0]) <= 6, `rendered width was ${visibleWidth(rendered[0])}`);
-  assert.equal(rendered[0].replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, ""), "A👩‍💻漢…");
+  for (const width of [2, 6, 500]) {
+    const rendered = component.render(width);
+    assert.ok(rendered.every((line) => visibleWidth(line) <= width));
+    assert.equal(rendered.join("").replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, ""), text);
+    assert.ok(rendered.every((line) => line.startsWith("\x1b[32m")));
+  }
+  assert.ok(component.render(1).every((line) => visibleWidth(line) <= 1));
+});
+
+test("lsp wrapping preserves explicit blank lines", () => {
+  const theme = {
+    fg: (_color, text) => text,
+    bold: (text) => text,
+  };
+  const rendered = renderLspToolResult({
+    content: [{ type: "text", text: "first\n\nlast" }],
+  }, { expanded: false }, theme, { args: { method: "textDocument/hover" } }).render(3);
+
+  assert.deepEqual(rendered, ["fir", "st", "", "las", "t"]);
 });
 
 test("lsp raw payload renderer does not masquerade as method-specific pretty output", () => {
