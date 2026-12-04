@@ -137,6 +137,7 @@ type BashCallRecord = {
   endedAt?: number;
   durationMs?: number;
   hasPatchOperations?: boolean;
+  invalidate?: () => void;
 };
 
 type BashCallGroup = {
@@ -259,19 +260,19 @@ export function rememberBashCdOutcome(
   const index = group.ids.indexOf(toolCallId);
   const tailIds = index < 0 ? [] : group.ids.slice(index + 1);
   const wasActive = activeBashGroupId === group.id;
-  removeBashRecordFromGroup(toolCallId, group);
-  record.groupId = undefined;
+  setBashCallGroup(record, undefined);
 
   let tail: BashCallGroup | undefined;
   if (tailIds.length > 0) {
     tail = createBashCallGroup(tailIds[0]!, group.generation);
     for (const id of tailIds) {
       const tailRecord = bashCallRecordById.get(id);
-      if (tailRecord) moveBashRecordToGroup(tailRecord, tail);
+      if (tailRecord) setBashCallGroup(tailRecord, tail);
     }
   }
   if (wasActive) activeBashGroupId = tail?.id;
   group.invalidate?.();
+  tail?.invalidate?.();
   return { detached: true, tailGroupId: tail?.id };
 }
 
@@ -478,8 +479,7 @@ function rememberPreparedToolExecutionStart(
     existing.endedAt = undefined;
     existing.durationMs = undefined;
     if (!summary.coalescible) {
-      if (existing.groupId) removeBashRecordFromGroup(existing.toolCallId, bashCallGroupById.get(existing.groupId));
-      existing.groupId = undefined;
+      setBashCallGroup(existing, undefined);
       closeActiveBashGroup();
       return;
     }
@@ -489,10 +489,11 @@ function rememberPreparedToolExecutionStart(
   }
 
   if (!summary.coalescible) {
-    const record = upsertBashCallRecord(toolCallId, args, summary, undefined, bashCoalescingGeneration);
+    const record = upsertBashCallRecord(toolCallId, args, summary, bashCoalescingGeneration);
     record.startedAt = startedAt;
     record.endedAt = undefined;
     record.durationMs = undefined;
+    setBashCallGroup(record, undefined);
     closeActiveBashGroup();
     return;
   }
@@ -501,12 +502,11 @@ function rememberPreparedToolExecutionStart(
   const targetGroup = group ?? createBashCallGroup(toolCallId, bashCoalescingGeneration);
   activeBashGroupId = targetGroup.id;
 
-  const record = upsertBashCallRecord(toolCallId, args, summary, targetGroup.id, bashCoalescingGeneration);
+  const record = upsertBashCallRecord(toolCallId, args, summary, bashCoalescingGeneration);
   record.startedAt = startedAt;
   record.endedAt = undefined;
   record.durationMs = undefined;
-  if (!targetGroup.ids.includes(toolCallId)) targetGroup.ids.push(toolCallId);
-  targetGroup.invalidate?.();
+  setBashCallGroup(record, targetGroup);
   trimBashCoalescingState();
 }
 
@@ -531,8 +531,7 @@ export function markBashPatchOperations(toolCallId: string): boolean {
   record.hasPatchOperations = true;
   record.summarizable = false;
   record.coalescible = false;
-  if (record.groupId) removeBashRecordFromGroup(toolCallId, bashCallGroupById.get(record.groupId));
-  record.groupId = undefined;
+  setBashCallGroup(record, undefined);
   closeActiveBashGroup();
   return true;
 }
@@ -1186,14 +1185,15 @@ function scanAssistantBashCoalescing(
       continue;
     }
     if (summary.command.trim() === "" || !summary.coalescible) {
-      upsertBashCallRecord(item.id, item.arguments, summary, undefined, generation, markDone, false);
+      const record = upsertBashCallRecord(item.id, item.arguments, summary, generation, markDone, false);
+      setBashCallGroup(record, undefined);
       group = undefined;
       continue;
     }
 
     group ??= createBashCallGroup(item.id, generation);
-    const record = upsertBashCallRecord(item.id, item.arguments, summary, group.id, generation, markDone, false);
-    moveBashRecordToGroup(record, group);
+    const record = upsertBashCallRecord(item.id, item.arguments, summary, generation, markDone, false);
+    setBashCallGroup(record, group);
   }
 
   return group?.id;
@@ -1366,7 +1366,6 @@ function upsertBashCallRecord(
   toolCallId: string,
   args: unknown,
   summary: BashSummary,
-  groupId: string | undefined,
   generation: number,
   done?: boolean,
   isError?: boolean,
@@ -1380,7 +1379,7 @@ function upsertBashCallRecord(
     analysisCwd: summary.analysisCwd,
     summarizable: summary.summarizable,
     coalescible: summary.coalescible,
-    groupId,
+    groupId: previous?.groupId,
     generation,
     done: done ?? previous?.done ?? false,
     isError: isError ?? previous?.isError ?? false,
@@ -1388,6 +1387,7 @@ function upsertBashCallRecord(
     endedAt: previous?.endedAt,
     durationMs: previous?.durationMs,
     hasPatchOperations: previous?.hasPatchOperations,
+    invalidate: previous?.invalidate,
   };
   bashCallRecordById.set(toolCallId, record);
   return record;
@@ -1399,22 +1399,16 @@ function updateBashCallRecordFromRender(args: unknown, context?: ShellContextLik
   let record = bashCallRecordById.get(context.toolCallId);
   const hadRecord = record !== undefined;
   if (!record) {
-    const group = summary.coalescible && bashCoalescingActive
-      ? (activeBashGroupForCurrentRun() ?? createBashCallGroup(context.toolCallId, bashCoalescingGeneration))
-      : undefined;
     record = upsertBashCallRecord(
       context.toolCallId,
       args,
       summary,
-      group?.id,
       bashCoalescingGeneration,
     );
-    if (group) {
-      activeBashGroupId = group.id;
-      if (!group.ids.includes(record.toolCallId)) group.ids.push(record.toolCallId);
-    }
   }
 
+  // Hidden followers need a callback too: they may become the group's leader.
+  record.invalidate = context.invalidate;
   record.args = args;
   record.command = summary.command;
   record.analysis = summary.analysis;
@@ -1431,10 +1425,11 @@ function updateBashCallRecordFromRender(args: unknown, context?: ShellContextLik
   if (context.isError === true) record.isError = true;
 
   if (!hadRecord && summary.coalescible && bashCoalescingActive && record.generation === bashCoalescingGeneration) {
-    coalesceRenderedBashRecord(record);
+    const group = activeBashGroupForCurrentRun() ?? createBashCallGroup(record.toolCallId, record.generation);
+    activeBashGroupId = group.id;
+    setBashCallGroup(record, group);
   } else if (!summary.coalescible) {
-    if (record.groupId) removeBashRecordFromGroup(record.toolCallId, bashCallGroupById.get(record.groupId));
-    record.groupId = undefined;
+    setBashCallGroup(record, undefined);
     closeActiveBashGroup();
   }
 
@@ -1443,71 +1438,40 @@ function updateBashCallRecordFromRender(args: unknown, context?: ShellContextLik
   return record;
 }
 
-function coalesceRenderedBashRecord(record: BashCallRecord): void {
-  const activeGroup = activeBashGroupForCurrentRun();
-  const currentGroup = record.groupId ? bashCallGroupById.get(record.groupId) : undefined;
-
-  if (!currentGroup) {
-    const group = activeGroup ?? createBashCallGroup(record.toolCallId, record.generation);
-    moveBashRecordToGroup(record, group);
-    activeBashGroupId = group.id;
-    return;
-  }
-
-  if (activeGroup && activeGroup.id !== currentGroup.id) {
-    mergeBashCallGroups(currentGroup, activeGroup);
-    activeBashGroupId = activeGroup.id;
-    return;
-  }
-
-  activeBashGroupId = currentGroup.id;
-}
-
 function activeBashGroupForCurrentRun(): BashCallGroup | undefined {
   if (!activeBashGroupId) return undefined;
   const group = bashCallGroupById.get(activeBashGroupId);
   return group?.generation === bashCoalescingGeneration ? group : undefined;
 }
 
-function moveBashRecordToGroup(record: BashCallRecord, group: BashCallGroup): void {
+function setBashCallGroup(record: BashCallRecord, group: BashCallGroup | undefined): void {
+  if (record.groupId === group?.id) return;
   const oldGroup = record.groupId ? bashCallGroupById.get(record.groupId) : undefined;
-  if (oldGroup?.id === group.id) {
-    if (!group.ids.includes(record.toolCallId)) group.ids.push(record.toolCallId);
-    return;
+  const invalidations = new Set([record.invalidate, oldGroup?.invalidate, group?.invalidate]);
+
+  // Keep both directions consistent before invoking callbacks: Pi can rerun a
+  // renderer synchronously from invalidate(), including for a promoted leader.
+  record.groupId = group?.id;
+  if (oldGroup) {
+    oldGroup.ids = oldGroup.ids.filter((id) => id !== record.toolCallId);
+    if (oldGroup.ids.length === 0) {
+      bashCallGroupById.delete(oldGroup.id);
+      if (activeBashGroupId === oldGroup.id) activeBashGroupId = undefined;
+    } else if (oldGroup.leaderId === record.toolCallId) {
+      oldGroup.leaderId = oldGroup.ids[0]!;
+      oldGroup.invalidate = bashCallRecordById.get(oldGroup.leaderId)?.invalidate;
+      invalidations.add(oldGroup.invalidate);
+    }
   }
 
-  if (oldGroup) removeBashRecordFromGroup(record.toolCallId, oldGroup);
-  record.groupId = group.id;
-  record.generation = group.generation;
-  if (!group.ids.includes(record.toolCallId)) group.ids.push(record.toolCallId);
-  group.invalidate?.();
-}
-
-function mergeBashCallGroups(source: BashCallGroup, target: BashCallGroup): void {
-  if (source.id === target.id) return;
-  for (const id of source.ids) {
-    const record = bashCallRecordById.get(id);
-    if (!record) continue;
-    record.groupId = target.id;
-    record.generation = target.generation;
-    if (!target.ids.includes(id)) target.ids.push(id);
+  if (group) {
+    record.generation = group.generation;
+    group.ids.push(record.toolCallId);
+    group.invalidate = bashCallRecordById.get(group.leaderId)?.invalidate;
+    invalidations.add(group.invalidate);
   }
-  bashCallGroupById.delete(source.id);
-  if (activeBashGroupId === source.id) activeBashGroupId = target.id;
-  source.invalidate?.();
-  target.invalidate?.();
-}
 
-function removeBashRecordFromGroup(toolCallId: string, group: BashCallGroup | undefined): void {
-  if (!group) return;
-  group.ids = group.ids.filter((id) => id !== toolCallId);
-  if (group.ids.length === 0) {
-    bashCallGroupById.delete(group.id);
-    if (activeBashGroupId === group.id) activeBashGroupId = undefined;
-  } else if (group.leaderId === toolCallId) {
-    group.leaderId = group.ids[0]!;
-  }
-  group.invalidate?.();
+  for (const invalidate of invalidations) invalidate?.();
 }
 
 function trimBashCoalescingState(): void {
@@ -1521,13 +1485,9 @@ function trimBashCoalescingState(): void {
 function forgetBashCallRecord(toolCallId: string): void {
   const record = bashCallRecordById.get(toolCallId);
   if (!record) return;
+  setBashCallGroup(record, undefined);
   bashCallRecordById.delete(toolCallId);
   bashCdOutcomeById.delete(toolCallId);
-
-  if (!record.groupId) return;
-  const group = bashCallGroupById.get(record.groupId);
-  if (!group) return;
-  removeBashRecordFromGroup(toolCallId, group);
 }
 
 function rewriteAnsiResetsForToolShell(

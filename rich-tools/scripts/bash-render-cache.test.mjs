@@ -21,6 +21,7 @@ const {
   beginBashCoalescingAssistantMessage,
   clearBashCoalescingState,
   endBashCoalescingRun,
+  markBashPatchOperations,
   rememberToolExecutionEnd,
   rememberToolExecutionStart,
   renderBashCall,
@@ -95,6 +96,48 @@ function hasBackground(lines, color) {
 
 function plainAnsi(text) {
   return text.replace(/\x1b\[[0-9;]*m/g, "");
+}
+
+function bashMessage(calls) {
+  return {
+    role: "assistant",
+    content: calls.map(([id, args]) => ({
+      type: "toolCall",
+      id,
+      name: "bash",
+      arguments: args,
+    })),
+  };
+}
+
+function liveBashRow(toolCallId, args, overrides = {}) {
+  const row = {
+    args,
+    context: callContext({ toolCallId, ...overrides }),
+    component: undefined,
+    invalidations: 0,
+    update(args = row.args, context = {}) {
+      row.args = args;
+      Object.assign(row.context, context);
+      row.component = renderBashCall(row.args, theme, {
+        ...row.context,
+        lastComponent: row.component,
+      });
+    },
+    lines() {
+      return row.component.render(120);
+    },
+    text() {
+      return plainAnsi(row.lines().join("\n"));
+    },
+  };
+  // Pi's invalidate callback synchronously runs the slot renderers again.
+  row.context.invalidate = () => {
+    row.invalidations += 1;
+    row.update();
+  };
+  row.update();
+  return row;
 }
 
 function renderedSyntaxSpans(command) {
@@ -1160,6 +1203,147 @@ test("an open coalesced Bash box does not flash success between adjacent calls",
   assert.ok(invalidations > 0);
 
   clearBashCoalescingState();
+});
+
+test("a streamed call leaving exploration settles the old box without a manual redraw", (t) => {
+  for (const finalArgs of [
+    { command: "cat second.txt; git status --short" },
+    { command: "cat second.txt", files: ["second.txt"] },
+  ]) {
+    clearBashCoalescingState();
+    startBashCoalescingRun();
+    t.after(clearBashCoalescingState);
+
+    const firstArgs = { command: "cat first.txt" };
+    rememberToolExecutionStart("bash", "first", firstArgs);
+    const first = liveBashRow("first", firstArgs);
+    rememberToolExecutionEnd("bash", "first", false);
+    first.update(firstArgs, { isPartial: false });
+
+    beginBashCoalescingAssistantMessage();
+    const secondArgs = { command: "cat second.txt" };
+    syncBashCoalescingAssistantMessage(bashMessage([["second", secondArgs]]));
+    const second = liveBashRow("second", secondArgs, {
+      argsComplete: false,
+      executionStarted: false,
+    });
+    assert.match(first.text(), /Read second\.txt/);
+    assert.deepEqual(second.lines(), []);
+
+    second.args = finalArgs;
+    syncBashCoalescingAssistantMessage(bashMessage([["second", finalArgs]]), true);
+    rememberToolExecutionStart("bash", "second", finalArgs);
+    rememberToolExecutionEnd("bash", "second", false);
+    second.update(finalArgs, { argsComplete: true, executionStarted: true, isPartial: false });
+    endBashCoalescingRun();
+
+    assert.match(first.text(), /Explored/);
+    assert.doesNotMatch(first.text(), /second\.txt|git status/);
+    assert.equal(hasBackground(first.lines(), "toolSuccessBg"), true);
+    assert.match(second.text(), /Ran cat second\.txt/);
+  }
+});
+
+test("a streamed call moving between exploration groups redraws both groups", (t) => {
+  clearBashCoalescingState();
+  startBashCoalescingRun();
+  t.after(clearBashCoalescingState);
+
+  const firstArgs = { command: "cat first.txt" };
+  rememberToolExecutionStart("bash", "first", firstArgs);
+  const first = liveBashRow("first", firstArgs);
+  rememberToolExecutionEnd("bash", "first", false);
+  first.update(firstArgs, { isPartial: false });
+
+  beginBashCoalescingAssistantMessage();
+  const middleArgs = { command: "cat middle.txt" };
+  const lastArgs = { command: "cat last.txt" };
+  syncBashCoalescingAssistantMessage(bashMessage([
+    ["middle", middleArgs],
+    ["last", lastArgs],
+  ]));
+  const middle = liveBashRow("middle", middleArgs);
+  const last = liveBashRow("last", lastArgs);
+  assert.match(first.text(), /Read middle\.txt[\s\S]*Read last\.txt/);
+  assert.deepEqual(middle.lines(), []);
+  assert.deepEqual(last.lines(), []);
+
+  middle.args = { command: "cat middle.txt; git status --short" };
+  syncBashCoalescingAssistantMessage(bashMessage([
+    ["middle", middle.args],
+    ["last", lastArgs],
+  ]), true);
+
+  assert.match(first.text(), /Explored/);
+  assert.doesNotMatch(first.text(), /middle\.txt|last\.txt|git status/);
+  assert.match(last.text(), /Exploring[\s\S]*Read last\.txt/);
+  assert.doesNotMatch(last.text(), /first\.txt|middle\.txt/);
+  assert.ok(last.invalidations > 0);
+
+  rememberToolExecutionStart("bash", "last", lastArgs);
+  rememberToolExecutionEnd("bash", "last", false);
+  last.update(lastArgs, { isPartial: false });
+  endBashCoalescingRun();
+  assert.match(last.text(), /Explored/);
+  assert.equal(hasBackground(last.lines(), "toolSuccessBg"), true);
+});
+
+test("removing an exploration leader redraws and promotes its hidden successor", (t) => {
+  clearBashCoalescingState();
+  startBashCoalescingRun();
+  t.after(clearBashCoalescingState);
+
+  const firstArgs = { command: "cat first.txt" };
+  const secondArgs = { command: "cat second.txt" };
+  rememberToolExecutionStart("bash", "first", firstArgs);
+  rememberToolExecutionStart("bash", "second", secondArgs);
+  const first = liveBashRow("first", firstArgs);
+  const second = liveBashRow("second", secondArgs);
+  rememberToolExecutionEnd("bash", "first", false);
+  rememberToolExecutionEnd("bash", "second", false);
+  first.update(firstArgs, { isPartial: false });
+  second.update(secondArgs, { isPartial: false });
+  assert.deepEqual(second.lines(), []);
+
+  assert.equal(markBashPatchOperations("first"), true);
+
+  assert.match(first.text(), /Ran cat first\.txt/);
+  assert.match(second.text(), /Explored[\s\S]*Read second\.txt/);
+  assert.doesNotMatch(second.text(), /first\.txt/);
+  assert.equal(hasBackground(second.lines(), "toolSuccessBg"), true);
+  assert.ok(second.invalidations > 0);
+});
+
+test("a failed cd splits live parallel calls and redraws the new tail leader", (t) => {
+  clearBashCoalescingState();
+  startBashCoalescingRun();
+  t.after(clearBashCoalescingState);
+
+  const firstArgs = { command: "cat first.txt" };
+  const failedArgs = { command: "cd missing; cat middle.txt" };
+  const lastArgs = { command: "cat last.txt" };
+  for (const [id, args] of [["first", firstArgs], ["failed", failedArgs], ["last", lastArgs]]) {
+    rememberToolExecutionStart("bash", id, args);
+  }
+  const first = liveBashRow("first", firstArgs);
+  const failed = liveBashRow("failed", failedArgs);
+  const last = liveBashRow("last", lastArgs);
+  for (const [id, row] of [["first", first], ["failed", failed], ["last", last]]) {
+    rememberToolExecutionEnd("bash", id, false);
+    row.update(row.args, { isPartial: false });
+  }
+  assert.deepEqual(last.lines(), []);
+
+  const outcome = rememberBashCdOutcome("failed", "bash: cd: missing: No such file or directory\n", {});
+
+  assert.equal(outcome.detached, true);
+  assert.match(first.text(), /Explored[\s\S]*Read first\.txt/);
+  assert.doesNotMatch(first.text(), /middle\.txt|last\.txt/);
+  assert.match(failed.text(), /`cd missing` failed/);
+  assert.match(last.text(), /Exploring[\s\S]*Read last\.txt/);
+  assert.doesNotMatch(last.text(), /first\.txt|middle\.txt/);
+  endBashCoalescingRun();
+  assert.match(last.text(), /Explored/);
 });
 
 test("a settled exploratory Bash box is an error when every call failed", () => {
