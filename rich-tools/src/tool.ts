@@ -17,6 +17,7 @@ export function registerApplyPatchTool(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "apply_patch",
+    defaultActive: false,
     label: "apply_patch",
     description:
       "Apply file edits with one complete apply_patch patch (*** Begin Patch ... *** End Patch).",

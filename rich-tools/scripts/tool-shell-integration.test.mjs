@@ -9,6 +9,9 @@ const workflowRequire = createRequire(new URL("../../workflows/package.json", im
 const actualTui = pathToFileURL(workflowRequire.resolve("@earendil-works/pi-tui")).href;
 registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (specifier === "@earendil-works/pi-ai") {
+      return nextResolve(specifier, { ...context, parentURL: new URL("../../workflows/package.json", import.meta.url).href });
+    }
     if (specifier === "@earendil-works/pi-coding-agent") {
       return { shortCircuit: true, url: codingAgentStub };
     }
@@ -47,12 +50,13 @@ test("OpenAI guidance distinguishes native edits from the optional generated-pat
     let active = ["read", "edit", "bash"];
     const hooks = new Map();
     registerToolProfileTools({
+      appendEntry() {},
       on(name, handler) { hooks.set(name, [...(hooks.get(name) ?? []), handler]); },
       registerTool() {},
       getActiveTools() { return active; },
       setActiveTools(value) { active = value; },
     });
-    const ctx = { model: { id: "gpt-6" } };
+    const ctx = { model: { id: "gpt-6" }, sessionManager: { getBranch: () => [] } };
     for (const handler of hooks.get("session_start") ?? []) await handler({ reason: "startup" }, ctx);
     const result = await hooks.get("before_agent_start").at(-1)({ systemPrompt: "base" }, ctx);
     assert.match(result.systemPrompt, /Prefer the native apply_patch tool for directly authored file edits/);
@@ -324,7 +328,7 @@ test("tool guidance describes text reading and delegated image analysis for non-
       getActiveTools() { return active; },
       setActiveTools(value) { active = value; },
     });
-    const ctx = { model: { id: "glm-5", input: ["text"] } };
+    const ctx = { model: { id: "glm-5", input: ["text"] }, sessionManager: { getBranch: () => [] } };
     for (const handler of hooks.get("session_start") ?? []) await handler({ reason: "startup" }, ctx);
     const result = await hooks.get("before_agent_start").at(-1)({ systemPrompt: "base" }, ctx);
     assert.deepEqual(active, ["edit", "bash", "analyze_image"]);

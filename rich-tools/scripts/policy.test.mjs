@@ -31,6 +31,40 @@ const openaiCtx = { model: { id: "gpt-5.2", input: ["text", "image"] } };
 const normalCtx = { model: { id: "claude-sonnet-4-5", input: ["text", "image"] } };
 const textOnlyCtx = { model: { provider: "zai", id: "glm-5", input: ["text"] } };
 
+test("cold resume and repeated turns preserve only the saved profile capabilities", () => {
+  for (const [ctx, saved] of [
+    [normalCtx, ["bash", "view_image"]],
+    [textOnlyCtx, ["bash", "analyze_image"]],
+    [openaiCtx, ["bash", "view_image", "apply_patch"]],
+    [openaiCtx, ["bash", "apply_patch"]],
+    [openaiCtx, ["bash"]],
+  ]) {
+    resetPolicyState();
+    const pi = fakePi(saved);
+    const policy = createToolProfilePolicy(pi);
+    policy.captureBaseline("resume");
+    policy.apply(ctx);
+    policy.apply(ctx);
+    assert.deepEqual(pi.activeTools, saved);
+  }
+});
+
+test("saved editors do not override a removed patch tool or a new native tool selection", () => {
+  for (const [live, expected] of [
+    [["bash"], ["bash"]],
+    [["bash", "edit"], ["bash", "edit"]],
+    [["bash", "apply_patch", "write"], ["bash", "write"]],
+  ]) {
+    resetPolicyState();
+    const pi = fakePi(live);
+    const policy = createToolProfilePolicy(pi);
+    policy.captureBaseline("resume", ["edit", "write"]);
+    policy.apply(openaiCtx);
+    policy.apply(normalCtx);
+    assert.deepEqual(pi.activeTools, expected);
+  }
+});
+
 test("openai profile restores pre-profile baseline after extension reload", () => {
   resetPolicyState();
 

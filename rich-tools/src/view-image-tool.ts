@@ -23,6 +23,7 @@ const VIEW_IMAGE_PARAMS = Type.Object(
 export function registerViewImageTool(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "view_image",
+    defaultActive: false,
     label: "view_image",
     description: "View an image file. Supports png, jpg, jpeg, gif, and webp images.",
     promptSnippet: "Inspect a local image.",

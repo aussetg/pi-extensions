@@ -89,6 +89,7 @@ declare module "@earendil-works/pi-tui" {
 }
 
 declare module "@earendil-works/pi-ai" {
+  export function getCurrentTools(messages: any[]): { name: string }[];
   export const StringEnum: any;
 }
 

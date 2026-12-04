@@ -522,6 +522,7 @@ export function registerImageVision(pi: ExtensionAPI): void {
   // Register the tool once at startup
   pi.registerTool({
     name: TOOL_NAME,
+    defaultActive: false,
     label: "Analyze Image",
     description:
       "Ask a vision-capable model to analyze an image and return a text answer to your prompt. You cannot see the image directly; include the specific questions or details you need checked.",
