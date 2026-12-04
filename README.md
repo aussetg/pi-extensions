@@ -18,6 +18,7 @@ Every top-level extension is a directory with an `index.ts` entry point:
 | `codex` | OpenAI Codex model routing and quota reporting |
 | `code-feedback` | LSP diagnostics and automatic formatter feedback |
 | `helpers` | Runtime profiling and small TUI fixes |
+| `herdr` | herdr-core (`hc`) integration: `<hc>` messages and notes shown as `[hc]` blocks with a per-agent color bar |
 | `latex-fonts` | Font styling (`\mathbf`, `\mathcal`, …) layered on the built-in LaTeX renderer |
 | `rich-tools` | Rich tool rendering, web tools, patching, and image support |
 | `workflows` | Durable named workflows with isolated agents and exact apply approval |
