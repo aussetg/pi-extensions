@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { relativePathFromCwd, shortenPathForDisplay } from "../util.ts";
 export { hashText, hashTextParts } from "../hash.ts";
 export { ByteLruCache } from "../byte-lru.ts";
-export { relativePathFromCwd, shortenPathForDisplay } from "../util.ts";
+export { normalizeLineEndings, relativePathFromCwd, shortenPathForDisplay } from "../util.ts";
 
 export type ThemeLike = {
   name?: string;
@@ -31,7 +31,6 @@ export type ShellContextLike = {
   hasPatchOperations?: boolean;
 };
 
-export type TextContentLike = { type: "text"; text: string };
 export type ImageContentLike = {
   type: "image";
   data: string;
@@ -86,11 +85,6 @@ export function countLines(text: string): number {
 
 export function plural(count: number, noun: string): string {
   return `${count} ${noun}${count === 1 ? "" : "s"}`;
-}
-
-export function normalizeLineEndings(text: string): string {
-  if (!text.includes("\r")) return text;
-  return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 }
 
 export function byteLength(text: string): number {

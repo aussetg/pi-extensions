@@ -331,12 +331,6 @@ export function takePreparedApplyPatchWarnings(input: unknown): string[] {
   return entry?.warnings ?? [];
 }
 
-export function parsePatchEnvelope(
-  patch: string,
-): ApplyPatchOperation[] | undefined {
-  return parsePatchEnvelopeDetailed(patch)?.operations;
-}
-
 export function parsePatchEnvelopeDetailed(
   patch: string,
 ): ParsedPatchEnvelope | undefined {

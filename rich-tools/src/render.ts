@@ -6,7 +6,6 @@ import {
 import type {
   ApplyPatchDetails,
   ApplyPatchFileChange,
-  ApplyPatchOperation,
   ApplyPatchOpType,
   ApplyPatchResultEntry,
 } from "./types.ts";
@@ -158,12 +157,6 @@ function textFromContent(content: unknown): string {
   return output;
 }
 
-function withResultSpacing(text: string): string {
-  // Vertical spacing around tool output is owned by renderApplyPatchCall()
-  // above the result and by ApplyPatchTextResultComponent/Pierre below it.
-  return text;
-}
-
 function renderOperationLine(
   entry: { type: ApplyPatchOpType; path: string; output?: string },
   theme: { fg: (color: string, text: string) => string },
@@ -194,17 +187,6 @@ function renderOperationStatusLine(
     completed ? "muted" : "error",
     `— ${entry.output}`,
   )}`;
-}
-
-export function collectProgressPreview(
-  ops: ApplyPatchOperation[],
-): { path?: string; diff?: string } | undefined {
-  for (const op of ops) {
-    if (op.type !== "update_file") continue;
-    if (typeof op.diff !== "string" || op.diff.length === 0) continue;
-    return { path: shortenPathForDisplay(op.path) };
-  }
-  return undefined;
 }
 
 type ThemeLike = {
@@ -653,7 +635,7 @@ export function renderApplyPatchResult(
     if (details?.stage === "progress" && details.previewPath) {
       out += "\n" + theme.fg("muted", details.previewPath);
     }
-    return renderText(withResultSpacing(out));
+    return renderText(out);
   }
 
   if (details?.stage === "done") {
@@ -684,7 +666,7 @@ export function renderApplyPatchResult(
         const output = textFromContent(result.content);
         if (!output) {
           const feedback = withFeedback("");
-          if (feedback.length === 0) return renderText(withResultSpacing(theme.fg("muted", "(no output)")));
+          if (feedback.length === 0) return renderText(theme.fg("muted", "(no output)"));
           return renderText(feedback);
         }
         return renderText(withFeedback(theme.fg("toolOutput", output)));
@@ -743,8 +725,8 @@ export function renderApplyPatchResult(
   // Fallback
   const output = textFromContent(result.content);
   if (!output)
-    return renderText(withResultSpacing(theme.fg("muted", "(no output)")));
+    return renderText(theme.fg("muted", "(no output)"));
   if (!details)
-    return renderText(withResultSpacing(theme.fg("error", output)));
-  return renderText(withResultSpacing(theme.fg("toolOutput", output)));
+    return renderText(theme.fg("error", output));
+  return renderText(theme.fg("toolOutput", output));
 }

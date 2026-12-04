@@ -86,17 +86,7 @@ export function relativePathFromCwd(filePath: string, cwd?: string): string | un
 }
 
 function normalizeAbsolutePath(value: string): string | undefined {
-  if (!value.startsWith("/")) return undefined;
-  const parts: string[] = [];
-  for (const part of value.split("/")) {
-    if (!part || part === ".") continue;
-    if (part === "..") {
-      parts.pop();
-      continue;
-    }
-    parts.push(part);
-  }
-  return `/${parts.join("/")}`;
+  return value.startsWith("/") ? path.posix.resolve(value) : undefined;
 }
 
 export function isNotFoundError(err: unknown): boolean {
