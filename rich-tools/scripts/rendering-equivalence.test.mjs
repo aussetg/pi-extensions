@@ -16,17 +16,19 @@ import {
   needsHighlightedDiffSupplement,
 } from "../src/pierre/highlight.ts";
 import {
+  querySharedSyntaxCaptures,
   resetSharedSyntaxServiceForTests,
   sharedSyntaxServiceStats,
+  treeSitterLanguageKey,
 } from "../src/pierre/syntax-service.ts";
 import { DEFAULT_PIERRE_RENDERER_CONFIG } from "../src/pierre/config.ts";
 import { resetPierreRendererState } from "../src/pierre/reset.ts";
 import { buildCachedDiffRows, buildDiffRows } from "../src/pierre/rows.ts";
 import { getPierrePalette } from "../src/pierre/theme.ts";
 import {
-  buildCreateFilePreview,
-  buildUpdateFilePreview,
-} from "../src/preview.ts";
+  buildPierreCreatePayload,
+  buildPierreUpdatePayload,
+} from "../src/pierre/metadata.ts";
 import {
   baselineHighlightedDiff,
   changedFileMetadata,
@@ -372,6 +374,7 @@ test("tree-sitter highlighting supports common coding languages", () => {
     ["toml", "sample.toml", ["x = 1"], ["x = 2"]],
     ["julia", "sample.jl", ["function f(x)", "  x + 1", "end"], ["function f(x)", "  x + 2", "end"]],
     ["haskell", "sample.hs", ["main = print 1"], ["main = print 2"]],
+    ["luau", "sample.luau", ["local answer: number = 1", "return answer"], ["local answer: number = 2", "return answer"]],
     ["bash", "sample.sh", ["echo 1"], ["echo 2"]],
     ["go", "sample.go", ["package main", "func main() { println(1) }"], ["package main", "func main() { println(2) }"]],
     ["java", "sample.java", ["class A { int x = 1; }"], ["class A { int x = 2; }"]],
@@ -380,6 +383,8 @@ test("tree-sitter highlighting supports common coding languages", () => {
     ["css", "sample.css", ["body { color: red; }"], ["body { color: blue; }"]],
     ["html", "sample.html", ["<p>one</p>"], ["<p>two</p>"]],
     ["regex", "sample.regex", ["a+"], ["b+"]],
+    ["hlsl", "sample.hlsl", ["float x = 1;"], ["float x = 2;"]],
+    ["slang", "sample.slang", ["let x = 1;"], ["let x = 2;"]],
   ];
 
   for (const [lang, name, before, after] of samples) {
@@ -388,6 +393,134 @@ test("tree-sitter highlighting supports common coding languages", () => {
       config,
     );
     assert.equal(hasHighlightedLines(highlighted), true, lang);
+  }
+});
+
+test("Luau types, interpolation, and compound assignment work in both syntax services", () => {
+  const lines = [
+    "--!strict",
+    "export type Point = { x: number, y: number }",
+    "local function label(point: Point): string",
+    "  return `😀 x = {point.x}`",
+    "end",
+    "local count: number = 1",
+    "count += 2",
+    "return label({ x = count, y = 0 })",
+  ];
+  assert.equal(treeSitterLanguageKey("Luau"), "luau");
+  const Parser = require("tree-sitter");
+  const parser = new Parser();
+  parser.setLanguage(require("tree-sitter-luau"));
+  assert.equal(parser.parse(lines.join("\n")).rootNode.hasError, false);
+
+  const captures = querySharedSyntaxCaptures({ languageKey: "luau", text: lines.join("\n") });
+  assert.ok(captures?.some(({ name, node }) => name === "type.builtin" && node.text === "number"));
+  assert.ok(captures.some(({ name, node }) => name === "function" && node.text === "label"));
+  assert.ok(captures.some(({ name, node }) => name === "operator" && node.text === "+="));
+  assert.ok(captures.some(({ name, node }) => name === "string" && node.text.includes("😀")));
+
+  const expected = captures.map(({ name, node }) => ({
+    name,
+    startRow: node.startPosition.row,
+    startColumn: node.startPosition.column,
+    endRow: node.endPosition.row,
+    endColumn: node.endPosition.column,
+  }));
+  const actual = workerCaptures("luau", lines, lines.map((_, index) => index));
+  assert.deepEqual(sortedCaptureKeys(actual), sortedCaptureKeys(expected));
+});
+
+test("Luau file previews infer the language and receive highlighted worker output", async () => {
+  const preview = buildPierreCreatePayload({
+    path: "sample.luau",
+    newContent: "local answer: number = 42\nreturn answer\n",
+  });
+  assert.equal(preview?.metadata.lang, "luau");
+  const highlighted = await loadHighlightedDiff(preview.metadata, config);
+  assert.equal(hasHighlightedLines(highlighted), true);
+  assert.ok(hasSyntaxSpan(highlighted.dark.additionLines[0], "keyword", "local"));
+  assert.ok(hasSyntaxSpan(highlighted.dark.additionLines[0], "type", "number"));
+  assert.ok(hasSyntaxSpan(highlighted.dark.additionLines[0], "number", "42"));
+});
+
+const SHADER_SAMPLES = {
+  hlsl: [
+    "// lighting",
+    "Texture2D<float4> tex;",
+    "[numthreads(64, 1, 1)]",
+    "void cs(uint3 id : SV_DispatchThreadID, inout float y) {",
+    "  groupshared float s;",
+    "  y = 1.5f;",
+    "}",
+  ],
+  slang: [
+    "// shapes",
+    "interface IShape { float area(); }",
+    "struct Circle : IShape { float r; float area() { return 3.14 * r * r; } }",
+    "void main(uint3 tid : SV_DispatchThreadID, uniform RWTexture2D<float4> img) {",
+    "  let c = Circle(2.0);",
+    "  var x : float = c.area();",
+    "}",
+  ],
+};
+
+for (const [languageKey, lines] of Object.entries(SHADER_SAMPLES)) {
+  test(`${languageKey} shaders highlight the same in both syntax services`, () => {
+    assert.equal(treeSitterLanguageKey(languageKey.toUpperCase()), languageKey);
+    const captures = querySharedSyntaxCaptures({ languageKey, text: lines.join("\n") });
+    const has = (name, text) =>
+      captures?.some((capture) => capture.name === name && capture.node.text === text);
+    assert.ok(has("comment", lines[0]));
+    assert.ok(has("constant.builtin", "SV_DispatchThreadID"));
+    assert.ok(captures.some(({ name, node }) => name === "number" && /^[\d.]+f?$/.test(node.text)));
+    if (languageKey === "hlsl") {
+      assert.ok(has("keyword", "inout"));
+      assert.ok(has("keyword", "groupshared"));
+    } else {
+      assert.ok(has("keyword", "interface"));
+      assert.ok(has("keyword", "let"));
+      assert.ok(has("keyword", "var"));
+      assert.ok(has("keyword", "uniform"));
+    }
+
+    const expected = captures.map(({ name, node }) => ({
+      name,
+      startRow: node.startPosition.row,
+      startColumn: node.startPosition.column,
+      endRow: node.endPosition.row,
+      endColumn: node.endPosition.column,
+    }));
+    const actual = workerCaptures(languageKey, lines, lines.map((_, index) => index));
+    assert.deepEqual(sortedCaptureKeys(actual), sortedCaptureKeys(expected));
+  });
+}
+
+test("shader file previews infer HLSL and Slang from the file name", async () => {
+  for (const [path, lang] of [
+    ["shader.hlsl", "hlsl"],
+    ["common.hlsli", "hlsl"],
+    ["effect.FXH", "hlsl"],
+    ["shader.slang", "slang"],
+    ["common.slangh", "slang"],
+  ]) {
+    const preview = buildPierreCreatePayload({
+      path,
+      newContent: "// note\nfloat4 main() : SV_Target { return 1; }\n",
+    });
+    assert.equal(preview?.metadata.lang, lang, path);
+    const highlighted = await loadHighlightedDiff(preview.metadata, config);
+    assert.ok(hasSyntaxSpan(highlighted.dark.additionLines[0], "comment", "// note"), path);
+    assert.ok(hasSyntaxSpan(highlighted.dark.additionLines[1], "keyword", "return"), path);
+  }
+});
+
+test("C++ highlighting includes the base C query", () => {
+  const captures = querySharedSyntaxCaptures({
+    languageKey: "cpp",
+    text: 'auto s = "hi"; // note\nreturn 42;',
+  });
+  for (const name of ["comment", "string", "number", "keyword"]) {
+    assert.ok(captures?.some((capture) => capture.name === name), name);
   }
 });
 
@@ -458,11 +591,11 @@ test("shared incremental syntax snapshots use UTF-16 tree-sitter edit positions"
 
 test("best-effort preview builders do not throw for unpreviewable diffs", () => {
   assert.equal(
-    buildCreateFilePreview({ path: "empty.txt", newContent: "" }),
+    buildPierreCreatePayload({ path: "empty.txt", newContent: "" }),
     undefined,
   );
   assert.equal(
-    buildUpdateFilePreview({
+    buildPierreUpdatePayload({
       oldPath: "a.txt",
       newPath: "b.txt",
       oldContent: "same\n",

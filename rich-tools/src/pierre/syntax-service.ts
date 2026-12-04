@@ -79,6 +79,8 @@ type TreeSitterLanguageSpec = {
   packageName: string;
   exportName?: string;
   queryPaths: string[];
+  /** Query lines the grammar cannot compile, such as `(auto) @type` for Slang. */
+  omitQueryLines?: string[];
 };
 type SyntaxDocumentSnapshot = {
   cacheKey: string;
@@ -123,6 +125,8 @@ function sharedSyntaxServiceState(): SharedSyntaxServiceState {
   return scope[GLOBAL_SHARED_SYNTAX_SERVICE_STATE_KEY];
 }
 
+const C_QUERY = "tree-sitter-c/queries/highlights.scm";
+const CPP_QUERY = "tree-sitter-cpp/queries/highlights.scm";
 const TREE_SITTER_LANGUAGE_SPECS: TreeSitterLanguageSpec[] = [
   {
     key: "javascript",
@@ -150,13 +154,29 @@ const TREE_SITTER_LANGUAGE_SPECS: TreeSitterLanguageSpec[] = [
   languageSpec("python", "tree-sitter-python"),
   languageSpec("rust", "tree-sitter-rust"),
   languageSpec("c", "tree-sitter-c"),
-  languageSpec("cpp", "tree-sitter-cpp"),
+  {
+    key: "cpp",
+    packageName: "tree-sitter-cpp",
+    queryPaths: [C_QUERY, CPP_QUERY],
+  },
+  {
+    key: "hlsl",
+    packageName: "tree-sitter-hlsl",
+    queryPaths: [C_QUERY, CPP_QUERY, "./queries/hlsl.scm"],
+  },
+  {
+    key: "slang",
+    packageName: "tree-sitter-slang",
+    queryPaths: [C_QUERY, CPP_QUERY, "./queries/hlsl.scm", "./queries/slang.scm"],
+    omitQueryLines: ["(auto) @type"],
+  },
   languageSpec("zig", "@tree-sitter-grammars/tree-sitter-zig"),
   languageSpec("json", "tree-sitter-json"),
   languageSpec("yaml", "@tree-sitter-grammars/tree-sitter-yaml"),
   languageSpec("toml", "@tree-sitter-grammars/tree-sitter-toml"),
   languageSpec("julia", "tree-sitter-julia"),
   languageSpec("haskell", "tree-sitter-haskell"),
+  languageSpec("luau", "tree-sitter-luau"),
   languageSpec("bash", "tree-sitter-bash"),
   languageSpec("go", "tree-sitter-go"),
   languageSpec("java", "tree-sitter-java"),
@@ -219,12 +239,15 @@ export function treeSitterLanguageKey(lang: string): string | undefined {
   ) {
     return "cpp";
   }
+  if (normalized === "hlsl") return "hlsl";
+  if (normalized === "slang") return "slang";
   if (normalized === "zig") return "zig";
   if (normalized === "json" || normalized === "jsonc") return "json";
   if (normalized === "yaml" || normalized === "yml") return "yaml";
   if (normalized === "toml") return "toml";
   if (normalized === "julia" || normalized === "jl") return "julia";
   if (normalized === "haskell" || normalized === "hs") return "haskell";
+  if (normalized === "luau") return "luau";
   if (
     normalized === "bash" ||
     normalized === "sh" ||
@@ -328,7 +351,13 @@ function getTreeSitterLanguage(
 }
 
 function loadTreeSitterQuerySource(spec: TreeSitterLanguageSpec): string {
-  return spec.queryPaths.map(readTreeSitterQuerySource).join("\n");
+  const source = spec.queryPaths.map(readTreeSitterQuerySource).join("\n");
+  const omit = spec.omitQueryLines;
+  if (!omit) return source;
+  return source
+    .split("\n")
+    .filter((line) => !omit.includes(line.trim()))
+    .join("\n");
 }
 
 function readTreeSitterQuerySource(queryPath: string): string {

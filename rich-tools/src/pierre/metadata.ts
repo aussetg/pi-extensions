@@ -8,6 +8,15 @@ import { normalizeLineEndings } from "../util.ts";
 import type { PierreDiffPayload } from "./types.ts";
 
 const DEFAULT_CONTEXT_LINES = 4;
+// Extensions Pierre maps to plain text. Keys include the dot.
+const EXTRA_FILE_LANGUAGES: Record<string, string> = {
+  ".slang": "slang",
+  ".slangh": "slang",
+  ".hlsli": "hlsl",
+  ".fxh": "hlsl",
+  ".usf": "hlsl",
+  ".ush": "hlsl",
+};
 export const MAX_DIFF_INPUT_BYTES = 1_000_000;
 
 export interface BuildPierreUpdatePayloadOptions {
@@ -203,8 +212,14 @@ export function normalizeDiffMetadataLanguage(
   metadata: FileDiffMetadata,
   filePath: string,
 ): FileDiffMetadata {
-  const language = metadata.lang ?? getFiletypeFromFileName(filePath);
+  const language = metadata.lang ?? fileLanguage(filePath);
   return language ? setLanguageOverride(metadata, language) : metadata;
+}
+
+function fileLanguage(filePath: string): string {
+  const dot = filePath.lastIndexOf(".");
+  const extra = dot < 0 ? undefined : EXTRA_FILE_LANGUAGES[filePath.slice(dot).toLowerCase()];
+  return extra ?? getFiletypeFromFileName(filePath);
 }
 
 function diffCacheKey(

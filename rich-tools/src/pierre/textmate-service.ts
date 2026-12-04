@@ -36,6 +36,8 @@ const EXTRA_LANGUAGE_ALIASES: Record<string, string> = {
   hpp: "cpp",
   hxx: "cpp",
   golang: "go",
+  // Shiki has no Slang grammar; Slang is close to an HLSL superset.
+  slang: "hlsl",
   objectivecpp: "objective-cpp",
   "objective-c++": "objective-cpp",
 };

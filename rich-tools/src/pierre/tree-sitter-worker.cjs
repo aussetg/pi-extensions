@@ -6,6 +6,8 @@ const TREE_SITTER_QUERY_FULL_COVERAGE_DENOMINATOR = 4;
 const runtimes = new Map();
 const documents = new Map();
 
+const C_QUERY = "tree-sitter-c/queries/highlights.scm";
+const CPP_QUERY = "tree-sitter-cpp/queries/highlights.scm";
 const LANGUAGE_SPECS = [
   spec("javascript", "tree-sitter-javascript"),
   {
@@ -29,13 +31,30 @@ const LANGUAGE_SPECS = [
   spec("python", "tree-sitter-python"),
   spec("rust", "tree-sitter-rust"),
   spec("c", "tree-sitter-c"),
-  spec("cpp", "tree-sitter-cpp"),
+  {
+    key: "cpp",
+    packageName: "tree-sitter-cpp",
+    queryPaths: [C_QUERY, CPP_QUERY],
+  },
+  {
+    key: "hlsl",
+    packageName: "tree-sitter-hlsl",
+    queryPaths: [C_QUERY, CPP_QUERY, "./queries/hlsl.scm"],
+  },
+  {
+    key: "slang",
+    packageName: "tree-sitter-slang",
+    queryPaths: [C_QUERY, CPP_QUERY, "./queries/hlsl.scm", "./queries/slang.scm"],
+    // Slang's grammar has no `auto` node.
+    omitQueryLines: ["(auto) @type"],
+  },
   spec("zig", "@tree-sitter-grammars/tree-sitter-zig"),
   spec("json", "tree-sitter-json"),
   spec("yaml", "@tree-sitter-grammars/tree-sitter-yaml"),
   spec("toml", "@tree-sitter-grammars/tree-sitter-toml"),
   spec("julia", "tree-sitter-julia"),
   spec("haskell", "tree-sitter-haskell"),
+  spec("luau", "tree-sitter-luau"),
   spec("bash", "tree-sitter-bash"),
   spec("go", "tree-sitter-go"),
   spec("java", "tree-sitter-java"),
@@ -70,8 +89,12 @@ function loadLanguage(languageKey) {
     const language = languageSpec.exportName
       ? module[languageSpec.exportName]
       : module;
+    const omit = languageSpec.omitQueryLines ?? [];
     const querySource = languageSpec.queryPaths
       .map(readQuerySource)
+      .join("\n")
+      .split("\n")
+      .filter((line) => !omit.includes(line.trim()))
       .join("\n");
     const query = new Parser.Query(language, querySource);
     const parser = new Parser();

@@ -286,6 +286,8 @@ selected.
 | `html` | language | `.html`, `.htm` | `vscode-html-language-server --stdio` | `package.json` |
 | `yaml` | language | `.yaml`, `.yml` | `yaml-language-server --stdio` | project/trusted boundary |
 | `lua` | language | `.lua` | `lua-language-server` | `.luarc.json`, `.luarc.jsonc` |
+| `luau` | language | `.luau` | `luau-lsp lsp` | `.luaurc`, `default.project.json` |
+| `slang` | language | `.slang`, `.slangh`, `.hlsl`, `.hlsli` | `slangd` | `slangdconfig.json` |
 
 Root selection is per file and per route. The nearest matching marker inside the project or trusted
 external-root boundary becomes that client's workspace, so one server id may own independent lazy
@@ -293,6 +295,10 @@ clients for multiple packages in a monorepo.
 
 The built-in Haskell workspace configuration enables HLint diagnostics and code actions through
 HLS.
+
+Luau uses a separate route from Lua: `.lua` files keep using `lua-language-server`.
+
+HLSL goes through `slangd` too, so it is checked by Slang's front end, which is stricter than DXC.
 
 ## Language-server configuration
 
@@ -364,7 +370,7 @@ command is missing does not silently fall through to another style.
 | JS/TS, JSON, CSS-family, HTML | Biome with `biome.json`/`biome.jsonc`, otherwise configured Prettier |
 | Markdown / MDX / YAML | configured Prettier |
 | Python | Ruff format with `ruff.toml`, `.ruff.toml`, or `[tool.ruff…]`; otherwise Black with `[tool.black]` |
-| Lua | StyLua with `stylua.toml` or `.stylua.toml` |
+| Lua / Luau | StyLua with `stylua.toml` or `.stylua.toml` |
 
 Prettier is considered configured by a normal Prettier config file, a `prettier` key in
 `package.json`, or a package dependency on Prettier. Literate Haskell and Cabal files are not passed

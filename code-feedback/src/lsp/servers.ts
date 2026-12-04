@@ -47,6 +47,7 @@ interface RegisteredLanguageServer {
 
 const TYPESCRIPT_EXTENSIONS = [".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"];
 const CLANGD_EXTENSIONS = [".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx"];
+const SLANG_EXTENSIONS = [".slang", ".slangh", ".hlsl", ".hlsli"];
 const HASKELL_EXTENSIONS = [".hs", ".lhs", ".hs-boot", ".cabal"];
 
 const TYPESCRIPT_ROOT_MARKERS = ["tsconfig.json", "jsconfig.json", "package.json"];
@@ -175,6 +176,24 @@ const DEFAULT_SERVERS: LanguageServerDefinition[] = [
     extensions: [".lua"],
     rootMarkers: [".luarc.json", ".luarc.jsonc"],
     languageId: () => "lua",
+  },
+  {
+    id: "luau",
+    role: "language",
+    command: "luau-lsp",
+    args: ["lsp"],
+    extensions: [".luau"],
+    rootMarkers: [".luaurc", "default.project.json"],
+    languageId: () => "luau",
+  },
+  {
+    id: "slang",
+    role: "language",
+    command: "slangd",
+    args: [],
+    extensions: SLANG_EXTENSIONS,
+    rootMarkers: ["slangdconfig.json"],
+    languageId: slangLanguageId,
   },
 ];
 
@@ -513,6 +532,11 @@ function cssLanguageId(filePath: string): string {
 function clangdLanguageId(filePath: string): string {
   const extension = path.extname(filePath).toLowerCase();
   return extension === ".c" || extension === ".h" ? "c" : "cpp";
+}
+
+function slangLanguageId(filePath: string): string {
+  const extension = path.extname(filePath).toLowerCase();
+  return extension === ".hlsl" || extension === ".hlsli" ? "hlsl" : "slang";
 }
 
 function haskellLanguageId(filePath: string): string {

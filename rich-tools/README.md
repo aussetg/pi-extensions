@@ -226,6 +226,10 @@ Performance notes:
   tokenization, and grammar loading never run in Pi's render process. Set
   `PI_PIERRE_HIGHLIGHT_WORKER_TIMEOUT_MS` to change the 5-second request timeout or
   `PI_PIERRE_HIGHLIGHT_NODE` to choose the worker's Node executable.
+  Luau (`.luau`) uses the native `tree-sitter-luau` grammar, including type annotations.
+  HLSL (`.hlsl`, `.hlsli`, `.fx`, `.fxh`, `.usf`, `.ush`) and Slang (`.slang`, `.slangh`) use
+  `tree-sitter-hlsl` and `tree-sitter-slang` with the C and C++ queries plus
+  `src/pierre/queries/{hlsl,slang}.scm`. Slang falls back to Shiki's HLSL grammar.
 - Shell analysis runs in one persistent Node worker. Streaming extension handlers await the
   worker without blocking Pi's event loop, while renderers consume only settled cached analyses
   and retain their last stable frame. The worker batches session restoration, deduplicates

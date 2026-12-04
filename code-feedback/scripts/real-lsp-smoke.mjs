@@ -41,6 +41,18 @@ const smokeCases = [
     files: {},
   },
   {
+    id: "luau",
+    file: "probe.luau",
+    content: "local answer: number = 42\nreturn answer\n",
+    files: { ".luaurc": "{\"languageMode\":\"strict\"}\n" },
+  },
+  {
+    id: "slang",
+    file: "probe.slang",
+    content: "float answer() { return 42.0; }\n",
+    files: {},
+  },
+  {
     id: "rust",
     file: "src/lib.rs",
     content: "pub const ANSWER: i32 = 42;\n",

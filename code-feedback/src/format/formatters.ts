@@ -155,7 +155,7 @@ const FORMATTERS: FormatterCandidate[] = [
     id: "stylua",
     label: "StyLua",
     command: "stylua",
-    extensions: [".lua"],
+    extensions: [".lua", ".luau"],
     args: (filePath) => [filePath],
     configured: (filePath, projectRoot, overrides) => findUp(path.dirname(filePath), projectRoot, ["stylua.toml", ".stylua.toml"]) ?? forced(overrides, "stylua"),
   },
