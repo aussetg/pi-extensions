@@ -202,28 +202,30 @@ export class Stash {
   }
 
   /** Net changes over every saved path and every path declared now. */
-  async changes(now: readonly string[]): Promise<{ changes: DeclaredChange[]; problems: string[] }> {
+  async changes(now: readonly string[]): Promise<{ changes: DeclaredChange[]; problems: string[]; missing: string[] }> {
     const paths = [...new Set([...this.saved.keys(), ...now])].sort();
     const changes: DeclaredChange[] = [];
     const problems: string[] = [];
+    const missing: string[] = [];
     await eachLimit(paths, async (file) => {
       try {
         const change = await this.compare(file);
         if (typeof change === "string") problems.push(`${file}: ${change}`);
+        else if (change === MISSING) missing.push(file);
         else if (change) changes.push(change);
       } catch (error) {
         problems.push(`${file}: ${errorMessage(error)}`);
       }
     });
     changes.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
-    return { changes, problems: problems.sort() };
+    return { changes, problems: problems.sort(), missing: missing.sort() };
   }
 
-  /** A change, nothing, or why the path cannot be compared. */
-  private async compare(file: string): Promise<DeclaredChange | string | undefined> {
+  /** A change, nothing, MISSING (absent before and after), or why the path cannot be compared. */
+  private async compare(file: string): Promise<DeclaredChange | string | typeof MISSING | undefined> {
     const old: Saved = this.saved.get(file) ?? { kind: "absent" };
     const now = await stateOf(file);
-    if (old.kind === "absent" && now.kind === "absent") return;
+    if (old.kind === "absent" && now.kind === "absent") return MISSING;
     if (old.kind === now.kind && old.key !== undefined && old.key === now.key) return;
     if (old.kind === "other" || now.kind === "other") {
       return old.kind === "absent" ? undefined : "not a regular file or symlink";
@@ -253,6 +255,8 @@ export class Stash {
     await fs.rm(this.directory, { recursive: true, force: true });
   }
 }
+
+const MISSING = Symbol("missing");
 
 async function stateOf(file: string): Promise<State> {
   let stat: BigIntStats;
@@ -401,6 +405,8 @@ export async function observeDeclaredFiles<T>(
         matched = new Set([...before, ...after]).size;
         const compared = await stash.changes(after);
         gaps.push(...compared.problems);
+        // Only a literal path can be absent both times: almost always a wrong path.
+        if (compared.missing.length) warnings.push(missingWarning(cwd, compared.missing));
         results = compared.changes.map(({ type, path }) => ({ type, path, status: "completed" }));
         if (compared.changes.length && options.feedback) {
           progress?.(declared.format ? "Settling formatting..." : "Notifying language servers...");
@@ -485,6 +491,12 @@ async function previewOf(changes: DeclaredChange[], warnings: string[]): Promise
     if (change.before === undefined) preview.omitted.push({ path: change.path, reason: change.note ?? "before state not kept" });
   }
   return preview;
+}
+
+function missingWarning(cwd: string, missing: readonly string[]): string {
+  const shown = missing.slice(0, 8).map((file) => path.relative(cwd, file) || file);
+  return `Warning: ${plural(missing.length, "declared path")} existed neither before nor after the command ` +
+    `(declared paths are relative to ${cwd}): ${shown.join(", ")}${missing.length > 8 ? `, … ${missing.length - 8} more` : ""}`;
 }
 
 function plural(count: number, word: string): string {

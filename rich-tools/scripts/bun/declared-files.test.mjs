@@ -148,6 +148,19 @@ test("net changes: in place, rename into place, create, delete, rename, symlink 
   assert.deepEqual(await stashes(), [], "the snapshot is removed");
 });
 
+test("a declared path absent before and after is named as a likely wrong path", async (t) => {
+  const { cwd, write } = await workspace(t, "/tmp");
+  await write("real.txt", "one\n");
+  const { operation } = await observe(cwd, ["real.txt", "src/typo.ts", "created.txt"], async () => {
+    await fs.writeFile(path.join(cwd, "created.txt"), "new\n");
+  });
+  assert.equal(operation.mutation.outcome, "applied");
+  assert.deepEqual(operation.mutation.results.map((entry) => path.relative(cwd, entry.path)), ["created.txt"]);
+  assert.deepEqual(operation.warnings, [
+    `Warning: 1 declared path existed neither before nor after the command (declared paths are relative to ${cwd}): src/typo.ts`,
+  ]);
+});
+
 test("off btrfs, snapshots are plain copies; over the copy limit a change is stated without content", async (t) => {
   const { cwd, write } = await workspace(t, "/tmp");
   await write("small.txt", "small\n");
