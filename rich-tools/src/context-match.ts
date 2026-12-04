@@ -29,6 +29,7 @@ interface ContextMatchResult {
 }
 
 const INDEXED_CONTEXT_MATCH_MIN_LINES = 256;
+const MAX_DIAGNOSTIC_ANCHOR_HITS = 65_536;
 
 function buildLineIndex(lines: string[]): Map<string, number[]> {
   const index = new Map<string, number[]>();
@@ -404,6 +405,11 @@ function findContextCore(
   return { index: -1, fuzz: 0, fuzzKinds: [] };
 }
 
+// split("\n") leaves a sentinel after a final newline, not another logical line.
+function logicalLineCount(lines: string[]): number {
+  return lines.at(-1) === "" ? lines.length - 1 : lines.length;
+}
+
 // If the section is marked EOF, prefer matching near file end; otherwise match forward.
 export function findContext(
   cache: LineMatchCache,
@@ -412,10 +418,7 @@ export function findContext(
   eof: boolean,
 ): ContextMatchResult {
   if (eof) {
-    // split("\n") leaves an empty sentinel after a trailing newline. It is not
-    // a logical line, so do not include it when locating the file suffix.
-    const logicalLength =
-      cache.raw.at(-1) === "" ? cache.raw.length - 1 : cache.raw.length;
+    const logicalLength = logicalLineCount(cache.raw);
     const atEof = findContextCore(
       cache,
       contextRaw,
@@ -430,6 +433,57 @@ export function findContext(
     };
   }
   return findContextCore(cache, contextRaw, start);
+}
+
+// For diagnostics only: surviving nonblank lines vote for the hunk start
+// implied by their offset in the hunk. Don't guess when the evidence is weak
+// or two placements are equally plausible.
+export function findContextMismatch(
+  cache: LineMatchCache,
+  context: string[],
+  start: number,
+  eof: boolean,
+): { line: number; expected: string; actual: string | undefined } | undefined {
+  const length = logicalLineCount(cache.raw);
+  const first = eof ? Math.min(start, Math.max(0, length - context.length)) : start;
+  const index = getUnicodeLineIndex(cache);
+  const normalized = context.map(normalizeLineForUnicodeMatch);
+  const votes = new Map<number, number>();
+  let evidenceLines = 0;
+  let hits = 0;
+
+  for (const [offset, text] of normalized.entries()) {
+    if (text === "") continue;
+    evidenceLines++;
+    const positions = index.get(text);
+    if (!positions) continue;
+    for (let i = lowerBound(positions, first + offset); i < positions.length; i++) {
+      if (++hits > MAX_DIAGNOSTIC_ANCHOR_HITS) return undefined;
+      const candidate = positions[i]! - offset;
+      votes.set(candidate, (votes.get(candidate) ?? 0) + 1);
+    }
+  }
+
+  let bestStart: number | undefined;
+  let bestScore = 0;
+  for (const [candidate, score] of votes) {
+    if (score > bestScore) {
+      bestStart = candidate;
+      bestScore = score;
+    } else if (score === bestScore) {
+      bestStart = undefined;
+    }
+  }
+  if (bestStart === undefined || bestScore * 2 < evidenceLines) return undefined;
+
+  const actualLines = getUnicodeLines(cache);
+  for (const [offset, expected] of context.entries()) {
+    const i = bestStart + offset;
+    if (i >= length || normalized[offset] !== actualLines[i]) {
+      return { line: i + 1, expected, actual: i < length ? cache.raw[i] : undefined };
+    }
+  }
+  return undefined;
 }
 
 export function matchDeletedLines(

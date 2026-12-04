@@ -83,6 +83,36 @@ test("apply_patch returns an isError result with details when every operation fa
   assert.equal(result.details.results[0].status, "failed");
 });
 
+test("apply_patch shows both checksum lines on context failure and leaves the file unchanged", async (t) => {
+  const cwd = await tempDir(t);
+  const expected = `            '${"a".repeat(62)}bb'`;
+  const actual = `            '${"a".repeat(64)}'`;
+  const input = `pkgver=1\nsha256sums=('first'\n${actual}\n)\n`;
+  await writeFile(join(cwd, "PKGBUILD"), input, "utf8");
+  const tool = applyPatchTool();
+  const result = await tool.execute("checksum-mismatch", {
+    patch: [
+      "*** Begin Patch", "*** Update File: PKGBUILD",
+      "@@", " sha256sums=('first'", `-${expected}`, "+            'replacement'", " )",
+      "*** End Patch", "",
+    ].join("\n"),
+  }, undefined, undefined, { cwd });
+  assert.equal(result.isError, true);
+  assert.equal(result.content[0].text, [
+    "Patch was not applied:",
+    "✗ update PKGBUILD — Invalid Context near line 3:",
+    "  Expected (patch):", expected,
+    "  Actual (file):", actual,
+  ].join("\n"));
+  assert.equal(await readFile(join(cwd, "PKGBUILD"), "utf8"), input);
+
+  const theme = { fg: (_color, text) => text, bold: (text) => text };
+  const rendered = tool.renderResult(result, { expanded: false, isPartial: false }, theme, { cwd })
+    .render(80).join("\n");
+  assert.ok(rendered.includes(expected), rendered);
+  assert.ok(rendered.includes(actual), rendered);
+});
+
 test("apply_patch returns normally when an independent operation succeeds", async (t) => {
   const cwd = await tempDir(t);
   const tool = applyPatchTool();

@@ -2,6 +2,7 @@ import type { LineReplacement } from "./types.ts";
 import { DiffError, normalizeLineEndings } from "./util.ts";
 import {
   findContext,
+  findContextMismatch,
   findLineFrom,
   getTrimmedLines,
   getUnicodeLines,
@@ -196,12 +197,20 @@ export function applyPatchUpdateBody(
     } = peekNextSection(patchLines, patchIndex);
     const found = findContext(fileLineCache, context, fileIndex, eof);
     if (found.index === -1) {
-      const nextChunkText = context.join("\n");
-      if (eof)
+      const heading = eof ? "Invalid EOF Context" : "Invalid Context";
+      const mismatch = findContextMismatch(fileLineCache, context, fileIndex, eof);
+      if (mismatch) {
+        const { line, expected, actual } = mismatch;
         throw new DiffError(
-          `Invalid EOF Context ${fileIndex}:\n${nextChunkText}`,
+          `${heading} near line ${line}:\n` +
+          `  Expected (patch):\n${expected}\n` +
+          `  Actual (file):\n${actual ?? "(end of file)"}`,
         );
-      throw new DiffError(`Invalid Context ${fileIndex}:\n${nextChunkText}`);
+      }
+      throw new DiffError(
+        `${heading}: could not locate the hunk reliably.\n` +
+        `  Expected (patch):\n${context.join("\n")}`,
+      );
     }
 
     fuzz += found.fuzz;
