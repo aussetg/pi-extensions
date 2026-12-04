@@ -5,7 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { registerLspCommand } from "../src/commands/lsp.ts";
 import { createDefaultConfig, registerFlags, resolveConfig } from "../src/config.ts";
-import { handleContext } from "../src/events/context.ts";
+import { registerDelayedFeedback } from "../src/events/context.ts";
 import { contentHash, createRuntime, recordFileMutation, setProjectRoot } from "../src/runtime.ts";
 
 test("delayed context injection is enabled by default and has a CLI opt-out", () => {
@@ -53,10 +53,12 @@ test("/lsp context controls injection without consuming queued feedback while di
   setProjectRoot(runtime, root);
   const mutation = recordFileMutation(runtime, filePath);
   runtime.delayedFeedback.push({
+    edit: { filePath, displayPath: "probe.ts" },
     id: "delayed:edit-1",
     editId: "edit-1",
     filePath,
     mutationGeneration: mutation.generation,
+    workspaceGeneration: runtime.fileMutationCounter,
     contentHash: contentHash(content),
     turnIndex: 1,
     writeIndex: 1,
@@ -101,18 +103,33 @@ test("/lsp context controls injection without consuming queued feedback while di
   };
 
   try {
+    const hooks = new Map();
+    registerDelayedFeedback({ registerMessageRenderer() {}, on: (name, handler) => hooks.set(name, handler) }, runtime);
+    assert.equal(hooks.has("context"), false);
+    const boundary = { outcome: "completed", entries: Object.freeze([{ type: "custom", customType: "prior" }]) };
+    const queued = runtime.delayedFeedback[0];
     await command.handler("context off", ctx);
     assert.equal(runtime.config.contextInjection, false);
-    assert.equal(handleContext({ messages: [{ role: "user", content: "next" }] }, runtime), undefined);
+    assert.equal(hooks.get("turn_end")(boundary), undefined);
     assert.equal(runtime.delayedFeedback.length, 1);
     assert.match(notifications.at(-1).message, /disabled/);
 
     await command.handler("context on", ctx);
     assert.equal(runtime.config.contextInjection, true);
-    const injected = handleContext({ messages: [{ role: "user", content: "next" }] }, runtime);
-    assert.ok(injected);
-    assert.match(injected.messages[0].content, /Delayed code-feedback LSP feedback/);
-    assert.deepEqual(injected.messages.at(-1), { role: "user", content: "next" });
+    assert.equal(hooks.get("turn_end")({ ...boundary, outcome: "aborted" }), undefined);
+    const result = hooks.get("turn_end")(boundary);
+    const message = {
+      customType: "code-feedback:delayed-diagnostics",
+      display: true,
+      details: { piCodeFeedback: { edits: [queued.edit] } },
+      content: result.entries.at(-1).content,
+    };
+    assert.match(message.content, /Delayed code-feedback LSP feedback/);
+    assert.deepEqual(result, { entries: [...boundary.entries, { type: "custom_message", ...message }] });
+    assert.equal(hooks.get("before_agent_start")(), undefined);
+    runtime.delayedFeedback.push(queued);
+    assert.deepEqual(hooks.get("before_agent_start")(), { message });
+    assert.equal(hooks.get("turn_end")(boundary), undefined);
     assert.equal(runtime.delayedFeedback.length, 0);
 
     await command.handler("context toggle", ctx);

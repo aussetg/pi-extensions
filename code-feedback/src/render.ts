@@ -366,8 +366,8 @@ export function renderDelayedDiagnosticFeedback(runtime: CodeFeedbackRuntime, ed
 export function renderDelayedContextMessage(feedback: DelayedDiagnosticFeedback[]): string {
   const blocks = feedback.map((entry) => entry.text.trim()).filter(Boolean);
   const prefix = [
-    "Delayed code-feedback LSP feedback arrived after the previous tool-result timeout.",
-    "Treat it as follow-up diagnostics for edits you already made:",
+    "Delayed code-feedback LSP feedback for edits you already made.",
+    "It resolves their earlier \"diagnostics pending\" status:",
   ].join("\n");
   return [prefix, ...blocks].join("\n\n");
 }

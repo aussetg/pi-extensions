@@ -365,10 +365,15 @@ export interface CompletedEdit {
 }
 
 export interface DelayedDiagnosticFeedback {
+  edit: Pick<CodeFeedbackEditDetails, "filePath" | "displayPath" | "diagnostics" | "workspaceDelta">;
   id: string;
   editId: string;
   filePath: string;
   mutationGeneration: number;
+  /** Tracked-mutation counter when the check started: any later edit may change the findings. */
+  workspaceGeneration: number;
+  /** Run the check again against the current workspace. */
+  recheck?: () => void;
   contentHash: string;
   validationContentHashes?: Array<{ filePath: string; contentHash: string }>;
   turnIndex: number;
@@ -423,6 +428,7 @@ export interface FeedbackConfig {
     inline: "touched" | "all" | "off";
     maxInline: number;
     inlineTimeoutMs: number;
+    coldStartTimeoutMs: number;
     settleMs: number;
     timeoutMs: number;
     delayedTimeoutMs: number;

@@ -17,6 +17,8 @@ interface ActiveDelayedDiagnosticRequest {
 }
 
 const MAX_TRACKED_FILE_MUTATIONS = 1_000;
+// Each re-check holds a diagnostic refresh slot that inline feedback shares.
+const MAX_DELAYED_RECHECKS = 8;
 
 export interface CodeFeedbackRuntime {
   config: FeedbackConfig;
@@ -35,6 +37,8 @@ export interface CodeFeedbackRuntime {
   fileMutationCounter: number;
   fileMutationGenerations: Map<string, number>;
   delayedDiagnosticRequests: Map<string, ActiveDelayedDiagnosticRequest>;
+  /** Delayed checks overtaken by a later edit, re-run at the next injection point. */
+  delayedRechecks: Map<string, () => void>;
 }
 
 export function createRuntime(config: FeedbackConfig): CodeFeedbackRuntime {
@@ -52,6 +56,7 @@ export function createRuntime(config: FeedbackConfig): CodeFeedbackRuntime {
     fileMutationCounter: 0,
     fileMutationGenerations: new Map(),
     delayedDiagnosticRequests: new Map(),
+    delayedRechecks: new Map(),
   };
 }
 
@@ -163,7 +168,7 @@ export function recordFileMutation(runtime: CodeFeedbackRuntime, filePath: strin
     active.controller.abort();
   }
   if (runtime.delayedFeedback.length > 0) {
-    runtime.delayedFeedback = runtime.delayedFeedback.filter((feedback) => !delayedFeedbackReferencesFile(feedback, resolved));
+    runtime.delayedFeedback = runtime.delayedFeedback.filter((feedback) => path.resolve(feedback.filePath) !== resolved);
   }
 
   return { filePath: resolved, generation };
@@ -229,19 +234,47 @@ export function enqueueDelayedFeedback(runtime: CodeFeedbackRuntime, feedback: D
   return true;
 }
 
+/**
+ * Take feedback that still describes the workspace as it is now. Findings
+ * computed before a later edit are checked again instead: that edit may have
+ * fixed them or changed their cause. Call only at injection points, when every
+ * finished tool has synchronized its writes with the language servers.
+ */
 export function consumeDelayedFeedback(runtime: CodeFeedbackRuntime, limit = 3): DelayedDiagnosticFeedback[] {
-  if (runtime.delayedFeedback.length === 0 || limit <= 0) return [];
   const current: DelayedDiagnosticFeedback[] = [];
-  while (runtime.delayedFeedback.length > 0 && current.length < limit) {
-    const feedback = runtime.delayedFeedback.shift();
-    if (feedback && isDelayedFeedbackCurrent(runtime, feedback)) current.push(feedback);
+  const kept: DelayedDiagnosticFeedback[] = [];
+  for (const feedback of runtime.delayedFeedback) {
+    if (!isDelayedEditCurrent(runtime, feedback)) continue;
+    if (feedback.workspaceGeneration !== runtime.fileMutationCounter) {
+      if (feedback.recheck) requestDelayedRecheck(runtime, feedback.editId, feedback.recheck);
+      continue;
+    }
+    if (!delayedFeedbackFilesUnchanged(feedback)) continue;
+    if (current.length < limit) current.push(feedback);
+    else kept.push(feedback);
   }
+  runtime.delayedFeedback = kept;
+
+  const rechecks = [...runtime.delayedRechecks.values()];
+  runtime.delayedRechecks.clear();
+  for (const recheck of rechecks) recheck();
   return current;
+}
+
+export function requestDelayedRecheck(runtime: CodeFeedbackRuntime, editId: string, recheck: () => void): void {
+  runtime.delayedRechecks.delete(editId);
+  runtime.delayedRechecks.set(editId, recheck);
+  while (runtime.delayedRechecks.size > MAX_DELAYED_RECHECKS) {
+    const oldest = runtime.delayedRechecks.keys().next().value;
+    if (oldest === undefined) break;
+    runtime.delayedRechecks.delete(oldest);
+  }
 }
 
 export function cancelDelayedDiagnostics(runtime: CodeFeedbackRuntime): void {
   for (const active of runtime.delayedDiagnosticRequests.values()) active.controller.abort();
   runtime.delayedDiagnosticRequests.clear();
+  runtime.delayedRechecks.clear();
   runtime.delayedFeedback = [];
 }
 
@@ -279,14 +312,18 @@ export function clearTrustedEnvironmentRoots(runtime: CodeFeedbackRuntime): numb
 }
 
 function isDelayedFeedbackCurrent(runtime: CodeFeedbackRuntime, feedback: DelayedDiagnosticFeedback): boolean {
-  const resolved = path.resolve(feedback.filePath);
-  if ((runtime.fileMutationGenerations.get(resolved) ?? 0) !== feedback.mutationGeneration) return false;
-  if (!fileContentMatchesHash(resolved, feedback.contentHash)) return false;
-  return (feedback.validationContentHashes ?? []).every((entry) => fileContentMatchesHash(entry.filePath, entry.contentHash));
+  return isDelayedEditCurrent(runtime, feedback) && feedback.workspaceGeneration === runtime.fileMutationCounter &&
+    delayedFeedbackFilesUnchanged(feedback);
 }
 
-function delayedFeedbackReferencesFile(feedback: DelayedDiagnosticFeedback, filePath: string): boolean {
-  if (path.resolve(feedback.filePath) === filePath) return true;
-  return (feedback.validationContentHashes ?? []).some((entry) => path.resolve(entry.filePath) === filePath);
+/** No later tracked edit of the feedback's own file has superseded it. */
+function isDelayedEditCurrent(runtime: CodeFeedbackRuntime, feedback: DelayedDiagnosticFeedback): boolean {
+  return (runtime.fileMutationGenerations.get(path.resolve(feedback.filePath)) ?? 0) === feedback.mutationGeneration;
+}
+
+/** Untracked writes, such as a script or an editor, have not changed the files it shows. */
+function delayedFeedbackFilesUnchanged(feedback: DelayedDiagnosticFeedback): boolean {
+  return fileContentMatchesHash(feedback.filePath, feedback.contentHash) &&
+    (feedback.validationContentHashes ?? []).every((entry) => fileContentMatchesHash(entry.filePath, entry.contentHash));
 }
 

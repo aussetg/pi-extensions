@@ -74,6 +74,41 @@ test("shared code-feedback rendering preserves inline fallback text", () => {
   );
 });
 
+test("leadingBlank pads the header of standalone panels only", () => {
+  const details = {
+    piCodeFeedback: {
+      edits: [{
+        displayPath: "probe.ts",
+        filePath: "/workspace/src/probe.ts",
+        diagnostics: {
+          linked: [{
+            diagnostic: {
+              severity: "warning",
+              message: "Unused variable",
+              uri: "file:///workspace/src/probe.ts",
+              range: { start: { line: 3, character: 5 } },
+            },
+            linkReason: "overlap",
+          }],
+        },
+      }],
+    },
+  };
+  const plain = (line) => line.replace(/\x1b\[[0-9;]*m/g, "").trim();
+
+  const inline = renderCodeFeedbackFromDetails(details, theme, { expanded: false, cwd: "/workspace" }).render(60);
+  assert.match(inline[0], /code feedback · 1 warning/);
+  assert.equal(plain(inline.at(-1)), "");
+
+  const standalone = renderCodeFeedbackFromDetails(details, theme, {
+    expanded: false, cwd: "/workspace", title: "delayed code feedback", leadingBlank: true,
+  }).render(60);
+  assert.equal(plain(standalone[0]), "");
+  assert.match(standalone[1], /delayed code feedback · 1 warning/);
+  assert.equal(plain(standalone.at(-1)), "");
+  for (const line of standalone) assert.equal(visibleWidth(line), 60);
+});
+
 const styledTheme = {
   ...theme,
   fg: (color, text) => `\x1b[${{ error: 31, warning: 33, accent: 36, muted: 90, success: 32 }[color]}m${text}\x1b[39m`,

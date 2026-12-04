@@ -9,7 +9,7 @@ import { createDiagnosticSnapshot } from "../src/diagnostics/snapshots.ts";
 import { handleToolCall } from "../src/events/tool-call.ts";
 import { handleToolResult } from "../src/events/tool-result.ts";
 import { createRuntime, setProjectRoot } from "../src/runtime.ts";
-import { inactiveFormatService } from "./helpers/inactive-services.mjs";
+import { inactiveFormatService, inactiveLspService } from "./helpers/inactive-services.mjs";
 import { CODE_FEEDBACK_DETAILS_KEY } from "../src/types.ts";
 
 test("tool_call captures cached before diagnostics without refreshing the document", async () => {
@@ -23,6 +23,7 @@ test("tool_call captures cached before diagnostics without refreshing the docume
   const snapshot = createDiagnosticSnapshot([]);
   let prewarmedPath;
   const lspService = {
+    ...inactiveLspService,
     cachedDiagnosticsIfKnown(requestedPath) {
       assert.equal(path.resolve(requestedPath), filePath);
       return snapshot;
@@ -75,6 +76,7 @@ test("cached before diagnostics preserve new-on-touched-file provenance", async 
   };
 
   const lspService = {
+    ...inactiveLspService,
     notifyFileMutations() {},
     cachedDiagnosticsIfKnown() {
       return createDiagnosticSnapshot([]);
@@ -151,6 +153,7 @@ test("unknown before diagnostics do not mark nearby diagnostics as new", async (
   };
 
   const lspService = {
+    ...inactiveLspService,
     notifyFileMutations() {},
     cachedDiagnosticsIfKnown() {
       return undefined;

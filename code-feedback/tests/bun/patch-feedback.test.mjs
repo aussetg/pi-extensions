@@ -4,12 +4,14 @@ import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promis
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 import { executePatchOperation } from "../../../rich-tools/src/patch-operation.ts";
 import { withMutationQueues } from "../../../rich-tools/src/apply.ts";
+import { observeDeclaredFiles } from "../../../rich-tools/src/declared-files.ts";
 import { createDefaultConfig } from "../../src/config.ts";
 import { createPatchFeedbackParticipant } from "../../src/patch-feedback.ts";
+import { createLspService } from "../../src/lsp/service.ts";
 import { createRuntime, setProjectRoot, cancelDelayedDiagnostics } from "../../src/runtime.ts";
 import { inactiveLspService } from "../helpers/inactive-services.mjs";
 
@@ -301,12 +303,42 @@ test("diagnostic exceptions and strict errors remain independent of mutation", a
   assert.equal(result.feedback.strictError, true);
 });
 
-test("unavailable diagnostics are reported pending only when a read-only refresh is scheduled", async (t) => {
+test("a file without a language server is skipped, never pending", async (t) => {
   const { run, runtime } = await setup(t);
+  runtime.config.lsp.enabled = true;
+  const result = await run(patch(add("SHA256SUMS")));
+  assert.equal(result.feedback.diagnostics.status, "skipped");
+  assert.match(result.feedback.diagnostics.explanation, /No language server/);
+  assert.equal(runtime.delayedDiagnosticRequests.size, 0);
+});
+
+test("unavailable diagnostics are reported pending only when a read-only refresh is scheduled", async (t) => {
+  const notReady = async () => {
+    const now = Date.now();
+    return { fresh: false, timedOut: true, requestedAt: now, completedAt: now, snapshot: { takenAt: now, byUri: new Map() } };
+  };
+  const { run, runtime } = await setup(t, { lsp: { diagnosticsForFileDetailed: notReady } });
   runtime.config.lsp.enabled = true;
   const result = await run(patch(add("a.ts")));
   assert.equal(result.feedback.diagnostics.status, "pending");
+  assert.equal(result.feedback.diagnostics.explanation, "still checking a.ts; issues will be reported in a later message.");
+  // The model reads content, not statuses: it must learn a follow-up is coming.
+  assert.match(result.feedback.content.at(-1).text, /^code-feedback: diagnostics pending: still checking a\.ts; issues will be reported in a later message\.$/);
   assert.equal(result.feedback.formatting.status, "completed");
+});
+
+test("pending status names only the files still being checked", async (t) => {
+  const { run, runtime } = await setup(t, { lsp: {
+    async diagnosticsForFileDetailed(file) {
+      if (file.endsWith("a.ts")) return freshError(file);
+      const now = Date.now();
+      return { fresh: false, timedOut: true, requestedAt: now, completedAt: now, snapshot: { takenAt: now, byUri: new Map() } };
+    },
+  } });
+  runtime.config.lsp.enabled = true;
+  const result = await run(patch(add("a.ts"), add("b.ts")));
+  assert.equal(result.feedback.diagnostics.status, "pending");
+  assert.equal(result.feedback.diagnostics.explanation, "still checking b.ts; issues will be reported in a later message.");
 });
 
 test("unknown rollback invalidates tracked diagnostics but does not format uncertain files", async (t) => {
@@ -384,6 +416,111 @@ test("earlier diagnostics are rechecked after a later file refresh yields", asyn
   const b = fixture.runtime.completedEdits.find((edit) => edit.filePath.endsWith("/b.ts"));
   assert.equal(a.diagnosticFilter, undefined);
   assert.equal(b.diagnosticFilter.linked.length, 1);
+});
+
+test("cold patch feedback includes diagnostics from the first server launch", async (t) => {
+  const { root, runtime } = await setup(t);
+  runtime.config.lsp.enabled = true;
+  runtime.config.autoFormat = false;
+  runtime.config.diagnostics.inlineTimeoutMs = 25;
+  runtime.config.diagnostics.coldStartTimeoutMs = 1500;
+  const lsp = createLspService({
+    projectRoot: root,
+    idleTimeoutMs: 0,
+    serverOverrides: {
+      typescript: {
+        command: "node",
+        args: [fileURLToPath(new URL("../fixtures/fake-lsp-server.mjs", import.meta.url)), "cold", "COLD", "1", "", "initialize-delay-150"],
+      },
+    },
+  });
+  try {
+    const result = await executePatchOperation({
+      cwd: root,
+      input: patch(add("a.ts"), add("b.ts")),
+      feedback: createPatchFeedbackParticipant(runtime, lsp, {}),
+    });
+    assert.equal(result.feedback.diagnostics.status, "completed");
+    assert.equal(result.feedback.details.piCodeFeedback.edits.length, 2);
+    assert(runtime.completedEdits.every((edit) => edit.diagnosticFilter.linked.length === 1));
+    assert.equal(runtime.delayedDiagnosticRequests.size, 0);
+    assert.equal(lsp.diagnosticTimeoutMs([path.join(root, "c.ts")], 25, 1500), 25);
+  } finally {
+    await lsp.shutdownAll();
+  }
+});
+
+for (const declared of [false, true]) {
+  test(`pending Rust diagnostics never show pre-edit compiler errors (${declared ? "Bash bridge plus declared files" : "native patch"})`, async (t) => {
+    const { root, runtime } = await setup(t);
+    const command = path.join(root, "rust-analyzer");
+    const file = path.join(root, "lib.rs");
+    await symlink("/usr/bin/node", command);
+    await writeFile(file, "old\n");
+    runtime.config.lsp.enabled = true;
+    runtime.config.autoFormat = false;
+    runtime.config.strict = true;
+    runtime.config.diagnostics.timeoutMs = 30;
+    runtime.config.diagnostics.inlineTimeoutMs = 30;
+    const lsp = createLspService({
+      projectRoot: root, idleTimeoutMs: 0,
+      serverOverrides: { rust: {
+        command,
+        args: [fileURLToPath(new URL("../fixtures/fake-lsp-server.mjs", import.meta.url)), "rustc", "E0061", "1", "", "rust-check"],
+      } },
+    });
+    try {
+      const before = await lsp.diagnosticsForFileDetailed(file, "old\n", { timeoutMs: 1500, settleMs: 0 });
+      assert.equal(before.fresh, true);
+      assert.equal([...before.snapshot.byUri.values()].flat().length, 1);
+      const participant = createPatchFeedbackParticipant(runtime, lsp, {});
+      const run = (lease) => executePatchOperation({
+        cwd: root, input: patch(update("lib.rs", "old", "fixed")), feedback: participant, lease,
+      });
+      const result = declared
+        ? (await observeDeclaredFiles({
+          cwd: root, declared: { files: ["lib.rs"], format: false }, operationId: "bash:files",
+          feedback: participant, started() {},
+        }, run)).operation
+        : await run();
+      assert.equal(result.mutation.outcome, "applied");
+      assert.equal(result.feedback.diagnostics.status, "pending");
+      assert.equal(result.feedback.strictError, undefined);
+      assert.doesNotMatch(JSON.stringify(result.feedback.content ?? []), /E0061|rustc diagnostic/);
+      const deadline = Date.now() + 2000;
+      while (runtime.delayedDiagnosticRequests.size && Date.now() < deadline) await delay(10);
+      assert.equal(runtime.delayedDiagnosticRequests.size, 0);
+      assert.equal(runtime.completedEdits.at(-1).diagnosticFilter?.linked.length, 0,
+        "the delayed pass observes the completed clean check");
+    } finally {
+      cancelDelayedDiagnostics(runtime);
+      await lsp.shutdownAll();
+    }
+  });
+}
+
+test("a multi-file patch shares one cold-start budget", async (t) => {
+  const calls = [];
+  const { run, runtime } = await setup(t, { lsp: {
+    diagnosticTimeoutMs(files, warm, cold) {
+      assert.equal(files.length, 2);
+      assert.equal(warm, 1);
+      assert.equal(cold, 10);
+      return cold;
+    },
+    async diagnosticsForFileDetailed(file, _content, options) {
+      calls.push(options.timeoutMs);
+      if (calls.length === 1) await delay(40);
+      return freshError(file);
+    },
+  } });
+  runtime.config.lsp.enabled = true;
+  runtime.config.diagnostics.inlineTimeoutMs = 1;
+  runtime.config.diagnostics.coldStartTimeoutMs = 10;
+  const result = await run(patch(add("a.ts"), add("b.ts")));
+  assert(calls[0] > 1 && calls[0] <= 10);
+  assert(calls[1] >= runtime.config.diagnostics.timeoutMs, "later files use delayed feedback once the shared budget is exhausted");
+  assert.notEqual(result.feedback.diagnostics.status, "failed");
 });
 
 test("a multi-file patch shares one inline diagnostic budget", async (t) => {

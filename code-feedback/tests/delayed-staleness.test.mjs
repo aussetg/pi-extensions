@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { test } from "node:test";
 import { createDefaultConfig } from "../src/config.ts";
 import { createDiagnosticSnapshot } from "../src/diagnostics/snapshots.ts";
-import { handleContext } from "../src/events/context.ts";
+import { takeDelayedMessage } from "../src/events/context.ts";
 import { handleToolCall } from "../src/events/tool-call.ts";
 import { handleToolResult, processAppliedLspFileMutations } from "../src/events/tool-result.ts";
 import {
@@ -27,6 +27,7 @@ test("a newer mutation aborts an in-flight delayed diagnostic refresh", async ()
   let delayedSignal;
   let resolveDelayed;
   const lspService = {
+    ...inactiveLspService,
     notifyFileMutations() {},
     cachedDiagnosticsIfKnown() {
       return createDiagnosticSnapshot([]);
@@ -73,21 +74,16 @@ test("a newer mutation aborts an in-flight delayed diagnostic refresh", async ()
   }
 });
 
-test("queued feedback survives unrelated and failed mutations but not a newer mutation of its file", async () => {
+test("queued feedback survives failed mutations but not a newer mutation of its file", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "pi-code-feedback-stale-queued-"));
   const firstPath = path.join(root, "first.ts");
-  const secondPath = path.join(root, "second.ts");
   const firstContent = "export const first = 1;\n";
   await writeFile(firstPath, firstContent, "utf8");
-  await writeFile(secondPath, "export const second = 1;\n", "utf8");
 
   const runtime = runtimeFor(root);
   const firstMutation = recordFileMutation(runtime, firstPath);
   try {
     assert.equal(enqueueDelayedFeedback(runtime, feedbackFor(firstMutation, firstContent)), true);
-
-    recordFileMutation(runtime, secondPath);
-    assert.equal(runtime.delayedFeedback.length, 1);
 
     await handleToolResult(
       { toolName: "edit", toolCallId: "failed-edit", input: { path: "first.ts" }, isError: true },
@@ -100,12 +96,99 @@ test("queued feedback survives unrelated and failed mutations but not a newer mu
     assert.equal(runtime.delayedFeedback.length, 1);
 
     runtime.config.contextInjection = false;
-    assert.equal(handleContext({ messages: [] }, runtime), undefined);
+    assert.equal(takeDelayedMessage(runtime), undefined);
     recordFileMutation(runtime, firstPath);
     assert.equal(runtime.delayedFeedback.length, 0);
 
     runtime.config.contextInjection = true;
-    assert.equal(handleContext({ messages: [] }, runtime), undefined);
+    assert.equal(takeDelayedMessage(runtime), undefined);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("feedback computed before an edit elsewhere is checked again instead of delivered", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pi-code-feedback-stale-workspace-"));
+  const firstPath = path.join(root, "first.ts");
+  const firstContent = "export const first = 1;\n";
+  await writeFile(firstPath, firstContent, "utf8");
+
+  const runtime = runtimeFor(root);
+  const firstMutation = recordFileMutation(runtime, firstPath);
+  let rechecks = 0;
+  try {
+    assert.equal(enqueueDelayedFeedback(runtime, {
+      ...feedbackFor(firstMutation, firstContent),
+      recheck: () => { rechecks += 1; },
+    }), true);
+    recordFileMutation(runtime, path.join(root, "second.ts"));
+    assert.equal(runtime.delayedFeedback.length, 1, "the queue keeps it until an injection point");
+    assert.equal(rechecks, 0, "the later edit has not reached the language server yet");
+
+    assert.equal(takeDelayedMessage(runtime), undefined);
+    assert.equal(runtime.delayedFeedback.length, 0);
+    assert.equal(rechecks, 1);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a later edit of a dependency replaces queued findings with a post-edit check", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pi-code-feedback-stale-dependency-"));
+  const userPath = path.join(root, "user.ts");
+  const libPath = path.join(root, "lib.ts");
+  await writeFile(userPath, "export const value = 1;\n", "utf8");
+  await writeFile(libPath, "export const old = 1;\n", "utf8");
+
+  const runtime = runtimeFor(root);
+  const checks = [];
+  const lspService = dependencyLsp(userPath, libPath, checks);
+  try {
+    // The user of a not-yet-defined symbol gets real post-edit errors...
+    await editFileThroughHooks(root, userPath, "edit-user", "export const value = lib.stepping();\n", runtime, lspService);
+    await waitFor(() => runtime.delayedFeedback.length === 1);
+
+    // ...that the next edit fixes before they could be injected.
+    await editFileThroughHooks(root, libPath, "edit-lib", "export const stepping = () => 1;\n", runtime, lspService);
+    await waitFor(() => checks.filter((check) => check === libPath).length === 2);
+
+    assert.equal(takeDelayedMessage(runtime), undefined);
+    await waitFor(() => checks.filter((check) => check === userPath).length === 3);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(runtime.delayedFeedback.length, 0);
+    assert.equal(takeDelayedMessage(runtime), undefined);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a delayed check overtaken by an edit elsewhere waits for the next injection point", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pi-code-feedback-stale-overtaken-"));
+  const userPath = path.join(root, "user.ts");
+  const libPath = path.join(root, "lib.ts");
+  await writeFile(userPath, "export const value = 1;\n", "utf8");
+  await writeFile(libPath, "export const old = 1;\n", "utf8");
+
+  const runtime = runtimeFor(root);
+  const checks = [];
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const lspService = dependencyLsp(userPath, libPath, checks, gate);
+  try {
+    await editFileThroughHooks(root, userPath, "edit-user", "export const value = lib.stepping();\n", runtime, lspService);
+    await editFileThroughHooks(root, libPath, "edit-lib", "export const stepping = () => 1;\n", runtime, lspService);
+    // The held check computed its findings before the second edit.
+    await writeFile(libPath, "export const old = 1;\n", "utf8");
+    release();
+    await waitFor(() => runtime.delayedRechecks.size === 1);
+    assert.equal(runtime.delayedFeedback.length, 0);
+    await writeFile(libPath, "export const stepping = () => 1;\n", "utf8");
+
+    assert.equal(takeDelayedMessage(runtime), undefined);
+    await waitFor(() => checks.filter((check) => check === userPath).length === 3);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(runtime.delayedRechecks.size, 0);
+    assert.equal(runtime.delayedFeedback.length, 0);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -123,7 +206,7 @@ test("context injection rejects feedback when the file changed outside tracked m
   await writeFile(filePath, "export const value = 2;\n", "utf8");
 
   try {
-    assert.equal(handleContext({ messages: [{ role: "user", content: "next" }] }, runtime), undefined);
+    assert.equal(takeDelayedMessage(runtime), undefined);
     assert.equal(runtime.delayedFeedback.length, 0);
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -262,6 +345,40 @@ async function editFileThroughHooks(root, filePath, id, content, runtime, lspSer
   );
 }
 
+/** user.ts has an error on line 1 until lib.ts on disk defines `stepping`. */
+function dependencyLsp(userPath, libPath, checks, gate = Promise.resolve()) {
+  return {
+    ...inactiveLspService,
+    notifyFileMutations() {},
+    cachedDiagnosticsIfKnown() {
+      return createDiagnosticSnapshot([]);
+    },
+    prewarm() {},
+    async diagnosticsForFileDetailed(filePath, _content, options) {
+      checks.push(filePath);
+      if (!options.signal) return timedOutRefresh(Date.now());
+      if (filePath === userPath) await gate;
+      const fixed = (await readFile(libPath, "utf8")).includes("stepping");
+      return freshRefresh(Date.now(), filePath === userPath && !fixed ? [{
+        uri: pathToFileURL(userPath).href,
+        range: { start: { line: 1, character: 14 }, end: { line: 1, character: 19 } },
+        severity: "error",
+        message: "no method named `stepping`",
+        source: "test-lsp",
+        code: "E0599",
+      }] : []);
+    },
+  };
+}
+
+async function waitFor(predicate, timeoutMs = 1_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error("condition was not reached");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
 function runtimeFor(root) {
   const runtime = createRuntime(createDefaultConfig());
   runtime.config.autoFormat = false;
@@ -279,6 +396,7 @@ function feedbackFor(mutation, content) {
     editId: `edit:${mutation.generation}`,
     filePath: mutation.filePath,
     mutationGeneration: mutation.generation,
+    workspaceGeneration: mutation.generation,
     contentHash: contentHash(content),
     turnIndex: 1,
     writeIndex: mutation.generation,

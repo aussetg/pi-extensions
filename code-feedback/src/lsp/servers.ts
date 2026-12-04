@@ -93,6 +93,16 @@ const DEFAULT_SERVERS: LanguageServerDefinition[] = [
     extensions: [".rs"],
     rootMarkers: ["Cargo.toml"],
     languageId: () => "rust",
+    initializationOptions: {
+      check: {
+        command: "clippy",
+      },
+      // Check in target/rust-analyzer: sharing target/ makes the background
+      // check and the agent's cargo commands wait on each other's build lock.
+      cargo: {
+        targetDir: true,
+      },
+    },
   },
   {
     id: "go",

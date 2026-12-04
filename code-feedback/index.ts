@@ -2,7 +2,7 @@ import { CONFIG_DIR_NAME, getAgentDir, withFileMutationQueue } from "@earendil-w
 import { createDefaultConfig, registerFlags, resolveConfig } from "./src/config.ts";
 import { registerLspCommand } from "./src/commands/lsp.ts";
 import { reconfigureAfterTrustChange, restoreTrustedEnvironmentRoots } from "./src/commands/trust.ts";
-import { handleContext } from "./src/events/context.ts";
+import { registerDelayedFeedback } from "./src/events/context.ts";
 import { handleToolCall } from "./src/events/tool-call.ts";
 import { handleToolResult } from "./src/events/tool-result.ts";
 import { createFormatService } from "./src/format/service.ts";
@@ -102,9 +102,7 @@ export default function (pi: PiApi) {
     return result;
   });
 
-  pi.on("context", (event) => {
-    return handleContext(event as Parameters<typeof handleContext>[0], runtime);
-  });
+  registerDelayedFeedback(pi, runtime);
 
   pi.on("session_shutdown", async () => {
     unsubscribePatchFeedback?.();

@@ -10,7 +10,7 @@ import { handleToolCall } from "../src/events/tool-call.ts";
 import { handleToolResult } from "../src/events/tool-result.ts";
 import { renderDiagnosticsStatus } from "../src/render.ts";
 import { createRuntime, setProjectRoot } from "../src/runtime.ts";
-import { inactiveFormatService } from "./helpers/inactive-services.mjs";
+import { inactiveFormatService, inactiveLspService } from "./helpers/inactive-services.mjs";
 import { CODE_FEEDBACK_DETAILS_KEY } from "../src/types.ts";
 
 test("edit phase timings are recorded and mirrored into feedback details", async () => {
@@ -38,6 +38,7 @@ test("edit phase timings are recorded and mirrored into feedback details", async
   };
 
   const lspService = {
+    ...inactiveLspService,
     notifyFileMutations() {},
     cachedDiagnosticsIfKnown() { return undefined; },
     prewarm() {},

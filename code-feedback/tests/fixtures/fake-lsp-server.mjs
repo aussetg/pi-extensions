@@ -34,6 +34,8 @@ let buffer = Buffer.alloc(0);
 let workspaceSourceUriCache = [];
 const publishedDiagnosticUris = new Set();
 let documentDiagnosticRequests = 0;
+const rustDocumentVersions = new Map();
+let rustCheckTimer;
 
 process.stdin.on("data", (chunk) => {
   buffer = Buffer.concat([buffer, chunk]);
@@ -73,7 +75,7 @@ function handleMessage(message) {
     return;
   }
 
-  if (mode === "server-requests-log" && typeof message.id === "string" && message.id.startsWith("server-request-") && ("result" in message || "error" in message)) {
+  if ((mode === "server-requests-log" || mode === "push-refresh-log") && typeof message.id === "string" && message.id.startsWith("server-request-") && ("result" in message || "error" in message)) {
     log({ method: "server/response", id: message.id, result: message.result, error: message.error });
     return;
   }
@@ -307,6 +309,9 @@ function handleMessage(message) {
     const document = message.params?.textDocument;
     if (logsDocumentSync(mode)) log({ method: message.method, params: message.params });
     publishDiagnostics(document?.uri, document?.version);
+    if (mode === "push-refresh-log") {
+      send({ jsonrpc: "2.0", id: "server-request-refresh", method: "workspace/diagnostic/refresh" });
+    }
     return;
   }
 
@@ -321,6 +326,28 @@ function handleMessage(message) {
 
   if (message.method === "textDocument/didSave") {
     if (logsDocumentSync(mode)) log({ method: message.method, params: message.params });
+    if (mode === "rust-check") {
+      const token = "rust-analyzer/flycheck/0";
+      if (rustCheckTimer) {
+        clearTimeout(rustCheckTimer);
+        send({ jsonrpc: "2.0", method: "$/progress", params: { token, value: { kind: "end" } } });
+      }
+      send({ jsonrpc: "2.0", id: "rust-progress", method: "window/workDoneProgress/create", params: { token } });
+      send({ jsonrpc: "2.0", method: "$/progress", params: { token, value: { kind: "begin", title: "cargo clippy" } } });
+      rustCheckTimer = setTimeout(() => {
+        rustCheckTimer = undefined;
+        send({ jsonrpc: "2.0", method: "$/progress", params: { token, value: { kind: "end" } } });
+        send({ jsonrpc: "2.0", id: "rust-refresh", method: "workspace/diagnostic/refresh" });
+        const versions = [...rustDocumentVersions];
+        setTimeout(() => {
+          for (const [uri, version] of versions) send({
+            jsonrpc: "2.0",
+            method: "textDocument/publishDiagnostics",
+            params: { uri, version, diagnostics: version > 1 ? [] : diagnosticItems() },
+          });
+        }, 10);
+      }, 150);
+    }
     return;
   }
 
@@ -452,7 +479,7 @@ function diagnosticProviderCapability(value) {
       workspaceDiagnostics: true,
     };
   }
-  if (!value.startsWith("pull-")) return undefined;
+  if (!value.startsWith("pull-") && value !== "rust-check") return undefined;
   return {
     identifier: "fake-pull",
     interFileDependencies: false,
@@ -675,6 +702,7 @@ function publishDiagnostics(uri, version) {
   const alreadyPublished = publishedDiagnosticUris.has(uri);
   if (mode === "push-deduplicated" && alreadyPublished) return;
   publishedDiagnosticUris.add(uri);
+  if (mode === "rust-check") rustDocumentVersions.set(uri, version);
 
   const message = {
     jsonrpc: "2.0",

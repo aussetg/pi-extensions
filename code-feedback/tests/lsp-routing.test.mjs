@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -12,6 +12,47 @@ import { readJsonLines } from "./helpers/json-lines.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fakeServer = path.join(here, "fixtures", "fake-lsp-server.mjs");
+
+test("the built-in Rust route enables Clippy and negotiates push diagnostics", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pi-code-feedback-rust-clippy-"));
+  const filePath = path.join(root, "lib.rs");
+  const logPath = path.join(root, "lsp.jsonl");
+  const command = path.join(root, "rust-analyzer");
+  await symlink(process.execPath, command);
+  const service = createLspService({
+    projectRoot: root,
+    idleTimeoutMs: 0,
+    serverOverrides: {
+      rust: {
+        command,
+        args: [fakeServer, "rust", "CLIPPY", "2", "", "rust-check", logPath],
+      },
+    },
+  });
+
+  try {
+    await writeFile(filePath, "pub const ANSWER: i32 = 42;\n", "utf8");
+    await service.capabilities(filePath, undefined, "rust");
+    const entries = await waitForJsonLog(logPath, (items) => items.some((entry) => entry.method === "initialize"));
+    const initialized = entries.find((entry) => entry.method === "initialize");
+    assert.equal(initialized.params.initializationOptions.check.command, "clippy");
+    assert.equal(initialized.params.capabilities.textDocument.diagnostic, undefined);
+    assert.equal(initialized.params.capabilities.textDocument.publishDiagnostics.relatedInformation, true);
+    assert.equal(initialized.params.capabilities.window.workDoneProgress, true);
+
+    const refresh = await service.diagnosticsForFileDetailed(filePath, await readFile(filePath, "utf8"), {
+      timeoutMs: 1000,
+      settleMs: 0,
+      server: "rust",
+    });
+    assert.equal(refresh?.fresh, true);
+    assert.equal([...refresh.snapshot.byUri.values()].flat()[0]?.code, "CLIPPY");
+    assert.ok(!(await readJsonLines(logPath)).some((entry) => entry.method === "textDocument/diagnostic"));
+  } finally {
+    await service.shutdownAll();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("language-server roots use the nearest configured marker inside the trusted boundary", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "pi-code-feedback-root-resolution-"));
@@ -213,6 +254,7 @@ test("automatic semantic requests exclude linters while diagnostics and explicit
     const refresh = await service.diagnosticsForFileDetailed(filePath, content, {
       timeoutMs: 1000,
       settleMs: 0,
+      forceFresh: true,
     });
     assert.equal(refresh?.fresh, true);
     assert.deepEqual(

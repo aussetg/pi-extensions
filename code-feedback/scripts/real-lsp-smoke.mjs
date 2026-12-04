@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -55,7 +56,7 @@ const smokeCases = [
   {
     id: "rust",
     file: "src/lib.rs",
-    content: "pub const ANSWER: i32 = 42;\n",
+    content: "#![warn(clippy::needless_bool)]\npub fn identity(value: bool) -> bool {\n    if value { true } else { false }\n}\n",
     files: { "Cargo.toml": "[package]\nname = \"code-feedback-smoke\"\nversion = \"0.0.0\"\nedition = \"2024\"\n" },
   },
 ];
@@ -122,6 +123,27 @@ async function runSmokeCase(entry) {
         throw new Error("workspace diagnostics retained transient TypeScript documents");
       }
       probe = `workspace diagnostics (${scan.summary.freshFiles} files, ${scan.summary.durationMs} ms)`;
+    } else if (entry.id === "rust") {
+      const before = await service.diagnosticsForFileDetailed(filePath, entry.content, {
+        timeoutMs: 10_000,
+        settleMs: 100,
+        server: entry.id,
+      });
+      assertClippyDiagnostic(before, true);
+
+      const fixed = "pub fn identity(value: bool) -> bool {\n    value\n}\n";
+      await writeFile(filePath, fixed, "utf8");
+      const after = await service.diagnosticsForFileDetailed(filePath, fixed, {
+        timeoutMs: 10_000,
+        settleMs: 100,
+        server: entry.id,
+      });
+      assertClippyDiagnostic(after, false);
+      // The check must not share target/ (and its lock) with the agent's cargo commands.
+      if (!existsSync(path.join(root, "target", "rust-analyzer", "debug")) || existsSync(path.join(root, "target", "debug"))) {
+        throw new Error("rust-analyzer checked outside target/rust-analyzer");
+      }
+      probe = "completed refresh includes Clippy diagnostics and clears them after a fix";
     } else if (capabilities.documentSymbolProvider) {
       const symbols = await service.documentSymbols(filePath, AbortSignal.timeout(20_000), entry.id);
       if (!Array.isArray(symbols)) throw new Error("document symbols returned a non-array response");
@@ -150,6 +172,13 @@ async function runSmokeCase(entry) {
     await service.shutdownAll();
     await rm(root, { recursive: true, force: true });
   }
+}
+
+function assertClippyDiagnostic(refresh, expected) {
+  if (!refresh?.fresh) throw new Error("Rust diagnostic refresh did not complete its check");
+  const diagnostics = [...refresh.snapshot.byUri.values()].flat();
+  const found = diagnostics.some((entry) => entry.source === "clippy" && entry.code === "needless_bool");
+  if (found !== expected) throw new Error(`Completed refresh did not ${expected ? "include" : "clear"} the Clippy diagnostic`);
 }
 
 async function writeFixture(root, entry) {

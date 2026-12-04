@@ -77,11 +77,23 @@ Post-edit diagnostics that appear or worsen on other files without an attributio
 separately as **possible workspace impact (not attributed)**. They are useful project signals, but
 they never make strict mode fail an edit.
 
-The normal inline diagnostic budget is 500 ms (one shared budget for a whole managed patch).
+The normal inline diagnostic budget is 500 ms. The first diagnostic pass after a server launch
+gets up to 8 seconds for startup and initial analysis, even if prewarming already completed
+`initialize`. The allowance resets after a restart or eviction. A managed patch shares one total
+budget across its files; it uses the cold budget if any routed server still needs its first pass.
 If a server is slower, code-feedback keeps waiting
-in the background for up to 8 seconds and can prepend stale-checked feedback before the next model
-request. Delayed feedback is tied to mutation generations and hashes of every displayed file, so a
-later tracked edit or external content change invalidates it. `/lsp context off` disables only this
+in the background for up to 8 seconds and marks the edit `diagnostics pending`. If new
+diagnostics appear, it appends them at turn end or the start of a new run as a persistent session
+message without starting another turn or rewriting earlier messages. Clean results, timeouts and
+server failures stay silent. Files that no language server handles are never marked pending.
+A later edit of the same file supersedes a pending check.
+The chat shows the diagnostics in a **delayed code feedback** panel. Collapsing
+or expanding it uses the same detail limits as inline feedback; unrelated diagnostics stay hidden.
+Delayed feedback always describes the workspace after the latest edit. A later edit of the same
+file supersedes it, and an untracked change to a displayed file discards it. Diagnostics depend on
+the whole workspace, so a tracked edit of any other file makes code-feedback run the check again at
+the next turn end or run start, when that edit has reached the language servers. A rust-analyzer
+wait follows newer input instead of giving up, and saves it if no other tool does. `/lsp context off` disables only this
 injection channel and preserves already queued feedback.
 
 When feedback is attached, structured data is mirrored under:
@@ -95,8 +107,8 @@ diagnostics, and possible workspace impact for each edit.
 
 ### Strict mode
 
-`--code-feedback-strict` extends the inline wait to 1.8 seconds and marks the mutation tool result
-as an error when a linked diagnostic has error severity. Unattributed workspace impact remains
+`--code-feedback-strict` extends the warm inline wait to 1.8 seconds (cold starts still get 8 seconds)
+and marks the mutation tool result as an error when a linked diagnostic has error severity. Unattributed workspace impact remains
 non-failing. Strict mode does not turn timeouts or unavailable servers into clean results.
 
 ## The `lsp` tool
@@ -182,11 +194,19 @@ tsserver diagnostic commands. Code-feedback uses those commands as authoritative
 This avoids a server behavior that suppresses repeated clean `publishDiagnostics` notifications,
 which otherwise makes an unchanged error-free file look as though diagnostics never completed.
 
+Rust-analyzer republishes cached Cargo/Clippy findings with the current document version while a
+replacement check runs. Rust refreshes therefore observe check progress for the current input
+generation and wait for the final publication stream to settle. An early publication cannot
+complete automatic edit feedback. A slow check leaves inline feedback pending; the delayed pass
+observes that same check instead of saving again and restarting it. If check progress is unavailable
+(for example, check-on-save is disabled), the retained state is eventually consistent.
+
 Push diagnostic state is persistent until the server replaces it. Code-feedback therefore keeps a
 valid previous publication instead of invalidating it before a refresh. A push-batched file is
 fresh only after a valid post-synchronization publication and a short diagnostic quiet period;
 silence is labeled eventually consistent, while malformed publications remain unavailable and are
-never interpreted as clean.
+never interpreted as clean. Matching a cached document version alone does not complete a refresh;
+late publications for older open-document versions are ignored.
 
 Workspace traversal stays inside the trusted project root, never follows symlinks, stops after
 50,000 entries and 8 MiB of selected source, and ignores common VCS, dependency,
@@ -292,6 +312,10 @@ selected.
 Root selection is per file and per route. The nearest matching marker inside the project or trusted
 external-root boundary becomes that client's workspace, so one server id may own independent lazy
 clients for multiple packages in a monorepo.
+
+The built-in Rust route selects `cargo clippy` as rust-analyzer's check-on-save command instead of
+`cargo check`. Clippy must be installed for the project's Rust toolchain. Code-feedback uses
+rust-analyzer's push diagnostics because its document pulls omit Cargo/Clippy findings.
 
 The built-in Haskell workspace configuration enables HLint diagnostics and code actions through
 HLS.

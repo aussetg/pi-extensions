@@ -461,6 +461,7 @@ test("malformed publications are unavailable rather than eventually consistent",
     });
 
     try {
+      await service.capabilities(filePath, undefined, "python");
       const refresh = await service.diagnosticsForFileDetailed(filePath, content, {
         timeoutMs: 200,
         settleMs: 0,
@@ -1216,6 +1217,7 @@ test("diagnostic refresh status distinguishes timeouts from cancellation", async
   });
 
   try {
+    await service.capabilities(filePath, undefined, "python");
     const result = await service.diagnosticsForFileDetailed(filePath, content, {
       timeoutMs: 30,
       settleMs: 0,

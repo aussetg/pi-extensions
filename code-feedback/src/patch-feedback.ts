@@ -148,10 +148,16 @@ export function createPatchFeedbackParticipant(
             return present();
           }
           // One absolute budget for the entire patch, not one full timeout per file.
-          const budget = runtime.config.strict ? runtime.config.diagnostics.timeoutMs
-            : Math.min(runtime.config.diagnostics.inlineTimeoutMs, runtime.config.diagnostics.timeoutMs);
+          const budget = lsp.diagnosticTimeoutMs(
+            edits.filter(({ completed }) => completed.afterContent !== undefined && !completed.skippedReason)
+              .map(({ completed }) => completed.filePath),
+            runtime.config.strict ? runtime.config.diagnostics.timeoutMs
+              : Math.min(runtime.config.diagnostics.inlineTimeoutMs, runtime.config.diagnostics.timeoutMs),
+            runtime.config.diagnostics.coldStartTimeoutMs,
+          );
           const deadline = Date.now() + budget;
           const statuses: PatchFeedbackResult["diagnostics"][] = [];
+          const pendingFiles: string[] = [];
           for (const { completed, beforeDiagnostics, token, timing } of edits) {
             const content = completed.afterContent;
             if (content === undefined || completed.skippedReason) continue;
@@ -179,14 +185,18 @@ export function createPatchFeedbackParticipant(
               if (refresh?.fresh) {
                 attachDiagnosticFilterFromSnapshots(beforeDiagnostics, completed, runtime, refresh.snapshot);
                 statuses.push({ status: "completed" });
+              } else if (!refresh && remaining > 0) {
+                // Budget left but no refresh: no language server owns this file.
+                statuses.push({ status: "skipped", explanation: "No language server for this file." });
               } else {
                 const now = Date.now();
                 const pending = scheduleDelayedDiagnosticsIfNeeded(refresh ?? {
                   fresh: false, timedOut: true, requestedAt: now, completedAt: now,
                   snapshot: { takenAt: now, byUri: new Map() },
                 }, lsp, runtime, completed, beforeDiagnostics, content, token);
+                if (pending) pendingFiles.push(path.relative(runtime.projectRoot, completed.filePath) || completed.filePath);
                 statuses.push(pending
-                  ? { status: "pending", explanation: "Waiting for non-mutating diagnostic refresh." }
+                  ? { status: "pending" }
                   : { status: "skipped", explanation: "No fresh diagnostics available." });
               }
             } catch (error) {
@@ -199,6 +209,16 @@ export function createPatchFeedbackParticipant(
             for (const status of ["failed", "pending", "skipped", "completed"] as const) {
               const result = statuses.find((item) => item.status === status);
               if (result) { feedback.diagnostics = result; break; }
+            }
+            // Other files of the batch may already show fresh diagnostics: name
+            // the slow ones so the banner does not read as covering everything.
+            if (feedback.diagnostics.status === "pending") {
+              const shown = pendingFiles.slice(0, 3).join(", ");
+              const more = pendingFiles.length > 3 ? ` and ${pendingFiles.length - 3} more` : "";
+              feedback.diagnostics = {
+                status: "pending",
+                explanation: `still checking ${shown}${more}; issues will be reported in a later message.`,
+              };
             }
           }
           return present();
@@ -222,10 +242,15 @@ export function createPatchFeedbackParticipant(
           { content: [] }, edits.map((edit) => edit.completed), runtime,
           new Map(edits.map((edit) => [edit.completed.id, edit.timing])),
         );
+        // The model reads content, not statuses: say that a follow-up is coming.
+        const pending = feedback.diagnostics.status === "pending" && feedback.diagnostics.explanation
+          ? [{ type: "text" as const, text: `code-feedback: diagnostics pending: ${feedback.diagnostics.explanation}` }]
+          : [];
         return {
           ...feedback,
+          ...(pending.length ? { content: pending } : {}),
           ...(rendered ? {
-            content: rendered.content,
+            content: [...rendered.content, ...pending],
             details: rendered.details as Record<string, unknown> | undefined,
             strictError: rendered.isError === true,
           } : {}),

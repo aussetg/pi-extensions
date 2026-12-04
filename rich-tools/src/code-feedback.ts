@@ -19,6 +19,13 @@ type CodeFeedbackRecord = Record<string, unknown>;
 interface CodeFeedbackToolDetailsInput {
   inlineText?: string;
   edits: CodeFeedbackEditInput[];
+  /** One-line per-file outcomes without diagnostics, e.g. clean or unknown. */
+  notes: CodeFeedbackNote[];
+}
+
+interface CodeFeedbackNote {
+  tone: "success" | "warning";
+  text: string;
 }
 
 interface CodeFeedbackEditInput {
@@ -50,13 +57,13 @@ export type CodeFeedbackRender = string | CodeFeedbackBlock;
 export function renderCodeFeedbackFromDetails(
   details: unknown,
   theme: ThemeLike,
-  options: { expanded: boolean; cwd?: string },
-): CodeFeedbackRender | undefined {
+  options: { expanded: boolean; cwd?: string; title?: string; leadingBlank?: boolean },
+): CodeFeedbackPanel | undefined {
   const feedback = readCodeFeedback(details);
   if (!feedback) return undefined;
 
   const lines = renderStructuredCodeFeedback(feedback, theme, options);
-  if (lines.length > 0) return new CodeFeedbackPanel(lines, theme);
+  if (lines.length > 0) return new CodeFeedbackPanel(lines, theme, options.leadingBlank);
 
   if (!feedback.inlineText) return undefined;
   const fallbackLines = feedback.inlineText.trim().split("\n");
@@ -64,9 +71,9 @@ export function renderCodeFeedbackFromDetails(
     fallbackLines.shift();
   }
   return new CodeFeedbackPanel([
-    theme.fg("warning", theme.bold("code feedback")),
+    theme.fg("warning", theme.bold(options.title ?? "code feedback")),
     ...fallbackLines,
-  ], theme);
+  ], theme, options.leadingBlank);
 }
 
 class CodeFeedbackPanel implements CodeFeedbackBlock {
@@ -74,13 +81,19 @@ class CodeFeedbackPanel implements CodeFeedbackBlock {
 
   private readonly content: string[];
   private readonly theme: ThemeLike;
+  private readonly leadingBlank: boolean;
   private renderedWidth: number | undefined;
   private renderedBackgroundSample: string | undefined;
   private renderedLines: string[] | undefined;
 
-  constructor(lines: string[], theme: ThemeLike) {
+  constructor(lines: string[], theme: ThemeLike, leadingBlank = false) {
     this.theme = theme;
+    this.leadingBlank = leadingBlank;
     this.content = [lines[0]!, ...lines.slice(1).map((line) => line.replace(/^  /, ""))];
+  }
+
+  invalidate(): void {
+    this.renderedLines = undefined;
   }
 
   render(
@@ -106,7 +119,9 @@ class CodeFeedbackPanel implements CodeFeedbackBlock {
     const innerWidth = Math.max(1, safeWidth - paddingX * 2);
     const paint = (line: string) => background ? background(line) : line;
     const blank = paint(" ".repeat(safeWidth));
-    const rendered: string[] = [];
+    // Standalone panels (delayed feedback) get a blank line above the header,
+    // mirroring the one below the body. Inline panels attach to tool output.
+    const rendered: string[] = this.leadingBlank ? [blank] : [];
     for (const line of this.content) {
       for (const segment of wrapAnsiLine(line, innerWidth)) {
         const fitted = fitAnsiLine(segment, innerWidth);
@@ -136,8 +151,14 @@ function readCodeFeedback(details: unknown): CodeFeedbackToolDetailsInput | unde
   const edits = Array.isArray(value.edits)
     ? value.edits.map(readCodeFeedbackEdit).filter(isPresent)
     : [];
-  if (edits.length === 0 && !inlineText) return undefined;
-  return { inlineText, edits };
+  const notes = Array.isArray(value.notes)
+    ? value.notes.filter(isRecord).flatMap((note): CodeFeedbackNote[] => {
+      const text = stringProp(note, "text");
+      return text ? [{ tone: note.tone === "success" ? "success" : "warning", text }] : [];
+    })
+    : [];
+  if (edits.length === 0 && notes.length === 0 && !inlineText) return undefined;
+  return { inlineText, edits, notes };
 }
 
 function readCodeFeedbackEdit(value: unknown): CodeFeedbackEditInput | undefined {
@@ -154,12 +175,13 @@ function readCodeFeedbackEdit(value: unknown): CodeFeedbackEditInput | undefined
 function renderStructuredCodeFeedback(
   feedback: CodeFeedbackToolDetailsInput,
   theme: ThemeLike,
-  options: { expanded: boolean; cwd?: string },
+  options: { expanded: boolean; cwd?: string; title?: string },
 ): string[] {
   const diagnostics = collectCodeFeedbackDiagnostics(feedback.edits, options.cwd);
   const formatterLines = renderCodeFeedbackFormatterLines(feedback.edits, theme, options);
   const workspaceLines = renderWorkspaceFeedback(feedback.edits, theme, options);
-  if (diagnostics.length === 0 && formatterLines.length === 0 && workspaceLines.length === 0) return [];
+  const noteLines = feedback.notes.map((note) => `  ${theme.fg(note.tone, note.text)}`);
+  if (diagnostics.length === 0 && formatterLines.length === 0 && workspaceLines.length === 0 && noteLines.length === 0) return [];
 
   const severityCounts = countCodeFeedbackSeverities(diagnostics);
   const formatterSummary = summarizeCodeFeedbackFormatters(feedback.edits);
@@ -171,11 +193,11 @@ function renderStructuredCodeFeedback(
   ].filter(Boolean);
 
   const summary = summaryParts.join(theme.fg("muted", " · "));
-  const header = `${theme.fg("warning", theme.bold("code feedback"))}${
+  const header = `${theme.fg("warning", theme.bold(options.title ?? "code feedback"))}${
     summary ? ` ${theme.fg("muted", "·")} ${summary}` : ""
   }`;
 
-  const lines = [header, ...formatterLines];
+  const lines = [header, ...noteLines, ...formatterLines];
   for (const diagnostic of diagnostics) {
     lines.push(...renderCodeFeedbackDiagnostic(diagnostic, theme, options));
   }

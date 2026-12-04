@@ -44,6 +44,24 @@ test("server requests receive safe results or method-not-found errors", async ()
   }
 });
 
+test("diagnostic refresh requests preserve published state from push-only servers", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pi-code-feedback-push-refresh-"));
+  const logPath = path.join(root, "lsp.jsonl");
+  const client = fakeClient(root, "push-refresh-log", logPath);
+
+  try {
+    await client.touchDocumentDetailed(path.join(root, "probe.py"), "value = 1\n", {
+      timeoutMs: 1000,
+      settleMs: 0,
+    });
+    await waitForJsonLog(logPath, (items) => items.some((entry) => entry.id === "server-request-refresh"));
+    assert.equal([...client.snapshot().byUri.values()].flat().length, 1);
+  } finally {
+    await client.shutdown();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("server request ids do not collide with client request ids", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "pi-code-feedback-request-id-collision-"));
   const logPath = path.join(root, "lsp.jsonl");

@@ -21,6 +21,7 @@ export function createDefaultConfig(): FeedbackConfig {
       inline: "touched",
       maxInline: 8,
       inlineTimeoutMs: 500,
+      coldStartTimeoutMs: 8000,
       settleMs: 0,
       timeoutMs: 1800,
       delayedTimeoutMs: 8000,

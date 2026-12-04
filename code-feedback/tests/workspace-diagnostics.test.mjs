@@ -305,6 +305,7 @@ test("a timed-out native workspace pull does not start fallback work after the s
 
   const service = fakePythonService(root, "workspace-pull-delay-80", 4, logPath);
   try {
+    await service.capabilities(path.join(root, "a.py"), undefined, "python");
     const result = await service.diagnosticsForWorkspace(".", {
       limit: 10,
       timeoutMs: 30,
@@ -395,6 +396,7 @@ test("cancelling workspace pull diagnostics cancels the request without starting
   const service = fakePythonService(root, "workspace-pull-delay-500", 4, logPath);
   const controller = new AbortController();
   try {
+    await service.capabilities(path.join(root, "a.py"), undefined, "python");
     const scan = service.diagnosticsForWorkspace(".", {
       limit: 10,
       timeoutMs: 1000,
@@ -724,6 +726,8 @@ test("workspace diagnostics report per-file timeouts explicitly", async () => {
 
   const service = fakePythonService(root, "no-diagnostics", 2);
   try {
+    // Exercise the diagnostic deadline, not a race against process startup.
+    await service.capabilities(path.join(root, "a.py"), undefined, "python");
     const result = await service.diagnosticsForWorkspace(".", {
       limit: 10,
       timeoutMs: 30,

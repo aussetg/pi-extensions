@@ -41,12 +41,12 @@ function renderContextInjectionStatus(runtime: CodeFeedbackRuntime): string {
     `  context injection: ${runtime.config.contextInjection ? "enabled" : "disabled"}`,
     `  delayed feedback queued: ${runtime.delayedFeedback.length}`,
     "",
-    "This controls only whether slow LSP feedback is prepended to model context. LSP diagnostics, formatting, and cached state remain active.",
+    "This controls whether delayed LSP feedback is appended to the session. LSP diagnostics, formatting, and cached state remain active.",
   ].join("\n");
 }
 function contextInjectionChangedMessage(runtime: CodeFeedbackRuntime): string {
   if (runtime.config.contextInjection) {
-    return "code-feedback delayed context injection enabled. Queued feedback will be added before the next model request.";
+    return "code-feedback delayed context injection enabled. Ready diagnostics will be appended at turn end or when a new run starts.";
   }
   return "code-feedback delayed context injection disabled. LSP diagnostics and formatting remain active; queued feedback is preserved.";
 }

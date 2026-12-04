@@ -10,7 +10,7 @@ import { handleToolCall } from "../src/events/tool-call.ts";
 import { handleToolResult, processAppliedLspFileMutations } from "../src/events/tool-result.ts";
 import { createLspService } from "../src/lsp/service.ts";
 import { createRuntime, setProjectRoot } from "../src/runtime.ts";
-import { inactiveFormatService } from "./helpers/inactive-services.mjs";
+import { inactiveFormatService, inactiveLspService } from "./helpers/inactive-services.mjs";
 import { readJsonLines as readJsonLog } from "./helpers/json-lines.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -208,6 +208,7 @@ test("write and applied WorkspaceEdit feedback classify and batch their mutation
   runtime.config.diagnostics.inline = "off";
   const notifications = [];
   const lspService = {
+    ...inactiveLspService,
     prewarm() {},
     cachedDiagnosticsIfKnown() { return undefined; },
     notifyFileMutations(mutations) { notifications.push(mutations); },
@@ -268,6 +269,7 @@ test("apply_patch maps moves and deletes to filesystem notifications", async () 
   runtime.config.diagnostics.inline = "off";
   const notifications = [];
   const lspService = {
+    ...inactiveLspService,
     prewarm() {},
     forgetFile() {},
     cachedDiagnosticsIfKnown() { return undefined; },

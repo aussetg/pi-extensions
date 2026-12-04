@@ -67,6 +67,11 @@ export interface PiApi {
   appendEntry(customType: string, data?: unknown): void;
   registerCommand(name: string, definition: PiCommandDefinition): void;
   registerTool(definition: PiToolDefinition): void;
+  registerMessageRenderer(customType: string, renderer: (
+    message: { details?: unknown },
+    options: { expanded: boolean },
+    theme: { fg(color: string, text: string): string; bold(text: string): string },
+  ) => { render(width: number): string[]; invalidate(): void }): void;
   on(eventName: string, handler: (event: unknown, ctx: PiCommandContext) => unknown): void;
 }
 

@@ -226,6 +226,14 @@ export class LspService {
     return (await this.diagnosticsForFileDetailed(filePath, content, options))?.snapshot;
   }
 
+  diagnosticTimeoutMs(filePaths: readonly string[], warmTimeoutMs: number, coldTimeoutMs: number): number {
+    const cold = filePaths.some((filePath) => (
+      this.getOrCreateClients(path.resolve(this.projectRoot, filePath))
+        .some((client) => client.needsDiagnosticWarmup())
+    ));
+    return cold ? Math.max(warmTimeoutMs, coldTimeoutMs) : warmTimeoutMs;
+  }
+
   async diagnosticsForFileDetailed(filePath: string, content: string | undefined, options: DiagnosticsForFileOptions): Promise<DiagnosticRefreshResult | undefined> {
     throwIfAborted(options.signal);
     const resolved = path.resolve(this.projectRoot, filePath);

@@ -12,7 +12,9 @@ import type { LspService } from "../lsp/service.ts";
 import { displayPathFromRoot, resolveInputPath, shouldTrackFile } from "../paths.ts";
 import { addTimingPhase, createTimingRecorder, type TimingRecorder } from "../perf.ts";
 import type { PiToolResult } from "../pi.ts";
-import { renderDelayedDiagnosticFeedback, renderInlineDiagnosticFeedback } from "../render.ts";
+import {
+  renderDelayedDiagnosticFeedback, renderInlineDiagnosticFeedback,
+} from "../render.ts";
 import {
   contentHash,
   discardPendingEditsForToolCall,
@@ -24,6 +26,7 @@ import {
   nextWriteIndex,
   recordCompletedEdit,
   recordFileMutation,
+  requestDelayedRecheck,
   startDelayedDiagnosticRequest,
   takePendingEdit,
   type CodeFeedbackRuntime,
@@ -37,6 +40,7 @@ import {
   type CompletedEdit,
   type DiagnosticFilterResult,
   type DiagnosticRefreshResult,
+  type DelayedDiagnosticFeedback,
   type DiagnosticSnapshot,
   type FormatterResult,
   type FormatterSummary,
@@ -669,9 +673,12 @@ async function captureAfterDiagnosticRefresh(
 ): Promise<DiagnosticRefreshResult | undefined> {
   if (!runtime.config.lsp.enabled) return undefined;
   return lspService.diagnosticsForFileDetailed(filePath, content, {
-    timeoutMs: runtime.config.strict
-      ? runtime.config.diagnostics.timeoutMs
-      : Math.min(runtime.config.diagnostics.inlineTimeoutMs, runtime.config.diagnostics.timeoutMs),
+    timeoutMs: lspService.diagnosticTimeoutMs(
+      [filePath],
+      runtime.config.strict ? runtime.config.diagnostics.timeoutMs
+        : Math.min(runtime.config.diagnostics.inlineTimeoutMs, runtime.config.diagnostics.timeoutMs),
+      runtime.config.diagnostics.coldStartTimeoutMs,
+    ),
     settleMs: runtime.config.strict ? runtime.config.diagnostics.settleMs : 0,
     snapshotScope: inlineDiagnosticSnapshotScope(runtime),
     signal,
@@ -767,36 +774,42 @@ export function scheduleDelayedDiagnosticsIfNeeded(
   if (!firstRefresh || firstRefresh.fresh) return false;
   if (completed.touchedRanges.length === 0) return false;
   if (completed.diagnosticFilter?.linked.length) return false;
+  return startDelayedDiagnostics(lspService, runtime, completed, beforeDiagnostics, finalContent, mutationToken);
+}
+
+function startDelayedDiagnostics(
+  lspService: LspService,
+  runtime: CodeFeedbackRuntime,
+  completed: CompletedEdit,
+  beforeDiagnostics: DiagnosticSnapshot | undefined,
+  finalContent: string,
+  mutationToken: FileMutationToken,
+): boolean {
+  if (!runtime.config.lsp.enabled || runtime.config.diagnostics.inline === "off") return false;
   if (!isFileMutationCurrent(runtime, mutationToken)) return false;
 
   const controller = startDelayedDiagnosticRequest(runtime, mutationToken);
   if (!controller) return false;
   const finalContentHash = contentHash(finalContent);
+  // Diagnostics depend on the whole workspace, not only on this file.
+  const workspaceGeneration = runtime.fileMutationCounter;
+  const recheck = () => {
+    startDelayedDiagnostics(lspService, runtime, completed, beforeDiagnostics, finalContent, mutationToken);
+  };
 
   const delayedStartedAt = Date.now();
-  void lspService.diagnosticsForFileDetailed(completed.filePath, finalContent, {
-    timeoutMs: Math.max(runtime.config.diagnostics.delayedTimeoutMs, runtime.config.diagnostics.timeoutMs),
-    settleMs: runtime.config.diagnostics.settleMs,
-    snapshotScope: inlineDiagnosticSnapshotScope(runtime),
-    signal: controller.signal,
-  }).then((refresh) => {
-    completed.timing = addTimingPhase(completed.timing, "delayed.diagnostics", Date.now() - delayedStartedAt);
-    if (!runtime.config.enabled || !runtime.config.lsp.enabled) return;
-    if (!isFileMutationCurrent(runtime, mutationToken)) return;
-    if (!fileContentMatchesHash(completed.filePath, finalContentHash)) return;
-    if (!refresh?.fresh) return;
-
-    attachDiagnosticFilterFromSnapshots(beforeDiagnostics, completed, runtime, refresh.snapshot);
-    const text = renderDelayedDiagnosticFeedback(runtime, completed);
-    if (!text) return;
-    const validationContentHashes = delayedFeedbackValidationHashes(completed, runtime.projectRoot);
-    if (!validationContentHashes) return;
-
+  const timeoutMs = delayedDiagnosticTimeoutMs(runtime);
+  // Only real diagnostics are reported. Clean and unknown results stay silent:
+  // they were noise on every slow or unrouted edit.
+  const report = (text: string, validationContentHashes: DelayedDiagnosticFeedback["validationContentHashes"]) =>
     enqueueDelayedFeedback(runtime, {
+      edit: diagnosticEditDetails(runtime, completed),
       id: `delayed:${completed.id}`,
       editId: completed.id,
       filePath: completed.filePath,
       mutationGeneration: mutationToken.generation,
+      workspaceGeneration,
+      recheck,
       contentHash: finalContentHash,
       validationContentHashes,
       turnIndex: completed.turnIndex,
@@ -804,6 +817,30 @@ export function scheduleDelayedDiagnosticsIfNeeded(
       queuedAt: Date.now(),
       text,
     });
+  const current = () => runtime.config.enabled && runtime.config.lsp.enabled &&
+    isFileMutationCurrent(runtime, mutationToken) && fileContentMatchesHash(completed.filePath, finalContentHash);
+  void lspService.diagnosticsForFileDetailed(completed.filePath, finalContent, {
+    timeoutMs,
+    settleMs: runtime.config.diagnostics.settleMs,
+    snapshotScope: inlineDiagnosticSnapshotScope(runtime),
+    signal: controller.signal,
+  }).then((refresh) => {
+    completed.timing = addTimingPhase(completed.timing, "delayed.diagnostics", Date.now() - delayedStartedAt);
+    // A later edit of this file owns the follow-up now.
+    if (!current()) return;
+    // A later edit elsewhere may have fixed or caused these findings.
+    if (runtime.fileMutationCounter !== workspaceGeneration) {
+      requestDelayedRecheck(runtime, completed.id, recheck);
+      return;
+    }
+    if (!refresh?.fresh) return;
+
+    attachDiagnosticFilterFromSnapshots(beforeDiagnostics, completed, runtime, refresh.snapshot);
+    const text = renderDelayedDiagnosticFeedback(runtime, completed);
+    if (!text) return;
+    const validationContentHashes = delayedFeedbackValidationHashes(completed, runtime.projectRoot);
+    if (!validationContentHashes) return;
+    report(text, validationContentHashes);
   }).catch((error) => {
     completed.timing = addTimingPhase(completed.timing, "delayed.diagnostics", Date.now() - delayedStartedAt);
     if (controller.signal.aborted) return;
@@ -812,6 +849,10 @@ export function scheduleDelayedDiagnosticsIfNeeded(
     finishDelayedDiagnosticRequest(runtime, mutationToken, controller);
   });
   return true;
+}
+
+export function delayedDiagnosticTimeoutMs(runtime: CodeFeedbackRuntime): number {
+  return Math.max(runtime.config.diagnostics.delayedTimeoutMs, runtime.config.diagnostics.timeoutMs);
 }
 
 const MAX_DELAYED_VALIDATION_FILES = 32;
@@ -949,17 +990,22 @@ function appendCodeFeedbackDetails(
 }
 
 function toCodeFeedbackEditDetails(runtime: CodeFeedbackRuntime, edit: CompletedEdit): CodeFeedbackEditDetails {
-  const displayPath = displayPathFromRoot(edit.filePath, runtime.projectRoot);
-  const filter = edit.diagnosticFilter;
   return {
+    ...diagnosticEditDetails(runtime, edit),
     id: edit.id,
     toolName: edit.toolName,
-    filePath: edit.filePath,
-    displayPath,
     touchedRanges: edit.touchedRanges,
     rangeComputation: edit.rangeComputation,
     timing: edit.timing,
     formatter: edit.formatter,
+  };
+}
+
+function diagnosticEditDetails(runtime: CodeFeedbackRuntime, edit: CompletedEdit): DelayedDiagnosticFeedback["edit"] {
+  const filter = edit.diagnosticFilter;
+  return {
+    filePath: edit.filePath,
+    displayPath: displayPathFromRoot(edit.filePath, runtime.projectRoot),
     diagnostics: filter
       ? {
           label: runtime.config.diagnostics.inline === "all" ? "diagnostics" : "touched diagnostics",

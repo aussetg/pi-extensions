@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createDefaultConfig } from "../src/config.ts";
 import { handleToolCall } from "../src/events/tool-call.ts";
 import { handleToolResult } from "../src/events/tool-result.ts";
-import { handleContext } from "../src/events/context.ts";
+import { takeDelayedMessage } from "../src/events/context.ts";
 import { createFormatService } from "../src/format/service.ts";
 import { LspClient } from "../src/lsp/client.ts";
 import { createLspService } from "../src/lsp/service.ts";
@@ -123,10 +123,10 @@ async function runHookNoopScenario(iterations) {
   return runScenario({
     name: "hook/noop",
     iterations,
-    notes: "turn_start plus context hook with no delayed diagnostics",
+    notes: "turn_start plus delayed feedback check with no delayed diagnostics",
     operation: async () => {
       const turn = await timed("turn_start", () => beginTurn(runtime));
-      const context = await timed("context", () => handleContext({ messages: [{ role: "user", content: "noop" }] }, runtime));
+      const context = await timed("context", () => takeDelayedMessage(runtime));
       return withTotal([turn, context]);
     },
   });
@@ -257,6 +257,13 @@ async function runFakeLspScenario(options) {
   });
 
   try {
+    if (options.expectInline === false) {
+      // This scenario measures warm-server deferral, not the cold-start allowance.
+      await lspService.diagnosticsForFileDetailed(filePath, makeTsContent(0, 30), {
+        timeoutMs: runtime.config.diagnostics.coldStartTimeoutMs,
+        settleMs: 0,
+      });
+    }
     return await runScenario({
       name: options.name,
       iterations: options.iterations,

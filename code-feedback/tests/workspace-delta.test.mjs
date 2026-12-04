@@ -7,11 +7,11 @@ import { test } from "node:test";
 import { createDefaultConfig } from "../src/config.ts";
 import { createDiagnosticSnapshot } from "../src/diagnostics/snapshots.ts";
 import { handleToolCall } from "../src/events/tool-call.ts";
-import { handleContext } from "../src/events/context.ts";
+import { takeDelayedMessage } from "../src/events/context.ts";
 import { handleToolResult } from "../src/events/tool-result.ts";
 import { createRuntime, setProjectRoot } from "../src/runtime.ts";
 import { CODE_FEEDBACK_DETAILS_KEY } from "../src/types.ts";
-import { inactiveFormatService } from "./helpers/inactive-services.mjs";
+import { inactiveFormatService, inactiveLspService } from "./helpers/inactive-services.mjs";
 
 test("new cross-file diagnostics are labeled as possible workspace impact and never fail strict edits", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "pi-code-feedback-workspace-delta-"));
@@ -26,6 +26,7 @@ test("new cross-file diagnostics are labeled as possible workspace impact and ne
   const after = createDiagnosticSnapshot([existing, possible]);
   const capturedScopes = [];
   const lspService = {
+    ...inactiveLspService,
     notifyFileMutations() {},
     cachedDiagnosticsIfKnown(_filePath, _server, scope) {
       capturedScopes.push(scope);
@@ -101,6 +102,7 @@ test("late possible workspace impacts use the stale-safe delayed context queue",
   const possible = diagnostic(targetPath, "LATE", "late project failure", "error");
   let refreshCount = 0;
   const lspService = {
+    ...inactiveLspService,
     notifyFileMutations() {},
     cachedDiagnosticsIfKnown() {
       return createDiagnosticSnapshot([]);
@@ -153,7 +155,7 @@ test("late possible workspace impacts use the stale-safe delayed context queue",
     assert.deepEqual(runtime.delayedFeedback[0].validationContentHashes?.map((entry) => entry.filePath), [targetPath]);
 
     await writeFile(targetPath, "export const target = 2;\n", "utf8");
-    assert.equal(handleContext({ messages: [{ role: "user", content: "continue" }] }, runtime), undefined);
+    assert.equal(takeDelayedMessage(runtime), undefined);
     assert.equal(runtime.delayedFeedback.length, 0, "a changed cross-file diagnostic target must stale the delayed delta");
   } finally {
     await rm(root, { recursive: true, force: true });

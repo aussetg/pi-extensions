@@ -1,4 +1,5 @@
 export const inactiveLspService = {
+  diagnosticTimeoutMs(_filePaths, warmTimeoutMs) { return warmTimeoutMs; },
   cachedDiagnosticsIfKnown() { return undefined; },
   prewarm() {},
   notifyFileMutations() {},

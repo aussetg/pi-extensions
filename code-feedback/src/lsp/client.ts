@@ -89,13 +89,14 @@ interface DiagnosticEntry {
   version?: number;
   diagnostics: RawLspDiagnostic[];
   receivedAt: number;
+  sequence: number;
   authoritative: boolean;
   provisional?: boolean;
 }
 
 interface DiagnosticWaiter {
   minVersion: number;
-  touchedAt: number;
+  afterSequence: number;
   finish(fresh: boolean): void;
 }
 
@@ -253,6 +254,8 @@ const PUSH_DIAGNOSTIC_REUSE_OBSERVATION_MS = 50;
 const PUSH_DIAGNOSTIC_INITIAL_OBSERVATION_MS = 2_000;
 const PUSH_DIAGNOSTIC_TIMEOUT_HEADROOM_MS = 50;
 const CLOSED_DOCUMENT_DIAGNOSTIC_SUPPRESSION_MS = 1_000;
+// How long a Rust input may stay unsaved before a waiting refresh saves it.
+const RUST_UNSAVED_INPUT_GRACE_MS = 200;
 const PROCESS_KILL_GRACE_MS = 750;
 const FILE_CHANGE_CREATED = 1;
 const FILE_CHANGE_CHANGED = 2;
@@ -281,16 +284,23 @@ export class LspClient {
   private initializationAttempt?: InitializationAttempt;
   private documents = new Map<string, OpenDocument>();
   private diagnostics = new Map<string, DiagnosticEntry>();
+  private diagnosticSequence = 0;
   private suppressedClosedDocumentDiagnostics = new Map<string, number>();
   private workspaceDiagnosticResultIds = new Map<string, string>();
   private diagnosticWaiters = new Map<string, Set<DiagnosticWaiter>>();
   private progressHandlers = new Map<string | number, (value: unknown) => void>();
   private nextProgressToken = 1;
   private workspaceStateGeneration = 0;
+  private rustInputGeneration = 0;
+  private rustCheckRuns = new Map<string, number>();
+  private rustCheckedGeneration = -1;
+  private rustCheckCompletedAt = 0;
+  private rustSavedGeneration = -1;
   private capabilities: unknown;
   private lastDiagnosticsAt?: number;
   private lastDiagnosticDurationMs?: number;
   private lastDiagnosticOutcome?: LspDiagnosticOutcome;
+  private diagnosticRequestCompleted = false;
   private lastError?: string;
   private lastServerLog?: LspServerLog;
   private sessionId?: string;
@@ -333,8 +343,10 @@ export class LspClient {
       throwIfAborted(options.signal);
 
       const touchedAt = Date.now();
+      const afterSequence = this.diagnosticSequence;
+      const sessionId = this.sessionId;
       const uri = filePathToUri(filePath);
-      const pullProvider = hasAuthoritativeDocumentDiagnosticRequest(this.capabilities);
+      const pullProvider = this.hasAuthoritativeDocumentDiagnostics();
       const previousDocument = this.documents.get(uri);
       const hadReusablePushState = !pullProvider && previousDocument?.content === content &&
         isReusablePushDiagnosticEntry(this.diagnostics.get(uri));
@@ -344,7 +356,14 @@ export class LspClient {
       const document = this.syncDocument(filePath, content, options.forceFresh === true && !pullProvider);
       const documentVersion = document.version;
 
-      this.notify("textDocument/didSave", textDocumentDidSaveParams(document.uri, content, this.capabilities));
+      const rustAnalyzer = this.isRustAnalyzer();
+      const generation = this.rustInputGeneration;
+      // A delayed refresh observes the same check; saving again would cancel
+      // and restart it, potentially forever on a slow workspace.
+      if (!rustAnalyzer || this.rustSavedGeneration !== generation) {
+        this.notify("textDocument/didSave", textDocumentDidSaveParams(document.uri, content, this.capabilities));
+        if (rustAnalyzer) this.rustSavedGeneration = generation;
+      }
 
       let outcome: LspDiagnosticOutcome;
       try {
@@ -353,6 +372,13 @@ export class LspClient {
           outcome = "fresh";
         } else if (pullOutcome === "timed-out") {
           outcome = "timeout";
+        } else if (rustAnalyzer) {
+          // rust-analyzer republishes cached rustc/Clippy findings with the
+          // CURRENT document version while its replacement check is running.
+          // Neither that version nor the publication time proves freshness.
+          const checked = await this.waitForRustCheck(document.uri, touchedAt, options);
+          outcome = checked && this.rustDiagnosticEntryIsCurrent(uri, documentVersion)
+            ? "fresh" : this.ensureProvisionalPushDiagnostics(uri, documentVersion) ? "eventual" : "unavailable";
         } else {
           const remaining = remainingDiagnosticTimeout(options.timeoutMs, touchedAt);
           const waitMs = options.forceFresh
@@ -364,7 +390,7 @@ export class LspClient {
           const published = await this.waitForDiagnostics(
             document.uri,
             documentVersion,
-            touchedAt,
+            afterSequence,
             waitMs,
             options.settleMs,
             options.signal,
@@ -381,12 +407,16 @@ export class LspClient {
         if (isCancellation(error, options.signal)) {
           this.lastDiagnosticDurationMs = Date.now() - touchedAt;
           this.lastDiagnosticOutcome = options.signal?.reason === DIAGNOSTIC_TIMEOUT_ABORT_REASON ? "timeout" : "cancelled";
+          if (options.signal?.reason === DIAGNOSTIC_TIMEOUT_ABORT_REASON && this.sessionId === sessionId) {
+            this.diagnosticRequestCompleted = true;
+          }
         }
         throw error;
       }
       const completedAt = Date.now();
       this.lastDiagnosticDurationMs = completedAt - touchedAt;
       this.lastDiagnosticOutcome = outcome;
+      if (this.sessionId === sessionId) this.diagnosticRequestCompleted = true;
       return {
         snapshot: this.snapshotForScope(document.uri, options.snapshotScope),
         fresh: outcome === "fresh",
@@ -412,12 +442,13 @@ export class LspClient {
         }
         throwIfAborted(deadline.signal);
 
-        const provider = workspaceDiagnosticProvider(this.capabilities);
+        const provider = this.usePullDiagnostics() ? workspaceDiagnosticProvider(this.capabilities) : undefined;
         if (!provider) return workspaceDiagnosticPullResult(false, "unavailable");
         if (options.uris.size === 0) return workspaceDiagnosticPullResult(false, "unavailable");
         if (remainingUntil(deadlineAt) <= 0) return workspaceDiagnosticPullResult(false, "timed-out");
 
         const requestedAt = Date.now();
+        const sessionId = this.sessionId;
         const stateGeneration = this.workspaceStateGeneration;
         const documentVersions = new Map<string, number | undefined>();
         const previousResultIds = new Map<string, string>();
@@ -503,6 +534,7 @@ export class LspClient {
         }
         this.lastDiagnosticDurationMs = Date.now() - requestedAt;
         this.lastDiagnosticOutcome = "fresh";
+        if (this.sessionId === sessionId) this.diagnosticRequestCompleted = true;
         return workspaceDiagnosticPullResult(true, "fresh", coveredUris);
       } finally {
         deadline.dispose();
@@ -527,20 +559,20 @@ export class LspClient {
         } catch (error) {
           if (options.signal?.aborted) throw abortError(options.signal);
           if (!deadline.timedOut) throw error;
-          const protocol = hasAuthoritativeDocumentDiagnosticRequest(this.capabilities) ? "document-pull" : "push-batch";
+          const protocol = this.hasAuthoritativeDocumentDiagnostics() ? "document-pull" : "push-batch";
           return {
             files: workspaceDocumentOutcomeMap(documents, protocol, "timed-out", "workspace diagnostic deadline expired during server initialization"),
           };
         }
 
         if (remainingUntil(options.deadlineAt) <= 0) {
-          const protocol = hasAuthoritativeDocumentDiagnosticRequest(this.capabilities) ? "document-pull" : "push-batch";
+          const protocol = this.hasAuthoritativeDocumentDiagnostics() ? "document-pull" : "push-batch";
           return {
             files: workspaceDocumentOutcomeMap(documents, protocol, "timed-out", "workspace diagnostic deadline expired before document refresh"),
           };
         }
 
-        if (hasAuthoritativeDocumentDiagnosticRequest(this.capabilities)) {
+        if (this.hasAuthoritativeDocumentDiagnostics()) {
           const pulled = await this.pullWorkspaceDocumentDiagnostics(documents, options, deadline);
           const pushFallbackDocuments = documents.filter((document) => (
             pulled.get(filePathToUri(document.filePath))?.fallbackToPush === true
@@ -665,8 +697,9 @@ export class LspClient {
     options: WorkspaceDocumentDiagnosticsOptions,
     deadline: DeadlineSignal,
   ): Promise<Map<string, WorkspaceDocumentDiagnosticResult>> {
+    const sessionId = this.sessionId;
     const files = new Map<string, WorkspaceDocumentDiagnosticResult>();
-    const synchronized: Array<{ uri: string; version: number; touchedAt: number; observationDeadlineAt: number }> = [];
+    const synchronized: Array<{ uri: string; version: number; touchedAt: number; afterSequence: number; observationDeadlineAt: number }> = [];
 
     // Synchronize the whole target set in one event-loop turn. Push-only
     // servers commonly debounce these notifications into one diagnostic pass.
@@ -674,6 +707,7 @@ export class LspClient {
       throwIfAborted(deadline.signal);
       const uri = filePathToUri(documentInput.filePath);
       const touchedAt = Date.now();
+      const afterSequence = this.diagnosticSequence;
       const previousDocument = this.documents.get(uri);
       const hadReusablePushState = previousDocument?.content === documentInput.content &&
         isReusablePushDiagnosticEntry(this.diagnostics.get(uri));
@@ -683,6 +717,7 @@ export class LspClient {
         uri,
         version: document.version,
         touchedAt,
+        afterSequence,
         observationDeadlineAt: Math.min(options.deadlineAt, touchedAt + observationMs),
       });
     }
@@ -691,6 +726,12 @@ export class LspClient {
       const document = synchronized[index];
       this.notify("textDocument/didSave", textDocumentDidSaveParams(document.uri, documentInput.content, this.capabilities));
     }
+    if (this.isRustAnalyzer()) this.rustSavedGeneration = this.rustInputGeneration;
+    const rustCheck = this.isRustAnalyzer() && synchronized.length > 0 ? this.waitForRustCheck(
+      synchronized[0].uri,
+      Date.now(),
+      { timeoutMs: remainingUntil(options.deadlineAt), settleMs: options.settleMs, signal: deadline.signal },
+    ) : undefined;
 
     await Promise.all(synchronized.map(async (document) => {
       if (deadline.timedOut || remainingUntil(options.deadlineAt) <= 0) {
@@ -703,14 +744,16 @@ export class LspClient {
       }
 
       try {
-        const fresh = await this.waitForDiagnostics(
-          document.uri,
-          document.version,
-          document.touchedAt,
-          remainingUntil(document.observationDeadlineAt),
-          0,
-          deadline.signal,
-        );
+        const fresh = rustCheck
+          ? await rustCheck && this.rustDiagnosticEntryIsCurrent(document.uri, document.version)
+          : await this.waitForDiagnostics(
+            document.uri,
+            document.version,
+            document.afterSequence,
+            remainingUntil(document.observationDeadlineAt),
+            0,
+            deadline.signal,
+          );
         if (fresh) {
           files.set(document.uri, {
             outcome: "fresh",
@@ -747,6 +790,9 @@ export class LspClient {
         });
       }
     }));
+    // Drain the shared observer even if every file reached the deadline before
+    // entering its wait, so cancellation cannot leave an unhandled rejection.
+    if (rustCheck) await rustCheck;
 
     if ([...files.values()].every((result) => result.outcome === "fresh") && options.settleMs > 0) {
       try {
@@ -769,6 +815,7 @@ export class LspClient {
     else if (outcomes.includes("unavailable")) this.lastDiagnosticOutcome = "unavailable";
     else if (outcomes.includes("eventual")) this.lastDiagnosticOutcome = "eventual";
     else this.lastDiagnosticOutcome = "fresh";
+    if (this.sessionId === sessionId) this.diagnosticRequestCompleted = true;
     return files;
   }
 
@@ -847,6 +894,7 @@ export class LspClient {
   notifyFileMutations(mutations: readonly LspFileMutation[]): boolean {
     if (this.state !== "ready" || mutations.length === 0) return false;
     this.noteActivity();
+    this.rustInputGeneration += 1;
 
     const watchedChanges: Array<{ uri: string; type: number }> = [];
     const renamedFiles: Array<{ oldUri: string; newUri: string }> = [];
@@ -860,7 +908,7 @@ export class LspClient {
         watchedKeys.add(key);
         watchedChanges.push({ uri, type });
       }
-      if (type === FILE_CHANGE_DELETED || !this.documents.has(uri) || hasAuthoritativeDocumentDiagnosticRequest(this.capabilities)) {
+      if (type === FILE_CHANGE_DELETED || !this.documents.has(uri) || this.hasAuthoritativeDocumentDiagnostics()) {
         this.invalidateDiagnostics(uri);
       }
     };
@@ -955,6 +1003,11 @@ export class LspClient {
 
   getLastActivityAt(): number {
     return this.lastActivityAt;
+  }
+
+  needsDiagnosticWarmup(): boolean {
+    // initialize can finish before the server's first analysis/indexing pass.
+    return this.state !== "ready" || !this.diagnosticRequestCompleted;
   }
 
   getStatus(): LspClientStatus {
@@ -1241,6 +1294,12 @@ export class LspClient {
   }
 
   private clearServerState(): void {
+    this.diagnosticRequestCompleted = false;
+    this.rustCheckRuns.clear();
+    this.rustCheckedGeneration = -1;
+    this.rustCheckCompletedAt = 0;
+    this.rustSavedGeneration = -1;
+    this.rustInputGeneration += 1;
     this.capabilities = undefined;
     this.documents.clear();
     this.diagnostics.clear();
@@ -1248,6 +1307,20 @@ export class LspClient {
     this.workspaceDiagnosticResultIds.clear();
     this.progressHandlers.clear();
     this.workspaceStateGeneration += 1;
+  }
+
+  private usePullDiagnostics(): boolean {
+    // rust-analyzer pulls omit Cargo/Clippy findings. Its push stream includes both
+    // native and compiler diagnostics. It advertises pulls even if we decline them.
+    return !this.isRustAnalyzer();
+  }
+
+  private isRustAnalyzer(): boolean {
+    return path.basename(this.definition.command) === "rust-analyzer";
+  }
+
+  private hasAuthoritativeDocumentDiagnostics(): boolean {
+    return this.usePullDiagnostics() && hasAuthoritativeDocumentDiagnosticRequest(this.capabilities);
   }
 
   private initializeParams(): Record<string, unknown> {
@@ -1261,7 +1334,7 @@ export class LspClient {
       capabilities: {
         textDocument: {
           synchronization: { didSave: true, dynamicRegistration: false },
-          diagnostic: { dynamicRegistration: false, relatedDocumentSupport: true },
+          ...(this.usePullDiagnostics() ? { diagnostic: { dynamicRegistration: false, relatedDocumentSupport: true } } : {}),
           publishDiagnostics: { relatedInformation: true, versionSupport: true, codeDescriptionSupport: true, dataSupport: true },
           hover: { contentFormat: ["markdown", "plaintext"] },
           definition: { linkSupport: true },
@@ -1289,7 +1362,7 @@ export class LspClient {
             didDelete: false,
           },
         },
-        window: { workDoneProgress: false },
+        window: { workDoneProgress: this.isRustAnalyzer() },
       },
       initializationOptions: this.definition.initializationOptions ?? {},
     };
@@ -1306,6 +1379,7 @@ export class LspClient {
       this.documents.set(uri, opened);
       this.workspaceDiagnosticResultIds.delete(uri);
       this.workspaceStateGeneration += 1;
+      this.rustInputGeneration += 1;
       this.notify("textDocument/didOpen", {
         textDocument: {
           uri,
@@ -1326,6 +1400,7 @@ export class LspClient {
     document.content = content;
     this.workspaceDiagnosticResultIds.delete(uri);
     this.workspaceStateGeneration += 1;
+    this.rustInputGeneration += 1;
 
     const syncKind = textDocumentChangeSyncKind(this.capabilities);
     if (syncKind !== TEXT_DOCUMENT_SYNC_NONE) {
@@ -1355,6 +1430,7 @@ export class LspClient {
       this.suppressedClosedDocumentDiagnostics.set(uri, Date.now() + CLOSED_DOCUMENT_DIAGNOSTIC_SUPPRESSION_MS);
       this.workspaceDiagnosticResultIds.delete(uri);
       this.workspaceStateGeneration += 1;
+      this.rustInputGeneration += 1;
     }
   }
 
@@ -1621,7 +1697,65 @@ export class LspClient {
     if (!isRecord(params)) return;
     const token = params.token;
     if (typeof token !== "string" && typeof token !== "number") return;
+    if (this.isRustAnalyzer() && typeof token === "string" &&
+      token.startsWith("rust-analyzer/flycheck/") && isRecord(params.value)) {
+      if (params.value.kind === "begin") {
+        this.rustCheckRuns.set(token, this.rustInputGeneration);
+        this.rustCheckedGeneration = -1;
+      } else if (params.value.kind === "end") {
+        const generation = this.rustCheckRuns.get(token);
+        this.rustCheckRuns.delete(token);
+        if (generation === this.rustInputGeneration) {
+          this.rustCheckedGeneration = generation;
+          this.rustCheckCompletedAt = Date.now();
+        }
+      }
+    }
     this.progressHandlers.get(token)?.(params.value);
+  }
+
+  /**
+   * Wait for a check of the newest input. A later edit anywhere in the
+   * workspace makes an older check's findings stale, so follow it rather than
+   * report the state before it; whoever changed the input usually saves it,
+   * otherwise save once on its behalf.
+   */
+  private async waitForRustCheck(uri: string, touchedAt: number, options: TouchDocumentOptions): Promise<boolean> {
+    const deadlineAt = touchedAt + options.timeoutMs;
+    let unsaved: { generation: number; since: number } | undefined;
+    while (remainingUntil(deadlineAt) > 0) {
+      throwIfAborted(options.signal);
+      const generation = this.rustInputGeneration;
+      if (this.rustCheckedGeneration === generation && this.rustCheckRuns.size === 0) {
+        // Final diagnostic publications are serialized on worker threads after
+        // the check's progress-end notification. Let that stream go quiet.
+        const settleMs = Math.max(50, options.settleMs);
+        const afterEndMs = this.rustCheckCompletedAt + settleMs - Date.now();
+        if (afterEndMs > 0) {
+          await waitWithSignal(sleep(Math.min(afterEndMs, remainingUntil(deadlineAt))), options.signal);
+        }
+        await this.settleDiagnosticQuiescence(settleMs, deadlineAt, options.signal);
+        if (remainingUntil(deadlineAt) <= 0) return false;
+        if (this.rustCheckedGeneration === generation && this.rustCheckRuns.size === 0 &&
+          generation === this.rustInputGeneration) return true;
+        continue;
+      }
+      if (this.rustSavedGeneration !== generation) {
+        if (unsaved?.generation !== generation) unsaved = { generation, since: Date.now() };
+        const document = this.documents.get(uri);
+        if (document && Date.now() - unsaved.since >= RUST_UNSAVED_INPUT_GRACE_MS) {
+          this.notify("textDocument/didSave", textDocumentDidSaveParams(uri, document.content, this.capabilities));
+          this.rustSavedGeneration = generation;
+        }
+      }
+      await waitWithSignal(sleep(Math.min(10, remainingUntil(deadlineAt))), options.signal);
+    }
+    return false;
+  }
+
+  private rustDiagnosticEntryIsCurrent(uri: string, version: number): boolean {
+    const entry = this.diagnostics.get(uri);
+    return entry?.authoritative === true && (entry.version === undefined || entry.version === version);
   }
 
   private handleServerRequest(message: JsonRpcRequest): void {
@@ -1647,7 +1781,7 @@ export class LspClient {
           result = null;
           break;
         case "workspace/diagnostic/refresh":
-          this.diagnostics.clear();
+          if (this.hasAuthoritativeDocumentDiagnostics()) this.diagnostics.clear();
           this.workspaceDiagnosticResultIds.clear();
           this.workspaceStateGeneration += 1;
           result = null;
@@ -1685,6 +1819,7 @@ export class LspClient {
     touchedAt: number,
     options: TouchDocumentOptions,
   ): Promise<PullDiagnosticOutcome> {
+    if (!this.usePullDiagnostics()) return "unavailable";
     const provider = documentDiagnosticProvider(this.capabilities);
     if (!provider) {
       return typescriptTsserverDiagnosticProvider(this.capabilities)
@@ -1772,6 +1907,10 @@ export class LspClient {
     }
     const validVersion = diagnostics.version === undefined || isLspInteger(diagnostics.version);
     const parsed = parseDiagnosticItems(diagnostics.diagnostics);
+    const documentVersion = this.documents.get(diagnostics.uri)?.version;
+    // A late publication for an older edit must not replace newer state.
+    if (validVersion && typeof diagnostics.version === "number" &&
+      documentVersion !== undefined && diagnostics.version < documentVersion) return;
 
     this.workspaceDiagnosticResultIds.delete(diagnostics.uri);
     this.storeDiagnostics(
@@ -1790,7 +1929,7 @@ export class LspClient {
     receivedAt: number,
     authoritative: boolean,
   ): void {
-    const entry: DiagnosticEntry = { uri, version, diagnostics, receivedAt, authoritative };
+    const entry: DiagnosticEntry = { uri, version, diagnostics, receivedAt, sequence: ++this.diagnosticSequence, authoritative };
     this.diagnostics.set(uri, entry);
     this.lastDiagnosticsAt = entry.receivedAt;
     this.notifyDiagnosticWaiters(entry);
@@ -1804,6 +1943,7 @@ export class LspClient {
       version,
       diagnostics: [],
       receivedAt: Date.now(),
+      sequence: this.diagnosticSequence,
       authoritative: false,
       provisional: true,
     });
@@ -1813,14 +1953,14 @@ export class LspClient {
   private waitForDiagnostics(
     uri: string,
     minVersion: number,
-    touchedAt: number,
+    afterSequence: number,
     timeoutMs: number,
     settleMs: number,
     signal?: AbortSignal,
   ): Promise<boolean> {
     throwIfAborted(signal);
     const existing = this.diagnostics.get(uri);
-    if (existing && diagnosticsAreFresh(existing, minVersion, touchedAt)) {
+    if (existing && diagnosticsAreFresh(existing, minVersion, afterSequence)) {
       return settleDiagnostics(settleMs, signal);
     }
 
@@ -1841,7 +1981,7 @@ export class LspClient {
 
       const waiter: DiagnosticWaiter = {
         minVersion,
-        touchedAt,
+        afterSequence,
         finish: (fresh) => {
           if (settled) return;
           settled = true;
@@ -1860,7 +2000,7 @@ export class LspClient {
       signal?.addEventListener("abort", onAbort, { once: true });
 
       const current = this.diagnostics.get(uri);
-      if (current && diagnosticsAreFresh(current, minVersion, touchedAt)) {
+      if (current && diagnosticsAreFresh(current, minVersion, afterSequence)) {
         waiter.finish(true);
       }
     });
@@ -1883,7 +2023,7 @@ export class LspClient {
     const waiters = this.diagnosticWaiters.get(entry.uri);
     if (!waiters) return;
     for (const waiter of [...waiters]) {
-      if (diagnosticsAreFresh(entry, waiter.minVersion, waiter.touchedAt)) {
+      if (diagnosticsAreFresh(entry, waiter.minVersion, waiter.afterSequence)) {
         waiter.finish(true);
       }
     }
@@ -1956,10 +2096,9 @@ export class LspClient {
   }
 }
 
-function diagnosticsAreFresh(entry: DiagnosticEntry, minVersion: number, touchedAt: number): boolean {
-  if (!entry.authoritative) return false;
-  if (typeof entry.version === "number") return entry.version >= minVersion;
-  return entry.receivedAt >= touchedAt;
+function diagnosticsAreFresh(entry: DiagnosticEntry, minVersion: number, afterSequence: number): boolean {
+  if (!entry.authoritative || entry.sequence <= afterSequence) return false;
+  return entry.version === undefined || entry.version === minVersion;
 }
 
 function isReusablePushDiagnosticEntry(entry: DiagnosticEntry | undefined): boolean {
