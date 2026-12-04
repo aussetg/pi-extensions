@@ -105,14 +105,18 @@ export function unitPropertyAssignments(
       "PrivateDevices=yes",
       "PrivateTmp=yes",
       "ProtectSystem=strict",
+      "ProtectHome=yes",
+      "ProtectProc=ptraceable",
+      "ProcSubset=pid",
+      "SystemCallFilter=~@mount @privileged ptrace process_vm_readv process_vm_writev",
       ...(kind === "agent"
-        ? [
-            "ProtectHome=yes",
-            "ProtectProc=ptraceable",
-            "ProcSubset=pid",
-            "SystemCallFilter=~@mount @privileged ptrace process_vm_readv process_vm_writev",
-          ]
-        : ["ProtectHome=read-only"]),
+        ? []
+        : [
+            "LimitCORE=0",
+            "SystemCallArchitectures=native",
+            "SystemCallErrorNumber=EPERM",
+            "SystemCallFilter=~socket socketpair connect bind listen accept accept4",
+          ]),
       "ProtectControlGroups=yes",
       "ProtectKernelTunables=yes",
       "ProtectKernelModules=yes",

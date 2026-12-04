@@ -9,6 +9,8 @@ import {
   encodeAgentExtensionSelector,
   prepareAgentResourceCapsule,
   snapshotAgentResourceModel,
+  resolveAgentExtensionSelectors,
+  previewAgentResourceCapsule,
   verifyAgentResourceCapsule,
 } from "../src/agents/resource-capsule.js";
 import {
@@ -51,10 +53,9 @@ describe("agent resource capsule", () => {
     const first = await fixture();
     const second = await fixture();
     expect(first.manifest.capsuleHash).toBe(second.manifest.capsuleHash);
-    expect(first.manifest.extensions).toHaveLength(1);
+    expect(first.manifest.extensions).toHaveLength(0);
     expect(first.manifest.models).toEqual([model()]);
-    expect(first.manifest.files.some(file =>
-      file.path.endsWith("/index.ts"))).toBe(true);
+    expect(first.manifest.files.map(file => file.path)).toEqual(["models.json"]);
     expect(agentResourceCapsuleId(first.manifest.capsuleHash))
       .toMatch(/^capsule_[a-f0-9]{32}$/u);
     await expect(verifyAgentResourceCapsule(
@@ -91,7 +92,8 @@ describe("agent resource capsule", () => {
         entry: path.join(extension, "index.ts"),
       }],
       models: [model()],
-    })).rejects.toThrow(/real single-link file|symbolic/u);
+    })).rejects.toThrow("Worker extensions are unsupported");
+    expect(fs.existsSync(path.join(root, "capsule"))).toBe(false);
   });
 
   test("rejects non-literal module loading", async () => {
@@ -109,7 +111,7 @@ describe("agent resource capsule", () => {
         entry: path.join(extension, "index.ts"),
       }],
       models: [model()],
-    })).rejects.toThrow(/non-literal module loading/u);
+    })).rejects.toThrow("Worker extensions are unsupported");
   });
 
   test("detects capsule tampering", async () => {
@@ -126,22 +128,25 @@ describe("agent resource capsule", () => {
     )).rejects.toThrow(/changed/u);
   });
 
-  test("rejects extension changes after authority is bound", async () => {
+  test("refuses extension sources before reading or binding them", async () => {
     const root = await temporary();
     const extension = path.join(root, "extension");
     const entry = path.join(extension, "index.ts");
     await fs.promises.mkdir(extension);
     await fs.promises.writeFile(entry, "export default () => {};\n");
-    const binding = await bindAgentExtensionSources([{
+    await expect(bindAgentExtensionSources([{
       selector: "user:fixture",
       entry,
-    }]);
-    await fs.promises.writeFile(entry, "export default () => { throw 1 };\n");
-    await expect(prepareAgentResourceCapsule({
-      stagingRoot: path.join(root, "capsule"),
-      extensions: binding,
-      models: [model()],
-    })).rejects.toThrow(/changed/u);
+    }])).rejects.toThrow("Worker extensions are unsupported");
+    for (const namespace of ["user", "project", "package"] as const) {
+      await expect(resolveAgentExtensionSelectors({
+        cwd: "/must-not-read", agentDir: "/must-not-read", includeProject: true,
+        selectors: [{ namespace, value: "fixture" }],
+      })).rejects.toThrow("Worker extensions are unsupported");
+    }
+    await expect(previewAgentResourceCapsule({
+      extensions: [{ selector: "user:fixture", entry }], models: [model()],
+    })).rejects.toThrow("Worker extensions are unsupported");
   });
 
   test("validates explicit selectors", () => {
@@ -176,27 +181,60 @@ describe("agent resource capsule", () => {
       compat: { maxTokensField: "max_tokens" },
     }).compat).toEqual({ maxTokensField: "max_tokens" });
   });
+
+  test.each([
+    "supportsAdditionalTools", "supportsMidConvoSystemMessages", "supportsMidConvoToolAdditions",
+    "supportsMidConvoToolChanges", "supportsMidConvoEffort", "supportsMaxOutputTokens",
+    "supportsThinkingTokenBudget", "supportsTemperature", "forceAdaptiveThinking",
+    "allowEmptySignature", "supportsStrictTools",
+  ])("preserves the SDK's %s boolean without admitting arbitrary values", key => {
+    for (const value of [false, true]) {
+      expect(snapshotAgentResourceModel({ ...model(), compat: { [key]: value } }).compat)
+        .toEqual({ [key]: value });
+    }
+    for (const value of ["true", 1, null, { token: "secret" }]) {
+      expect(() => snapshotAgentResourceModel({ ...model(), compat: { [key]: value } }))
+        .toThrow(/unsafe/u);
+    }
+  });
+
+  test("keeps routing objects, arbitrary payloads and unknown settings out of capsules", () => {
+    for (const compat of [
+      { allowedFallbackModels: [] },
+      { chatTemplateArgs: { token: "secret" } },
+      { supportsUnknownSetting: true },
+      { thinkingTokenBudgetField: "private-token" },
+    ]) {
+      expect(() => snapshotAgentResourceModel({ ...model(), compat })).toThrow(/unsafe/u);
+    }
+    for (const field of ["thinking_token_budget", "thinking_budget", "thinking_budget_tokens"]) {
+      expect(snapshotAgentResourceModel({ ...model(), compat: { thinkingTokenBudgetField: field } }).compat)
+        .toEqual({ thinkingTokenBudgetField: field });
+    }
+  });
+
+  test("round-trips current Codex model compatibility through a sealed capsule", async () => {
+    const root = await temporary();
+    const current = {
+      ...model(),
+      compat: {
+        supportsOpenAIGrammarTools: true, supportsAdditionalTools: true,
+        supportsToolSearch: true, supportsMidConvoSystemMessages: true,
+      },
+    };
+    const prepared = await prepareAgentResourceCapsule({
+      stagingRoot: path.join(root, "capsule"), extensions: [], models: [current],
+    });
+    expect((await verifyAgentResourceCapsule(prepared.stagingRoot, prepared.manifest.capsuleHash)).models)
+      .toEqual([current]);
+  });
 });
 
 async function fixture() {
   const root = await temporary();
-  const extension = path.join(root, "extension");
-  await fs.promises.mkdir(extension);
-  await fs.promises.writeFile(
-    path.join(extension, "index.ts"),
-    [
-      'import { Type } from "typebox";',
-      'import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";',
-      "export default function (_pi: ExtensionAPI) { void Type.String(); }",
-      "",
-    ].join("\n"),
-  );
   const prepared = await prepareAgentResourceCapsule({
     stagingRoot: path.join(root, "capsule"),
-    extensions: [{
-      selector: "user:fixture",
-      entry: path.join(extension, "index.ts"),
-    }],
+    extensions: [],
     models: [model()],
   });
   return { root: prepared.stagingRoot, manifest: prepared.manifest };

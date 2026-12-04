@@ -3,6 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { Ajv, type ValidateFunction } from "ajv";
+import { compileSynchronousSchema } from "../utils/synchronous-schema.js";
 import type { WorkflowArtifactStore } from "../artifacts/store.js";
 import type { WorkflowArtifactRecord } from "../persistence/run-database-types.js";
 import type { WorkflowRunDatabase } from "../persistence/run-database.js";
@@ -10,9 +11,6 @@ import { DEFINITION_LIMITS } from "../definition/limits.js";
 import type { JsonObject, JsonSchema, JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
-import {
-  workflowAgentDirForRunRoot,
-} from "../persistence/paths.js";
 import type { AgentEvent, AgentEventSink, AgentProtocolHandle } from "./executor.js";
 import {
   assertMediatedWorkspace,
@@ -31,19 +29,15 @@ import {
   protocolFailure,
   type AgentProtocolClientMessage,
   type AgentProtocolServerMessage,
+  type AgentWorkerProtocol,
 } from "./sdk-protocol.js";
 import { buildFinishWorkContract } from "./sdk-tools.js";
 import { isAgentToolCallId } from "./tool-call-id.js";
+import { WorkflowAgentTelemetrySink } from "./telemetry.js";
 import type {
   AgentFinishRecord,
   AgentMediatedToolName,
 } from "../runtime/durable-types.js";
-import type { Credential } from "@earendil-works/pi-ai";
-import {
-  readProviderCredential,
-  writeRefreshedProviderCredential,
-} from "./credential-snapshot.js";
-
 export interface AgentProtocolBinding {
   executionId: string;
   operationId: string;
@@ -70,7 +64,6 @@ interface AuthorizedExecution {
   publishedArtifactBytes: number;
   maximumPublishedArtifactBytes: number;
   detach?: () => void;
-  credential: Credential;
 }
 
 interface ConnectionState {
@@ -92,6 +85,7 @@ interface DurableToolReceipt {
 export class AgentProtocolServer implements AsyncDisposable {
   readonly runDir: string;
   readonly socketPath: string;
+  readonly eventSink: AgentEventSink;
   private readonly authorized = new Map<string, AuthorizedExecution>();
   private readonly sockets = new Set<net.Socket>();
   private server?: net.Server;
@@ -104,10 +98,12 @@ export class AgentProtocolServer implements AsyncDisposable {
       mediatedTools?: AgentMediatedToolExecutor;
       eventSink?: AgentEventSink;
       now?: () => Date;
+      outputRoot?: (executionId: string) => string;
     } = {},
   ) {
     this.runDir = path.resolve(runDir);
     this.socketPath = agentProtocolSocketPath(this.runDir);
+    this.eventSink = options.eventSink ?? new WorkflowAgentTelemetrySink(database);
   }
 
   async start(): Promise<void> {
@@ -125,7 +121,6 @@ export class AgentProtocolServer implements AsyncDisposable {
   }
 
   async authorize(binding: AgentProtocolBinding): Promise<AgentProtocolHandle> {
-    if (!this.server) throw new Error("Workflow agent protocol server is not started");
     executionIdentifier(binding.executionId);
     const operation = this.database.readOperation(binding.operationId);
     const attempt = this.database.readAttempt(binding.attemptId);
@@ -184,7 +179,7 @@ export class AgentProtocolServer implements AsyncDisposable {
       binding: publicBinding,
       executionToken: state.executionToken,
       outputRoot: state.outputRoot,
-      validateFinish: ajv.compile(contract.parameters),
+      validateFinish: compileSynchronousSchema(ajv, contract.parameters),
       finishSchemaHash: contract.schemaHash,
       finishOutputSchemaHash: contract.outputSchemaHash,
       queue: Promise.resolve(),
@@ -194,10 +189,6 @@ export class AgentProtocolServer implements AsyncDisposable {
       publishedArtifacts: published.length,
       publishedArtifactBytes,
       maximumPublishedArtifactBytes,
-      credential: await readProviderCredential(
-        agentDirectoryForRun(this.runDir),
-        binding.provider,
-      ),
       ...(detach ? { detach } : {}),
     });
     return {
@@ -212,6 +203,55 @@ export class AgentProtocolServer implements AsyncDisposable {
     binding?.detach?.();
     binding?.abort.abort(new Error("Workflow agent execution was revoked"));
     this.authorized.delete(executionId);
+  }
+
+  /** In-process SDK dependency inside the unprivileged semantic owner. Uses
+   * the same issued binding, receipt writer and queue as the socket protocol;
+   * it neither starts a listener nor grants provider credentials. */
+  bindIssuedProtocol(executionId: string, executionToken: string): AgentWorkerProtocol {
+    const binding = this.authorized.get(executionId);
+    if (!binding || !sameSecret(binding.executionToken, executionToken)) {
+      throw protocolFailure("authentication", "Agent authentication failed");
+    }
+    let closed = false;
+    const check = () => {
+      if (closed || this.authorized.get(executionId) !== binding) {
+        throw protocolFailure("connection-closed", "Agent protocol binding is closed");
+      }
+      binding.abort.signal.throwIfAborted();
+    };
+    const dispatch = async (value: AgentProtocolClientMessage): Promise<JsonValue> => {
+      check();
+      const bytes = stableJson(value);
+      if (Buffer.byteLength(bytes) > AGENT_SDK_PROTOCOL_MAX_LINE_BYTES) {
+        throw protocolFailure("line-too-large", "Agent protocol request exceeded its bound");
+      }
+      const message = parseAgentProtocolClientMessage(JSON.parse(bytes));
+      const prior = binding.queue;
+      let release!: () => void;
+      binding.queue = new Promise<void>(resolve => { release = resolve; });
+      await prior;
+      try {
+        check();
+        if (message.type === "tool-request") return await this.tool(binding, message);
+        if (message.type !== "agent-event") throw protocolFailure("unknown-message", "Unexpected authentication");
+        const event = message.event as unknown as AgentEvent;
+        if (event.executionId !== executionId || event.operationId !== binding.binding.operationId
+          || event.attemptId !== binding.binding.attemptId) {
+          throw protocolFailure("authority", "Agent event differs from its authenticated execution");
+        }
+        await this.eventSink.emit(event);
+        return null;
+      } finally { release(); }
+    };
+    const close = async () => { closed = true; await binding.queue; };
+    return {
+      request: (toolName, toolCallId, payload) => dispatch({
+        type: "tool-request", requestId: "local-tool", toolName, toolCallId, payload,
+      }),
+      emit: async event => { await dispatch({ type: "agent-event", requestId: "local-event", event: event as unknown as JsonValue }); },
+      close, [Symbol.asyncDispose]: close,
+    };
   }
 
   async finish(executionId: string): Promise<AgentFinishRecord | undefined> {
@@ -284,14 +324,15 @@ export class AgentProtocolServer implements AsyncDisposable {
           this.send(socket, {
             type: "authenticated",
             ok: true,
-            credential: {
-              provider: binding.binding.provider,
-              value: structuredClone(binding.credential),
-            },
           });
           return;
         }
         if (message.type === "authenticate") { socket.destroy(); return; }
+        if (this.authorized.get(state.binding.binding.executionId) !== state.binding
+          || state.binding.abort.signal.aborted) {
+          socket.destroy();
+          return;
+        }
         if (message.type === "agent-event") {
           try {
             const event = message.event as unknown as AgentEvent;
@@ -301,39 +342,9 @@ export class AgentProtocolServer implements AsyncDisposable {
               || event.attemptId !== state.binding.binding.attemptId) {
               throw protocolFailure("authority", "Agent event differs from its authenticated execution");
             }
-            await this.options.eventSink?.emit(event);
+            await this.eventSink.emit(event);
             this.send(socket, { type: "response", requestId: message.requestId, ok: true, result: null });
           } catch (error) { this.responseFailure(socket, message.requestId, error); }
-          return;
-        }
-        if (message.type === "credential-refresh") {
-          try {
-            if (
-              message.provider !== state.binding.binding.provider
-              || message.prior.type !== "oauth"
-              || message.credential.type !== "oauth"
-            ) {
-              throw protocolFailure(
-                "credential-authority",
-                "Credential refresh differs from pinned provider authority",
-              );
-            }
-            await writeRefreshedProviderCredential(
-              agentDirectoryForRun(this.runDir),
-              message.provider,
-              message.prior,
-              message.credential,
-            );
-            state.binding.credential = structuredClone(message.credential);
-            this.send(socket, {
-              type: "response",
-              requestId: message.requestId,
-              ok: true,
-              result: null,
-            });
-          } catch (error) {
-            this.responseFailure(socket, message.requestId, error);
-          }
           return;
         }
         const binding = state.binding;
@@ -342,6 +353,10 @@ export class AgentProtocolServer implements AsyncDisposable {
         binding.queue = new Promise<void>(resolve => { release = resolve; });
         await prior;
         try {
+          if (this.authorized.get(binding.binding.executionId) !== binding
+            || binding.abort.signal.aborted) {
+            throw protocolFailure("connection-closed", "Agent protocol binding is closed");
+          }
           const result = await this.tool(binding, message);
           this.send(socket, { type: "response", requestId: message.requestId, ok: true, result });
         } catch (error) { this.responseFailure(socket, message.requestId, error); }
@@ -517,7 +532,7 @@ export class AgentProtocolServer implements AsyncDisposable {
   }> {
     const root = path.join(this.runDir, "sessions", executionId, "protocol");
     const file = path.join(root, "binding.json");
-    const outputRoot = path.join(this.runDir, "outputs", executionId);
+    const outputRoot = this.options.outputRoot?.(executionId) ?? path.join(this.runDir, "outputs", executionId);
     await Promise.all([
       fs.promises.mkdir(root, { recursive: true, mode: 0o700 }),
       fs.promises.mkdir(outputRoot, { recursive: true, mode: 0o700 }),
@@ -692,17 +707,4 @@ async function writeCanonicalExclusive(file: string, value: unknown): Promise<vo
 function sameSecret(left: string, right: string): boolean {
   const a = Buffer.from(left); const b = Buffer.from(right);
   return a.length === b.length && crypto.timingSafeEqual(a, b);
-}
-
-function agentDirectoryForRun(runDirInput: string): string {
-  const runDir = path.resolve(runDirInput);
-  const runRoot = path.dirname(runDir);
-  const agentDir = workflowAgentDirForRunRoot(runRoot);
-  if (
-    !agentDir
-    || !/^flow_[a-f0-9]{32}$/u.test(path.basename(runDir))
-  ) {
-    throw new Error("Agent protocol run directory lacks canonical storage");
-  }
-  return agentDir;
 }

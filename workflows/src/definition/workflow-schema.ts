@@ -1,4 +1,5 @@
 import { Ajv } from "ajv";
+import { compileSynchronousSchema } from "../utils/synchronous-schema.js";
 import type { JsonObject, JsonSchema, JsonValue } from "../types.js";
 import { WorkflowScriptError } from "../runtime/errors.js";
 import {
@@ -382,7 +383,7 @@ function freezeSchema(value: unknown, label: string, node: WorkflowAstNode): Jso
     if (!ajv.validateSchema(schema)) {
       throw new Error(ajv.errorsText(ajv.errors));
     }
-    ajv.compile(schema);
+    compileSynchronousSchema(ajv, schema);
   } catch (error) {
     throw new WorkflowScriptError(`${label} is not a valid JSON schema: ${errorMessage(error)}`, location(node));
   }

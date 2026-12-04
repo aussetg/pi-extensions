@@ -10,6 +10,7 @@ import {
 import {
   WorkflowRunDatabaseReader,
 } from "../persistence/run-database.js";
+import { readWorkflowRunProjectRoot } from "../persistence/run-project-root.js";
 import type {
   WorkflowHumanInteractionRecord,
   WorkflowRunRecord,
@@ -26,7 +27,6 @@ import type {
   WorkflowScheduleState,
 } from "../schedules/types.js";
 import type { JsonObject } from "../types.js";
-import { stableJson } from "../utils/stable-json.js";
 import {
   WorkflowScheduleInboxDatabase,
   type WorkflowScheduleInboxCounts,
@@ -109,10 +109,7 @@ export class WorkflowScheduleInboxService {
         try {
           const root = await readRunProjectRoot(entry);
           if (filter && root !== filter) continue;
-          const result = recordRun(database, {
-            ...entry,
-            run: entry.run,
-          }, root);
+          const result = await recordRun(database, this.catalog, entry, root);
           scanned += result.scanned;
           created += result.created;
         } catch (error) {
@@ -174,7 +171,7 @@ export class WorkflowScheduleInboxService {
     const project = await readRunProjectRoot(entry);
     const database = await WorkflowScheduleInboxDatabase.open(this.root);
     try {
-      return recordRun(database, entry, project).created;
+      return (await recordRun(database, this.catalog, entry, project)).created;
     } finally {
       database.close();
     }
@@ -357,18 +354,18 @@ function recordScheduleHealth(
   }).created);
 }
 
-function recordRun(
+async function recordRun(
   database: WorkflowScheduleInboxDatabase,
-  entry: WorkflowRunCatalogEntry & { run: WorkflowRunRecord },
+  catalog: Pick<WorkflowRunCatalog, "present">,
+  entry: WorkflowRunCatalogEntry,
   projectRoot: string,
-): { scanned: number; created: number } {
+): Promise<{ scanned: number; created: number }> {
   const reader = WorkflowRunDatabaseReader.open(entry.paths.database);
   try {
     reader.validateIntegrity();
-    const run = reader.readRun();
-    if (run.origin.kind !== "schedule"
-      || run.runId !== entry.runId
-      || stableJson(run) !== stableJson(entry.run)) {
+    // One status source: private runs publish theirs beside the queued image.
+    const run = await catalog.present(reader.readRun());
+    if (run.origin.kind !== "schedule" || run.runId !== entry.runId) {
       throw new Error("Scheduled workflow run changed during inbox projection");
     }
     let scanned = 1;
@@ -459,14 +456,7 @@ function runBinding(
 async function readRunProjectRoot(
   entry: WorkflowRunCatalogEntry,
 ): Promise<string> {
-  const reader = WorkflowRunDatabaseReader.open(entry.paths.database);
-  try {
-    const binding = reader.readProjectBinding();
-    if (!binding) throw new Error("Scheduled workflow project binding is missing");
-    return canonicalProjectRoot(binding.canonicalRoot);
-  } finally {
-    reader.close();
-  }
+  return canonicalProjectRoot(await readWorkflowRunProjectRoot(entry.paths.root));
 }
 
 function runEntry(

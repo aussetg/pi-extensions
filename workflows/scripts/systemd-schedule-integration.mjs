@@ -252,6 +252,11 @@ fs.appendFileSync(
         cpuWeight: 100,
         outputBytes: 1024 * 1024,
         commandTimeoutMs: 60_000,
+        runWallClockMs: 600_000,
+        agentWallClockMs: 600_000,
+        inferenceRequestsPerAgent: 50,
+        inferenceCostStopCents: 5,
+        inferenceTimeoutMs: 120_000,
       },
     });
   };
@@ -337,6 +342,9 @@ fs.appendFileSync(
         .activation.systemdInvocationId,
       /^[a-f0-9]{32}$/u,
     );
+    assert.ok(Number.isFinite(Date.parse(
+      workerEvents.find(event => event.scheduleId === onceId).activation.nominalAt,
+    )), "actual timer delivery did not carry its required realtime elapse");
     const reconcilerEvents = await jsonLines(reconcileLog);
     assert.match(reconcilerEvents[0].invocationId, /^[a-f0-9]{32}$/u);
 
@@ -347,6 +355,31 @@ fs.appendFileSync(
     );
     assert.equal((await manager.inspect(none)).timerFile, "drifted");
     assert.equal((await manager.install(none)).timerFile, "exact");
+
+    // Byte-identical fragments are not exact when systemd merges drop-ins.
+    // Exercise instance, template and type-wide inheritance without deleting
+    // any user configuration: every file is in this isolated test root.
+    for (const [directory, contents] of [
+      [`${driftedProjection.timerUnit}.d`, "[Timer]\nOnCalendar=\nOnCalendar=2099-01-01 00:00:00 UTC\n"],
+      [`${driftedProjection.serviceUnit}.d`, "[Service]\nTimeoutStartSec=7s\n"],
+      [`${driftedProjection.serviceTemplateUnit}.d`, "[Service]\nTimeoutStartSec=8s\n"],
+      ["service.d", "[Service]\nTimeoutStartSec=9s\n"],
+      ["timer.d", "[Timer]\nAccuracySec=2s\n"],
+    ]) {
+      const dropIn = path.join(unitDirectory, directory);
+      await fs.promises.mkdir(dropIn);
+      await fs.promises.writeFile(path.join(dropIn, "review.conf"), contents);
+      await systemctl(["daemon-reload"]);
+      const changed = await manager.inspect(none);
+      assert.equal(changed.timerFile, "exact");
+      assert.equal(changed.serviceFile, "exact");
+      assert.equal(changed.exact, false, `missed ${directory}`);
+      await assert.rejects(manager.install(none), /drifted|bootstrap is incomplete/);
+      assert.equal(await exists(path.join(dropIn, "review.conf")), true);
+      await fs.promises.rm(dropIn, { recursive: true });
+      await systemctl(["daemon-reload"]);
+      assert.equal((await manager.inspect(none)).exact, true);
+    }
 
     await systemctl([
       "disable",

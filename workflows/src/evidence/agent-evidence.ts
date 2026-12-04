@@ -6,7 +6,6 @@ import type {
   WorkflowArtifactRecord,
   WorkflowAttemptRecord,
   WorkflowOperationRecord,
-  WorkflowPhysicalWorkspaceCheckpointRecord,
 } from "../persistence/run-database-types.js";
 import type { WorkflowRunDatabase } from "../persistence/run-database.js";
 import { AGENT_TELEMETRY_LIMITS } from "../runtime/agent-progress-limits.js";
@@ -15,6 +14,9 @@ import type { JsonObject, JsonValue } from "../types.js";
 import { sha256, stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
 import { cloneStorageFile } from "../utils/storage-clone.js";
+import { assertAgentCheckpoint, type AgentCheckpoint } from "./agent-checkpoint.js";
+import { WorkflowArtifactStore } from "../artifacts/store.js";
+import { completeWorkflowOperations } from "../persistence/complete-operations.js";
 
 const MAX_INCOMING = 256;
 const MAX_BOUNDARY_FILES = 2_048;
@@ -59,14 +61,21 @@ export interface AgentEvidenceInput {
 
 export interface AgentEvidenceHandle {
   /** Stable path visible inside the worker mount namespace. */
-  root: "/evidence";
-  /** Coordinator-side source for the read-only /evidence bind. */
+  root: "/inputs";
+  /** Coordinator-side source for the read-only /inputs bind. */
   hostRoot: string;
-  currentInstruction: "/evidence/current/instruction.md";
+  currentInstruction: "/inputs/current/instruction.md";
   currentNotes: "/evidence/current/notes";
   hostCurrentNotes: string;
-  indexPath: "/evidence/index.json";
+  indexPath: "/inputs/index.json";
   inputs: AgentEvidenceInput[];
+  effects?: Array<{
+    operationId: string;
+    operationPath: string;
+    kind: string;
+    resultPath: string;
+    artifactsPath: string;
+  }>;
   workspaceMounts: Array<{
     source: string;
     destination: string;
@@ -94,9 +103,16 @@ export interface AgentBoundaryArtifact {
   bodyPath: string;
 }
 
+/** Private-owner terminal captures, separate from the public admission DB's
+ * workspace graph. A root selector is not mount authority; the live private
+ * owner must resolve it to a causally visible held immutable descriptor. */
+export type PrivateJoinedWorkspaceEvidence =
+  Omit<AgentEvidenceHandle["joinWorkspaces"][number], "id" | "workspacePath">
+  & { root: string };
+
 export interface AgentEvidenceBoundary {
   format: typeof BOUNDARY_FORMAT;
-  formatVersion: 1;
+  formatVersion: 2;
   runId: string;
   operationId: string;
   attemptId: string;
@@ -121,7 +137,9 @@ export async function materializeAgentEvidence(input: {
   operation: WorkflowOperationRecord;
   executionId: string;
   instruction: string;
+  notesDirectory: string;
   authority: JsonObject;
+  privateJoinedWorkspaces?: readonly PrivateJoinedWorkspaceEvidence[];
   resolveWorkspace?: (
     operation: WorkflowOperationRecord,
   ) => Promise<{
@@ -140,11 +158,13 @@ export async function materializeAgentEvidence(input: {
     input.operation.operationId,
   );
   const current = path.join(root, "current");
-  const notes = path.join(current, "notes");
+  const notes = path.resolve(input.notesDirectory);
   const incomingRoot = path.join(root, "incoming");
+  const effectsRoot = path.join(root, "effects");
   await Promise.all([
     fs.promises.mkdir(notes, { recursive: true, mode: 0o700 }),
     fs.promises.mkdir(incomingRoot, { recursive: true, mode: 0o700 }),
+    fs.promises.mkdir(effectsRoot, { recursive: true, mode: 0o700 }),
   ]);
   await writeOrVerify(
     path.join(current, "instruction.md"),
@@ -160,10 +180,44 @@ export async function materializeAgentEvidence(input: {
     authority: structuredClone(input.authority),
   });
 
-  const visible = visibleAgentOperations(
-    input.database,
-    input.operation,
-  ).slice(-MAX_INCOMING);
+  const operations = completeWorkflowOperations(input.database);
+  const cutoffs = visibleCausalCutoffs(input.database, input.operation, operations);
+  const committed = visibleCommittedOperations(operations, cutoffs);
+  const visible = committed.filter(operation => operation.kind === "agent").slice(-MAX_INCOMING);
+  const effectOperations = committed.filter(operation => ["command", "measure", "record-experiment"].includes(operation.kind));
+  if (effectOperations.length > MAX_INCOMING) throw new Error("Agent effect evidence exceeds operation bound");
+  const effects: NonNullable<AgentEvidenceHandle["effects"]> = [];
+  if (effectOperations.length) {
+    const store = new WorkflowArtifactStore(runDir, input.database);
+    let bytes = 0;
+    for (const operation of effectOperations) {
+      const settlement = input.database.readEffectSettlement(operation.operationId);
+      if (settlement?.outcome !== "success" || stableHash(settlement.result) !== stableHash(operation.result)) {
+        throw new Error("Agent effect evidence lacks its exact committed settlement");
+      }
+      const target = path.join(effectsRoot, operation.operationId);
+      const artifacts: AgentBoundaryArtifact[] = [];
+      for (const link of input.database.listOperationArtifacts(operation.operationId)) {
+        if (link.role !== "output" && link.role !== "evidence") continue;
+        bytes += link.artifact.bytes;
+        if (bytes > 32 * 1024 * 1024 || artifacts.length >= MAX_BOUNDARY_FILES) {
+          throw new Error("Agent effect evidence exceeds artifact bound");
+        }
+        const stored = await store.read(link.artifact);
+        artifacts.push({ ...link, role: link.role, bodyPath: stored.bodyPath });
+      }
+      await materializeArtifactEvidence(target, artifacts);
+      await writeJsonOrVerify(path.join(target, "result.json"), {
+        format: "pi-workflow-committed-effect-evidence", operationId: operation.operationId,
+        kind: operation.kind, callKey: operation.callKey!, result: operation.result!,
+      });
+      effects.push({
+        operationId: operation.operationId, operationPath: operation.path, kind: operation.kind,
+        resultPath: `/inputs/effects/${operation.operationId}/result.json`,
+        artifactsPath: `/inputs/effects/${operation.operationId}/artifacts/index.json`,
+      });
+    }
+  }
   const inputs: AgentEvidenceInput[] = [];
   const workspaceMounts: AgentEvidenceHandle["workspaceMounts"] = [];
   for (const operation of visible) {
@@ -189,16 +243,6 @@ export async function materializeAgentEvidence(input: {
     assertBoundaryHandoff(boundary, handoff);
     await copyIncomingBoundary(source, target, boundary);
 
-    const physicalCheckpoint = input.database
-      .readPhysicalWorkspaceCheckpoint(handoff.checkpointId);
-    if (
-      !physicalCheckpoint
-      || physicalCheckpoint.ownerOperationId !== operation.operationId
-    ) {
-      throw new Error(
-        `Agent evidence ${operation.path} lost checkpoint authority`,
-      );
-    }
     const workspace = await input.resolveWorkspace?.(operation);
     let workspacePath: string | undefined;
     if (workspace) {
@@ -208,15 +252,15 @@ export async function materializeAgentEvidence(input: {
         );
       }
       const mountPoint = path.join(target, "workspace");
-      await fs.promises.mkdir(mountPoint, { mode: 0o700 });
-      workspacePath = `/evidence/incoming/${id}/workspace`;
+      await reopenEvidenceMountpoint(mountPoint);
+      workspacePath = `/inputs/incoming/${id}/workspace`;
       workspaceMounts.push({
         source: path.resolve(workspace.root),
         destination: workspacePath,
         checkpointId: workspace.checkpointId,
       });
     }
-    const visibleRoot = `/evidence/incoming/${id}`;
+    const visibleRoot = `/inputs/incoming/${id}`;
     inputs.push({
       id,
       operationId: operation.operationId,
@@ -236,8 +280,8 @@ export async function materializeAgentEvidence(input: {
       activitiesPath: `${visibleRoot}/activities.json`,
       artifactsPath: `${visibleRoot}/artifacts`,
       notesPath: `${visibleRoot}/notes`,
-      checkpointId: physicalCheckpoint.checkpointId,
-      checkpointHash: physicalCheckpoint.checkpointHash,
+      checkpointId: boundary.checkpointId,
+      checkpointHash: boundary.checkpointHash,
       ...(workspacePath
         ? {
             workspacePath,
@@ -249,7 +293,7 @@ export async function materializeAgentEvidence(input: {
   const joinWorkspaces: AgentEvidenceHandle["joinWorkspaces"] = [];
   for (const edge of visibleJoinEvidenceEdges(
     input.database,
-    input.operation,
+    cutoffs,
   )) {
     if (!input.resolveCheckpoint) {
       throw new Error("Agent join evidence lacks a checkpoint resolver");
@@ -266,10 +310,8 @@ export async function materializeAgentEvidence(input: {
     }`;
     const target = path.join(incomingRoot, id);
     const mountPoint = path.join(target, "workspace");
-    await fs.promises.mkdir(mountPoint, {
-      recursive: true,
-      mode: 0o700,
-    });
+    await fs.promises.mkdir(target, { recursive: true, mode: 0o700 });
+    await reopenEvidenceMountpoint(mountPoint);
     const lane = {
       format: "pi-workflow-agent-lane-evidence",
       formatVersion: 2,
@@ -290,7 +332,7 @@ export async function materializeAgentEvidence(input: {
       hash: stableHash(lane),
     });
     const workspace = await input.resolveCheckpoint(checkpoint.checkpointId);
-    const workspacePath = `/evidence/incoming/${id}/workspace`;
+    const workspacePath = `/inputs/incoming/${id}/workspace`;
     workspaceMounts.push({
       source: path.resolve(workspace.root),
       destination: workspacePath,
@@ -311,14 +353,34 @@ export async function materializeAgentEvidence(input: {
     });
   }
 
+  for (const entry of input.privateJoinedWorkspaces ?? []) {
+    if (!/^scope_[a-f0-9]{32}$/u.test(entry.scopeId)
+      || !["success", "failure", "cancelled"].includes(entry.outcome)
+      || !/^sha256:[a-f0-9]{64}$/u.test(entry.checkpointHash)
+      || !/^sha256:[a-f0-9]{64}$/u.test(entry.terminalKey)) {
+      throw new Error("Private joined filesystem evidence is malformed");
+    }
+    const id = `private-join-${entry.scopeId}`;
+    if (joinWorkspaces.some(workspace => workspace.id === id)) throw new Error("Duplicate private joined filesystem");
+    const target = path.join(incomingRoot, id);
+    await fs.promises.mkdir(target, { recursive: true, mode: 0o700 });
+    await reopenEvidenceMountpoint(path.join(target, "workspace"));
+    const { root: source, ...metadata } = entry;
+    const lane = { format: "pi-workflow-agent-lane-evidence", formatVersion: 2, ...metadata };
+    await writeJsonOrVerify(path.join(target, "lane.json"), { ...lane, hash: stableHash(lane) });
+    const workspacePath = `/inputs/incoming/${id}/workspace`;
+    workspaceMounts.push({ source: path.resolve(source), destination: workspacePath, checkpointId: entry.checkpointId });
+    joinWorkspaces.push({ id, ...metadata, workspacePath });
+  }
+
   const body = {
     format: INDEX_FORMAT,
     formatVersion: 2,
     runId: input.database.readRun().runId,
     operationId: input.operation.operationId,
     current: {
-      instructionPath: "/evidence/current/instruction.md",
-      invocationPath: "/evidence/current/invocation.json",
+      instructionPath: "/inputs/current/instruction.md",
+      invocationPath: "/inputs/current/invocation.json",
       notesPath: "/evidence/current/notes",
     },
     inputs: inputs.map(entry => ({
@@ -349,6 +411,7 @@ export async function materializeAgentEvidence(input: {
         : {}),
     })),
     joinWorkspaces,
+    effects,
   };
   const inputIndexHash = stableHash(body);
   await writeJsonOrVerify(
@@ -359,13 +422,14 @@ export async function materializeAgentEvidence(input: {
     } as unknown as JsonValue,
   );
   return {
-    root: "/evidence",
+    root: "/inputs",
     hostRoot: root,
-    currentInstruction: "/evidence/current/instruction.md",
+    currentInstruction: "/inputs/current/instruction.md",
     currentNotes: "/evidence/current/notes",
     hostCurrentNotes: notes,
-    indexPath: "/evidence/index.json",
+    indexPath: "/inputs/index.json",
     inputs,
+    effects,
     workspaceMounts,
     joinWorkspaces,
     inputIndexHash,
@@ -373,13 +437,17 @@ export async function materializeAgentEvidence(input: {
 }
 
 export async function finalizeAgentEvidence(input: {
-  evidence: AgentEvidenceHandle;
+  evidence: Pick<AgentEvidenceHandle, "hostRoot" | "inputIndexHash">;
+  /** Validated durable SDK session artifact, resolved by the unprivileged finalizer. */
+  transcriptSource: string;
+  /** Issued evidence-storage view; current/notes contains the actual SDK notes. */
+  notesRoot: string;
   runDir: string;
   database: WorkflowRunDatabase;
   operation: WorkflowOperationRecord;
   attempt: WorkflowAttemptRecord;
   finish: AgentFinishRecord;
-  checkpoint: WorkflowPhysicalWorkspaceCheckpointRecord;
+  checkpoint: AgentCheckpoint;
   usage: JsonObject;
   resources?: JsonObject;
   transcriptComplete: boolean;
@@ -395,12 +463,14 @@ export async function finalizeAgentEvidence(input: {
   } = input;
   const executionId = finishExecutionId(attempt);
   const run = database.readRun();
+  assertAgentCheckpoint(checkpoint);
   if (
     operation.runId !== run.runId
     || attempt.runId !== run.runId
     || checkpoint.runId !== run.runId
-    || operation.operationId !== checkpoint.ownerOperationId
-    || operation.scopeId !== checkpoint.scopeId
+    || operation.operationId !== checkpoint.operationId
+    || attempt.attemptId !== checkpoint.attemptId
+    || executionId !== checkpoint.executionId
     || attempt.operationId !== operation.operationId
   ) {
     throw new Error("Agent evidence boundary changed operation authority");
@@ -412,6 +482,15 @@ export async function finalizeAgentEvidence(input: {
       !== path.join(runDir, "evidence")
   ) {
     throw new Error("Agent evidence boundary escapes its run");
+  }
+  const notes = await inventoryFiles(input.notesRoot, "current/notes");
+  if (notes.reduce((total, file) => total + file.bytes, 0) > MAX_NOTE_TOTAL_BYTES) {
+    throw new Error("Agent notes exceed their total byte bound");
+  }
+  await fs.promises.mkdir(path.join(root, "current/notes"), { recursive: true, mode: 0o700 });
+  for (const file of notes) {
+    await copyFileOrVerify(containedEvidencePath(input.notesRoot, file.path), containedEvidencePath(root, file.path));
+    await verifyEvidenceFile(root, file);
   }
   if (await regularFile(path.join(root, "boundary.json"))) {
     const existing = await readAgentEvidenceBoundary(root);
@@ -441,7 +520,7 @@ export async function finalizeAgentEvidence(input: {
     writeJsonOrVerify(path.join(root, "result.json"), finish.value ?? null),
     writeJsonOrVerify(path.join(root, "checkpoint.json"), {
       format: "pi-workflow-agent-checkpoint-evidence",
-      formatVersion: 1,
+      formatVersion: 2,
       checkpoint: structuredClone(checkpoint) as unknown as JsonValue,
     }),
   ]);
@@ -486,14 +565,8 @@ export async function finalizeAgentEvidence(input: {
     omittedActivityCount: telemetry?.omittedActivityCount ?? 0,
   });
 
-  const transcriptSource = path.join(
-    runDir,
-    "sessions",
-    executionId,
-    "session.jsonl",
-  );
   await copyFileOrVerify(
-    transcriptSource,
+    input.transcriptSource,
     path.join(root, "transcript.jsonl"),
   );
   await materializeToolEvidence(
@@ -518,7 +591,7 @@ export async function finalizeAgentEvidence(input: {
   });
   const body: Omit<AgentEvidenceBoundary, "hash"> = {
     format: BOUNDARY_FORMAT,
-    formatVersion: 1 as const,
+    formatVersion: 2 as const,
     runId: run.runId,
     operationId: operation.operationId,
     attemptId: attempt.attemptId,
@@ -580,7 +653,7 @@ export async function readAgentEvidenceBoundary(
         "transcriptComplete",
       ].sort().join(",")
     || body.format !== BOUNDARY_FORMAT
-    || body.formatVersion !== 1
+    || body.formatVersion !== 2
     || typeof hash !== "string"
     || !HASH.test(hash)
     || hash !== stableHash(body)
@@ -614,9 +687,11 @@ export async function readAgentEvidenceBoundary(
     throw new Error("Agent evidence boundary is invalid");
   }
   const files = body.files.map(fileRecord);
+  if (!uniquelySorted(files.map(file => file.path))) {
+    throw new Error("Agent evidence boundary file inventory is not uniquely byte-sorted");
+  }
   if (
-    !uniquelySorted(files.map(file => file.path))
-    || files.reduce((total, file) => total + file.bytes, 0)
+    files.reduce((total, file) => total + file.bytes, 0)
       > MAX_BOUNDARY_TOTAL_BYTES
     || files.filter(file => file.path.startsWith("current/notes/"))
       .reduce((total, file) => total + file.bytes, 0)
@@ -629,6 +704,17 @@ export async function readAgentEvidenceBoundary(
   for (const file of files) {
     await verifyEvidenceFile(root, file);
   }
+  const checkpointEvidence = await readCanonicalJson(
+    path.join(root, "checkpoint.json"), 65_536, "Private agent checkpoint evidence",
+  );
+  if (checkpointEvidence.format !== "pi-workflow-agent-checkpoint-evidence"
+    || checkpointEvidence.formatVersion !== 2) throw new Error("Invalid private agent checkpoint evidence");
+  const checkpoint = assertAgentCheckpoint(checkpointEvidence.checkpoint);
+  if (checkpoint.runId !== body.runId || checkpoint.operationId !== body.operationId
+    || checkpoint.attemptId !== body.attemptId || checkpoint.executionId !== body.executionId
+    || checkpoint.checkpointId !== body.checkpointId || checkpoint.checkpointHash !== body.checkpointHash) {
+    throw new Error("Agent evidence boundary changed private checkpoint association");
+  }
   return {
     ...body,
     files,
@@ -636,15 +722,21 @@ export async function readAgentEvidenceBoundary(
   } as AgentEvidenceBoundary;
 }
 
-function visibleAgentOperations(
+function visibleCausalCutoffs(
   database: WorkflowRunDatabase,
   current: WorkflowOperationRecord,
-): WorkflowOperationRecord[] {
+  operations: readonly WorkflowOperationRecord[],
+): Map<string, number> {
   const cutoffs = new Map<string, number>([
     [current.scopeId, current.cursor],
   ]);
   let scope = database.readScope(current.scopeId);
+  const ancestors = new Set<string>();
   while (scope?.parentScopeId && scope.ownerOperationId) {
+    if (ancestors.has(scope.scopeId) || ancestors.size >= 64) {
+      throw new Error("Agent evidence scope lineage is corrupt");
+    }
+    ancestors.add(scope.scopeId);
     const owner = database.readOperation(scope.ownerOperationId);
     if (!owner || owner.scopeId !== scope.parentScopeId) {
       throw new Error("Agent evidence scope lineage is corrupt");
@@ -656,18 +748,24 @@ function visibleAgentOperations(
   let changed = true;
   while (changed) {
     changed = false;
-    for (const operation of database.listOperations()) {
+    for (const operation of operations) {
       const cutoff = cutoffs.get(operation.scopeId);
       if (
         cutoff === undefined
         || operation.cursor >= cutoff
-        || operation.status !== "completed"
+        || !["completed", "failed", "cancelled"].includes(operation.status)
         || (operation.kind !== "parallel" && operation.kind !== "map")
       ) {
         continue;
       }
       const join = database.readStructuralJoin(operation.operationId);
-      if (!join) throw new Error("Completed evidence join is missing");
+      if (!join) {
+        if (operation.status === "completed") throw new Error("Completed evidence join is missing");
+        continue;
+      }
+      // A failed, durably joined structure can contain successful producers.
+      // Their committed handoffs remain first-class evidence, not merely
+      // files that a receiver might discover in a terminal workspace.
       for (const lane of join.lanes) {
         if (!cutoffs.has(lane.scopeId)) {
           cutoffs.set(lane.scopeId, Number.MAX_SAFE_INTEGER);
@@ -677,10 +775,16 @@ function visibleAgentOperations(
     }
   }
 
-  return database.listOperations()
+  return cutoffs;
+}
+
+function visibleCommittedOperations(
+  operations: readonly WorkflowOperationRecord[],
+  cutoffs: ReadonlyMap<string, number>,
+): WorkflowOperationRecord[] {
+  return operations
     .filter(operation =>
-      operation.kind === "agent"
-      && operation.status === "completed"
+      operation.status === "completed"
       && operation.result !== undefined
       && operation.cursor < (cutoffs.get(operation.scopeId) ?? -1))
     .sort((left, right) =>
@@ -690,21 +794,25 @@ function visibleAgentOperations(
 
 function visibleJoinEvidenceEdges(
   database: WorkflowRunDatabase,
-  current: WorkflowOperationRecord,
+  cutoffs: ReadonlyMap<string, number>,
 ): import("../persistence/run-database-types.js").WorkflowWorkspaceEdgeRecord[] {
   return database.listWorkspaceEdges().filter(edge => {
     if (edge.kind !== "join-evidence"
-      || edge.parentScopeId !== current.scopeId
       || !edge.childScopeId
       || !edge.sourceCheckpointId) return false;
     const owner = database.readOperation(edge.operationId);
     if (
       !owner
-      || owner.status !== "completed"
-      || owner.scopeId !== current.scopeId
-      || owner.cursor >= current.cursor
+      || !["completed", "failed", "cancelled"].includes(owner.status)
+      || owner.scopeId !== edge.parentScopeId
+      || owner.cursor >= (cutoffs.get(owner.scopeId) ?? -1)
     ) {
       return false;
+    }
+    const join = database.readStructuralJoin(owner.operationId);
+    if (!join) return false;
+    if (!join.lanes.some(lane => lane.scopeId === edge.childScopeId)) {
+      throw new Error("Agent join evidence changed structural membership");
     }
     const checkpoint = database.readPhysicalWorkspaceCheckpoint(
       edge.sourceCheckpointId,
@@ -715,7 +823,7 @@ function visibleJoinEvidenceEdges(
       !checkpoint
       || !child
       || child.ownerOperationId !== owner.operationId
-      || child.parentScopeId !== current.scopeId
+      || child.parentScopeId !== owner.scopeId
       || child.status === "active"
       || child.terminalKey !== edge.laneTerminalKey
       || scopeLaneOutcome(child.status) !== edge.laneOutcome
@@ -884,7 +992,8 @@ async function boundaryFiles(root: string): Promise<EvidenceFileRecord[]> {
     ...await inventoryFiles(root, "current/notes"),
     ...await inventoryFiles(root, "tools"),
     ...await inventoryFiles(root, "artifacts"),
-  ].sort((left, right) => left.path.localeCompare(right.path));
+    ...await inventoryFiles(root, "effects"),
+  ].sort((left, right) => compareEvidencePaths(left.path, right.path));
   if (
     files.length > MAX_BOUNDARY_FILES
     || files.reduce((total, file) => total + file.bytes, 0)
@@ -904,14 +1013,15 @@ async function inventoryFiles(
   relativeRoot: string,
 ): Promise<EvidenceFileRecord[]> {
   const result: EvidenceFileRecord[] = [];
+  let entriesVisited = 0;
   const visit = async (relative: string): Promise<void> => {
     const target = containedEvidencePath(root, relative);
     const entries = (await fs.promises.readdir(
       target,
       { withFileTypes: true },
-    )).sort((left, right) => left.name.localeCompare(right.name));
+    )).sort((left, right) => compareEvidencePaths(left.name, right.name));
     for (const entry of entries) {
-      if (result.length >= MAX_BOUNDARY_FILES) {
+      if (++entriesVisited > MAX_BOUNDARY_FILES) {
         throw new Error("Agent evidence tree exceeds its entry bound");
       }
       const child = `${relative}/${entry.name}`;
@@ -1030,6 +1140,11 @@ function assertBoundaryHandoff(
 ): void {
   if (
     boundary.hash !== handoff.evidenceBoundaryHash
+    || boundary.runId !== handoff.runId
+    || boundary.operationId !== handoff.operationId
+    || boundary.attemptId !== handoff.attemptId
+    || boundary.executionId !== handoff.executionId
+    || boundary.checkpointId !== handoff.checkpointId
     || boundary.instructionHash !== handoff.instructionHash
     || boundary.outputSchemaHash !== handoff.outputSchemaHash
     || boundary.finishSchemaHash !== handoff.finishSchemaHash
@@ -1281,7 +1396,35 @@ function finishExecutionId(attempt: WorkflowAttemptRecord): string {
 
 function uniquelySorted(values: readonly string[]): boolean {
   return values.every((value, index) =>
-    index === 0 || values[index - 1]! < value);
+    index === 0 || compareEvidencePaths(values[index - 1]!, value) < 0);
+}
+
+function compareEvidencePaths(left: string, right: string): number {
+  return Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8"));
+}
+
+/** Reuse only our empty, private, unmounted directory; never follow a link
+ * or silently reuse a worker's mount or foreign contents. */
+async function reopenEvidenceMountpoint(target: string): Promise<void> {
+  try {
+    await fs.promises.mkdir(target, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  const stat = await fs.promises.lstat(target);
+  const parent = await fs.promises.lstat(path.dirname(target));
+  const mountinfo = await fs.promises.readFile("/proc/self/mountinfo", "utf8");
+  const mounted = mountinfo.split("\n").some(line => {
+    const point = line.split(" ")[4]?.replace(/\\([0-7]{3})/gu,
+      (_, octal: string) => String.fromCharCode(parseInt(octal, 8)));
+    return point === target;
+  });
+  if (!stat.isDirectory() || stat.isSymbolicLink()
+    || stat.uid !== process.getuid!() || (stat.mode & 0o777) !== 0o700
+    || stat.dev !== parent.dev || mounted
+    || (await fs.promises.readdir(target)).length !== 0) {
+    throw new Error("Agent evidence mountpoint is not an owned empty plain directory");
+  }
 }
 
 function exactIsoDate(value: string): boolean {

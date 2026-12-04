@@ -6,7 +6,6 @@ import { getAgentDir, projectRoot, PROJECT_CONFIG_DIR_NAME } from "../persistenc
 import { readBoundedTextFile } from "../persistence/safe-paths.js";
 import type { JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
-import type { WorkspaceWriteScope } from "../runtime/durable-types.js";
 import type { VerificationPackageRoot } from "./package-resources.js";
 
 export type VerificationProfileNamespace = "builtin" | "user" | "project";
@@ -20,27 +19,12 @@ export interface VerificationCommandProfile {
 
 export type VerificationCommandGate = VerificationCommandProfile[] | { notApplicable: string };
 
-export interface VerificationDiffPolicy {
-  requireChanges: boolean;
-  maximumChangedPaths: number;
-  maximumFileBytes: number;
-  forbidSecrets: boolean;
-  paths: "all-semantic-project-paths" | WorkspaceWriteScope;
-}
-
-export type VerificationReviewPolicy =
-  | { profile: string; instructions?: string }
-  | { notApplicable: string };
-
 export interface VerificationProfileDefinition {
   name: string;
   title?: string;
   description: string;
   tests: VerificationCommandGate;
   diagnostics: VerificationCommandGate;
-  diffInspection: VerificationDiffPolicy;
-  adversarialReview: VerificationReviewPolicy;
-  scratchPaths?: string[];
 }
 
 export interface VerificationProfileRef extends VerificationProfileDefinition {
@@ -68,11 +52,9 @@ export interface VerificationProfileRegistryRefreshOptions {
 }
 
 const PROFILE_FIELDS = new Set([
-  "name", "title", "description", "tests", "diagnostics", "diffInspection", "adversarialReview", "scratchPaths",
+  "name", "title", "description", "tests", "diagnostics",
 ]);
 const COMMAND_FIELDS = new Set(["id", "argv", "timeoutMs", "env"]);
-const DIFF_FIELDS = new Set(["requireChanges", "maximumChangedPaths", "maximumFileBytes", "forbidSecrets", "paths"]);
-const REVIEW_FIELDS = new Set(["profile", "instructions", "notApplicable"]);
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
 export class VerificationProfileRegistry {
@@ -174,12 +156,8 @@ export function normalizeVerificationProfile(value: unknown, filePath = "<profil
   const description = boundedString(profile.description, "verification profile description", 2_000);
   const tests = normalizeCommandGate(profile.tests, "tests");
   const diagnostics = normalizeCommandGate(profile.diagnostics, "diagnostics");
-  const diffInspection = normalizeDiffPolicy(profile.diffInspection);
-  const adversarialReview = normalizeReview(profile.adversarialReview);
-  const scratchPaths = profile.scratchPaths === undefined ? undefined : normalizeScratchPaths(profile.scratchPaths);
   return deepFreezeJson(canonicalJsonObject({
-    name, ...(title ? { title } : {}), description, tests, diagnostics, diffInspection, adversarialReview,
-    ...(scratchPaths?.length ? { scratchPaths } : {}),
+    name, ...(title ? { title } : {}), description, tests, diagnostics,
   }, profileLimits())) as unknown as VerificationProfileDefinition;
 }
 
@@ -202,85 +180,6 @@ function normalizeCommandGate(value: unknown, label: string): VerificationComman
   }
   const record = strictRecord(value, new Set(["notApplicable"]), `verification ${label}`);
   return { notApplicable: boundedString(record.notApplicable, `verification ${label} notApplicable`, 2_000) };
-}
-
-function normalizeDiffPolicy(value: unknown): VerificationDiffPolicy {
-  const record = strictRecord(value, DIFF_FIELDS, "verification diffInspection");
-  const requireChanges = boolean(record.requireChanges, "verification diffInspection requireChanges", true);
-  const maximumChangedPaths = integer(record.maximumChangedPaths ?? DEFINITION_LIMITS.candidateChangedPaths, "verification maximumChangedPaths", 1, DEFINITION_LIMITS.candidateChangedPaths);
-  const maximumFileBytes = integer(record.maximumFileBytes ?? DEFINITION_LIMITS.candidateFileBytes, "verification maximumFileBytes", 1, DEFINITION_LIMITS.candidateFileBytes);
-  const forbidSecrets = boolean(record.forbidSecrets, "verification diffInspection forbidSecrets", true);
-  const paths = record.paths === undefined || record.paths === "all-semantic-project-paths"
-    ? "all-semantic-project-paths"
-    : normalizePathScope(record.paths as WorkspaceWriteScope);
-  return { requireChanges, maximumChangedPaths, maximumFileBytes, forbidSecrets, paths };
-}
-
-function normalizeReview(value: unknown): VerificationReviewPolicy {
-  const record = strictRecord(value, REVIEW_FIELDS, "verification adversarialReview");
-  if (record.notApplicable !== undefined) {
-    if (record.profile !== undefined || record.instructions !== undefined) throw new Error("Adversarial review notApplicable cannot name a profile");
-    return { notApplicable: boundedString(record.notApplicable, "adversarial review notApplicable", 2_000) };
-  }
-  if (Object.keys(record).some((key) => !["profile", "instructions"].includes(key))) throw new Error("Invalid adversarial review policy");
-  const profile = boundedString(record.profile, "adversarial review profile", 128);
-  if (!/^(?:(?:builtin|user|project):)?[a-z][a-z0-9_-]{0,63}$/.test(profile)) throw new Error("Adversarial review profile is invalid");
-  const instructions = record.instructions === undefined ? undefined : boundedString(record.instructions, "adversarial review instructions", 8_000);
-  return { profile, ...(instructions ? { instructions } : {}) };
-}
-
-function normalizeScratchPaths(value: unknown): string[] {
-  if (!Array.isArray(value) || value.length > DEFINITION_LIMITS.candidateScopeRules) throw new Error("Verification scratchPaths is invalid");
-  if (value.length === 0) return [];
-  const normalized = normalizePathScope({ allow: value });
-  if (normalized === "all-semantic-project-paths") throw new Error("Verification scratchPaths failed normalization");
-  return normalized.allow;
-}
-
-function normalizePathScope(
-  value: WorkspaceWriteScope | undefined,
-): WorkspaceWriteScope {
-  if (value === undefined || value === "all-semantic-project-paths") {
-    return "all-semantic-project-paths";
-  }
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error("Verification path scope must be an object");
-  }
-  const allow = normalizePathRules(value.allow, "allow");
-  if (!allow.length) throw new Error("Verification path scope allow list is empty");
-  const deny = value.deny ? normalizePathRules(value.deny, "deny") : undefined;
-  return {
-    allow,
-    ...(deny?.length ? { deny } : {}),
-  };
-}
-
-function normalizePathRules(value: string[], label: string): string[] {
-  if (!Array.isArray(value)) {
-    throw new Error(`Verification path scope ${label} must be an array`);
-  }
-  const rules = value.map(rule => {
-    if (typeof rule !== "string" || !rule || rule.includes("\\")
-      || rule.includes("\0") || rule.startsWith("/")
-      || /[?*\[\]{}]/u.test(rule)) {
-      throw new Error(`Invalid verification path scope rule ${String(rule)}`);
-    }
-    const body = rule.endsWith("/") ? rule.slice(0, -1) : rule;
-    if (!body || body.split("/").some(part => !part || part === "." || part === "..")) {
-      throw new Error(`Invalid verification path scope rule ${rule}`);
-    }
-    return rule;
-  }).sort((left, right) => Buffer.compare(Buffer.from(left), Buffer.from(right)));
-  for (const [index, rule] of rules.entries()) {
-    if (rules.indexOf(rule) !== index) {
-      throw new Error(`Duplicate verification path scope rule ${rule}`);
-    }
-    if (rules.some((other, otherIndex) =>
-      otherIndex !== index && other.endsWith("/") && rule.startsWith(other))) {
-      throw new Error(`Redundant verification path scope rule ${rule}`);
-    }
-  }
-  return rules;
 }
 
 async function discoverBuiltinProfiles(cwd: string): Promise<VerificationProfileDefinition[]> {
@@ -310,17 +209,9 @@ async function discoverBuiltinProfiles(cwd: string): Promise<VerificationProfile
   return [{
     name: "coding",
     title: "Coding verification",
-    description: "Conservatively discovered project tests, diagnostics, deterministic diff inspection, and adversarial review.",
+    description: "Conservatively discovered project test and diagnostic commands.",
     tests,
     diagnostics,
-    diffInspection: {
-      requireChanges: true,
-      maximumChangedPaths: DEFINITION_LIMITS.candidateChangedPaths,
-      maximumFileBytes: DEFINITION_LIMITS.candidateFileBytes,
-      forbidSecrets: true,
-      paths: "all-semantic-project-paths",
-    },
-    adversarialReview: { profile: "builtin:reviewer" },
   }];
 }
 
@@ -542,12 +433,6 @@ function boundedString(value: unknown, label: string, maximum: number): string {
 function integer(value: unknown, label: string, minimum: number, maximum: number): number {
   if (!Number.isSafeInteger(value) || (value as number) < minimum || (value as number) > maximum) throw new Error(`${label} must be ${minimum}–${maximum}`);
   return value as number;
-}
-
-function boolean(value: unknown, label: string, fallback: boolean): boolean {
-  if (value === undefined) return fallback;
-  if (typeof value !== "boolean") throw new Error(`${label} must be boolean`);
-  return value;
 }
 
 function invalidRef(namespace: VerificationProfileNamespace, filePath: string, name: string, error: unknown): InvalidVerificationProfileRef {

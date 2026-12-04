@@ -4,8 +4,8 @@ Description=pi workflow privileged physical-operation socket
 [Socket]
 ListenSequentialPacket=/run/pi-workflows/physical.sock
 SocketUser=root
-SocketGroup=1000
-SocketMode=0660
+SocketGroup=root
+SocketMode=0600
 DirectoryMode=0755
 Accept=no
 Service=pi-workflow-physical-broker.service

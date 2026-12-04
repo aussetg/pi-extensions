@@ -1,6 +1,7 @@
 import path from "node:path";
-import type { JsonObject, JsonValue } from "../types.js";
+import type { JsonObject } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
+import { assertPublicModelEndpoint } from "./model-endpoint.js";
 import {
   AGENT_CAPSULE_PI_VERSION,
   agentCapsulePiVersion,
@@ -14,7 +15,7 @@ export const AGENT_RESOURCE_CAPSULE_MOUNT = "/runtime/capsule" as const;
 export const AGENT_RESOURCE_CAPSULE_MANIFEST = "manifest.json" as const;
 export const AGENT_RESOURCE_CAPSULE_MODELS = "models.json" as const;
 
-const MAXIMUM_EXTENSIONS = 16;
+const MAXIMUM_EXTENSIONS = 0;
 const MAXIMUM_FILES = 32_768;
 const MAXIMUM_FILE_BYTES = 64 * 1024 * 1024;
 const MAXIMUM_BYTES = 512 * 1024 * 1024;
@@ -101,6 +102,7 @@ export function completeAgentResourceCapsuleBinding(input: {
   capsuleHash: string;
   sourceRootHash: string;
 }): AgentResourceCapsuleBinding {
+  if (input.extensions.length) throw new TypeError("Worker extensions are unsupported");
   const body = {
     extensions: input.extensions,
     model: snapshotAgentResourceModel(input.model),
@@ -161,9 +163,11 @@ export function assertAgentResourceCapsuleManifest(
     || value.piVersion !== AGENT_CAPSULE_PI_VERSION
     || value.virtualModulesHash !== agentCapsuleVirtualModulesHash()
     || !Array.isArray(value.extensions)
+    || value.extensions.length !== 0
     || !Array.isArray(value.models)
     || value.models.length !== 1
     || !Array.isArray(value.files)
+    || value.files.length !== 1
     || !Number.isSafeInteger(value.bytes)
     || (value.bytes as number) < 0
     || (value.bytes as number) > MAXIMUM_BYTES
@@ -293,7 +297,7 @@ export function snapshotAgentResourceModel(
     id: model.id as string,
     name: model.name as string,
     api: model.api as string,
-    baseUrl: model.baseUrl as string,
+    baseUrl: assertPublicModelEndpoint(model.baseUrl as string),
     reasoning: model.reasoning,
     input: [...model.input] as Array<"text" | "image">,
     cost: normalizedCost,
@@ -434,86 +438,37 @@ function credentialBlindCompat(value: unknown): JsonObject {
   if (!plainRecord(value)) {
     throw new TypeError("Agent resource model compatibility is invalid");
   }
-  const normalize = (input: unknown, depth: number): JsonValue => {
-    if (depth > 8) {
-      throw new TypeError(
-        "Agent resource model compatibility nesting is invalid",
-      );
-    }
-    if (
-      input === null
-      || typeof input === "boolean"
-      || (typeof input === "number" && Number.isFinite(input))
-    ) {
-      return input;
-    }
-    if (typeof input === "string") {
-      if (
-        input.length > 4_096
-        || /[\u0000-\u001f\u007f]/u.test(input)
-        || /\$\{|!\s*`|!\s*['"]|^(?:env|cmd|command):/iu.test(input)
-      ) {
-        throw new TypeError(
-          "Agent resource model compatibility string is unsafe",
-        );
-      }
-      return input;
-    }
-    if (Array.isArray(input)) {
-      if (input.length > 64) {
-        throw new TypeError(
-          "Agent resource model compatibility array is invalid",
-        );
-      }
-      return input.map(entry => normalize(entry, depth + 1));
-    }
-    if (!plainRecord(input) || Object.keys(input).length > 64) {
-      throw new TypeError(
-        "Agent resource model compatibility value is invalid",
-      );
-    }
-    const result: JsonObject = {};
-    for (const [key, entry] of Object.entries(input).sort(
-      ([left], [right]) => left.localeCompare(right),
-    )) {
-      if (
-        key.length < 1
-        || key.length > 128
-        || /[\u0000-\u001f\u007f]/u.test(key)
-        || credentialBearingCompatKey(key)
-      ) {
-        throw new TypeError(
-          "Agent resource model compatibility key is unsafe",
-        );
-      }
-      result[key] = normalize(entry, depth + 1);
-    }
-    return result;
+  // Fixed scalar settings only. No arbitrary strings, routing objects,
+  // endpoints or provider payloads can become public credential metadata.
+  const booleans = new Set([
+    "supportsStore", "supportsDeveloperRole", "supportsReasoningEffort",
+    "supportsUsageInStreaming", "requiresToolResultName", "requiresAssistantAfterToolResult",
+    "requiresThinkingAsText", "requiresReasoningContentOnAssistantMessages",
+    "zaiToolStream", "supportsOpenAIGrammarTools", "supportsStrictMode",
+    "sendSessionAffinityHeaders", "supportsLongCacheRetention", "supportsToolSearch",
+    "supportsExplicitPromptCacheMode", "supportsEagerToolInputStreaming",
+    "supportsCacheControlOnTools",
+    "supportsAdditionalTools", "supportsMidConvoSystemMessages", "supportsMidConvoToolAdditions",
+    "supportsMidConvoToolChanges", "supportsMidConvoEffort", "supportsMaxOutputTokens",
+    "supportsThinkingTokenBudget", "supportsTemperature", "forceAdaptiveThinking",
+    "allowEmptySignature", "supportsStrictTools",
+  ]);
+  const choices: Record<string, readonly string[]> = {
+    maxTokensField: ["max_completion_tokens", "max_tokens"],
+    thinkingFormat: ["openai", "openrouter", "deepseek", "together", "zai", "qwen",
+      "qwen-chat-template", "string-thinking", "ant-ling"],
+    cacheControlFormat: ["anthropic"],
+    deferredToolsMode: ["kimi"],
+    sessionAffinityFormat: ["openai", "openai-nosession", "openrouter"],
+    thinkingTokenBudgetField: ["thinking_token_budget", "thinking_budget", "thinking_budget_tokens"],
   };
-  return normalize(value, 0) as JsonObject;
-}
-
-function credentialBearingCompatKey(key: string): boolean {
-  const words = key
-    .replace(/([a-z0-9])([A-Z])/gu, "$1 $2")
-    .split(/[^A-Za-z0-9]+/u)
-    .filter(Boolean)
-    .map(word => word.toLowerCase());
-  const joined = words.join("");
-  return joined.includes("apikey")
-    || words.some(word => [
-      "auth",
-      "authentication",
-      "authorization",
-      "bearer",
-      "credential",
-      "credentials",
-      "header",
-      "headers",
-      "secret",
-      "secrets",
-      "token",
-    ].includes(word));
+  for (const [key, entry] of Object.entries(value)) {
+    if (!(booleans.has(key) && typeof entry === "boolean")
+      && !(typeof entry === "string" && choices[key]?.includes(entry))) {
+      throw new TypeError("Agent resource model compatibility setting is unsafe");
+    }
+  }
+  return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b))) as JsonObject;
 }
 
 function normalizeCostTiers(

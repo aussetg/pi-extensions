@@ -1,16 +1,15 @@
 import fs from "node:fs";
+import { inferenceFailure, InferenceFailure } from "./inference-diagnostic.js";
+import { toolPreview } from "./tool-preview.js";
 import path from "node:path";
-import {
-  InMemoryCredentialStore,
-  type Credential,
-} from "@earendil-works/pi-ai";
 import {
   CURRENT_SESSION_VERSION,
   createAgentSession,
   DefaultResourceLoader,
-  ModelRuntime,
+  type ModelRuntime,
   SessionManager,
   SettingsManager,
+  type AgentSession,
   type AgentSessionEvent,
   type CreateAgentSessionOptions,
   type ResourceLoader,
@@ -34,12 +33,13 @@ import {
   type AgentExecutionResult,
   type AgentWorkerExecutionRequest,
 } from "./executor.js";
-import { AgentProtocolClient, type AgentWorkerProtocol } from "./sdk-protocol.js";
+import type { AgentWorkerProtocol } from "./sdk-protocol.js";
 import { createSdkSemanticTools } from "./sdk-semantic-tools.js";
 import { createAgentTerminalTools } from "./sdk-tools.js";
+import { createCredentialFreeSdkRuntime, type SdkWorkerInference } from "./sdk-inference.js";
 import {
   AGENT_RESOURCE_CAPSULE_MOUNT,
-  AGENT_RESOURCE_CAPSULE_MODELS,
+  agentResourceCapsuleId,
   snapshotAgentResourceModel,
   verifyAgentResourceCapsule,
 } from "./resource-capsule.js";
@@ -54,61 +54,25 @@ const BUILTIN_TOOL_NAMES = new Set([
   "find",
   "ls",
 ]);
+const FORBIDDEN_WORKER_TOOLS = new Set(["workflow", "workflow_draft"]);
 const SESSION_HEADER_BYTES = 16 * 1024;
 const transcriptFailures = new WeakMap<SessionManager, AgentTranscriptStorageLimitError>();
 
 type SdkModel = NonNullable<CreateAgentSessionOptions["model"]>;
 
-interface WorkerSession {
-  subscribe(listener: (event: AgentSessionEvent) => void): () => void;
-  prompt(text: string, options?: { expandPromptTemplates?: boolean }): Promise<void>;
-  bindExtensions?(bindings: {
-    mode: "print";
-    onError(error: {
-      extensionPath: string;
-      event: string;
-      error: string;
-    }): void;
-  }): Promise<void>;
-  dispose(): void;
-  getActiveToolNames(): string[];
-  getAllTools(): Array<{ name: string; parameters: unknown }>;
-  setActiveToolsByName(toolNames: string[]): void;
-  model?: { provider: string; id: string };
-  thinkingLevel: string;
-  messages: unknown[];
-  agent: { continue(): Promise<void> };
-}
-
 export interface SdkAgentWorkerConfig {
   runDir: string;
-  resultPath?: string;
   request: AgentWorkerExecutionRequest;
 }
 
 export interface SdkAgentWorkerDependencies {
-  createSession?: (options: CreateAgentSessionOptions) => Promise<{
-    session: WorkerSession;
-    extensionsResult: { extensions: unknown[]; errors: unknown[] };
-  }>;
-  resolveModel?: (
-    request: AgentExecutionRequest,
-    capsuleRoot: string,
-  ) => SdkModel;
-  openSessionManager?: (runDir: string, request: AgentExecutionRequest) => SessionManager;
-  protocol?: AgentWorkerProtocol;
-  semanticTools?: ToolDefinition[];
-  now?: () => Date;
+  /** Trusted transport only; never a worker-config field or credential fallback. */
+  inference: SdkWorkerInference;
+  protocol: AgentWorkerProtocol;
 }
 
-const RESERVED_WORKER_EXTENSION_TOOLS = new Set([
-  "workflow",
-  "workflow_draft",
-]);
-
 /**
- * Load exactly the immutable capsule entrypoints. There is no settings,
- * package, project, or global extension discovery inside the worker.
+ * Verify the model-only capsule. No extension code is loaded or admitted.
  */
 export async function createWorkerResourceLoader(input: {
   cwd: string;
@@ -132,8 +96,6 @@ export async function createWorkerResourceLoader(input: {
     cwd,
     agentDir: path.join(capsuleRoot, ".pi"),
     settingsManager: settings,
-    additionalExtensionPaths: manifest.extensions.map(extension =>
-      path.join(capsuleRoot, extension.entrypoint)),
     noExtensions: true,
     noSkills: true,
     noPromptTemplates: true,
@@ -163,35 +125,35 @@ export async function createWorkerResourceLoader(input: {
 
 export async function runSdkAgentWorker(
   config: SdkAgentWorkerConfig,
-  dependencies: SdkAgentWorkerDependencies = {},
+  dependencies: SdkAgentWorkerDependencies,
 ): Promise<AgentExecutionResult> {
+  if (process.geteuid?.() === 0) throw new Error("SDK execution must run unprivileged");
+  if (typeof dependencies?.inference !== "function" || !dependencies.protocol) {
+    throw new Error("SDK execution requires an issued inference transport and tool protocol");
+  }
   const runDir = await validateWorkerRequest(config);
   const request = hydrateWorkerExecutionRequest(config.request);
   const capsuleRoot = path.resolve(request.resources.root);
   if (
-    capsuleRoot !== AGENT_RESOURCE_CAPSULE_MOUNT
+    (capsuleRoot !== AGENT_RESOURCE_CAPSULE_MOUNT
+      && capsuleRoot !== `${AGENT_RESOURCE_CAPSULE_MOUNT}/${agentResourceCapsuleId(request.resources.capsuleHash)}`)
     || request.resources.manifestPath
-      !== `${AGENT_RESOURCE_CAPSULE_MOUNT}/manifest.json`
+      !== `${capsuleRoot}/manifest.json`
   ) {
     throw new Error("Agent resource capsule mount contract changed");
   }
-  const now = dependencies.now ?? (() => new Date());
-  const ownProtocol = dependencies.protocol === undefined;
-  const protocol = dependencies.protocol ?? await AgentProtocolClient.connect({
-    socketPath: request.protocol.socketPath,
-    executionId: request.executionId,
-    executionToken: request.protocol.executionToken,
-  });
+  const now = () => new Date();
+  const protocol = dependencies.protocol;
   const terminal = createAgentTerminalTools(protocol, request.outputSchema);
   const startedAt = performance.now();
-  let session: WorkerSession | undefined;
+  let session: AgentSession | undefined;
   let unsubscribe: (() => void) | undefined;
   const usage = zeroUsage();
   const events = new WorkerEventStream(request, protocol, now, usage);
   try {
     const semanticTools = exactSemanticTools(
       request,
-      dependencies.semanticTools ?? createSdkSemanticTools(protocol, request),
+      createSdkSemanticTools(protocol, request),
     );
     const resourceLoader = await createWorkerResourceLoader({
       cwd: request.workspace.cwd,
@@ -205,38 +167,22 @@ export async function runSdkAgentWorker(
     );
     if (admittedToolNames.includes("workflow")) throw new Error("The workflow tool is never available to an SDK agent worker");
     const settingsManager = SettingsManager.inMemory({
+      // Compaction requests go through the same budgeted transport. Retries
+      // stay off: a failed request ends this inference scope.
       compaction: { enabled: true },
-      retry: { enabled: true, maxRetries: 2, provider: { maxRetries: 2 } },
+      retry: { enabled: false, maxRetries: 0, provider: { maxRetries: 0 } },
       enableSkillCommands: false,
     });
-    const sessionManager = dependencies.openSessionManager
-      ? dependencies.openSessionManager(runDir, request)
-      : await openPinnedAgentSession(runDir, request);
+    const sessionManager = await openPinnedAgentSession(runDir, request);
     if (request.instruction.kind === "resume") rewindRetryableAssistantFailure(sessionManager);
-    const initialCredential = protocol.takeCredential(
-      request.route.provider,
+    const inference = await createCredentialFreeSdkRuntime(
+      request.resources.model, request.route.thinking, dependencies.inference,
+      () => terminal.committedFinish() !== undefined,
+      request.safety.inferenceRequestsPerAgent,
     );
-    const credentials = new ProtocolCredentialStore(
-      request.route.provider,
-      initialCredential,
-      protocol,
-    );
-    await credentials.modify(
-      request.route.provider,
-      async () => initialCredential,
-    );
-    const modelRuntime = await ModelRuntime.create({
-      credentials,
-      modelsPath: path.join(capsuleRoot, AGENT_RESOURCE_CAPSULE_MODELS),
-      // Agent routes are admitted before the worker starts. Refreshing remote
-      // catalogs here would make an isolated execution depend on ambient I/O.
-      allowModelNetwork: false,
-    });
-    const model = dependencies.resolveModel
-      ? dependencies.resolveModel(request, capsuleRoot)
-      : resolvePinnedModel(request, modelRuntime);
-    const createSession = dependencies.createSession ?? (createAgentSession as SdkAgentWorkerDependencies["createSession"]);
-    const created = await createSession!({
+    const modelRuntime = inference.runtime;
+    const model = resolvePinnedModel(request, modelRuntime);
+    const created = await createAgentSession({
       cwd: request.workspace.cwd,
       agentDir: path.join(capsuleRoot, ".pi"),
       model,
@@ -265,9 +211,9 @@ export async function runSdkAgentWorker(
       );
     }
     session.setActiveToolsByName(admittedToolNames);
-    await session.bindExtensions?.({
+    await session.bindExtensions({
       mode: "print",
-      onError: reportExtensionRuntimeError,
+      onError() { throw new Error("Worker extensions are unsupported"); },
     });
     const activeToolNames = assertAdmittedActiveTools(
       session,
@@ -280,18 +226,22 @@ export async function runSdkAgentWorker(
     await events.emit({ type: "execution-start", pid: process.pid });
     await events.emit({ type: "session-open", agentSessionId: request.session.agentSessionId, resumed: request.session.resume });
 
-    await dispatchInstruction(session, request);
+    await dispatchSdkAgentInstruction(session, request.instruction, () =>
+      !terminal.committedFinish()
+      && !inference.failure()
+      && !transcriptFailures.get(sessionManager)
+      && !lastAssistantFailure(session!.messages));
+    const inferenceFailure = inference.failure();
     const transcriptFailure = transcriptFailures.get(sessionManager);
+    if (inferenceFailure) {
+      const failure = inferenceFailureForWorker(inferenceFailure);
+      throw transcriptFailure
+        ? new AggregateError([failure, transcriptFailure], "SDK inference and transcript publication failed")
+        : failure;
+    }
     if (transcriptFailure) throw transcriptFailure;
     await events.drain();
 
-    const finish = terminal.committedFinish();
-    if (finish) {
-      usage.elapsedMs = elapsedSince(startedAt);
-      await events.emit({ type: "termination", outcome: "finished" });
-      await events.drain();
-      return { outcome: "finished", finish, usage, transcriptComplete: events.complete };
-    }
     const providerFailure = lastAssistantFailure(session.messages);
     if (providerFailure) {
       usage.elapsedMs = elapsedSince(startedAt);
@@ -313,22 +263,26 @@ export async function runSdkAgentWorker(
         transcriptComplete: events.complete,
       };
     }
-    await events.emit({
-      type: "termination",
-      outcome: "yielded",
-      reason: {
-        category: "agent-protocol",
-        code: "missing-finish-work",
-        summary: "Agent yielded without an acknowledged finish_work call",
-        retryable: true,
-        operationId: request.operationId,
-      },
-    });
+    const finish = terminal.committedFinish();
+    if (finish) {
+      usage.elapsedMs = elapsedSince(startedAt);
+      await events.emit({ type: "termination", outcome: "finished" });
+      await events.drain();
+      return { outcome: "finished", finish, usage, transcriptComplete: events.complete };
+    }
+    const reason = {
+      category: "agent-protocol" as const,
+      code: "missing-finish-work",
+      summary: "Agent ended without an acknowledged finish_work call after its bounded reminder",
+      retryable: false,
+      operationId: request.operationId,
+    };
+    await events.emit({ type: "termination", outcome: "failed", reason });
     await events.drain();
     usage.elapsedMs = elapsedSince(startedAt);
     return {
-      outcome: "yielded",
-      clean: true,
+      outcome: "failed",
+      reason,
       meaningfulProgress: events.meaningfulProgress,
       usage,
       transcriptComplete: events.complete,
@@ -344,6 +298,7 @@ export async function runSdkAgentWorker(
       summary: bounded(error instanceof Error ? error.message : String(error), 2_000),
       retryable: !transcriptLimited,
       operationId: request.operationId,
+      ...(error instanceof InferenceFailure ? { details: { inference: { ...error.diagnostic } } } : {}),
     };
     await events.emit({ type: "termination", outcome: "failed", reason }).catch(() => undefined);
     await events.drain().catch(() => undefined);
@@ -357,8 +312,13 @@ export async function runSdkAgentWorker(
   } finally {
     unsubscribe?.();
     session?.dispose();
-    if (ownProtocol) await protocol.close().catch(() => undefined);
   }
+}
+
+/** Preserve only branded/closed metadata from the transport; never expose an
+ * arbitrary underlying exception or provider response in a run summary. */
+export function inferenceFailureForWorker(error: unknown): InferenceFailure {
+  return inferenceFailure("transport", "failed", error);
 }
 
 function hydrateWorkerExecutionRequest(
@@ -386,63 +346,6 @@ function hydrateWorkerExecutionRequest(
       hostSocketPath: request.protocol.socketPath,
     },
   } as AgentExecutionRequest;
-}
-
-class ProtocolCredentialStore extends InMemoryCredentialStore {
-  constructor(
-    private readonly provider: string,
-    private readonly initial: Credential,
-    private readonly protocol: AgentWorkerProtocol,
-  ) {
-    super();
-  }
-
-  override async modify(
-    providerId: string,
-    fn: (current: Credential | undefined) =>
-      Promise<Credential | undefined>,
-  ): Promise<Credential | undefined> {
-    if (providerId !== this.provider) {
-      throw new Error("Worker credential store rejected another provider");
-    }
-    const before = await this.read(providerId) ?? this.initial;
-    const next = await super.modify(providerId, fn);
-    if (
-      next
-      && before.type === "oauth"
-      && next.type === "oauth"
-      && stableJson(before) !== stableJson(next)
-    ) {
-      await this.protocol.refreshCredential(providerId, before, next);
-    }
-    return next;
-  }
-
-  override async delete(_providerId: string): Promise<void> {
-    throw new Error("Worker credential deletion is not authorized");
-  }
-}
-
-export async function agentWorkerMain(args: readonly string[]): Promise<number> {
-  if (args.length !== 2 || args[0] !== "--config" || !args[1] || !path.isAbsolute(args[1])) {
-    throw new Error("Usage: agent-worker-entry.js --config ABSOLUTE_CONFIG_JSON");
-  }
-  const stat = await fs.promises.lstat(args[1]);
-  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 2 * 1024 * 1024) throw new Error("Unsafe SDK agent worker configuration");
-  const source = await fs.promises.readFile(args[1], "utf8");
-  const config = JSON.parse(source) as SdkAgentWorkerConfig;
-  const result = await runSdkAgentWorker(config);
-  const serialized = `${stableJson(result)}\n`;
-  if (config.resultPath) {
-    await writeWorkerResult(
-      config.runDir,
-      hydrateWorkerExecutionRequest(config.request),
-      config.resultPath,
-      serialized,
-    );
-  }
-  else process.stdout.write(serialized);
-  return result.outcome === "failed" ? 1 : 0;
 }
 
 export class AgentTranscriptStorageLimitError extends Error {
@@ -741,7 +644,10 @@ class WorkerEventStream {
         if (event.toolName === "report_progress" || event.toolName === "log_result") {
           this.toolInputs.set(event.toolCallId, safeJson(event.args));
         }
-        this.enqueue({ type: "tool-start", toolCallId: event.toolCallId, toolName: event.toolName });
+        {
+          const preview = toolPreview(event.toolName, event.args);
+          this.enqueue({ type: "tool-start", toolCallId: event.toolCallId, toolName: event.toolName, ...(preview ? { preview } : {}) });
+        }
         if (event.toolName === "finish_work") this.enqueue({ type: "finish-requested", toolCallId: event.toolCallId });
         break;
       case "tool_execution_end": {
@@ -905,61 +811,15 @@ function workerAdmittedToolNames(
   request: AgentExecutionRequest,
   resourceLoader: ResourceLoader,
 ): string[] {
-  const names = new Set(workerInitialToolNames(request));
-  for (const extension of resourceLoader.getExtensions().extensions) {
-    for (const [name, registered] of extension.tools) {
-      if (RESERVED_WORKER_EXTENSION_TOOLS.has(name)) {
-        throw new Error(
-          `Worker extension ${extension.path} registered reserved tool ${name}`,
-        );
-      }
-      const descriptor = request.tools.find(tool => tool.name === name);
-      if (descriptor) {
-        if (
-          stableHash(registered.definition.parameters).slice(7)
-            !== descriptor.schemaHash
-        ) {
-          throw new Error(
-            `Worker extension ${extension.path} changed the schema for ${name}`,
-          );
-        }
-      } else {
-        const definition = registered.definition as {
-          name?: unknown;
-          parameters?: unknown;
-          execute?: unknown;
-        };
-        if (
-          definition.name !== name
-          || typeof definition.execute !== "function"
-          || definition.parameters === undefined
-        ) {
-          throw new Error(
-            `Worker extension ${extension.path} registered malformed tool ${name}`,
-          );
-        }
-      }
-      names.add(name);
-    }
+  if (resourceLoader.getExtensions().extensions.length) {
+    throw new Error("Worker extensions are unsupported");
   }
-  return [...names];
+  return workerInitialToolNames(request);
 }
 
-function reportExtensionRuntimeError(error: {
-  extensionPath: string;
-  event: string;
-  error: string;
-}): void {
-  process.stderr.write(
-    `Worker extension ${bounded(error.event, 128)} failed: ${bounded(
-      `${error.extensionPath}: ${error.error}`,
-      2_000,
-    )}\n`,
-  );
-}
 
 function pinExactActiveTools(
-  session: WorkerSession,
+  session: AgentSession,
   expected: string[],
 ): void {
   if (typeof session.setActiveToolsByName !== "function") {
@@ -972,7 +832,7 @@ function pinExactActiveTools(
   session.setActiveToolsByName = requested => {
     if (stableHash([...new Set(requested)].sort()) !== wantedHash) {
       throw new Error(
-        "Worker extensions cannot change admitted active tools",
+        "SDK session cannot change admitted active tools",
       );
     }
     setActiveTools(wanted);
@@ -980,7 +840,7 @@ function pinExactActiveTools(
 }
 
 function assertAdmittedActiveTools(
-  session: WorkerSession,
+  session: AgentSession,
   admitted: string[],
   request: AgentExecutionRequest,
 ): string[] {
@@ -996,11 +856,11 @@ function assertAdmittedActiveTools(
         : `Pi SDK deactivated admitted tools: ${missing.join(", ")}`,
     );
   }
-  if (active.some(name => RESERVED_WORKER_EXTENSION_TOOLS.has(name))) {
+  if (active.some(name => FORBIDDEN_WORKER_TOOLS.has(name))) {
     throw new Error("Pi SDK exposed forbidden workflow authority");
   }
   const catalog = new Map(session.getAllTools().map((tool) => [tool.name, tool]));
-  if ([...RESERVED_WORKER_EXTENSION_TOOLS].some(name => catalog.has(name))) {
+  if ([...FORBIDDEN_WORKER_TOOLS].some(name => catalog.has(name))) {
     throw new Error("Pi SDK registered forbidden workflow authority");
   }
   for (const descriptor of request.tools) {
@@ -1012,7 +872,7 @@ function assertAdmittedActiveTools(
   return active;
 }
 
-function assertExactRoute(session: WorkerSession, request: AgentExecutionRequest): void {
+function assertExactRoute(session: AgentSession, request: AgentExecutionRequest): void {
   const prefix = `${request.route.provider}/`;
   const modelId = request.route.model.startsWith(prefix) ? request.route.model.slice(prefix.length) : "";
   if (!session.model || session.model.provider !== request.route.provider || session.model.id !== modelId) {
@@ -1041,6 +901,12 @@ function resolvePinnedModel(request: AgentExecutionRequest, modelRuntime: ModelR
 
 function buildSystemPrompt(request: AgentExecutionRequest): string {
   const context = request.context.entries.map((entry) => `## ${entry.id} (${entry.path})\n${entry.text}`).join("\n\n");
+  const filesystems = [
+    ...request.evidence.inputs.filter(entry => entry.workspacePath).map(entry =>
+      `- Agent ${entry.operationId}: ${entry.workspacePath}`),
+    ...request.evidence.joinWorkspaces.map(entry =>
+      `- Branch ${entry.scopeId} (${entry.outcome}): ${entry.workspacePath}`),
+  ];
   return [
     request.profile.instructions,
     request.workspace.mode === "read-write"
@@ -1048,17 +914,27 @@ function buildSystemPrompt(request: AgentExecutionRequest): string {
         : request.workspace.workspace.kind === "workspace"
           ? "You are inspecting the current scope workspace through a read-only mount. Project writes will fail."
           : "You are inspecting an immutable workspace checkpoint. Project writes will fail.",
-    "Use only the active tools, enabled worker extensions, and pinned artifact inputs. No ambient skills, prompts, themes, or context exist.",
+    "Use only the active tools and pinned artifact inputs. No ambient skills, prompts, themes, or context exist.",
     `Your exact instruction remains at ${request.evidence.currentInstruction}. The causal evidence index is ${request.evidence.indexPath}. Save durable notes below ${request.evidence.currentNotes}.`,
     "Incoming handoffs are concise indexes. Inspect incoming filesystems and files lazily instead of asking prompts to repeat them.",
+    ...(request.evidence.effects ?? []).map(entry =>
+      `Committed ${entry.kind} evidence (${entry.operationPath}): result ${entry.resultPath}; exact artifacts ${entry.artifactsPath}.`),
+    filesystems.length
+      ? `Full immutable filesystem evidence, mounted read-only:\n${filesystems.join("\n")}\nCommitted handoffs are validated guides, not exhaustive lists. These filesystems also expose auxiliary files and unpublished work. Reading them does not accept or apply their changes. Branches have not been merged into your workspace.`
+      : "",
     "When an immutable artifact is required, write it below /outputs and call publish_artifact with its relative path.",
     "Assistant final text is evidence only and never completes this task. Call finish_work with the exact requested schema to complete successfully.",
     context ? `# Pinned project guidance\n${context}` : "",
   ].filter(Boolean).join("\n\n");
 }
 
-async function dispatchInstruction(session: WorkerSession, request: AgentExecutionRequest): Promise<void> {
-  if (request.instruction.kind === "resume") {
+/** One reminder, not an infrastructure retry or a resumable supervisor pause. */
+export async function dispatchSdkAgentInstruction(
+  session: AgentSession,
+  instruction: AgentExecutionRequest["instruction"],
+  canRemind: () => boolean,
+): Promise<void> {
+  if (instruction.kind === "resume") {
     const last = session.messages.at(-1) as { role?: unknown } | undefined;
     if (last?.role === "assistant") {
       await session.prompt(MISSING_RECEIPT_REMINDER, { expandPromptTemplates: false });
@@ -1067,10 +943,10 @@ async function dispatchInstruction(session: WorkerSession, request: AgentExecuti
     }
     return;
   }
-  const prompt = request.instruction.kind === "initial-task"
-    ? request.instruction.task
-    : request.instruction.text;
-  await session.prompt(prompt, { expandPromptTemplates: false });
+  await session.prompt(instruction.task, { expandPromptTemplates: false });
+  if (canRemind()) {
+    await session.prompt(MISSING_RECEIPT_REMINDER, { expandPromptTemplates: false });
+  }
 }
 
 async function validateWorkerRequest(config: SdkAgentWorkerConfig): Promise<string> {
@@ -1087,38 +963,15 @@ async function validateWorkerRequest(config: SdkAgentWorkerConfig): Promise<stri
     throw new Error("SDK worker workspace authority is inconsistent");
   }
   if (
-    config.request.evidence.root !== "/evidence"
+    config.request.evidence.root !== "/inputs"
     || config.request.evidence.currentInstruction
-      !== "/evidence/current/instruction.md"
-    || config.request.evidence.indexPath !== "/evidence/index.json"
+      !== "/inputs/current/instruction.md"
+    || config.request.evidence.indexPath !== "/inputs/index.json"
+    || config.request.evidence.currentNotes !== "/evidence/current/notes"
   ) {
     throw new Error("SDK worker evidence mount contract changed");
   }
   return runDir;
-}
-
-async function writeWorkerResult(
-  runDirInput: string,
-  request: AgentExecutionRequest,
-  resultPathInput: string,
-  serialized: string,
-): Promise<void> {
-  const runDir = path.resolve(runDirInput);
-  const expected = path.join(runDir, "sessions", request.executionId, "worker-result.json");
-  const resultPath = path.resolve(resultPathInput);
-  if (resultPath !== expected) throw new Error("SDK worker result path is not canonical");
-  await assertContainedRealDirectories(runDir, path.dirname(resultPath));
-  const temporary = `${resultPath}.tmp-${process.pid}`;
-  const handle = await fs.promises.open(temporary, "wx", 0o600);
-  try {
-    await handle.writeFile(serialized, "utf8");
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-  await fs.promises.rename(temporary, resultPath);
-  const directory = await fs.promises.open(path.dirname(resultPath), "r");
-  try { await directory.sync(); } finally { await directory.close(); }
 }
 
 async function assertContainedRealDirectories(root: string, target: string): Promise<void> {
@@ -1191,4 +1044,3 @@ function nonnegativeInteger(value: unknown): number {
 function elapsedSince(startedAt: number): number {
   return Math.max(0, Math.floor(performance.now() - startedAt));
 }
-

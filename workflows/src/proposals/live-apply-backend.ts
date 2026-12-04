@@ -5,36 +5,35 @@ import type {
   ProposalPublicationManifestEntry,
 } from "./settlement-types.js";
 import { proposalPathStateFromBtrfs } from "./inventory.js";
-import type { ProposalLiveApplyBackend } from "./live-apply-service.js";
-import {
-  PROPOSAL_LIVE_APPLY_LIMITS,
-} from "./live-apply.js";
 import {
   BtrfsNativeHelper,
   BtrfsNativeHelperError,
   type BtrfsImmutablePathState,
   type BtrfsPhysicalAuthority,
 } from "../workspaces/btrfs-native.js";
+import { DIR } from "../runtime/held.js";
+
+const MAXIMUM_FILE_BYTES = 512 * 1024 * 1024;
 
 /**
  * Descriptor-relative Linux publisher for the separate live-apply stage.
- * Deterministic stage names make an interrupted exchange recoverable.
+ * Displaced objects remain named. Neither a value check nor an open descriptor
+ * grants custody to unlink them: an editor can still write the displaced inode.
  */
-export class BtrfsProposalLiveApplyBackend
-implements ProposalLiveApplyBackend {
-  readonly projectRoot: string;
-  readonly finalRoot: string;
+export class BtrfsProposalLiveApplyBackend {
+  readonly projectRoot: string | fs.promises.FileHandle;
+  readonly finalRoot: string | fs.promises.FileHandle;
   readonly finalPrefix: string;
 
   constructor(options: {
-    projectRoot: string;
-    finalRoot: string;
+    projectRoot: string | fs.promises.FileHandle;
+    finalRoot: string | fs.promises.FileHandle;
     finalPrefix?: string;
     finalAuthority: BtrfsPhysicalAuthority;
     helper?: BtrfsNativeHelper;
   }) {
-    this.projectRoot = path.resolve(options.projectRoot);
-    this.finalRoot = path.resolve(options.finalRoot);
+    this.projectRoot = typeof options.projectRoot === "string" ? path.resolve(options.projectRoot) : options.projectRoot;
+    this.finalRoot = typeof options.finalRoot === "string" ? path.resolve(options.finalRoot) : options.finalRoot;
     this.finalPrefix = safePrefix(options.finalPrefix ?? ".");
     this.finalAuthority = structuredClone(options.finalAuthority);
     this.helper = options.helper ?? new BtrfsNativeHelper();
@@ -48,16 +47,6 @@ implements ProposalLiveApplyBackend {
     signal: AbortSignal,
   ): Promise<ProposalPathState> {
     return proposalPathStateFromBtrfs(await this.inspectLiveRaw(
-      semanticPath,
-      signal,
-    ));
-  }
-
-  async inspectFinal(
-    semanticPath: string,
-    signal: AbortSignal,
-  ): Promise<ProposalPathState> {
-    return proposalPathStateFromBtrfs(await this.inspectFinalRaw(
       semanticPath,
       signal,
     ));
@@ -79,12 +68,19 @@ implements ProposalLiveApplyBackend {
     const retiredPath = semanticChild(parentRelative, retiredName);
     let live = await this.inspectLive(entry.path, signal);
 
+    if (before.kind === "directory" && final.kind === "directory") {
+      return this.publishDirectoryMode(entry.path, before, final, signal);
+    }
+    if (entry.operation === "replace"
+      && (before.kind === "directory" || final.kind === "directory")) {
+      throw new ProposalLiveApplyPublicationError(
+        `Directory type replacement requires separate removal and creation: ${entry.path}`,
+      );
+    }
+
     if (entry.operation === "delete") {
       live = await this.recoverDeletion(
         entry.path,
-        parentRelative,
-        targetName,
-        retiredName,
         retiredPath,
         before,
         final,
@@ -93,6 +89,9 @@ implements ProposalLiveApplyBackend {
       );
       if (live.stateHash === final.stateHash) return live;
       if (live.stateHash !== before.stateHash) return live;
+      if (before.kind === "directory") {
+        await this.assertEmptyDirectory(entry.path, live);
+      }
       try {
         await this.rename(
           parentRelative,
@@ -107,24 +106,16 @@ implements ProposalLiveApplyBackend {
       }
       const retired = await this.inspectLive(retiredPath, signal);
       if (retired.stateHash !== before.stateHash) {
-        await this.rename(
-          parentRelative,
-          retiredName,
-          targetName,
-          "noreplace",
-          signal,
-        );
-        return this.inspectLive(entry.path, signal);
+        throw new ProposalLiveApplyConflictError(entry.path, retired, retiredPath);
       }
-      await removeAnchored(this.projectRoot, retiredPath);
+      if (before.kind === "directory") {
+        await this.assertEmptyDirectory(retiredPath, retired);
+      }
       return this.inspectLive(entry.path, signal);
     }
 
     live = await this.recoverReplacement(
       entry.path,
-      parentRelative,
-      targetName,
-      stageName,
       stagePath,
       before,
       final,
@@ -134,12 +125,12 @@ implements ProposalLiveApplyBackend {
     if (live.stateHash === final.stateHash) return live;
     if (live.stateHash !== before.stateHash) return live;
     const stage = await this.inspectLive(stagePath, signal);
-    if (stage.kind !== "absent") {
+    if (stage.kind !== "absent" && stage.stateHash !== final.stateHash) {
       throw new ProposalLiveApplyPublicationError(
         `Unaccounted live-apply stage ${stagePath}`,
       );
     }
-    await this.createStage(entry.path, stagePath, signal);
+    if (stage.kind === "absent") await this.createStage(entry.path, stagePath, signal);
     const staged = await this.inspectLive(stagePath, signal);
     if (staged.stateHash !== final.stateHash) {
       throw new ProposalLiveApplyPublicationError(
@@ -165,30 +156,21 @@ implements ProposalLiveApplyBackend {
         );
         const retired = await this.inspectLive(stagePath, signal);
         if (retired.stateHash !== before.stateHash) {
-          await this.rename(
-            parentRelative,
-            stageName,
-            targetName,
-            "exchange",
-            signal,
-          );
-          await removeAnchored(this.projectRoot, stagePath);
-          return this.inspectLive(entry.path, signal);
+          // A compensating exchange would overwrite a newer target save.
+          // Keep both names, and record the displaced third-state witness.
+          throw new ProposalLiveApplyConflictError(entry.path, retired, stagePath);
         }
-        await removeAnchored(this.projectRoot, stagePath);
       }
     } catch (error) {
       if (!isExists(error)) throw error;
-      await removeAnchored(this.projectRoot, stagePath);
+      // The target won creation. Keep the stage even if it presently equals F:
+      // another writer may have replaced its name or retained a writable fd.
     }
     return this.inspectLive(entry.path, signal);
   }
 
   private async recoverReplacement(
     targetPath: string,
-    parentRelative: string,
-    targetName: string,
-    stageName: string,
     stagePath: string,
     before: ProposalPathState,
     final: ProposalPathState,
@@ -198,37 +180,19 @@ implements ProposalLiveApplyBackend {
     const stage = await this.inspectLive(stagePath, signal);
     if (stage.kind === "absent") return live;
     if (live.stateHash === final.stateHash && stage.stateHash === before.stateHash) {
-      await removeAnchored(this.projectRoot, stagePath);
       return live;
     }
     if (live.stateHash === before.stateHash && stage.stateHash === final.stateHash) {
-      await removeAnchored(this.projectRoot, stagePath);
       return live;
     }
     if (stage.stateHash === final.stateHash && live.stateHash !== before.stateHash) {
-      await removeAnchored(this.projectRoot, stagePath);
       return live;
     }
-    if (live.stateHash === final.stateHash && stage.stateHash !== before.stateHash) {
-      await this.rename(
-        parentRelative,
-        stageName,
-        targetName,
-        "exchange",
-        signal,
-      );
-      return this.inspectLive(targetPath, signal);
-    }
-    throw new ProposalLiveApplyPublicationError(
-      `Cannot safely recover live-apply stage ${stagePath}`,
-    );
+    throw new ProposalLiveApplyConflictError(targetPath, stage, stagePath);
   }
 
   private async recoverDeletion(
     targetPath: string,
-    parentRelative: string,
-    targetName: string,
-    retiredName: string,
     retiredPath: string,
     before: ProposalPathState,
     final: ProposalPathState,
@@ -241,25 +205,60 @@ implements ProposalLiveApplyBackend {
       live.stateHash === final.stateHash
       && retired.stateHash === before.stateHash
     ) {
-      await removeAnchored(this.projectRoot, retiredPath);
+      if (retired.kind === "directory") await this.assertEmptyDirectory(retiredPath, retired);
       return live;
     }
-    if (
-      live.stateHash === final.stateHash
-      && retired.stateHash !== before.stateHash
-    ) {
-      await this.rename(
-        parentRelative,
-        retiredName,
-        targetName,
-        "noreplace",
-        signal,
-      );
-      return this.inspectLive(targetPath, signal);
-    }
-    throw new ProposalLiveApplyPublicationError(
-      `Cannot safely recover live-apply retirement ${retiredPath}`,
+    throw new ProposalLiveApplyConflictError(
+      targetPath, live.stateHash === final.stateHash ? retired : live, retiredPath,
     );
+  }
+
+  private async assertEmptyDirectory(name: string, observed: ProposalPathState): Promise<void> {
+    const parent = await openAnchoredParent(this.projectRoot, name);
+    let directory: fs.promises.FileHandle | undefined;
+    try {
+      directory = await fs.promises.open(`${parent.path}/${path.posix.basename(name)}`, DIR);
+      if ((await fs.promises.readdir(`/proc/self/fd/${directory.fd}/.`)).length) {
+        throw new ProposalLiveApplyConflictError(name, observed, name);
+      }
+    } finally { await directory?.close(); await parent.handle.close(); }
+  }
+
+  /** Existing directories keep their inode and all selected/unselected children.
+   * Only a mode change is implemented; other metadata changes refuse. */
+  private async publishDirectoryMode(
+    name: string, before: ProposalPathState, final: Extract<ProposalPathState, { kind: "directory" }>,
+    signal: AbortSignal,
+  ): Promise<ProposalPathState> {
+    const parent = await openAnchoredParent(this.projectRoot, name);
+    let directory: fs.promises.FileHandle | undefined;
+    try {
+      directory = await fs.promises.open(`${parent.path}/${path.posix.basename(name)}`, DIR);
+      const raw = await this.inspectLiveRaw(name, signal);
+      const live = proposalPathStateFromBtrfs(raw);
+      if (live.stateHash === final.stateHash || live.stateHash !== before.stateHash) return live;
+      if (raw.kind !== "directory"
+        || proposalPathStateFromBtrfs({ ...raw, mode: final.mode }).stateHash !== final.stateHash) {
+        throw new ProposalLiveApplyPublicationError(`Unsupported directory metadata change: ${name}`);
+      }
+      const held = await directory.stat();
+      const target = `${parent.path}/${path.posix.basename(name)}`;
+      const named = await fs.promises.lstat(target);
+      if (held.dev !== named.dev || held.ino !== named.ino
+        || held.uid !== Number(raw.uid) || held.gid !== Number(raw.gid)
+        || (held.mode & 0o7777) !== raw.mode) {
+        throw new ProposalLiveApplyConflictError(name, live);
+      }
+      signal.throwIfAborted();
+      await directory.chmod(final.mode);
+      await directory.sync(); await parent.handle.sync();
+      const post = await fs.promises.lstat(target);
+      const observed = await this.inspectLive(name, signal);
+      if (held.dev !== post.dev || held.ino !== post.ino) {
+        throw new ProposalLiveApplyConflictError(name, observed);
+      }
+      return observed;
+    } finally { await directory?.close(); await parent.handle.close(); }
   }
 
   private async createStage(
@@ -272,22 +271,16 @@ implements ProposalLiveApplyBackend {
     try {
       const stagePath = path.join(parent.path, path.basename(stageSemanticPath));
       if (raw.kind === "file") {
-        if (Number(raw.bytes) > PROPOSAL_LIVE_APPLY_LIMITS.maximumFileBytes) {
+        if (Number(raw.bytes) > MAXIMUM_FILE_BYTES) {
           throw new ProposalLiveApplyPublicationError(
             `Live-apply file ${finalSemanticPath} exceeds its bound`,
           );
         }
-        await copyFresh(
-          path.join(
-            this.finalRoot,
-            ...prefixed(this.finalPrefix, finalSemanticPath).split("/"),
-          ),
-          stagePath,
-          raw.mode,
-          Number(raw.uid),
-          Number(raw.gid),
-          signal,
-        );
+        const source = await openAnchoredParent(this.finalRoot, prefixed(this.finalPrefix, finalSemanticPath));
+        try {
+          await copyFresh(path.join(source.path, path.basename(finalSemanticPath)), stagePath,
+            raw.mode, Number(raw.uid), Number(raw.gid), signal);
+        } finally { await source.handle.close(); }
       } else if (raw.kind === "directory") {
         await fs.promises.mkdir(stagePath, { mode: raw.mode });
         await fs.promises.chown(
@@ -387,13 +380,26 @@ export class ProposalLiveApplyPublicationError extends Error {
   }
 }
 
+/** The observed value may be a displaced inode, while the target already has F.
+ * Callers must persist the witness rather than infer success from the target. */
+export class ProposalLiveApplyConflictError extends ProposalLiveApplyPublicationError {
+  constructor(
+    readonly path: string,
+    readonly observed: ProposalPathState,
+    readonly retainedPath?: string,
+  ) {
+    super(`Live publication requires reconciliation at ${path}${retainedPath ? `; retained ${retainedPath}` : ""}`);
+    this.name = "ProposalLiveApplyConflictError";
+  }
+}
+
 async function openAnchoredParent(
-  root: string,
+  root: string | fs.promises.FileHandle,
   semanticPath: string,
 ): Promise<{ handle: fs.promises.FileHandle; path: string }> {
   const parentRelative = path.posix.dirname(semanticPath);
   let handle = await fs.promises.open(
-    root,
+    typeof root === "string" ? root : `/proc/self/fd/${root.fd}/.`,
     fs.constants.O_RDONLY
       | fs.constants.O_DIRECTORY
       | fs.constants.O_NOFOLLOW,
@@ -447,7 +453,7 @@ async function copyFresh(
       const read = await input.read(buffer, 0, buffer.length, null);
       if (read.bytesRead === 0) break;
       total += read.bytesRead;
-      if (total > PROPOSAL_LIVE_APPLY_LIMITS.maximumFileBytes) {
+      if (total > MAXIMUM_FILE_BYTES) {
         throw new ProposalLiveApplyPublicationError(
           "Live-apply file changed beyond its byte bound",
         );
@@ -460,33 +466,18 @@ async function copyFresh(
           read.bytesRead - offset,
           null,
         );
+        if (wrote.bytesWritten === 0) throw new ProposalLiveApplyPublicationError("Live-apply stage write made no progress");
         offset += wrote.bytesWritten;
       }
     }
     await output.chown(uid, gid);
     await output.chmod(mode);
     await output.sync();
-  } catch (error) {
-    try { await output?.close(); } catch { /* preserve original */ }
-    output = undefined;
-    try { await fs.promises.rm(destination); } catch { /* preserve original */ }
-    throw error;
   } finally {
+    // Do not unlink on failure. Even an acquired name may now be a foreign
+    // replacement, and an exclusive-open failure never acquired it at all.
     await input.close();
     await output?.close();
-  }
-}
-
-async function removeAnchored(root: string, semanticPath: string): Promise<void> {
-  const parent = await openAnchoredParent(root, semanticPath);
-  try {
-    await fs.promises.rm(path.join(parent.path, path.basename(semanticPath)), {
-      recursive: false,
-      force: false,
-    });
-    await parent.handle.sync();
-  } finally {
-    await parent.handle.close();
   }
 }
 

@@ -72,7 +72,7 @@ const experiment = agent({
 
 const finalize = agent({
   profile: "builtin:implementer",
-  access: "write",
+  access: "read",
   network: "research",
   output: WorkflowResult,
 });
@@ -194,7 +194,7 @@ export default workflow({
         `Best evaluation: ${JSON.stringify(best.evaluation)}`,
         `Experiment ledger: ${JSON.stringify(ledger)}`,
         "The host has already restored W after every rejected experiment. Current W is the exact accepted best state.",
-        "Run any final bounded source checks, but do not perform another optimization experiment.",
+        "Summarize the durable measurement evidence without changing the accepted best state.",
         "Finish with a concise downstream handoff. The runtime owns final capture and settlement.",
       ].join("\n\n"),
     });

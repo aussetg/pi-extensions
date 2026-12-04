@@ -11,6 +11,16 @@ export function assertSafety(value: SafetyConfiguration): void {
   assertPositiveInteger(value.cpuWeight, "CPU weight");
   assertPositiveInteger(value.outputBytes, "output bytes");
   assertPositiveInteger(value.commandTimeoutMs, "command timeout");
+  assertPositiveInteger(value.runWallClockMs, "run wall clock");
+  assertPositiveInteger(value.agentWallClockMs, "agent wall clock");
+  assertPositiveInteger(value.inferenceRequestsPerAgent, "inference requests per agent");
+  assertPositiveInteger(value.inferenceCostStopCents, "inference cost stop");
+  assertPositiveInteger(value.inferenceTimeoutMs, "inference timeout");
+  // A week bounds the derived RLIMIT_CPU; 8192 is the private mailbox ordinal bound.
+  if (value.runWallClockMs > 7 * 24 * 3_600_000 || value.agentWallClockMs > value.runWallClockMs
+    || value.inferenceTimeoutMs > value.agentWallClockMs || value.inferenceRequestsPerAgent > 8192) {
+    throw new TypeError("Invalid safety time or inference bounds");
+  }
 }
 
 export function assertIdentifier(value: string, label: string): void {

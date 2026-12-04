@@ -4,9 +4,12 @@ import type {
 
 const RUN_ID = /^flow_[a-f0-9]{32}$/u;
 const REQUEST =
-  /^(delete-v1|launch-v1|storage-v1) (flow_[a-f0-9]{32})\n$/u;
+  /^(launch-v1|reconcile-v1|storage-v1|stop-v1) (flow_[a-f0-9]{32})\n$/u;
 const SUCCESS_RESPONSE =
-  /^ok-v1 (started|already-active|storage-admitted|evidence-deleted)\n$/u;
+  /^ok-v1 (started|already-active|storage-admitted|stop-requested|not-active|reconcile-started|already-terminal)\n$/u;
+const SUCCESS_STATUSES = new Set([
+  "started", "already-active", "storage-admitted", "stop-requested", "not-active", "reconcile-started", "already-terminal",
+]);
 const ERROR_RESPONSE = /^error-v1 ([a-z][a-z-]{0,47})\n$/u;
 const MAXIMUM_RESPONSE_BYTES = 64;
 
@@ -24,7 +27,7 @@ export type WorkflowPrivilegedLaunchErrorCode =
   typeof WORKFLOW_PRIVILEGED_LAUNCH_ERROR_CODES[number];
 
 export interface WorkflowPrivilegedLaunchRequest {
-  operation: "delete" | "launch" | "storage";
+  operation: "launch" | "reconcile" | "storage" | "stop";
   runId: string;
 }
 
@@ -34,7 +37,10 @@ export type WorkflowPrivilegedLaunchResponse =
         | "started"
         | "already-active"
         | "storage-admitted"
-        | "evidence-deleted";
+        | "stop-requested"
+        | "not-active"
+        | "reconcile-started"
+        | "already-terminal";
     }
   | {
       status: "rejected";
@@ -76,11 +82,21 @@ export function encodeWorkflowPrivilegedStorageRequest(
   return Buffer.from(`storage-v1 ${runId}\n`, "ascii");
 }
 
-export function encodeWorkflowPrivilegedDeleteRequest(
+/** Graceful stop of a live private run: its owner commits `stopped`. */
+export function encodeWorkflowPrivilegedStopRequest(
   runId: string,
 ): Uint8Array {
   assertExactWorkflowRunId(runId);
-  return Buffer.from(`delete-v1 ${runId}\n`, "ascii");
+  return Buffer.from(`stop-v1 ${runId}\n`, "ascii");
+}
+
+/** Conclude a private run whose owner is gone: deliver a committed result,
+ * finish a bundle-backed settlement, or fail an interrupted execution. */
+export function encodeWorkflowPrivilegedReconcileRequest(
+  runId: string,
+): Uint8Array {
+  assertExactWorkflowRunId(runId);
+  return Buffer.from(`reconcile-v1 ${runId}\n`, "ascii");
 }
 
 export function parseWorkflowPrivilegedLaunchRequest(
@@ -95,16 +111,12 @@ export function parseWorkflowPrivilegedLaunchRequest(
   if (
     !match?.[1]
     || !match[2]
-    || ![48, 49].includes(bytes.byteLength)
+    || bytes.byteLength !== match[1].length + 39
   ) {
     throw new TypeError("Invalid privileged launch request");
   }
   return Object.freeze({
-    operation: match[1] === "launch-v1"
-      ? "launch"
-      : match[1] === "storage-v1"
-        ? "storage"
-        : "delete",
+    operation: match[1].slice(0, -3) as WorkflowPrivilegedLaunchRequest["operation"],
     runId: match[2],
   });
 }
@@ -112,10 +124,7 @@ export function parseWorkflowPrivilegedLaunchRequest(
 export function encodeWorkflowPrivilegedLaunchResponse(
   response: WorkflowPrivilegedLaunchResponse,
 ): Uint8Array {
-  if (response.status === "started"
-    || response.status === "already-active"
-    || response.status === "storage-admitted"
-    || response.status === "evidence-deleted") {
+  if (SUCCESS_STATUSES.has(response.status)) {
     return Buffer.from(`ok-v1 ${response.status}\n`, "ascii");
   }
   if (response.status !== "rejected"
@@ -133,12 +142,9 @@ export function parseWorkflowPrivilegedLaunchResponse(
     MAXIMUM_RESPONSE_BYTES,
     "Privileged launch response",
   );
-  const success = SUCCESS_RESPONSE.exec(source);
-  if (success?.[1] === "started"
-    || success?.[1] === "already-active"
-    || success?.[1] === "storage-admitted"
-    || success?.[1] === "evidence-deleted") {
-    return Object.freeze({ status: success[1] });
+  const success = SUCCESS_RESPONSE.exec(source)?.[1];
+  if (success && SUCCESS_STATUSES.has(success)) {
+    return Object.freeze({ status: success as Exclude<WorkflowPrivilegedLaunchResponse["status"], "rejected"> });
   }
   const rejected = ERROR_RESPONSE.exec(source);
   if (rejected?.[1]

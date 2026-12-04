@@ -28,10 +28,7 @@ import {
 import type { JsonObject } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
-import {
-  normalizeWorkflowProposalRunContext,
-  type WorkflowProposalRunContext,
-} from "../proposals/run-context.js";
+import { readWorkflowRunProjectRoot } from "../persistence/run-project-root.js";
 import {
   workflowUsesPrivilegedWorkspace,
 } from "../proposals/workflow-authority.js";
@@ -78,6 +75,7 @@ export interface WorkflowScheduleAuthorityValidator {
 
 export interface WorkflowScheduleCoordinator {
   launch(runDirectory: string): Promise<unknown>;
+  inspect?(runDirectory: string): Promise<{ activeState: string }>;
 }
 
 export interface WorkflowScheduleRunResult {
@@ -91,9 +89,14 @@ export interface WorkflowScheduleTimerActivation {
   nominalAt?: string;
 }
 
+export interface WorkflowScheduleTimerDelivery extends WorkflowScheduleTimerActivation {
+  nominalAt: string;
+  definitionHash: string;
+}
+
 export interface WorkflowScheduleTimerIgnoredResult {
   state: WorkflowScheduleState;
-  ignored: Extract<WorkflowScheduleStatus, "paused" | "blocked" | "expired">;
+  ignored: Extract<WorkflowScheduleStatus, "paused" | "blocked" | "expired"> | "stale-delivery";
 }
 
 export type WorkflowScheduleTimerRunResult =
@@ -105,6 +108,7 @@ export type WorkflowScheduleRecoveryKind =
   | "preparing-occurrence"
   | "coordinator-launched"
   | "coordinator-already-running"
+  | "dispatch-blocked"
   | "nonterminal-dormant";
 
 export interface WorkflowScheduleRecoveryResult {
@@ -205,7 +209,7 @@ export class WorkflowScheduleRunner {
 
   async runTimer(
     scheduleId: WorkflowScheduleId,
-    activationInput: WorkflowScheduleTimerActivation,
+    activationInput: WorkflowScheduleTimerDelivery,
     authority: WorkflowScheduleAuthorityValidator,
   ): Promise<WorkflowScheduleTimerRunResult> {
     assertWorkflowScheduleId(scheduleId);
@@ -271,12 +275,12 @@ export class WorkflowScheduleRunner {
           run: linked.run,
         });
       }
-      const recovery = await this.launchCoordinator(linked.paths.root);
+      const recovery = await this.dispatchCoordinator(stored, linked.occurrence, linked.paths.root);
       return Object.freeze({
-        state: stored.state,
+        state: readScheduleDatabase(stored.paths.database, database => database.readState()),
         recovery,
         occurrence: linked.occurrence,
-        run: readRun(linked.paths.database),
+        run: await this.catalog.present(readRun(linked.paths.database)),
       });
     });
   }
@@ -287,6 +291,22 @@ export class WorkflowScheduleRunner {
     authority: WorkflowScheduleAuthorityValidator,
   ): Promise<WorkflowScheduleTimerRunResult> {
     const stored = await this.store.inspect(scheduleId);
+    if (request.kind === "timer") {
+      const delivery = request.activation;
+      const existing = mutateScheduleDatabase(stored.paths.database, database => database.retainTimerDelivery(delivery));
+      if (existing) {
+        // Historical disposition wins even after completion, pause or expiry.
+        // Only the same preparing reservation may resume its original run.
+        return existing.status === "preparing"
+          ? this.resumePreparing(stored, existing, authority)
+          : Object.freeze({ state: stored.state, occurrence: existing });
+      }
+      if (delivery.definitionHash !== stored.definition.definitionHash
+        || delivery.nominalAt <= stored.state.updatedAt
+        || delivery.nominalAt > this.timestamp()) {
+        return Object.freeze({ state: stored.state, ignored: "stale-delivery" });
+      }
+    }
     const preparing = readScheduleDatabase(
       stored.paths.database,
       database => database.readPreparingOccurrence(),
@@ -333,7 +353,7 @@ export class WorkflowScheduleRunner {
 
     const decision = await this.store.withAdmissionLock(async (): Promise<
       | { occurrence: WorkflowScheduleOccurrence }
-      | { reason: WorkflowScheduleReason }
+      | { reason: WorkflowScheduleReason; expire?: boolean }
     > => {
       let admission;
       try {
@@ -368,6 +388,12 @@ export class WorkflowScheduleRunner {
         };
       }
 
+      // Trigger time is historical. Admission time is sampled only after the
+      // serialized global scan, immediately before the durable reservation.
+      const admittedAt = this.timestamp();
+      const current = readScheduleDatabase(stored.paths.database, database => database.readState());
+      const expired = leaseExhaustionReason(stored, current, admittedAt);
+      if (expired) return { reason: expired, expire: true };
       const allocation = this.catalog.allocate();
       const created = mutateScheduleDatabase(
         stored.paths.database,
@@ -376,7 +402,9 @@ export class WorkflowScheduleRunner {
           occurrenceId: this.occurrenceId(),
           trigger,
           runId: allocation.runId,
-          at: triggeredAt,
+          definition: stored.definition,
+          ...(request.kind === "timer" ? { expectedDefinitionHash: request.activation.definitionHash } : {}),
+          at: admittedAt,
         }),
       );
       return { occurrence: created.occurrence };
@@ -386,7 +414,7 @@ export class WorkflowScheduleRunner {
         stored,
         trigger,
         decision.reason,
-        false,
+        decision.expire ?? false,
       );
     }
     return await this.resumePreparing(
@@ -525,10 +553,10 @@ export class WorkflowScheduleRunner {
     );
     await this.publishAttention(stored, state, launched.occurrence);
 
-    await this.launchCoordinator(materialized.paths.root);
+    await this.dispatchCoordinator(stored, launched.occurrence, materialized.paths.root);
     const run = readRun(materialized.paths.database);
     return Object.freeze({
-      state,
+      state: readScheduleDatabase(stored.paths.database, database => database.readState()),
       occurrence: launched.occurrence,
       run,
     });
@@ -547,6 +575,7 @@ export class WorkflowScheduleRunner {
         expectedRevision: database.readState().revision,
         occurrenceId: this.occurrenceId(),
         trigger,
+        ...(trigger.kind === "timer" ? { expectedDefinitionHash: stored.definition.definitionHash } : {}),
         at,
       }),
     );
@@ -637,7 +666,7 @@ export class WorkflowScheduleRunner {
     if (!linked) return undefined;
     if (linked.run.status === "queued"
       || linked.run.status === "running") {
-      await this.launchCoordinator(linked.paths.root);
+      await this.dispatchCoordinator(stored, linked.occurrence, linked.paths.root);
     }
     return {
       code: "overlap",
@@ -667,11 +696,12 @@ export class WorkflowScheduleRunner {
       if (occurrence.status !== "launched" || !occurrence.runId) continue;
       const paths = workflowRunPaths(this.catalog.root, occurrence.runId);
       if (!await pathExists(paths.root)) continue;
-      const run = readAndValidateLinkedRun(
+      // Private runs keep a queued run.sqlite; their status is published.
+      const run = await this.catalog.present(readAndValidateLinkedRun(
         paths.database,
         stored,
         occurrence,
-      );
+      ));
       if (!isNonterminalScheduledWorkflowRun(run.status)) continue;
       result.push({ occurrence, run, paths });
     }
@@ -697,6 +727,38 @@ export class WorkflowScheduleRunner {
       }
       throw error;
     }
+  }
+
+  private async dispatchCoordinator(
+    stored: StoredWorkflowSchedule, occurrence: WorkflowScheduleOccurrence, runDirectory: string,
+  ): Promise<"coordinator-launched" | "coordinator-already-running" | "dispatch-blocked"> {
+    const state = readScheduleDatabase(stored.paths.database, database => database.readState());
+    if (state.status === "blocked") return "dispatch-blocked";
+    let result: "coordinator-launched" | "coordinator-already-running";
+    try {
+      result = await this.launchCoordinator(runDirectory);
+    } catch (error) {
+      // A lost response is not proof that launch failed. Inspect the exact
+      // deterministic unit before recording an unconfirmed dispatch.
+      const active = await this.coordinator.inspect?.(runDirectory).catch(() => undefined);
+      if (active && ["active", "activating", "reloading", "deactivating"].includes(active.activeState)) {
+        result = "coordinator-already-running";
+      } else {
+        const next = mutateScheduleDatabase(stored.paths.database, database => database.recordCoordinatorDispatch({
+          occurrenceId: occurrence.occurrenceId, outcome: "unconfirmed",
+          reason: { code: "coordinator-dispatch-unconfirmed", summary: "Coordinator launch was not acknowledged",
+            retryable: true, details: { runId: occurrence.runId!, error: workflowScheduleErrorMessage(error),
+              observedState: active?.activeState ?? "unavailable" } }, at: this.timestamp(),
+        }));
+        await this.publishAttention(stored, next, occurrence);
+        throw error;
+      }
+    }
+    const next = mutateScheduleDatabase(stored.paths.database, database => database.recordCoordinatorDispatch({
+      occurrenceId: occurrence.occurrenceId, outcome: "acknowledged", at: this.timestamp(),
+    }));
+    await this.publishAttention(stored, next, occurrence);
+    return result;
   }
 
   private expireConsumedLease(
@@ -744,19 +806,17 @@ type ScheduleRunRequest =
   | { kind: "manual" }
   | {
       kind: "timer";
-      activation: Readonly<WorkflowScheduleTimerActivation>;
+      activation: Readonly<WorkflowScheduleTimerDelivery>;
     };
 
 function normalizeTimerActivation(
-  input: WorkflowScheduleTimerActivation,
-): Readonly<WorkflowScheduleTimerActivation> {
+  input: WorkflowScheduleTimerDelivery,
+): Readonly<WorkflowScheduleTimerDelivery> {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     throw new TypeError("Invalid workflow schedule timer activation");
   }
   const keys = Object.keys(input).sort();
-  const expected = input.nominalAt === undefined
-    ? ["systemdInvocationId"]
-    : ["nominalAt", "systemdInvocationId"];
+  const expected = ["definitionHash", "nominalAt", "systemdInvocationId"];
   if (stableJson(keys) !== stableJson(expected)) {
     throw new TypeError(
       "Workflow schedule timer activation has unexpected fields",
@@ -767,14 +827,17 @@ function normalizeTimerActivation(
       "Invalid workflow schedule timer systemd invocation identity",
     );
   }
-  if (input.nominalAt !== undefined
-    && (!Number.isFinite(Date.parse(input.nominalAt))
-      || new Date(input.nominalAt).toISOString() !== input.nominalAt)) {
+  if (typeof input.nominalAt !== "string" || !Number.isFinite(Date.parse(input.nominalAt))
+      || new Date(input.nominalAt).toISOString() !== input.nominalAt) {
     throw new TypeError("Invalid workflow schedule timer nominal time");
+  }
+  if (typeof input.definitionHash !== "string" || !/^sha256:[a-f0-9]{64}$/u.test(input.definitionHash)) {
+    throw new TypeError("Invalid workflow schedule timer definition hash");
   }
   return Object.freeze({
     systemdInvocationId: input.systemdInvocationId,
-    ...(input.nominalAt ? { nominalAt: input.nominalAt } : {}),
+    nominalAt: input.nominalAt,
+    definitionHash: input.definitionHash,
   });
 }
 
@@ -911,15 +974,12 @@ async function restorePublishedRun(
   if (!stat.isDirectory() || stat.isSymbolicLink()) {
     throw new Error("Unsafe published workflow schedule run directory");
   }
-  const [snapshot, staticResources, proposalContext] = await Promise.all([
+  const [snapshot, staticResources, projectRoot] = await Promise.all([
     readWorkflowInvocationSnapshot(paths.root),
     readCanonical<JsonObject>(paths.staticResources),
-    readOptionalCanonical<WorkflowProposalRunContext>(
-      path.join(paths.context, "proposal-project.json"),
-    ).then(value => value
-      ? normalizeWorkflowProposalRunContext(value)
-      : undefined),
+    readWorkflowRunProjectRoot(paths.root),
   ]);
+  const privileged = workflowUsesPrivilegedWorkspace(snapshot.review.capabilities);
   const reader = WorkflowRunDatabaseReader.open(paths.database);
   try {
     reader.validateIntegrity();
@@ -932,34 +992,13 @@ async function restorePublishedRun(
     const expectedContextIdentity = stableHash({
       prepared: stored.template.contextIdentityHash,
       projectId: project.projectId,
-      ...(proposalContext
-        ? { proposalProjectId: proposalContext.projectId }
-        : {}),
+      ...(privileged ? { projectRoot } : {}),
     });
-    const projectMatches = proposalContext
-      ? (
-          workflowUsesPrivilegedWorkspace(snapshot.review.capabilities)
-          && proposalContext.hostProjectRoot
-            === stored.definition.project.root
-          && path.relative(
-            proposalContext.hostProjectRoot,
-            proposalContext.hostProjectCwd,
-          ).split(path.sep).join("/") === (
-            stored.definition.project.cwd === "."
-              ? ""
-              : stored.definition.project.cwd
-          )
-          && project.bootstrapFormat
-            === "pi-workflow-ancestor-source"
-          && proposalContext.databasePath
-            === path.join(paths.root, "proposal.sqlite")
-          && proposalContext.evidenceRoot
-            === path.join(paths.root, "proposal-evidence")
-        )
-      : (
-          project.canonicalRoot === stored.definition.project.root
-          && project.cwdRelative === stored.definition.project.cwd
-        );
+    const cwd = path.resolve(project.canonicalRoot, project.cwdRelative);
+    const projectMatches = privileged
+        === (project.bootstrapFormat === "pi-workflow-ancestor-source")
+      && projectRoot === stored.definition.project.root
+      && (path.relative(projectRoot, cwd) || ".") === stored.definition.project.cwd;
     if (run.runId !== occurrence.runId
       || stableJson(run.origin) !== stableJson(expectedOrigin)
       || run.workflow.snapshotHash !== stored.template.invocation.snapshotHash
@@ -983,19 +1022,6 @@ async function restorePublishedRun(
     return entry;
   } finally {
     reader.close();
-  }
-}
-
-async function readOptionalCanonical<T>(
-  target: string,
-): Promise<T | undefined> {
-  try {
-    return await readCanonical<T>(target);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return undefined;
-    }
-    throw error;
   }
 }
 

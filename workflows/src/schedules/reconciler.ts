@@ -160,6 +160,7 @@ export class WorkflowScheduleStartupReconciler {
         .filter(item => item.status === "failed")
         .map(item => item.scheduleId),
     );
+    await this.store.recoverDefinitions();
     const entries = (await this.store.list({
       allowPendingUnitProjection: true,
     })).filter(entry => !failedDeletionIds.has(entry.scheduleId));
@@ -271,7 +272,7 @@ export class WorkflowScheduleStartupReconciler {
           );
           try {
             reader.validateIntegrity();
-            const validated = reader.readRun();
+            const validated = await this.catalog.present(reader.readRun());
             if (validated.runId !== entry.runId
               || validated.origin.kind !== "schedule"
               || validated.origin.scheduleId !== run.origin.scheduleId

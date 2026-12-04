@@ -50,6 +50,7 @@ import {
   type WorkflowWorklistFacetProjection,
 } from "./types.js";
 import { selectWorkflowWorklistWindow } from "../runtime/worklist-contract.js";
+import { boundedWorkflowProjectionText } from "../utils/projection-text.js";
 
 /** One coherent, detached projection. */
 export function readWorkflowRunProjection(
@@ -754,7 +755,10 @@ function activitySummary(type: string, payload: JsonObject): string {
     : undefined;
   if (type === "model-start") return `Model turn ${payload.turn ?? "?"} · ${text("model") ?? "unknown model"}`;
   if (type === "model-end") return `Model turn ${payload.turn ?? "?"} ended${text("stopReason") ? ` · ${text("stopReason")}` : ""}`;
-  if (type === "tool-start") return `${text("toolName") ?? "Tool"} started`;
+  if (type === "tool-start") {
+    const preview = text("preview");
+    return preview ? `${text("toolName") ?? "Tool"} ${bounded(preview, 160)}` : `${text("toolName") ?? "Tool"} started`;
+  }
   if (type === "tool-end") return `${text("toolName") ?? "Tool"} ${payload.isError === true ? "failed" : "finished"}`;
   if (type === "progress") {
     const message = text("message") ?? "Progress reported";
@@ -765,9 +769,6 @@ function activitySummary(type: string, payload: JsonObject): string {
   if (type === "result-log") return `Result · ${text("message") ?? "logged"}`;
   if (type === "artifact-published") return `Artifact published${text("name") ? ` · ${text("name")}` : ""}`;
   if (type === "provider-retry") return `Provider retry${text("message") ? ` · ${text("message")}` : ""}`;
-  if (type === "infrastructure-retry") {
-    return `Infrastructure recovery ${payload.failure ?? "?"} · retry in ${payload.delayMs ?? 0}ms`;
-  }
   if (type === "compaction-start") return "Compacting context";
   if (type === "compaction-end") return `Context compacted · ${payload.summaryBytes ?? 0} B`;
   if (type === "finish-requested") return "Final result requested";
@@ -875,6 +876,7 @@ function projectOperation(
       } : { effect: descriptor.effect }),
     } } : {}),
     ...(operation.title ? { title: bounded(operation.title, 512) } : {}),
+    ...(handoffPreview(database, operation)),
     ...(call?.replay ? { replay: {
       sourceRunId: call.replay.sourceRunId,
       sourceOperationId: call.replay.sourceOperationId,
@@ -1425,12 +1427,18 @@ function plainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-export function boundedWorkflowProjectionText(value: unknown, maximum: number = LIMITS.textScalars): string {
-  return bounded(String(value ?? ""), maximum);
-}
+export { boundedWorkflowProjectionText } from "../utils/projection-text.js";
 
 function bounded(value: string, maximum: number = LIMITS.textScalars): string {
-  const clean = value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu, "�");
-  const scalars = Array.from(clean);
-  return scalars.length <= maximum ? clean : `${scalars.slice(0, Math.max(0, maximum - 1)).join("")}…`;
+  return boundedWorkflowProjectionText(value, maximum);
+}
+
+/** The start of what an agent told its successors. Presentation only. */
+function handoffPreview(
+  database: WorkflowRunDatabaseReader,
+  operation: { operationId: string; kind: string; status: string },
+): { handoff?: string } {
+  if (operation.kind !== "agent" || operation.status !== "completed") return {};
+  const handoff = database.readAgentHandoff(operation.operationId)?.handoff;
+  return handoff ? { handoff: bounded(handoff.trim(), 600) } : {};
 }

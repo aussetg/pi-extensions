@@ -6,6 +6,7 @@ import { assertIsoDate } from "../persistence/run-database-codec.js";
 import { readBoundedTextFile } from "../persistence/safe-paths.js";
 import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
+import { withFileLock } from "../utils/file-lock.js";
 import type { WorkflowLaunchTemplate } from "../runtime/workflow-launch-template.js";
 import {
   assertWorkflowScheduleId,
@@ -174,6 +175,10 @@ export class WorkflowScheduleStore {
     }
     await this.ensureRoot();
     const paths = workflowSchedulePaths(this.root, definition.scheduleId);
+    if (await pathExists(paths.pendingDeletion)
+      || await pathExists(`${paths.root}.deleting`)) {
+      throw new Error(`Workflow schedule ${definition.scheduleId} has an incomplete deletion`);
+    }
     const temporary = path.join(
       this.root,
       `.creating-${definition.scheduleId}-${crypto.randomUUID()}`,
@@ -269,6 +274,11 @@ export class WorkflowScheduleStore {
               "Workflow schedule definition registration precedes durable authority",
             );
           }
+          const lease = definition.execution.lease;
+          if ((lease.maximumRuns !== undefined && lease.maximumRuns <= state.launchedRuns)
+            || (lease.validUntil !== undefined && Date.parse(input.at) >= Date.parse(lease.validUntil))) {
+            throw new Error("Workflow schedule replacement lease is exhausted or expired");
+          }
         } finally {
           reader.close();
         }
@@ -281,6 +291,9 @@ export class WorkflowScheduleStore {
           templateHash: definition.template.templateHash,
           registeredAt: input.at,
         };
+        // Complete immutable inputs precede the accepted intent. Recovery
+        // never needs the original session or mutable resource source.
+        await prepareReplacementRevision(paths.root, definition, input.template);
         marker = { ...body, markerHash: stableHash(body) };
         await atomicWrite(
           paths.pendingDefinition,
@@ -289,7 +302,7 @@ export class WorkflowScheduleStore {
         );
         await this.fault?.("replace-after-marker");
       }
-      await ensureDefinitionRevision(paths.root, definition, input.template);
+      await publishReplacementRevision(paths.root, marker);
       await this.fault?.("replace-after-revision");
       const database = WorkflowScheduleDatabase.open(paths.database);
       try {
@@ -309,6 +322,37 @@ export class WorkflowScheduleStore {
       await syncDirectory(paths.root);
       return await this.inspect(definition.scheduleId);
     });
+  }
+
+  /** Finish an accepted replacement, without renewing its human challenge. */
+  async recoverDefinition(scheduleId: WorkflowScheduleId): Promise<void> {
+    await this.withScheduleLock(scheduleId, async () => {
+      const paths = workflowSchedulePaths(this.root, scheduleId);
+      const marker = await readPendingDefinition(paths.pendingDefinition);
+      if (!marker) return;
+      if (marker.scheduleId !== scheduleId) throw new Error("Replacement marker belongs to another schedule");
+      const { definition } = await publishReplacementRevision(paths.root, marker);
+      const database = WorkflowScheduleDatabase.open(paths.database);
+      try {
+        database.activateDefinition({
+          expectedRevision: marker.expectedStateRevision,
+          expectedDefinitionHash: marker.previousDefinitionHash,
+          definition, at: marker.registeredAt, renewExpired: marker.action === "renew",
+        });
+      } finally { database.close(); }
+      await fs.promises.rm(paths.pendingDefinition);
+      await cleanupRevisionTemporaries(paths.definitions);
+      await syncDirectory(paths.root);
+    });
+  }
+
+  async recoverDefinitions(): Promise<void> {
+    for (const entry of await readScheduleRootEntries(this.root)) {
+      if (!SCHEDULE_DIRECTORY.test(entry.name) || !entry.isDirectory() || entry.isSymbolicLink()) continue;
+      // A corrupt record stays visible as a failed catalog entry; it must not
+      // prevent another schedule's accepted replacement from recovering.
+      await this.recoverDefinition(entry.name as WorkflowScheduleId).catch(() => undefined);
+    }
   }
 
   async transitionState(
@@ -536,7 +580,6 @@ export class WorkflowScheduleStore {
     assertWorkflowScheduleId(scheduleId);
     await this.ensureRoot();
     const paths = workflowSchedulePaths(this.root, scheduleId);
-    await assertDirectory(paths.root, `Workflow schedule ${scheduleId}`);
     return await this.withLock(`${paths.root}.lock`, body);
   }
 
@@ -557,32 +600,8 @@ export class WorkflowScheduleStore {
       recursive: true,
       mode: 0o700,
     });
-    for (let attempt = 0; ; attempt++) {
-      try {
-        await fs.promises.mkdir(lockPath, { mode: 0o700 });
-        try {
-          await fs.promises.writeFile(
-            path.join(lockPath, "owner.json"),
-            `${stableJson({ pid: process.pid })}\n`,
-            { flag: "wx", mode: 0o600 },
-          );
-        } catch (error) {
-          await fs.promises.rm(lockPath, { recursive: true, force: true });
-          throw error;
-        }
-        break;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST" || attempt >= 500) {
-          throw new Error(`Could not acquire workflow schedule lock ${lockPath}`, {
-            cause: error,
-          });
-        }
-        await clearStaleLock(lockPath);
-        await new Promise(resolve => setTimeout(resolve, 10));
-      }
-    }
-    try { return await body(); }
-    finally { await fs.promises.rm(lockPath, { recursive: true, force: true }); }
+    // A new suffix deliberately leaves obsolete PID directories inert.
+    return await withFileLock(`${lockPath}.flock`, body);
   }
 }
 
@@ -637,24 +656,15 @@ async function writeDefinitionRevision(
   await writeDefinitionRevisionContents(paths.root, definition, template);
 }
 
-async function ensureDefinitionRevision(
+async function prepareReplacementRevision(
   scheduleRoot: string,
   definition: WorkflowScheduleDefinition,
   template: WorkflowLaunchTemplate,
 ): Promise<void> {
-  const paths = workflowScheduleDefinitionPaths(scheduleRoot, definition.definitionHash);
+  const target = replacementRevisionPath(scheduleRoot, definition.definitionHash);
   try {
-    const stat = await fs.promises.lstat(paths.root);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) {
-      throw new Error("Unsafe workflow schedule definition revision");
-    }
-    const restored = await readDefinitionRevision(scheduleRoot, {
-      scheduleId: definition.scheduleId,
-      definitionHash: definition.definitionHash,
-      templateHash: definition.template.templateHash,
-      definitionCreatedAt: definition.createdAt,
-      registeredAt: definition.createdAt,
-    }, false);
+    await assertDirectory(target, "Workflow schedule accepted replacement");
+    const restored = await readRevisionContents(target);
     if (stableJson(restored.definition) !== stableJson(definition)
       || stableJson(workflowScheduleLaunchTemplateBinding(restored.template))
         !== stableJson(definition.template)) {
@@ -672,13 +682,47 @@ async function ensureDefinitionRevision(
   try {
     await fs.promises.mkdir(temporary, { mode: 0o700 });
     await writeDefinitionRevisionContents(temporary, definition, template);
-    await fs.promises.rename(temporary, paths.root);
+    await fs.promises.rename(temporary, target);
     await syncDirectory(definitions);
   } catch (error) {
     await makeRemovable(temporary).catch(() => undefined);
     await fs.promises.rm(temporary, { recursive: true, force: true }).catch(() => undefined);
     throw error;
   }
+}
+
+function replacementRevisionPath(root: string, hash: string): string {
+  return path.join(root, "definitions", `.revision-${hash.slice(7)}-accepted`);
+}
+
+async function publishReplacementRevision(root: string, marker: PendingDefinition) {
+  const final = workflowScheduleDefinitionPaths(root, marker.replacementDefinitionHash).root;
+  const staged = replacementRevisionPath(root, marker.replacementDefinitionHash);
+  const present = await pathExists(final);
+  const revision = await readRevisionContents(present ? final : staged);
+  if (revision.definition.scheduleId !== marker.scheduleId
+    || revision.definition.definitionHash !== marker.replacementDefinitionHash
+    || revision.definition.template.templateHash !== marker.templateHash) {
+    throw new Error("Accepted replacement inputs changed authority");
+  }
+  if (!present) {
+    await fs.promises.rename(staged, final);
+    await syncDirectory(path.dirname(final));
+  }
+  return revision;
+}
+
+async function readRevisionContents(root: string) {
+  await assertDirectory(root, "Workflow schedule definition revision");
+  if (stableJson((await fs.promises.readdir(root)).sort()) !== stableJson(["definition.json", "template"])) {
+    throw new Error("Workflow schedule definition revision has unexpected files");
+  }
+  const [definition, template] = await Promise.all([
+    readDefinition(path.join(root, "definition.json")),
+    readWorkflowScheduleLaunchTemplate(path.join(root, "template")),
+  ]);
+  assertTemplateBinding(definition, template);
+  return { definition, template };
 }
 
 async function writeDefinitionRevisionContents(
@@ -931,37 +975,6 @@ async function makeRemovable(target: string): Promise<void> {
   } else if (!stat.isSymbolicLink()) {
     await fs.promises.chmod(target, 0o600).catch(() => undefined);
   }
-}
-
-async function clearStaleLock(lockPath: string): Promise<void> {
-  try {
-    const stat = await fs.promises.lstat(lockPath);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) {
-      throw new Error(`Unsafe workflow schedule lock ${lockPath}`);
-    }
-    let pid: number | undefined;
-    try {
-      const value = JSON.parse(
-        await fs.promises.readFile(path.join(lockPath, "owner.json"), "utf8"),
-      ) as { pid?: unknown };
-      if (Number.isSafeInteger(value.pid) && (value.pid as number) > 0) {
-        pid = value.pid as number;
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-    const alive = pid !== undefined && processAlive(pid);
-    if (!alive && (pid !== undefined || Date.now() - stat.mtimeMs > 30_000)) {
-      await fs.promises.rm(lockPath, { recursive: true, force: true });
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-}
-
-function processAlive(pid: number): boolean {
-  try { process.kill(pid, 0); return true; }
-  catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
 }
 
 function existsError(scheduleId: WorkflowScheduleId): NodeJS.ErrnoException {

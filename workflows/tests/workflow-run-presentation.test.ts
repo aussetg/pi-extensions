@@ -16,6 +16,13 @@ const AT = "2026-09-01T12:00:00.000Z";
 const LATER = "2026-09-01T12:00:01.000Z";
 
 describe("workflow semantic run presentation", () => {
+  it("does not label an active private owner as perpetually Starting", () => {
+    const signal = workflowRunSignal(run({
+      privateExecution: { disposition: "semantic-result-not-workspace-acceptance", details: "retained-privately" },
+    }));
+    expect(signal.headline).toBe("Running privately");
+    expect(signal.detail).toContain("retained privately");
+  });
   it("applies the documented headline precedence", () => {
     const measure = operation("measure", "measure", "running", 2);
     const command = operation("command", "command", "running", 1);

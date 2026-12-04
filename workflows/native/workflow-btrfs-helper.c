@@ -24,17 +24,138 @@
 
 #define SOURCE_FD 3
 #define PARENT_FD 4
-#define MAX_STATE_FILE_BYTES (UINT64_C(512) * 1024 * 1024)
+#define MAX_STATE_FILE_BYTES WORKFLOW_INVENTORY_MAXIMUM_FILE_BYTES
 #define MAX_STATE_PATH_BYTES 4096
 #define MAX_STATE_COMPONENT_BYTES 255
 #define MAX_STATE_SYMLINK_BYTES 4096
 #define MAX_STATE_XATTRS 64
 #define MAX_STATE_XATTR_BYTES (256 * 1024)
-#define MAX_BOOTSTRAP_ENTRIES 100000
-#define MAX_BOOTSTRAP_DEPTH 128
-#define MAX_BOOTSTRAP_AGGREGATE_BYTES (UINT64_C(4) * 1024 * 1024 * 1024)
+#define MAX_BOOTSTRAP_ENTRIES WORKFLOW_INVENTORY_MAXIMUM_ENTRIES
+#define MAX_BOOTSTRAP_DEPTH WORKFLOW_INVENTORY_MAXIMUM_DEPTH
+#define MAX_BOOTSTRAP_AGGREGATE_BYTES WORKFLOW_INVENTORY_MAXIMUM_AGGREGATE_BYTES
+#define MAX_EXCLUSION_BYTES (16 * 1024 * 1024)
 #define MAX_BOOTSTRAP_GIT_POINTER_BYTES (8 * 1024)
 #define WORKFLOW_STORE_NAME ".pi-workflow-store"
+
+/* Root-private clean import: every new inode belongs to the one storage
+ * identity. A source entry is admitted when that identity could read it
+ * (and traverse it, for a directory) under plain DAC without supplementary
+ * groups. Its owner, link count and set-ID bits are never inherited: a
+ * hardlinked or root-owned source becomes one fresh storage-owned inode.
+ * No source inode is changed; ordinary bootstrap keeps its existing policy. */
+static bool storage_bootstrap;
+static uid_t bootstrap_uid(void) { return storage_bootstrap ? 1000 : geteuid(); }
+static gid_t bootstrap_gid(void) { return storage_bootstrap ? 1000 : getegid(); }
+static bool storage_readable(const struct statx *s)
+{
+	if (S_ISLNK(s->stx_mode))
+		return true;
+	const unsigned int shift = s->stx_uid == 1000 ? 6
+		: s->stx_gid == 1000 ? 3 : 0;
+	const unsigned int need = S_ISDIR(s->stx_mode) ? 05U : 04U;
+	return ((s->stx_mode >> shift) & need) == need;
+}
+
+/* Copied mode: permission bits only, and always owner-readable so the
+ * storage identity keeps the access that admitted the source. */
+static mode_t bootstrap_mode(const struct statx *s)
+{
+	const mode_t mode = s->stx_mode & 0777U;
+	return S_ISDIR(s->stx_mode) ? mode | 0500U
+	     : S_ISREG(s->stx_mode) ? mode | 0400U : mode;
+}
+
+/* Exact semantic paths, strictly sorted, never imported or walked. The
+ * caller names them on stdin; the count in argv says how many to expect. */
+static char *exclusion_bytes;
+static char **exclusion_paths;
+static size_t exclusion_count;
+
+static bool valid_semantic_path(const char *path);
+
+static int read_exclusions(const char *count_argument)
+{
+	char *end = NULL;
+	errno = 0;
+	const unsigned long long expected =
+		strtoull(count_argument, &end, 10);
+	if (errno || !end || *end || end == count_argument ||
+	    (count_argument[0] == '0' && count_argument[1]) ||
+	    expected > MAX_BOOTSTRAP_ENTRIES)
+		return EINVAL;
+	if (expected == 0)
+		return 0;
+	size_t length = 0, capacity = 64 * 1024;
+	char *bytes = malloc(capacity);
+	if (!bytes)
+		return ENOMEM;
+	for (;;) {
+		if (length == capacity) {
+			if (capacity >= MAX_EXCLUSION_BYTES) {
+				free(bytes);
+				return E2BIG;
+			}
+			char *grown = realloc(bytes, capacity * 2);
+			if (!grown) {
+				free(bytes);
+				return ENOMEM;
+			}
+			bytes = grown;
+			capacity *= 2;
+		}
+		const ssize_t amount = read(
+			STDIN_FILENO, bytes + length, capacity - length);
+		if (amount < 0 && errno == EINTR)
+			continue;
+		if (amount < 0) {
+			const int error = errno;
+			free(bytes);
+			return error;
+		}
+		if (amount == 0)
+			break;
+		length += (size_t)amount;
+	}
+	char **paths = calloc((size_t)expected, sizeof(*paths));
+	if (!paths) {
+		free(bytes);
+		return ENOMEM;
+	}
+	size_t count = 0;
+	int error = length && bytes[length - 1] == '\0' ? 0 : EINVAL;
+	for (size_t at = 0; !error && at < length;) {
+		char *path = bytes + at;
+		if (count == expected || !valid_semantic_path(path) ||
+		    (count && strcmp(paths[count - 1], path) >= 0))
+			error = EINVAL;
+		else
+			paths[count++] = path;
+		at += strlen(path) + 1;
+	}
+	if (!error && count != expected)
+		error = EINVAL;
+	if (error) {
+		free(paths);
+		free(bytes);
+		return error;
+	}
+	exclusion_bytes = bytes;
+	exclusion_paths = paths;
+	exclusion_count = count;
+	return 0;
+}
+
+static int compare_exclusion(const void *key, const void *entry)
+{
+	return strcmp(key, *(char *const *)entry);
+}
+
+static bool excluded(const char *path)
+{
+	return exclusion_count &&
+	       bsearch(path, exclusion_paths, exclusion_count,
+		       sizeof(*exclusion_paths), compare_exclusion);
+}
 
 enum path_state_kind {
 	PATH_STATE_ABSENT,
@@ -110,6 +231,7 @@ struct bootstrap_manifest {
 	uint64_t files;
 	uint64_t symlinks;
 	uint64_t bytes;
+	uint64_t excluded;
 };
 
 static void print_error(const char *operation, int error)
@@ -1001,14 +1123,11 @@ static void print_common_path_state(const struct inspected_path_state *state)
 	print_state_xattrs(&state->xattrs);
 }
 
-static void print_path_state(const char *operation,
-			     const struct inspected_path_state *state)
+static void print_state_object(const struct inspected_path_state *state)
 {
-	printf("{\"ok\":true,\"operation\":\"%s\",\"state\":{"
-	       "\"format\":\"pi-workflow-btrfs-path-state\",",
-	       operation);
+	printf("{\"format\":\"pi-workflow-btrfs-path-state\",");
 	if (state->kind == PATH_STATE_ABSENT) {
-		printf("\"kind\":\"absent\"}}\n");
+		printf("\"kind\":\"absent\"}");
 		return;
 	}
 	if (state->kind == PATH_STATE_FILE)
@@ -1044,7 +1163,15 @@ static void print_path_state(const char *operation,
 		       file_type, state->status.stx_rdev_major,
 		       state->status.stx_rdev_minor);
 	}
-	printf("}}\n");
+	putchar('}');
+}
+
+static void print_path_state(const char *operation,
+			     const struct inspected_path_state *state)
+{
+	printf("{\"ok\":true,\"operation\":\"%s\",\"state\":", operation);
+	print_state_object(state);
+	printf("}\n");
 }
 
 static int inspect_one_path(const struct statx *root_status,
@@ -1069,7 +1196,7 @@ static int inspect_one_path(const struct statx *root_status,
 	} else {
 		leaf_fd = open_semantic_path(SOURCE_FD, path, O_PATH);
 		if (leaf_fd < 0) {
-			if (errno == ENOENT) {
+			if (errno == ENOENT || errno == ENOTDIR) {
 				output->kind = PATH_STATE_ABSENT;
 				return 0;
 			}
@@ -1453,9 +1580,25 @@ static int read_bootstrap_names(int directory_fd, char ***output,
 {
 	*output = NULL;
 	*output_count = 0;
-	const int copied_fd = fcntl(directory_fd, F_DUPFD_CLOEXEC, 3);
+	/* A fresh open file description, never a dup: a dup shares the held
+	 * descriptor's directory position and, on Btrfs, the last directory
+	 * index fixed when that descriptor was opened. Entries created since
+	 * (a publisher's new top-level directory in C) would be silently
+	 * missing from the listing. */
+	const int copied_fd = openat(directory_fd, ".",
+		O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
 	if (copied_fd < 0)
 		return errno;
+	struct stat held, fresh;
+	if (fstat(directory_fd, &held) < 0 || fstat(copied_fd, &fresh) < 0) {
+		const int error = errno;
+		close(copied_fd);
+		return error;
+	}
+	if (held.st_dev != fresh.st_dev || held.st_ino != fresh.st_ino) {
+		close(copied_fd);
+		return ESTALE;
+	}
 	DIR *directory = fdopendir(copied_fd);
 	if (!directory) {
 		const int error = errno;
@@ -1509,7 +1652,8 @@ static int read_bootstrap_names(int directory_fd, char ***output,
 		free_bootstrap_names(names, count);
 		return result;
 	}
-	qsort(names, count, sizeof(*names), compare_bootstrap_names);
+	if (count)
+		qsort(names, count, sizeof(*names), compare_bootstrap_names);
 	*output = names;
 	*output_count = count;
 	return 0;
@@ -1828,11 +1972,25 @@ static int copy_bootstrap_file(
 	if (!result && target < 0)
 		result = errno;
 
+	/* Share extents when source and storage are one filesystem: no data is
+	 * written and the run quota is charged nothing for unchanged bytes. The
+	 * hash still reads the source, and verification rereads the target. */
 	struct sha256_context content_hash;
 	sha256_init(&content_hash);
 	uint8_t buffer[128 * 1024];
 	uint64_t copied = 0;
-	while (!result) {
+	bool cloned = false;
+	uint8_t digest[32];
+	if (!result && ioctl(target, FICLONE, source) == 0) {
+		cloned = true;
+		result = hash_bounded_file(source, expected->stx_size,
+					   MAX_STATE_FILE_BYTES, digest, NULL);
+		copied = expected->stx_size;
+	} else if (!result && errno != EXDEV && errno != EOPNOTSUPP &&
+		   errno != EINVAL) {
+		result = errno;
+	}
+	while (!result && !cloned) {
 		const ssize_t amount = read(source, buffer, sizeof(buffer));
 		if (amount < 0) {
 			if (errno == EINTR)
@@ -1869,10 +2027,10 @@ static int copy_bootstrap_file(
 	}
 	if (!result && copied != expected->stx_size)
 		result = ESTALE;
-	const mode_t admitted_mode = expected->stx_mode & 0777U;
-	if (!result && fchmod(target, admitted_mode) < 0)
+	const mode_t admitted_mode = bootstrap_mode(expected);
+	if (!result && storage_bootstrap && fchown(target, 1000, 1000) < 0)
 		result = errno;
-	if (!result && fsync(target) < 0)
+	if (!result && fchmod(target, admitted_mode) < 0)
 		result = errno;
 
 	struct statx source_after;
@@ -1886,14 +2044,13 @@ static int copy_bootstrap_file(
 	if (!result &&
 	    (!S_ISREG(target_status.st_mode) ||
 	     (target_status.st_mode & 07777U) != admitted_mode ||
-	     target_status.st_uid != geteuid() ||
-	     target_status.st_gid != getegid() ||
+	     target_status.st_uid != bootstrap_uid() ||
+	     target_status.st_gid != bootstrap_gid() ||
 	     target_status.st_nlink != 1 ||
 	     (uint64_t)target_status.st_size != copied))
 		result = ESTALE;
 
-	uint8_t digest[32];
-	if (!result)
+	if (!result && !cloned)
 		sha256_final(&content_hash, digest);
 	const int target_close_error =
 		target >= 0 && close(target) < 0 ? errno : 0;
@@ -1932,6 +2089,9 @@ static int copy_bootstrap_symlink(
 	target_bytes[length] = '\0';
 	if (symlinkat(
 	    (const char *)target_bytes, target_directory, name) < 0)
+		return errno;
+	if (storage_bootstrap &&
+	    fchownat(target_directory, name, 1000, 1000, AT_SYMLINK_NOFOLLOW) < 0)
 		return errno;
 
 	uint8_t digest[32];
@@ -1973,7 +2133,7 @@ static int copy_bootstrap_child_directory(
 	if (!result && target < 0)
 		result = errno;
 
-	const mode_t admitted_mode = expected->stx_mode & 0777U;
+	const mode_t admitted_mode = bootstrap_mode(expected);
 	if (!result)
 		result = bootstrap_manifest_entry(
 			manifest, 'd', semantic_path, admitted_mode, 0, NULL);
@@ -1981,9 +2141,9 @@ static int copy_bootstrap_child_directory(
 		result = copy_bootstrap_directory(
 			source, target, semantic_path, source_root,
 			depth + 1, manifest);
-	if (!result && fchmod(target, admitted_mode) < 0)
+	if (!result && storage_bootstrap && fchown(target, 1000, 1000) < 0)
 		result = errno;
-	if (!result && fsync(target) < 0)
+	if (!result && fchmod(target, admitted_mode) < 0)
 		result = errno;
 	struct statx source_after;
 	if (!result)
@@ -2032,6 +2192,10 @@ static int copy_bootstrap_directory(
 			semantic_path, name, child_path);
 		if (result)
 			break;
+		if (excluded(child_path)) {
+			manifest->excluded++;
+			continue;
+		}
 		const int path_fd = open_bootstrap_entry(
 			source_directory, name, O_PATH);
 		if (path_fd < 0) {
@@ -2046,7 +2210,9 @@ static int copy_bootstrap_directory(
 		if (!result && type != S_IFREG && type != S_IFDIR &&
 		    type != S_IFLNK)
 			result = EOPNOTSUPP;
-		if (!result && !admitted_bootstrap_mode(type, before.stx_mode))
+		if (!result && !(storage_bootstrap
+				 ? storage_readable(&before)
+				 : admitted_bootstrap_mode(type, before.stx_mode)))
 			result = EACCES;
 		if (!result && type == S_IFREG)
 			result = copy_bootstrap_file(
@@ -2089,7 +2255,7 @@ static int verify_bootstrap_inode_common(
 	mode_t expected_type)
 {
 	if ((state->stx_mode & S_IFMT) != expected_type ||
-	    state->stx_uid != geteuid() || state->stx_gid != getegid() ||
+	    state->stx_uid != bootstrap_uid() || state->stx_gid != bootstrap_gid() ||
 	    (state->stx_mode & 07000U) != 0)
 		return ESTALE;
 	const unsigned int flags = expected_type == S_IFLNK
@@ -2358,23 +2524,31 @@ static void print_bootstrap_result(
 	       "\"files\":\"%" PRIu64 "\","
 	       "\"symlinks\":\"%" PRIu64 "\","
 	       "\"bytes\":\"%" PRIu64 "\","
+	       "\"excluded\":\"%" PRIu64 "\","
 	       "\"manifestHash\":\"sha256:",
 	       manifest->entries,
 	       manifest->directories,
 	       manifest->files,
 	       manifest->symlinks,
-	       manifest->bytes);
+	       manifest->bytes,
+	       manifest->excluded);
 	print_sha256(manifest_digest);
 	printf("\"}}\n");
 }
 
 static int command_bootstrap(int argc, char **argv)
 {
-	if (argc != 3 || !valid_object_name(argv[2])) {
+	storage_bootstrap = strcmp(argv[1], "bootstrap-storage") == 0;
+	if ((!storage_bootstrap && argc != 3) ||
+	    (storage_bootstrap && ((argc != 5 && argc != 6) || geteuid() != 0 || !workflow_valid_run_id(argv[3]) ||
+	      (argc == 6 && strcmp(argv[5], "unlimited")))) ||
+	    !valid_object_name(argv[2])) {
 		print_error("bootstrap", EINVAL);
 		return 1;
 	}
-	int error = validate_bootstrap_parent();
+	int error = storage_bootstrap ? read_exclusions(argv[4]) : 0;
+	if (!error)
+		error = validate_bootstrap_parent();
 	if (error) {
 		print_error("bootstrap", error);
 		return 1;
@@ -2383,12 +2557,17 @@ static int command_bootstrap(int argc, char **argv)
 	struct statx source_before;
 	error = bootstrap_statx_fd(SOURCE_FD, &source_before);
 	if (error || !S_ISDIR(source_before.stx_mode) ||
-	    !admitted_bootstrap_mode(S_IFDIR, source_before.stx_mode)) {
+	    !(storage_bootstrap
+	      ? storage_readable(&source_before)
+	      : admitted_bootstrap_mode(S_IFDIR, source_before.stx_mode))) {
 		print_error("bootstrap", error ? error : EACCES);
 		return 1;
 	}
 	struct bootstrap_git_state git;
 	error = inspect_bootstrap_git(&source_before, &git);
+	if (!error && storage_bootstrap && git.kind != BOOTSTRAP_GIT_ABSENT &&
+	    !storage_readable(&git.status))
+		error = EACCES;
 	if (error) {
 		print_error("bootstrap", error);
 		return 1;
@@ -2404,6 +2583,18 @@ static int command_bootstrap(int argc, char **argv)
 	}
 	const mode_t old_mask = umask(077);
 	struct btrfs_ioctl_vol_args_v2 arguments = {0};
+	uint8_t inheritance_bytes[sizeof(struct btrfs_qgroup_inherit) + sizeof(uint64_t)] = {0};
+	if (storage_bootstrap && argc == 5) {
+		char uuid[37]; format_uuid(parent_filesystem, uuid);
+		uint64_t qgroup;
+		error = workflow_run_qgroup_id(argv[3], uuid, &qgroup);
+		if (error) { umask(old_mask); print_error("bootstrap", error); return 1; }
+		struct btrfs_qgroup_inherit *inheritance = (struct btrfs_qgroup_inherit *)inheritance_bytes;
+		inheritance->num_qgroups = 1; inheritance->qgroups[0] = qgroup;
+		arguments.flags = BTRFS_SUBVOL_QGROUP_INHERIT;
+		arguments.size = sizeof(inheritance_bytes);
+		arguments.qgroup_inherit = inheritance;
+	}
 	memcpy(arguments.name, argv[2], strlen(argv[2]) + 1);
 	if (ioctl(PARENT_FD, BTRFS_IOC_SUBVOL_CREATE_V2, &arguments) < 0)
 		error = errno;
@@ -2442,16 +2633,19 @@ static int command_bootstrap(int argc, char **argv)
 	if (!error)
 		error = bootstrap_manifest_entry(
 			&expected, 'd', "",
-			source_before.stx_mode & 0777U, 0, NULL);
+			bootstrap_mode(&source_before), 0, NULL);
 	if (!error)
 		error = copy_bootstrap_directory(
 			SOURCE_FD, target_fd, "", &source_before, 0,
 			&expected);
+	if (!error && storage_bootstrap && fchown(target_fd, 1000, 1000) < 0)
+		error = errno;
 	if (!error &&
-	    fchmod(target_fd, source_before.stx_mode & 0777U) < 0)
+	    fchmod(target_fd, bootstrap_mode(&source_before)) < 0)
 		error = errno;
-	if (!error && fsync(target_fd) < 0)
-		error = errno;
+	/* The new tree is still private and unadmitted. Commit all its data and
+	 * metadata once below, before sealing it, rather than fsyncing every
+	 * imported file and directory. No receipt precedes that commit. */
 
 	struct statx source_after;
 	if (!error)
@@ -2512,10 +2706,10 @@ static int command_bootstrap(int argc, char **argv)
 	if (!error &&
 	    (!same_bootstrap_tree(&target_root, &frozen_root) ||
 	     frozen_root.stx_subvol != frozen.subvolume.treeid ||
-	     frozen_root.stx_uid != geteuid() ||
-	     frozen_root.stx_gid != getegid() ||
+	     frozen_root.stx_uid != bootstrap_uid() ||
+	     frozen_root.stx_gid != bootstrap_gid() ||
 	     (frozen_root.stx_mode & 07777U) !=
-		     (source_before.stx_mode & 0777U)))
+		     bootstrap_mode(&source_before)))
 		error = ESTALE;
 	if (!error)
 		error = empty_bootstrap_xattrs(
@@ -2561,9 +2755,157 @@ static int command_bootstrap(int argc, char **argv)
 		print_error("bootstrap", error);
 		return 1;
 	}
+	observed.excluded = expected.excluded;
 	print_bootstrap_result(
 		&frozen, &source_before, &git, &observed,
 		observed_digest);
+	return 0;
+}
+
+struct tree_walk {
+	const struct statx *root;
+	uint64_t subvolume;
+	uint64_t entries;
+	uint64_t bytes;
+	uint64_t excluded;
+};
+
+static void print_json_path(const char *path)
+{
+	putchar('"');
+	for (const char *cursor = path; *cursor; cursor++) {
+		if (*cursor == '"' || *cursor == '\\')
+			putchar('\\');
+		putchar(*cursor);
+	}
+	putchar('"');
+}
+
+/* Pre-order, bytewise-sorted walk of one held immutable tree. Each entry goes
+ * through the same inspect_one_path as `state`, so every emitted line equals
+ * that verb's answer for the path. Excluded paths are neither inspected nor
+ * descended into. */
+static int walk_tree(int directory_fd, const char *prefix,
+		     unsigned int depth, struct tree_walk *walk)
+{
+	if (depth > MAX_BOOTSTRAP_DEPTH)
+		return ELOOP;
+	char **names;
+	size_t count;
+	int result = read_bootstrap_names(directory_fd, &names, &count);
+	if (result)
+		return result;
+	for (size_t index = 0; index < count && !result; index++) {
+		char path[MAX_STATE_PATH_BYTES + 1];
+		result = bootstrap_join_path(prefix, names[index], path);
+		if (result)
+			break;
+		if (excluded(path)) {
+			walk->excluded++;
+			continue;
+		}
+		if (++walk->entries > MAX_BOOTSTRAP_ENTRIES) {
+			result = E2BIG;
+			break;
+		}
+		struct inspected_path_state state;
+		result = inspect_one_path(walk->root, walk->subvolume, path,
+					  false, &state);
+		if (result)
+			break;
+		if (state.kind == PATH_STATE_ABSENT)
+			result = ESTALE;
+		if (!result && state.kind == PATH_STATE_FILE) {
+			const uint64_t size = state.status.stx_size;
+			if (size > MAX_BOOTSTRAP_AGGREGATE_BYTES - walk->bytes)
+				result = EFBIG;
+			else
+				walk->bytes += size;
+		}
+		if (!result) {
+			printf("{\"path\":");
+			print_json_path(path);
+			printf(",\"state\":");
+			print_state_object(&state);
+			printf("}\n");
+		}
+		if (!result && state.kind == PATH_STATE_DIRECTORY) {
+			const int child = open_bootstrap_entry(
+				directory_fd, names[index],
+				O_RDONLY | O_DIRECTORY);
+			if (child < 0) {
+				result = errno;
+			} else {
+				struct statx opened;
+				result = statx_fd(child, &opened);
+				if (!result && !same_statx_identity(
+					    &state.status, &opened))
+					result = ESTALE;
+				if (!result)
+					result = walk_tree(child, path,
+							   depth + 1, walk);
+				if (close(child) < 0 && !result)
+					result = errno;
+			}
+		}
+		free_inspected_path_state(&state);
+	}
+	free_bootstrap_names(names, count);
+	return result;
+}
+
+/* tree FS META SUBVOLUME PARENT RECEIVED 1 EXCLUSIONS: one line per entry,
+ * then one summary line carrying the root state, or one error line. The
+ * authority is checked before and after; nothing in between may change. */
+static int command_tree(int argc, char **argv)
+{
+	if (argc != 9) {
+		print_error("tree", EINVAL);
+		return 1;
+	}
+	struct inspected_subvolume before;
+	struct statx root_before;
+	int error = read_exclusions(argv[8]);
+	if (!error)
+		error = validate_expected_immutable_authority(argv, &before);
+	if (!error)
+		error = statx_fd(SOURCE_FD, &root_before);
+	if (!error && (!S_ISDIR(root_before.stx_mode) ||
+		       root_before.stx_subvol != before.subvolume.treeid))
+		error = ESTALE;
+	struct inspected_path_state root;
+	if (!error)
+		error = inspect_one_path(&root_before, before.subvolume.treeid,
+					 NULL, true, &root);
+	if (error) {
+		print_error("tree", error);
+		return 1;
+	}
+	struct tree_walk walk = {
+		.root = &root_before,
+		.subvolume = before.subvolume.treeid,
+	};
+	error = walk_tree(SOURCE_FD, "", 0, &walk);
+	struct inspected_subvolume after;
+	struct statx root_after;
+	if (!error)
+		error = validate_expected_immutable_authority(argv, &after);
+	if (!error)
+		error = statx_fd(SOURCE_FD, &root_after);
+	if (!error && (!same_subvolume_inspection(&before, &after) ||
+		       !same_statx_state(&root_before, &root_after)))
+		error = ESTALE;
+	if (error) {
+		free_inspected_path_state(&root);
+		print_error("tree", error);
+		return 1;
+	}
+	printf("{\"ok\":true,\"operation\":\"tree\",\"root\":");
+	print_state_object(&root);
+	printf(",\"entries\":\"%" PRIu64 "\",\"bytes\":\"%" PRIu64
+	       "\",\"excluded\":\"%" PRIu64 "\"}\n",
+	       walk.entries, walk.bytes, walk.excluded);
+	free_inspected_path_state(&root);
 	return 0;
 }
 
@@ -2592,6 +2934,20 @@ static int command_store(int argc, char **argv)
 	if (!parse_uuid(argv[2], expected_filesystem) ||
 	    !parse_uuid(argv[3], expected_metadata)) {
 		print_error(operation, EINVAL);
+		return 1;
+	}
+	/* Creation and the following child open must share a parent that an
+	 * ordinary caller cannot rename entries in. Filesystem identity alone
+	 * does not establish that custody. Check before the creating ioctl. */
+	struct stat parent_status;
+	if (fstat(SOURCE_FD, &parent_status) < 0) {
+		print_error(operation, errno);
+		return 1;
+	}
+	if (!S_ISDIR(parent_status.st_mode) ||
+	    parent_status.st_uid != 0 || parent_status.st_gid != 0 ||
+	    (parent_status.st_mode & 0022U) != 0) {
+		print_error(operation, EACCES);
 		return 1;
 	}
 	uint8_t filesystem_uuid[BTRFS_FSID_SIZE];
@@ -2631,7 +2987,7 @@ static int command_store(int argc, char **argv)
 	}
 	if (created &&
 	    (fchown(store_fd, 0, 0) < 0 ||
-	     fchmod(store_fd, 0711) < 0 ||
+	     fchmod(store_fd, 0700) < 0 ||
 	     fsync(store_fd) < 0 ||
 	     fsync(SOURCE_FD) < 0))
 		error = errno;
@@ -2652,7 +3008,7 @@ static int command_store(int argc, char **argv)
 	     store.subvolume_flags != 0 ||
 	     status.st_uid != 0 ||
 	     status.st_gid != 0 ||
-	     (status.st_mode & 07777U) != 0711))
+	     (status.st_mode & 07777U) != 0700))
 		error = ESTALE;
 	const int close_error = close(store_fd) < 0 ? errno : 0;
 	if (error || close_error) {
@@ -2966,6 +3322,43 @@ static int command_host_rename(int argc, char **argv)
 	return 0;
 }
 
+/* Root owner retirement only: exact held lineage, one-way read-only seal.
+ * A worker cannot use this operation to clear flags or select a path. */
+static int command_seal(int argc, char **argv)
+{
+	uint8_t expected[5][BTRFS_UUID_SIZE];
+	if (geteuid() || argc != 8 ||
+	    (strcmp(argv[7], "0") && strcmp(argv[7], "1"))) {
+		print_error("seal", EINVAL);
+		return 1;
+	}
+	for (int i = 0; i < 5; ++i)
+		if (!parse_uuid(argv[i + 2], expected[i])) {
+			print_error("seal", EINVAL);
+			return 1;
+		}
+	struct inspected_subvolume source;
+	int error = inspect_subvolume(SOURCE_FD, &source);
+	const uint8_t *actual[] = { source.filesystem_uuid, source.metadata_uuid,
+		source.subvolume.uuid, source.subvolume.parent_uuid,
+		source.subvolume.received_uuid };
+	for (int i = 0; !error && i < 5; ++i)
+		if (memcmp(actual[i], expected[i], BTRFS_UUID_SIZE)) error = ESTALE;
+	if (!error && !!(source.subvolume_flags & BTRFS_SUBVOL_RDONLY) !=
+	    (strcmp(argv[7], "1") == 0)) error = ESTALE;
+	if (!error) {
+		uint64_t flags = source.subvolume_flags | BTRFS_SUBVOL_RDONLY;
+		if (ioctl(SOURCE_FD, BTRFS_IOC_SUBVOL_SETFLAGS, &flags) < 0) error = errno;
+	}
+	if (!error) error = inspect_subvolume(SOURCE_FD, &source);
+	if (error) {
+		print_error("seal", error);
+		return 1;
+	}
+	print_inspection("seal", &source, -1);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 2 || fcntl(SOURCE_FD, F_GETFD) < 0) {
@@ -2974,6 +3367,8 @@ int main(int argc, char **argv)
 	}
 	if (strcmp(argv[1], "inspect") == 0 && argc == 2)
 		return command_inspect();
+	if (strcmp(argv[1], "seal") == 0)
+		return command_seal(argc, argv);
 	if (strcmp(argv[1], "store") == 0)
 		return command_store(argc, argv);
 	if (strcmp(argv[1], "path-identity") == 0 && argc == 2)
@@ -2981,7 +3376,9 @@ int main(int argc, char **argv)
 	if (strcmp(argv[1], "snapshot") == 0 &&
 	    fcntl(PARENT_FD, F_GETFD) >= 0)
 		return command_snapshot(argc, argv);
-	if (strcmp(argv[1], "bootstrap") == 0 &&
+	if (strcmp(argv[1], "tree") == 0)
+		return command_tree(argc, argv);
+	if ((strcmp(argv[1], "bootstrap") == 0 || strcmp(argv[1], "bootstrap-storage") == 0) &&
 	    fcntl(PARENT_FD, F_GETFD) >= 0)
 		return command_bootstrap(argc, argv);
 	if (strcmp(argv[1], "sync") == 0 && argc == 2)

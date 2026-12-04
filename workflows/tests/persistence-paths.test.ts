@@ -4,10 +4,7 @@ import { workflowRouteFile } from "../src/agents/routes.js";
 import {
   userWorkflowDir,
   workflowAgentDirForRunRoot,
-  workflowApplyLockRoot,
   workflowDraftRoot,
-  workflowProposalDatabasePath,
-  workflowProposalRoot,
   workflowRoot,
   workflowRunRoot,
   workflowScheduleInboxRoot,
@@ -26,17 +23,6 @@ describe("workflow persistence paths", () => {
     expect(workflowDraftRoot(agentDir)).toBe(path.join(root, "drafts"));
     expect(workflowScheduleRoot(agentDir)).toBe(path.join(root, "schedules"));
     expect(workflowScheduleInboxRoot(agentDir)).toBe(path.join(root, "inbox"));
-    expect(workflowApplyLockRoot(agentDir)).toBe(path.join(root, "locks"));
-    expect(workflowProposalRoot(agentDir)).toBe(path.join(root, "projects"));
-    expect(workflowProposalDatabasePath(
-      `project_${"a".repeat(32)}`,
-      agentDir,
-    )).toBe(path.join(
-      root,
-      "projects",
-      `project_${"a".repeat(32)}`,
-      "proposal.sqlite",
-    ));
   });
 
   it("recovers the agent directory only from the canonical run root", () => {

@@ -65,8 +65,8 @@ describe("workflow worklist contract", () => {
     });
   });
 
-  it("defines only the fresh worklist schema at format 12", () => {
-    expect(WORKFLOW_RUN_DATABASE_FORMAT_VERSION).toBe(12);
+  it("defines only the fresh worklist schema at format 19", () => {
+    expect(WORKFLOW_RUN_DATABASE_FORMAT_VERSION).toBe(19);
     const database = new DatabaseSync(":memory:");
     try {
       database.exec(WORKFLOW_RUN_DATABASE_SQL);

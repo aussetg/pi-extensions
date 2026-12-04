@@ -10,7 +10,6 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { WorkflowNamedClient } from "../runtime/named-workflow-types.js";
 import { stableJson } from "../utils/stable-json.js";
 import { truncateBytes } from "../utils/truncate.js";
-import { renderNamedWorkflowCall, renderNamedWorkflowResult } from "../ui/flow-tool-renderer.js";
 import type { JsonObject, JsonSchema, JsonValue } from "../types.js";
 
 export interface WorkflowNamedToolArguments {
@@ -24,6 +23,8 @@ export interface WorkflowToolPresentationOwner {
   releaseToolRun(runId: string): void;
 }
 
+const resultHooks = new WeakSet<ExtensionAPI>();
+
 /**
  * Build the session-local model tool schema after project trust and registries are known.
  */
@@ -35,7 +36,7 @@ export function workflowNamedToolParameters(options: {
     .sort((left, right) => left.id.localeCompare(right.id));
   const profileIds = [...new Set(options.measurementProfiles.map(profile => profile.id))].sort();
   const unambiguous = new Map<string, number>();
-  for (const definition of definitions) {
+  for (const definition of options.definitions) {
     unambiguous.set(definition.name, (unambiguous.get(definition.name) ?? 0) + 1);
   }
   const branches = definitions.map(definition => ({
@@ -79,32 +80,46 @@ export function registerWorkflowNamedTool(
   options: { definitions: readonly WorkflowDefinitionRef[]; measurementProfiles: readonly MeasurementProfileSnapshot[] },
   presentation?: WorkflowToolPresentationOwner,
 ): void {
-  pi.on("tool_result", event => {
-    if (event.toolName !== "workflow" || !isFailedWorkflowResult(event.details)) return;
-    return { isError: true };
-  });
+  if (!resultHooks.has(pi)) {
+    pi.on("tool_result", event => {
+      if (event.toolName !== "workflow" || !isFailedWorkflowResult(event.details)) return;
+      return { isError: true };
+    });
+    resultHooks.add(pi);
+  }
+  const advertised = new Map<string, { definitionHash: string; policyHash: string }>();
+  const visible = options.definitions.filter(definition => definition.exposure === "model");
+  for (const definition of visible) {
+    const binding = { definitionHash: definition.definitionHash, policyHash: definition.policy.hash };
+    advertised.set(definition.id, binding);
+    if (options.definitions.filter(candidate => candidate.name === definition.name).length === 1) {
+      advertised.set(definition.name, binding);
+    }
+  }
   pi.registerTool({
     name: "workflow",
     label: "Workflow",
     description: "Run one reviewed TypeScript workflow by name. Arguments are validated against the exact installed definition.",
-    promptSnippet: "Run a reviewed named workflow",
+    promptSnippet: "Run a reviewed workflow by name.",
     promptGuidelines: [
-      "Use workflow only with a listed reviewed name and that workflow's exact argument object.",
-      "Use mode=await unless background execution is explicitly requested.",
+      "Use workflow with a listed name and its exact argument schema.",
+      "Use workflow mode=\"await\" unless the user requests background execution.",
     ],
     parameters: workflowNamedToolParameters(options),
     executionMode: "sequential",
-    renderCall: (args, theme, context) => renderNamedWorkflowCall(args, theme, context),
-    renderResult: (result, options, theme, context) => renderNamedWorkflowResult(result as any, options, theme, context),
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const mode = params.mode ?? "await";
       let ownedRunId: string | undefined;
       try {
+        const binding = advertised.get(params.name);
+        if (!binding) throw new Error("Workflow name was not advertised in this tool definition; refresh the workflow tool");
         const result = await workflows.invoke({
           name: params.name,
           args: params.args,
           mode,
         }, "model", ctx, {
+          expectedDefinitionHash: binding.definitionHash,
+          expectedPolicyHash: binding.policyHash,
           onStarted: summary => {
             if (mode !== "await") return;
             ownedRunId = summary.runId;
@@ -131,10 +146,15 @@ export function registerWorkflowNamedTool(
         });
         const projection = await workflows.open(result.runId, ctx);
         const text = truncateBytes(
-          `${result.summary.workflowId} (${result.summary.shortRunId}) · ${result.status}\n${stableJson({
+          `${result.summary.workflowId} (${result.summary.shortRunId}) · ${result.status}${
+            projection.projectionIssues.length ? " · evidence invalid" : ""
+          }${
+            projection.attention.length ? " · attention required" : ""
+          }\n${stableJson({
             handoff: result.handoff,
             ...(result.result !== undefined ? { result: result.result } : {}),
             attention: projection.attention,
+            projectionIssues: projection.projectionIssues,
           })}`,
           48 * 1024,
           "\n[… workflow result truncated; inspect the run by id …]",
@@ -162,7 +182,9 @@ function isFailedWorkflowResult(details: unknown): boolean {
     projection
     && typeof projection === "object"
     && !Array.isArray(projection)
-    && (projection as { status?: unknown }).status === "failed",
+    && ((projection as { status?: unknown }).status === "failed"
+      || (Array.isArray((projection as { projectionIssues?: unknown }).projectionIssues)
+        && (projection as { projectionIssues: unknown[] }).projectionIssues.length > 0)),
   );
 }
 

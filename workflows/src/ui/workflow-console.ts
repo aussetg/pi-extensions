@@ -5,8 +5,8 @@ import type {
   WorkflowOperationProjection,
   WorkflowRunProjection,
 } from "../projection/types.js";
-import { COORDINATOR_TELEMETRY_LIMITS } from "../runtime/agent-progress-limits.js";
 import type { JsonObject, JsonValue } from "../types.js";
+import { renderConsoleRun } from "./workflow-console-run.js";
 import {
   clamp,
   padToWidth,
@@ -14,13 +14,9 @@ import {
   truncateToWidth,
   visibleWidth,
 } from "../utils/truncate.js";
-import {
-  renderWorkflowFacet,
-  type WorkflowFacetDensity,
-} from "./workflow-facet-renderer.js";
+import type { WorkflowFacetDensity } from "./workflow-facet-renderer.js";
 import {
   humanizeWorkflowName,
-  operationLabel as workflowOperationLabel,
   workflowDisplayName,
   workflowProjectionIssueHeadline,
 } from "./workflow-run-presentation.js";
@@ -63,6 +59,10 @@ export interface WorkflowConsoleRunSummary {
   status: WorkflowRunProjection["status"];
   summary: string;
   requiresAttention: boolean;
+  /** Runs on the private agent route: stop is its only control. */
+  privateExecution?: true;
+  /** What the run was asked: its first short input value. */
+  subject?: string;
   createdAt: string;
   startedAt?: string;
   updatedAt: string;
@@ -89,7 +89,7 @@ export interface WorkflowConsoleViewState {
 }
 
 export type WorkflowConsoleAction =
-  | { kind: "pause" | "resume" | "stop" | "replay"; runId: string }
+  | { kind: "pause" | "resume" | "stop" | "replay" | "insert"; runId: string }
   | { kind: "launch"; workflowId: string }
   | { kind: "review"; attentionId: string; runId?: string };
 
@@ -110,6 +110,10 @@ interface ConsoleState {
   narrowDetail: boolean;
   selected: Record<WorkflowConsoleSection, number>;
   detailOffset: number;
+  /** Run detail: the selected operation, the one opened, the timeline body. */
+  operation?: string;
+  opened?: string;
+  timeline: boolean;
 }
 
 type RunDetailState =
@@ -158,7 +162,11 @@ export class WorkflowConsoleComponent implements Component {
     narrowDetail: false,
     selected: { runs: 0, library: 0, attention: 0 },
     detailOffset: 0,
+    timeline: false,
   };
+  /** Line of each selectable operation in the last rendered run detail. */
+  private lastOperationRows = new Map<string, number>();
+  private detailRunId?: string;
   private cacheGeneration = 0;
   private cachedKey?: WorkflowConsoleRenderCacheKey;
   private cachedLines?: string[];
@@ -337,7 +345,8 @@ export class WorkflowConsoleComponent implements Component {
       return;
     }
     if (matchesKey(data, Key.left)) {
-      if (this.detailHasFocus()) this.backToList();
+      if (this.state.opened) this.closeOperation();
+      else if (this.detailHasFocus()) this.backToList();
       else this.cycleSection(-1);
       return;
     }
@@ -371,6 +380,18 @@ export class WorkflowConsoleComponent implements Component {
     }
     if (matchesKey(data, Key.enter)) {
       this.enter();
+      return;
+    }
+    if (matchesKey(data, "t") && this.state.section === "runs") {
+      this.state.timeline = !this.state.timeline;
+      this.state.opened = undefined;
+      this.state.detailOffset = 0;
+      this.changed();
+      return;
+    }
+    if (matchesKey(data, "i") && this.state.section === "runs") {
+      const run = this.selectedRun();
+      if (run?.status === "completed") this.onAction?.({ kind: "insert", runId: run.runId });
       return;
     }
     if (matchesKey(data, "l")) {
@@ -440,7 +461,9 @@ export class WorkflowConsoleComponent implements Component {
       ...(this.isWide(width)
         ? this.renderWideBody(width, bodyRows)
         : this.renderSingleBody(width, bodyRows)),
-      middleBorder(width, this.theme),
+      this.isWide(width)
+        ? splitBorder(width, this.theme, "┴")
+        : middleBorder(width, this.theme),
       frameLine(this.renderActionBar(width - 2), width, this.theme),
       bottomBorder(width, this.theme),
     ];
@@ -551,13 +574,16 @@ export class WorkflowConsoleComponent implements Component {
       const run = this.snapshot.runs[index]!;
       const title = runTitle(run);
       const duration = formatDuration(run.startedAt ?? run.createdAt, run.endedAt ?? this.snapshot.observedAt);
+      const subject = run.subject ? this.theme.fg("muted", ` · ${clean(run.subject, 160)}`) : "";
       lines = [
         columns(
-          `${marker} ${statusGlyph(run.status, this.theme)} ${this.theme.fg("text", title)}`,
+          `${marker} ${statusGlyph(run.status, this.theme)} ${this.theme.fg("text", title)}${subject}`,
           this.theme.fg("dim", duration),
           width,
         ),
-        truncateToWidth(`    ${this.theme.fg(attentionColor(run), runSummary(run))}`, width),
+        truncateToWidth(`    ${run.requiresAttention
+          ? this.theme.fg(attentionColor(run), runSummary(run))
+          : this.theme.fg("dim", `${run.status} · ${formatAge(run.endedAt ?? run.updatedAt, this.snapshot.observedAt)}`)}`, width),
       ];
     } else if (section === "library") {
       const definition = this.snapshot.definitions[index]!;
@@ -621,149 +647,27 @@ export class WorkflowConsoleComponent implements Component {
   }
 
   private renderRunDetail(run: WorkflowRunProjection, width: number): string[] {
-    const current = currentOperation(run);
-    const currentProgress = current
-      ? run.observability.effectProgress.find(progress =>
-          progress.operationId === current.operationId)
+    if (run.runId !== this.detailRunId) {
+      this.detailRunId = run.runId;
+      this.state.operation = undefined;
+      this.state.opened = undefined;
+    }
+    if (this.state.opened && !run.operations.some(operation => operation.operationId === this.state.opened)) {
+      this.state.opened = undefined;
+    }
+    const rendered = renderConsoleRun(run, {
+      body: this.state.opened ? { operationId: this.state.opened } : this.state.timeline ? "timeline" : "run",
+      width, observedAt: this.snapshot.observedAt, theme: this.theme,
+    });
+    this.lastOperationRows = rendered.rows;
+    const lines = rendered.lines;
+    const row = this.detailHasFocus() && !this.state.opened && this.state.operation
+      ? rendered.rows.get(this.state.operation)
       : undefined;
-    const observedUsage = aggregateUsage(run);
-    const observedResources = aggregateResources(run);
-    const facetLines = renderConsoleFacets(run, width, this.theme);
-    const projectionIssueLines = renderConsoleProjectionIssues(
-      run,
-      this.theme,
-    );
-    const lines = [
-      columns(
-        `${statusGlyph(run.status, this.theme)} ${this.theme.bold(this.theme.fg("text", runTitle(run)))}`,
-        this.theme.fg(statusColor(run.status), run.status.toUpperCase()),
-        width,
-      ),
-      this.theme.fg("muted", clean(run.description, 2_000)),
-      field("run", `${run.shortRunId} · ${originLabel(run)} · updated ${formatAge(run.updatedAt, this.snapshot.observedAt)}`, this.theme),
-      field(
-        "limits",
-        `concurrency ${run.safety.concurrency} · max ${run.safety.maximumAgentLaunches} agents · ${sumOperations(run)} admitted`,
-        this.theme,
-      ),
-      ...coordinatorHealthLines(run, this.snapshot.observedAt, this.theme),
-      ...(observedUsage ? [field("usage", usageSummary(observedUsage), this.theme)] : []),
-      ...(observedResources ? [field("resources", observedResources, this.theme)] : []),
-      ...(current ? [field(
-        "current",
-        `${operationLabel(current)}${
-          currentProgress ? ` · ${effectProgressSummary(currentProgress)}` : ""
-        }`,
-        this.theme,
-      )] : []),
-      ...(projectionIssueLines.length
-        ? [
-            "",
-            sectionHeading("Semantic integrity", this.theme),
-            ...projectionIssueLines,
-          ]
-        : []),
-      ...(facetLines.length
-        ? [
-            "",
-            sectionHeading("Semantics", this.theme),
-            ...facetLines,
-          ]
-        : []),
-      "",
-      sectionHeading("Execution", this.theme),
-      ...run.operations.map(operation => renderOperation(operation, this.snapshot.observedAt, width, this.theme)),
-      ...(run.operationOmittedCount
-        ? [this.theme.fg("dim", `  … ${run.operationOmittedCount} operations omitted`)]
-        : []),
-    ];
-
-    if (run.observability.effectProgress.length) {
-      lines.push("", sectionHeading("Live host effects", this.theme));
-      for (const progress of run.observability.effectProgress) {
-        const operation = run.operations.find(value =>
-          value.operationId === progress.operationId);
-        lines.push(columns(
-          `${statusGlyph("running", this.theme)} ${
-            this.theme.fg(
-              "text",
-              operation ? operationLabel(operation) : "Host effect",
-            )
-          }`,
-          this.theme.fg("dim", effectProgressSummary(progress)),
-          width,
-        ));
-        lines.push(field(
-          "updated",
-          formatAge(progress.updatedAt, this.snapshot.observedAt),
-          this.theme,
-        ));
-      }
-    }
-
-    const liveAgents = run.observability.attempts.filter(attempt =>
-      attempt.agent && ["running", "waiting"].includes(attempt.status));
-    if (liveAgents.length) {
-      lines.push("", sectionHeading("Live agents", this.theme));
-      for (const attempt of liveAgents) {
-        const agent = attempt.agent!;
-        const operation = run.operations.find(value =>
-          value.operationId === attempt.operationId);
-        lines.push(columns(
-          `${statusGlyph("running", this.theme)} ${this.theme.fg("text", operation ? operationLabel(operation) : "Agent")}`,
-          this.theme.fg("dim", agent.phase),
-          width,
-        ));
-        if (agent.model) lines.push(field(
-          "model",
-          `${agent.model} · turn ${agent.progress.modelTurn}`,
-          this.theme,
-        ));
-        if (agent.progress.currentTool) {
-          lines.push(field("tool", agent.progress.currentTool, this.theme));
-        }
-        if (agent.progress.message) {
-          const counter = agent.progress.current !== undefined
-            && agent.progress.total !== undefined
-            ? ` · ${agent.progress.current}/${agent.progress.total}`
-            : "";
-          lines.push(field("progress", `${agent.progress.message}${counter}`, this.theme));
-        }
-        lines.push(field(
-          "activity",
-          `${agent.progress.toolCount} tools · ${agent.progress.retries} retries · updated ${formatAge(agent.updatedAt, this.snapshot.observedAt)}`,
-          this.theme,
-        ));
-        lines.push(field("usage", usageSummary(agent.progress.usage), this.theme));
-        for (const activity of agent.recentActivity.slice(-4)) {
-          lines.push(`  ${this.theme.fg("dim", formatAge(activity.at, this.snapshot.observedAt))}  ${this.theme.fg("muted", clean(activity.summary, 512))}`);
-        }
-        if (agent.activityOmittedCount) {
-          lines.push(this.theme.fg("dim", `  … ${agent.activityOmittedCount} earlier activities omitted`));
-        }
-      }
-    }
-
-    if (run.attention.length) {
-      lines.push("", sectionHeading("Attention", this.theme));
-      const summaries = new Map<string, number>();
-      for (const attention of run.attention) {
-        const summary = clean(attention.summary, 1_024);
-        summaries.set(summary, (summaries.get(summary) ?? 0) + 1);
-      }
-      for (const [summary, count] of summaries) {
-        lines.push(
-          `${this.theme.fg("warning", "!")} ${
-            this.theme.fg("text", summary)
-          }${count > 1 ? this.theme.fg("dim", ` ×${count}`) : ""}`,
-        );
-      }
-    }
-    const failed = run.operations.find(operation => operation.failure);
-    if (failed?.failure) {
-      lines.push("", sectionHeading("Failure", this.theme));
-      lines.push(...failureLines(failed.failure, this.theme));
-    }
+    if (row !== undefined) lines[row] = this.theme.bg("selectedBg", padToWidth(lines[row]!, width));
+    // After the body, so operation rows keep their indices.
+    const issues = renderConsoleProjectionIssues(run, this.theme);
+    if (issues.length) lines.push("", sectionHeading("Semantic integrity", this.theme), ...issues);
     return lines.map(line => truncateToWidth(line, width));
   }
 
@@ -863,7 +767,17 @@ export class WorkflowConsoleComponent implements Component {
 
   private renderActionBar(width: number): string {
     const hints: string[] = [];
-    if (this.detailHasFocus()) {
+    if (this.detailHasFocus() && this.state.section === "runs") {
+      const run = this.selectedRun();
+      if (this.state.opened) hints.push("↑↓ scroll", "← back");
+      else {
+        hints.push("↑↓ step", "Enter open", this.state.timeline ? "t tree" : "t timeline");
+        if (run?.status === "completed") hints.push("i insert result");
+        if (run && !isTerminal(run.status)) hints.push("x stop");
+        hints.push("← back");
+      }
+      hints.push("Esc back");
+    } else if (this.detailHasFocus()) {
       if (this.state.section === "library") hints.push("l launch");
       if (this.state.section === "attention") {
         hints.push(this.selectedAttention()?.kind === "failure"
@@ -874,8 +788,8 @@ export class WorkflowConsoleComponent implements Component {
     } else {
       if (this.state.section === "runs") {
         const run = this.selectedRun();
-        if (run?.status === "running" || run?.status === "queued") hints.push("Space pause");
-        if (run?.status === "paused") hints.push("Space resume");
+        if (!run?.privateExecution && (run?.status === "running" || run?.status === "queued")) hints.push("Space pause");
+        if (!run?.privateExecution && run?.status === "paused") hints.push("Space resume");
         if (run?.status === "waiting" && this.attentionForRun(run.runId)) hints.push("a review");
         if (run && !isTerminal(run.status)) hints.push("x stop");
         if (run && isTerminal(run.status)) hints.push("r replay");
@@ -956,7 +870,29 @@ export class WorkflowConsoleComponent implements Component {
     }
   }
 
+  private closeOperation(): void {
+    this.state.opened = undefined;
+    this.state.detailOffset = 0;
+    this.changed();
+    this.revealOperation();
+  }
+
+  /** Keeps the selected operation's row on screen after a move. */
+  private revealOperation(): void {
+    const row = this.state.operation ? this.lastOperationRows.get(this.state.operation) : undefined;
+    if (row === undefined) return;
+    const page = this.lastDetailPageSize;
+    // A little context above, and room below for the row's detail lines.
+    if (row < this.state.detailOffset + 1) this.state.detailOffset = Math.max(0, row - 1);
+    else if (row >= this.state.detailOffset + page - 3) this.state.detailOffset = Math.max(0, row - page + 4);
+    this.changed();
+  }
+
   private backOrClose(): void {
+    if (this.state.opened) {
+      this.closeOperation();
+      return;
+    }
     if (this.detailHasFocus()) {
       this.backToList();
       return;
@@ -988,6 +924,14 @@ export class WorkflowConsoleComponent implements Component {
 
   private move(direction: -1 | 1): void {
     if (this.detailHasFocus()) {
+      const order = [...this.lastOperationRows.keys()];
+      if (this.state.section === "runs" && !this.state.opened && order.length) {
+        const index = this.state.operation ? order.indexOf(this.state.operation) : -1;
+        this.state.operation = order[clamp(index < 0 ? (direction > 0 ? 0 : order.length - 1) : index + direction, 0, order.length - 1)];
+        this.changed();
+        this.revealOperation();
+        return;
+      }
       this.scrollDetail(direction);
       return;
     }
@@ -1053,6 +997,14 @@ export class WorkflowConsoleComponent implements Component {
       this.changed();
       return;
     }
+    if (this.state.section === "runs") {
+      if (!this.state.opened && this.state.operation && this.lastOperationRows.has(this.state.operation)) {
+        this.state.opened = this.state.operation;
+        this.state.detailOffset = 0;
+        this.changed();
+      }
+      return;
+    }
     if (this.state.section === "library") {
       const definition = this.selectedDefinition();
       if (definition) this.onAction?.({ kind: "launch", workflowId: definition.workflowId });
@@ -1064,7 +1016,7 @@ export class WorkflowConsoleComponent implements Component {
 
   private emitPauseOrResume(): void {
     const run = this.selectedRun();
-    if (!run) return;
+    if (!run || run.privateExecution) return;
     if (run.status === "running" || run.status === "queued") {
       this.onAction?.({ kind: "pause", runId: run.runId });
     } else if (run.status === "paused") {
@@ -1143,44 +1095,6 @@ function sections(): WorkflowConsoleSection[] {
   return ["runs", "library", "attention"];
 }
 
-function renderConsoleFacets(
-  run: WorkflowRunProjection,
-  width: number,
-  theme: WorkflowConsoleTheme,
-): string[] {
-  const lines: string[] = [];
-  let remaining = CONSOLE_FACET_LINE_BUDGET
-    - (run.worklistFacetOmittedCount > 0 ? 1 : 0);
-  for (let index = 0; index < run.facets.length && remaining > 0; index++) {
-    const separator = lines.length > 0 ? 1 : 0;
-    if (separator && remaining > 1) {
-      lines.push("");
-      remaining--;
-    }
-    const facetsLeft = run.facets.length - index;
-    const share = Math.max(1, Math.floor(remaining / facetsLeft));
-    const rendered = renderWorkflowFacet(run.facets[index]!, {
-      width,
-      density: CONSOLE_FACET_DENSITY,
-      lineBudget: share,
-      theme,
-    });
-    lines.push(...rendered);
-    remaining -= rendered.length;
-  }
-  if (run.worklistFacetOmittedCount > 0) {
-    lines.push(theme.fg(
-      "dim",
-      `… ${run.worklistFacetOmittedCount} ${
-        run.worklistFacetOmittedCount === 1
-          ? "worklist"
-          : "worklists"
-      } omitted`,
-    ));
-  }
-  return lines;
-}
-
 function renderConsoleProjectionIssues(
   run: WorkflowRunProjection,
   theme: WorkflowConsoleTheme,
@@ -1250,26 +1164,6 @@ function sameConsoleRenderCacheKey(
     && left.theme === right.theme);
 }
 
-function effectProgressSummary(
-  progress: WorkflowRunProjection[
-    "observability"
-  ]["effectProgress"][number],
-): string {
-  const counter = progress.current !== undefined
-    && progress.total !== undefined
-    ? `${progress.current}/${progress.total}`
-    : progress.current !== undefined
-      ? String(progress.current)
-      : progress.total !== undefined
-        ? `total ${progress.total}`
-        : undefined;
-  return [
-    progress.message ? clean(progress.message, 512) : undefined,
-    counter,
-  ].filter((value): value is string => Boolean(value)).join(" · ")
-    || "working";
-}
-
 function sectionLabel(section: WorkflowConsoleSection): string {
   if (section === "runs") return "Runs";
   if (section === "library") return "Library";
@@ -1295,13 +1189,14 @@ function middleBorder(width: number, theme: WorkflowConsoleTheme): string {
   return theme.fg("borderMuted", `├${"─".repeat(Math.max(0, width - 2))}┤`);
 }
 
-function splitBorder(width: number, theme: WorkflowConsoleTheme): string {
+/** Where the list/detail divider starts (┬) or ends (┴). */
+function splitBorder(width: number, theme: WorkflowConsoleTheme, joint: "┬" | "┴" = "┬"): string {
   const inner = width - 2;
   const left = clamp(Math.floor(inner * 0.36), 34, 44);
   const right = inner - left - 1;
   return theme.fg(
     "borderMuted",
-    `├${"─".repeat(left)}┼${"─".repeat(right)}┤`,
+    `├${"─".repeat(left)}${joint}${"─".repeat(right)}┤`,
   );
 }
 
@@ -1377,142 +1272,6 @@ function runSummary(run: WorkflowConsoleRunSummary): string {
   return clean(run.summary, 512);
 }
 
-function coordinatorHealthLines(
-  run: WorkflowRunProjection,
-  observedAt: string,
-  theme: WorkflowConsoleTheme,
-): string[] {
-  const coordinator = run.observability.coordinator;
-  if (!coordinator) return [field("health", "unobserved", theme, "muted")];
-  if (coordinator.state === "active") {
-    const age = Math.max(0, Date.parse(observedAt) - Date.parse(coordinator.heartbeatAt));
-    return age <= COORDINATOR_TELEMETRY_LIMITS.staleMs
-      ? [field("health", `coordinator healthy · heartbeat ${formatAge(coordinator.heartbeatAt, observedAt)}`, theme, "success")]
-      : [field("health", `coordinator stale · last heartbeat ${formatAge(coordinator.heartbeatAt, observedAt)}`, theme, "warning")];
-  }
-  return [field(
-    "health",
-    coordinator.state === "settled" ? "coordinator settled" : "coordinator exited before settlement",
-    theme,
-    coordinator.state === "settled" ? "muted" : "error",
-  )];
-}
-
-function usageSummary(value: {
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
-  cacheWriteTokens: number;
-  providerRequests: number;
-  cost: number;
-}): string {
-  const tokens = value.inputTokens + value.outputTokens;
-  const tokenText = tokens >= 1_000 ? `${(tokens / 1_000).toFixed(1)}k tok` : `${tokens} tok`;
-  const cost = value.cost > 0 ? ` · $${value.cost.toFixed(4).replace(/0+$/u, "").replace(/\.$/u, "")}` : "";
-  return `${tokenText} · ${value.providerRequests} requests${cost}`;
-}
-
-function aggregateUsage(run: WorkflowRunProjection): {
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
-  cacheWriteTokens: number;
-  providerRequests: number;
-  cost: number;
-} | undefined {
-  const total = {
-    inputTokens: 0,
-    outputTokens: 0,
-    cacheReadTokens: 0,
-    cacheWriteTokens: 0,
-    providerRequests: 0,
-    cost: 0,
-  };
-  for (const attempt of run.observability.attempts) {
-    const source = attempt.agent && ["running", "waiting"].includes(attempt.status)
-      ? attempt.agent.progress.usage as unknown as Record<string, unknown>
-      : attempt.usage;
-    for (const field of [
-      "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens",
-      "providerRequests", "cost",
-    ] as const) {
-      const value = source[field];
-      if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
-        total[field] += value;
-      }
-    }
-  }
-  return total.inputTokens || total.outputTokens || total.providerRequests || total.cost
-    ? total
-    : undefined;
-}
-
-function aggregateResources(run: WorkflowRunProjection): string | undefined {
-  let cpuUsec = 0;
-  let ioBytes = 0;
-  let memoryPeak = 0;
-  for (const attempt of run.observability.attempts) {
-    const resources = attempt.resources;
-    if (!resources) continue;
-    cpuUsec += numeric(resources.cpuUsec);
-    ioBytes += numeric(resources.ioReadBytes) + numeric(resources.ioWriteBytes);
-    memoryPeak = Math.max(memoryPeak, numeric(resources.memoryPeakBytes));
-  }
-  const parts = [
-    ...(cpuUsec ? [`cpu ${formatDurationMs(cpuUsec / 1_000)}`] : []),
-    ...(memoryPeak ? [`peak ${formatBytes(memoryPeak)}`] : []),
-    ...(ioBytes ? [`io ${formatBytes(ioBytes)}`] : []),
-  ];
-  return parts.length ? parts.join(" · ") : undefined;
-}
-
-function numeric(value: JsonValue | undefined): number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0
-    ? value
-    : 0;
-}
-
-function formatDurationMs(value: number): string {
-  if (value < 1_000) return `${Math.round(value)}ms`;
-  return `${(value / 1_000).toFixed(1).replace(/\.0$/u, "")}s`;
-}
-
-function formatBytes(value: number): string {
-  if (value < 1_024) return `${Math.round(value)} B`;
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1).replace(/\.0$/u, "")} KiB`;
-  return `${(value / (1024 * 1024)).toFixed(1).replace(/\.0$/u, "")} MiB`;
-}
-
-function currentOperation(run: WorkflowRunProjection): WorkflowOperationProjection | undefined {
-  return [...run.operations].reverse().find(operation =>
-    operation.status === "running" || operation.status === "waiting")
-    ?? run.operations.at(-1);
-}
-
-function operationLabel(operation: WorkflowOperationProjection): string {
-  const label = workflowOperationLabel(operation);
-  return clean(
-    operation.laneKey ? `${operation.laneKey} · ${label}` : label,
-    512,
-  );
-}
-
-function renderOperation(
-  operation: WorkflowOperationProjection,
-  observedAt: string,
-  width: number,
-  theme: WorkflowConsoleTheme,
-): string {
-  const indent = "  ".repeat(Math.min(4, operation.depth + 1));
-  const replay = operation.replay ? `${theme.fg("accent", "↻")} ` : "";
-  const left = `${indent}${statusGlyph(operation.status, theme)} ${replay}${theme.fg("text", operationLabel(operation))}`;
-  const right = theme.fg(
-    "dim",
-    formatDuration(operation.createdAt, operation.endedAt ?? observedAt),
-  );
-  return columns(left, right, width);
-}
-
 function statusGlyph(
   status: WorkflowRunProjection["status"] | WorkflowOperationProjection["status"],
   theme: WorkflowConsoleTheme,
@@ -1549,20 +1308,6 @@ function attentionColor(
   if (run.status === "failed") return "error";
   if (run.requiresAttention) return "warning";
   return "muted";
-}
-
-function originLabel(run: WorkflowRunProjection): string {
-  if (run.origin.kind === "schedule") {
-    return `schedule ${run.origin.scheduleId.slice("schedule_".length, "schedule_".length + 8)}`;
-  }
-  return `${run.origin.authority} · ${run.origin.mode}`;
-}
-
-function sumOperations(run: WorkflowRunProjection): number {
-  return Object.values(run.operationCounts).reduce(
-    (total, value) => total + (value ?? 0),
-    0,
-  );
 }
 
 function authoritySummary(definition: WorkflowDefinitionReviewProjection): string {
@@ -1609,33 +1354,6 @@ function schemaLines(
 function plainObject(value: JsonValue | undefined): JsonObject | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   return value;
-}
-
-function failureLines(
-  failure: JsonObject,
-  theme: WorkflowConsoleTheme,
-): string[] {
-  const summary = textValue(failure.summary)
-    ?? textValue(failure.message)
-    ?? "Workflow effect failed";
-  const category = [textValue(failure.category), textValue(failure.code)]
-    .filter((value): value is string => value !== undefined)
-    .join(" · ");
-  const effect = [textValue(failure.effectKind), textValue(failure.name)]
-    .filter((value): value is string => value !== undefined)
-    .join(" · ");
-  return [
-    theme.fg("error", clean(summary, 2_000)),
-    ...(category ? [field("code", category, theme, "error")] : []),
-    ...(effect ? [field("effect", effect, theme)] : []),
-    ...(typeof failure.retryable === "boolean"
-      ? [field("retryable", failure.retryable ? "yes" : "no", theme)]
-      : []),
-  ];
-}
-
-function textValue(value: JsonValue | undefined): string | undefined {
-  return typeof value === "string" ? value : undefined;
 }
 
 function field(

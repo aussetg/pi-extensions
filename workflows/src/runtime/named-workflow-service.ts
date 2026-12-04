@@ -2,10 +2,6 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sdkAgentWorkerDescriptor } from "../agents/sdk-descriptor.js";
-import {
-  makeAgentResourceCapsuleTreeWritable,
-  snapshotAgentResourceModel,
-} from "../agents/resource-capsule.js";
 import { sandboxedCommandExecutorDescriptor } from "../commands/executor-descriptor.js";
 import { HostMeasurementEnvironmentProvider, type MeasurementEnvironmentDescriptor } from "../measurements/environment.js";
 import { WorkflowRunCatalog, workflowShortRunIds, type WorkflowRunCatalogEntry } from "../persistence/run-catalog.js";
@@ -17,14 +13,19 @@ import {
 import { readWorkflowInspectorPage } from "../projection/inspector-pages.js";
 import {
   boundedWorkflowProjectionText,
+  projectWorkflowDefinitionReview,
   readWorkflowRunProjection,
 } from "../projection/run-projection.js";
 import type { WorkflowInspectorPageKind, WorkflowRunProjection } from "../projection/types.js";
 import { projectRoot } from "../persistence/paths.js";
 import { getAgentDir } from "../persistence/paths.js";
-import { WorkflowRegistry } from "../registry/structured-workflows.js";
+import { readWorkflowRunProjectRoot } from "../persistence/run-project-root.js";
+import { WorkflowRegistry, type WorkflowDefinitionRef } from "../registry/structured-workflows.js";
 import type { JsonObject, JsonValue } from "../types.js";
 import { stableJson } from "../utils/stable-json.js";
+import { stableHash } from "../utils/hashes.js";
+// Keep SDK-dependent preparation in the static graph for Pi's virtual loader.
+import { prepareWorkflowLaunchTemplate, type WorkflowLaunchTemplate } from "./workflow-launch-template.js";
 import { sanitizeRenderedLine } from "../utils/truncate.js";
 import {
   WorkflowCoordinatorAlreadyRunningError,
@@ -39,12 +40,10 @@ import type {
   WorkflowRunSummary,
 } from "./named-workflow-types.js";
 import { WorkflowControlClient } from "./workflow-control-client.js";
-import {
-  resolveWorkflowReplayBoundary,
-} from "./replay-boundary.js";
 import type {
   WorkflowReplayBinding,
 } from "./workflow-run-materializer.js";
+import { workflowUsesPrivilegedWorkspace } from "../proposals/workflow-authority.js";
 
 const SETTLED = new Set(["waiting", "paused", "completed", "failed", "stopped"]);
 const TERMINAL = new Set(["completed", "failed", "stopped"]);
@@ -55,6 +54,7 @@ interface WorkflowLaunchBinding {
   mode: "await" | "async";
   sessionId: string;
   projectRoot: string;
+  branchAnchor?: string;
 }
 
 export class WorkflowNamedService implements WorkflowNamedClient {
@@ -69,7 +69,8 @@ export class WorkflowNamedService implements WorkflowNamedClient {
   private readonly ambientListeners = new Set<(run: WorkflowAmbientRun) => void>();
   private readonly ambientProjectionLoads = new Set<string>();
   private readonly watchers = new Map<string, NodeJS.Timeout>();
-  private readonly notified = new Set<string>();
+  private readonly pendingNotifications = new Map<string, number>();
+  private readonly definitionListeners = new Set<(ctx: ExtensionContext) => Promise<void>>();
 
   constructor(private readonly pi: ExtensionAPI, options: {
     registry?: WorkflowRegistry;
@@ -89,7 +90,7 @@ export class WorkflowNamedService implements WorkflowNamedClient {
     )) this.clearWatchers();
     this.context = ctx;
   }
-  detachContext(): void { for (const timer of this.watchers.values()) clearTimeout(timer); this.watchers.clear(); this.context = undefined; }
+  detachContext(): void { this.clearWatchers(); this.pendingNotifications.clear(); this.context = undefined; }
   subscribeAmbientRun(listener: (run: WorkflowAmbientRun) => void): () => void {
     this.ambientListeners.add(listener);
     return () => this.ambientListeners.delete(listener);
@@ -97,6 +98,27 @@ export class WorkflowNamedService implements WorkflowNamedClient {
 
   async refreshDefinitions(ctx: ExtensionContext): Promise<void> {
     await this.registry.refresh(ctx.cwd, { includeProject: ctx.isProjectTrusted() });
+    for (const listener of this.definitionListeners) await listener(ctx);
+  }
+
+  subscribeDefinitions(listener: (ctx: ExtensionContext) => Promise<void>): () => void {
+    this.definitionListeners.add(listener);
+    return () => this.definitionListeners.delete(listener);
+  }
+
+  async reviewLaunch(
+    input: { name: string; args: JsonObject; expectedDefinitionHash: string },
+    ctx: ExtensionContext,
+  ) {
+    this.assertPrimary(ctx);
+    await this.refreshDefinitions(ctx);
+    const ref = this.registry.resolve(input.name);
+    assertExpectedDefinition(ref, input.expectedDefinitionHash);
+    const template = await this.prepareLaunch(ref, input.args, "user", ctx);
+    return {
+      reviewHash: stableHash(template),
+      definition: projectWorkflowDefinitionReview(ref, template.invocation),
+    };
   }
 
   async invoke(
@@ -104,6 +126,9 @@ export class WorkflowNamedService implements WorkflowNamedClient {
     authority: "model" | "user" | "rpc",
     ctx: ExtensionContext,
     options: {
+      expectedDefinitionHash?: string;
+      expectedPolicyHash?: string;
+      expectedLaunchHash?: string;
       onStarted?: (summary: WorkflowRunSummary) => void | Promise<void>;
       onUpdate?: (summary: WorkflowRunSummary) => void | Promise<void>;
     } = {},
@@ -112,14 +137,25 @@ export class WorkflowNamedService implements WorkflowNamedClient {
     validateMode(input.mode, ctx.mode);
     await this.refreshDefinitions(ctx);
     const ref = this.registry.resolve(input.name);
+    if (authority === "model" && !options.expectedDefinitionHash) {
+      throw new Error("Model workflow invocation requires its advertised definition identity");
+    }
+    assertExpectedDefinition(ref, options.expectedDefinitionHash, options.expectedPolicyHash);
+    if (authority === "model" && ref.exposure !== "model") {
+      throw new Error(`Workflow ${ref.id} is human-only under registry policy ${ref.policy.hash}`);
+    }
+    if (ref.namespace === "project" && !ctx.isProjectTrusted()) {
+      throw new Error(`Project workflow ${ref.id} requires project trust`);
+    }
     const launched = await this.launch(
-      ref.id,
+      ref,
       input.args,
       authority,
       input.mode,
       ctx,
       undefined,
       options.onStarted,
+      options.expectedLaunchHash,
     );
     if (input.mode === "async") {
       this.watch(launched, launched.binding);
@@ -140,45 +176,16 @@ export class WorkflowNamedService implements WorkflowNamedClient {
     validateMode(input.mode, ctx.mode);
     const source = await this.catalog.resolve(input.sourceRunRef);
     if (!source.run) throw new Error(source.error ?? "Replay source is unavailable");
-    if (!input.fresh && source.run.status !== "completed") {
-      throw new Error(
-        "Checkpoint replay requires a completed source run",
-      );
-    }
     const sourceSnapshot = await readWorkflowInvocationSnapshot(source.paths.root);
     await assertReplayProject(source.paths.database, ctx.cwd);
-    const replay: WorkflowReplayBinding = input.fresh
-      ? {
-          sourceRunId: source.runId,
-          sourceRunDir: source.paths.root,
-          fresh: true,
-        }
-      : (() => {
-          const reader = WorkflowRunDatabaseReader.open(source.paths.database);
-          try {
-            const boundary = reader.readSnapshot(snapshotReader => {
-              snapshotReader.validateIntegrity();
-              return resolveWorkflowReplayBoundary(
-                snapshotReader,
-                input.checkpointId,
-              );
-            });
-            return {
-              sourceRunId: source.runId,
-              sourceRunDir: source.paths.root,
-              fresh: false,
-              checkpointId: input.checkpointId,
-              checkpointHash: boundary.checkpointHash,
-              boundaryHash: boundary.boundaryHash,
-            };
-          } finally {
-            reader.close();
-          }
-        })();
+    const replay: WorkflowReplayBinding = {
+      sourceRunId: source.runId,
+      sourceRunDir: source.paths.root,
+    };
     await this.refreshDefinitions(ctx);
     const ref = this.registry.resolve(sourceSnapshot.workflowId);
     const launched = await this.launch(
-      ref.id,
+      ref,
       input.args ?? sourceSnapshot.input,
       authority,
       input.mode,
@@ -195,7 +202,9 @@ export class WorkflowNamedService implements WorkflowNamedClient {
   async list(_ctx: ExtensionContext): Promise<WorkflowRunSummary[]> {
     const entries = await this.catalog.list();
     const short = workflowShortRunIds(entries.map(entry => entry.runId));
-    return entries.map(entry => entry.run ? summary(entry.run, short.get(entry.runId)) : corruptSummary(entry, short.get(entry.runId)));
+    return entries.map(entry => entry.run
+      ? summary(entry.run, short.get(entry.runId))
+      : corruptSummary(entry, short.get(entry.runId)));
   }
 
   async open(runRef: string, _ctx: ExtensionContext): Promise<WorkflowRunProjection> {
@@ -204,12 +213,44 @@ export class WorkflowNamedService implements WorkflowNamedClient {
       readWorkflowInvocationSnapshot(entry.paths.root), this.shortId(entry.runId),
     ]);
     const reader = WorkflowRunDatabaseReader.open(entry.paths.database);
-    try { return readWorkflowRunProjection(reader, snapshot, { shortRunId: short }); }
+    try {
+      const projection = readWorkflowRunProjection(reader, snapshot, { shortRunId: short });
+      const original = reader.readRun();
+      if (!workflowUsesPrivilegedWorkspace(original.capabilities)) return projection;
+      const { run, report, live } = await this.catalog.privateRuns.presented(original);
+      // The live projection replaces the queued image; status, attention and
+      // timestamps stay with the published records.
+      const base: WorkflowRunProjection = live
+        ? { ...live, shortRunId: projection.shortRunId, resources: [], artifacts: [] }
+        : projection;
+      return {
+        ...base,
+        status: run.status, revision: Math.max(run.revision, base.revision), updatedAt: run.updatedAt,
+        ...(run.startedAt ? { startedAt: run.startedAt } : {}),
+        ...(run.endedAt ? { endedAt: run.endedAt } : {}),
+        attention: run.reason ? [{
+          code: typeof run.reason.code === "string" ? run.reason.code : "private-execution",
+          summary: boundedWorkflowProjectionText(
+            typeof run.reason.summary === "string" ? run.reason.summary
+              : typeof run.reason.message === "string" ? run.reason.message : "Private execution requires attention", 2_048),
+        }] : [],
+        ...(report && !live ? { operationCounts: report.operationCounts } : {}),
+        privateExecution: {
+          disposition: "semantic-result-not-workspace-acceptance" as const,
+          details: live ? "published" as const : "retained-privately" as const,
+          ...(run.result !== undefined ? { resultPreview: boundedWorkflowProjectionText(stableJson(run.result), 16_384) } : {}),
+          ...(report ? { report } : {}),
+        },
+      };
+    }
     finally { reader.close(); }
   }
 
   async inspectPage(runRef: string, kind: WorkflowInspectorPageKind, options: { cursor?: string; limit?: number }, _ctx: ExtensionContext) {
     const entry = await this.catalog.resolve(runRef);
+    if (entry.run && workflowUsesPrivilegedWorkspace(entry.run.capabilities)) {
+      throw new Error("Private run pages are retained privately; /flow inspect shows the published result and per-agent report");
+    }
     const reader = WorkflowRunDatabaseReader.open(entry.paths.database);
     try { return readWorkflowInspectorPage(reader, kind, options); } finally { reader.close(); }
   }
@@ -217,100 +258,82 @@ export class WorkflowNamedService implements WorkflowNamedClient {
   pause(runRef: string, ctx: ExtensionContext) { this.assertPrimary(ctx); return this.controls.pause(runRef, ctx); }
   resume(runRef: string, ctx: ExtensionContext) { this.assertPrimary(ctx); return this.controls.resume(runRef, ctx); }
   stop(runRef: string, ctx: ExtensionContext) { this.assertPrimary(ctx); return this.controls.stop(runRef, ctx); }
+  reconcile(runRef: string, ctx: ExtensionContext) { this.assertPrimary(ctx); return this.controls.reconcile(runRef, ctx); }
   stopEffect(runRef: string, operationRef: string, ctx: ExtensionContext) { this.assertPrimary(ctx); return this.controls.stopEffect(runRef, operationRef, ctx); }
   humanChallenge(runRef: string, kind: "ask", ctx: ExtensionContext) { this.assertPrimary(ctx); return this.controls.humanChallenge(runRef, kind, ctx); }
   respond(runRef: string, interactionId: string | undefined, challenge: string, value: JsonValue, ctx: ExtensionContext) {
     this.assertPrimary(ctx); return this.controls.respond(runRef, interactionId, challenge, value, ctx);
   }
-  deletionChallenge(runRef: string, ctx: ExtensionContext) { this.assertPrimary(ctx); return this.controls.deletionChallenge(runRef, ctx); }
-  deleteRun(runRef: string, challenge: string, ctx: ExtensionContext) { this.assertPrimary(ctx); return this.controls.deleteRun(runRef, challenge, ctx); }
 
   async restoreAsyncNotifications(ctx: ExtensionContext): Promise<void> {
     this.bindContext(ctx);
     const owner = sessionId(ctx);
     if (!owner) return;
-    for (const entry of ctx.sessionManager.getEntries()) {
-      if (
-        entry.type !== "custom_message"
-        || entry.customType !== "workflow-completion"
-      ) continue;
-      const data = plainRecord(entry.details);
-      if (typeof data?.runId === "string") this.notified.add(data.runId);
-    }
     const currentProject = await fs.promises.realpath(projectRoot(ctx.cwd));
     for (const entry of (await this.catalog.list()).slice(0, 256)) {
-      if (!entry.run || this.notified.has(entry.runId)) continue;
+      if (this.context !== ctx) return;
+      if (!entry.run || this.hasCompletionReceipt(entry.runId)) continue;
       let binding: WorkflowLaunchBinding | undefined;
       try { binding = readLaunchBinding(entry); } catch { continue; }
       const boundProject = binding
         ? await fs.promises.realpath(binding.projectRoot).catch(() => "")
         : "";
       if (!binding || binding.sessionId !== owner
-        || boundProject !== currentProject) continue;
+        || boundProject !== currentProject || !this.matchesBinding(binding)) continue;
       try { await assertReplayProject(entry.paths.database, ctx.cwd); } catch { continue; }
-      const value = { entry, run: entry.run, binding };
-      if (!TERMINAL.has(entry.run.status)) {
-        this.publishAmbientRun(entry.run, binding);
+      const run = entry.run;
+      const value = { entry, run, binding };
+      if (!TERMINAL.has(run.status)) {
+        this.publishAmbientRun(run, binding);
         this.watch(value, binding);
       }
-      else if (binding.mode === "async") {
+      else {
         const projection = await this.open(entry.runId, ctx)
           .catch(() => undefined);
-        this.notify(
-          entry.run,
-          await this.shortId(entry.runId),
-          projection,
-        );
+        if (!this.matchesBinding(binding)) continue;
+        const short = await this.shortId(entry.runId);
+        if (!this.matchesBinding(binding)) continue;
+        this.notify(run, short, projection);
+        if (!this.hasCompletionReceipt(entry.runId)) this.watch(value, binding);
       }
     }
   }
 
   private async launch(
-    workflowId: string,
+    ref: WorkflowDefinitionRef,
     args: JsonObject,
     authority: "model" | "user" | "rpc",
     mode: "await" | "async",
     ctx: ExtensionContext,
     replay?: WorkflowReplayBinding,
     onStarted?: (summary: WorkflowRunSummary) => void | Promise<void>,
+    expectedLaunchHash?: string,
   ): Promise<{
     entry: WorkflowRunCatalogEntry;
     run: WorkflowRunRecord;
     binding: WorkflowLaunchBinding;
   }> {
-    const [{ prepareWorkflowLaunchTemplate }, {
+    const {
       DEFAULT_WORKFLOW_SAFETY_CONFIGURATION,
       materializeWorkflowRun,
-    }] = await Promise.all([
-      import("./workflow-launch-template.js"),
-      import("./workflow-run-materializer.js"),
-    ]);
-    const ref = this.registry.resolve(workflowId);
-    const availableModelObjects = ctx.modelRegistry.getAvailable();
-    const availableModels = availableModelObjects.map(model =>
-      `${model.provider}/${model.id}`);
-    const availableModelSnapshots = Object.fromEntries(
-      availableModelObjects.map(model => [
-        `${model.provider}/${model.id}`,
-        snapshotAgentResourceModel(model),
-      ]),
-    );
-    const defaultModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : availableModels[0];
-    const template = await prepareWorkflowLaunchTemplate({
-      definition: ref,
-      input: args,
-      authority,
-      cwd: ctx.cwd,
-      projectTrusted: ctx.isProjectTrusted(),
-      availableModels,
-      availableModelSnapshots,
-      agentDir: getAgentDir(),
-      ...(defaultModel ? { defaultModel } : {}),
-      thinking: this.pi.getThinkingLevel(),
-      agentExecutor: this.agentExecutorDescriptor,
-      commandExecutor: this.commandExecutorDescriptor,
-      measurementEnvironment: this.measurementEnvironmentDescriptor,
-    });
+    } = await import("./workflow-run-materializer.js");
+    const sessionFile = ctx.sessionManager.getSessionFile();
+    if (!sessionFile || !fs.existsSync(sessionFile) || !fs.lstatSync(sessionFile).isFile()) {
+      throw new Error("Workflow launch requires a saved conversation branch; send a message first");
+    }
+    this.pi.appendEntry("workflow-launch", { workflowId: ref.id });
+    const branchAnchor = ctx.sessionManager.getLeafId();
+    if (!branchAnchor) throw new Error("Workflow launch requires a persistent branch anchor");
+    const template = await this.prepareLaunch(ref, args, authority, ctx);
+    if (this.context !== ctx || !ctx.sessionManager.getBranch().some(entry => entry.id === branchAnchor)) {
+      throw new Error("Workflow launch branch changed during preparation");
+    }
+    if (expectedLaunchHash && stableHash(template) !== expectedLaunchHash) {
+      throw new Error("Workflow launch review is stale; review the definition and resources again");
+    }
+    if (template.invocation.launch.projectTrusted !== ctx.isProjectTrusted()) {
+      throw new Error("Project trust changed during workflow preparation");
+    }
     const materialized = await materializeWorkflowRun({
       catalog: this.catalog,
       template,
@@ -320,11 +343,11 @@ export class WorkflowNamedService implements WorkflowNamedClient {
         authority,
         mode,
         sessionId: sessionId(ctx)!,
+        branchAnchor,
       },
       safety: DEFAULT_WORKFLOW_SAFETY_CONFIGURATION,
       ...(replay ? { replay } : {}),
     });
-    let coordinatorStarted = false;
     try {
       const binding = materialized.run.origin;
       if (binding.kind !== "interactive") {
@@ -334,10 +357,9 @@ export class WorkflowNamedService implements WorkflowNamedClient {
       catch (error) {
         if (!(error instanceof WorkflowCoordinatorAlreadyRunningError)) throw error;
       }
-      coordinatorStarted = true;
       const reader = WorkflowRunDatabaseReader.open(materialized.paths.database);
       try {
-        const run = reader.readRun();
+        const run = await this.catalog.present(reader.readRun());
         const entry = { ...materialized, run };
         await presentBestEffort(
           onStarted,
@@ -349,16 +371,12 @@ export class WorkflowNamedService implements WorkflowNamedClient {
         reader.close();
       }
     } catch (error) {
-      if (!coordinatorStarted) {
-        await makeAgentResourceCapsuleTreeWritable(
-          path.join(materialized.paths.root, "resources"),
-        ).catch(() => undefined);
-        await fs.promises.rm(materialized.paths.root, {
-          recursive: true,
-          force: true,
-        }).catch(() => undefined);
-      }
-      throw error;
+      // Materialization has published durable run authority. A failed launch
+      // acknowledgment does not prove that admission or execution never began.
+      throw new Error(
+        `Workflow launch failed; retained ${materialized.paths.root} for reconciliation`,
+        { cause: error },
+      );
     }
   }
 
@@ -371,8 +389,7 @@ export class WorkflowNamedService implements WorkflowNamedClient {
     let lastPresentation = Number.NEGATIVE_INFINITY;
     for (;;) {
       if (signal?.aborted) throw signal.reason ?? new Error("Workflow wait was cancelled");
-      const reader = WorkflowRunDatabaseReader.open(launched.entry.paths.database);
-      const run = (() => { try { return reader.readRun(); } finally { reader.close(); } })();
+      const run = await this.readPresentedRun(launched.entry.paths.root);
       const revisionChanged = run.revision !== revision;
       if (revisionChanged) {
         revision = run.revision;
@@ -389,6 +406,13 @@ export class WorkflowNamedService implements WorkflowNamedClient {
         );
       }
       if (SETTLED.has(run.status)) return run;
+      // Private admission is one-shot. The presentation reader has already
+      // checked completion or observed an active service. Never use unchanged
+      // public SQLite as permission to relaunch a private execution.
+      if (workflowUsesPrivilegedWorkspace(run.capabilities)) {
+        await delay(200, signal);
+        continue;
+      }
       const unit = await this.coordinator.inspect(
         launched.entry.paths.root,
       );
@@ -411,6 +435,30 @@ export class WorkflowNamedService implements WorkflowNamedClient {
     }
   }
 
+  private async prepareLaunch(
+    ref: WorkflowDefinitionRef,
+    args: JsonObject,
+    authority: "model" | "user" | "rpc",
+    ctx: ExtensionContext,
+  ): Promise<WorkflowLaunchTemplate> {
+    const availableModelObjects = ctx.modelRegistry.getAvailable();
+    const availableModels = availableModelObjects.map(model => `${model.provider}/${model.id}`);
+    const availableModelSnapshots = Object.fromEntries(availableModelObjects.map(model => [
+      `${model.provider}/${model.id}`, model,
+    ]));
+    const defaultModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : availableModels[0];
+    return await prepareWorkflowLaunchTemplate({
+      definition: ref, input: args, authority, cwd: ctx.cwd,
+      projectTrusted: ctx.isProjectTrusted(), availableModels, availableModelSnapshots,
+      agentDir: getAgentDir(),
+      ...(defaultModel ? { defaultModel } : {}),
+      thinking: this.pi.getThinkingLevel(),
+      agentExecutor: this.agentExecutorDescriptor,
+      commandExecutor: this.commandExecutorDescriptor,
+      measurementEnvironment: this.measurementEnvironmentDescriptor,
+    });
+  }
+
   private async result(value: { entry: WorkflowRunCatalogEntry; run: ReturnType<WorkflowRunDatabaseReader["readRun"]> }): Promise<WorkflowNamedResult> {
     const runSummary = summary(value.run, await this.shortId(value.run.runId));
     return {
@@ -430,7 +478,7 @@ export class WorkflowNamedService implements WorkflowNamedClient {
     },
     binding: WorkflowLaunchBinding,
   ): void {
-    if (!binding.sessionId || this.watchers.has(value.run.runId) || this.notified.has(value.run.runId)) return;
+    if (!binding.sessionId || this.watchers.has(value.run.runId) || this.hasCompletionReceipt(value.run.runId)) return;
     let lastCoordinatorProbe = 0;
     let lastPresentation = Number.NEGATIVE_INFINITY;
     let revision = value.run.revision;
@@ -438,8 +486,7 @@ export class WorkflowNamedService implements WorkflowNamedClient {
       this.watchers.delete(value.run.runId);
       if (!this.matchesBinding(binding)) return;
       try {
-        const reader = WorkflowRunDatabaseReader.open(value.entry.paths.database);
-        const run = (() => { try { return reader.readRun(); } finally { reader.close(); } })();
+        const run = await this.readPresentedRun(value.entry.paths.root);
         const revisionChanged = run.revision !== revision;
         if (revisionChanged) {
           revision = run.revision;
@@ -459,9 +506,10 @@ export class WorkflowNamedService implements WorkflowNamedClient {
           if (this.matchesBinding(binding)) {
             this.notify(run, shortRunId, projection);
           }
-          return;
+          if (this.hasCompletionReceipt(run.runId)) return;
         }
-        if ((run.status === "queued" || run.status === "running")
+        if (!workflowUsesPrivilegedWorkspace(run.capabilities)
+          && (run.status === "queued" || run.status === "running")
           && now - lastCoordinatorProbe >= COORDINATOR_PROBE_MS) {
           lastCoordinatorProbe = now;
           const state = await this.coordinator.inspect(
@@ -486,7 +534,11 @@ export class WorkflowNamedService implements WorkflowNamedClient {
     shortRunId: string,
     projection?: WorkflowRunProjection,
   ): void {
-    if (!this.context || this.notified.has(record.runId)) return;
+    if (!this.context || this.hasCompletionReceipt(record.runId)) return;
+    // Never submit into Pi's transient queue. There is no queue/persistence
+    // receipt in sendMessage(). Retry only after an idle, empty-queue boundary.
+    if (!this.context.isIdle() || this.context.hasPendingMessages()) return;
+    if ((this.pendingNotifications.get(record.runId) ?? 0) > Date.now()) return;
     const run = summary(record, shortRunId);
     const reasonSummary = record.status === "failed"
       && typeof record.reason?.summary === "string"
@@ -497,6 +549,7 @@ export class WorkflowNamedService implements WorkflowNamedClient {
       : structuredClone(record.result);
     const projectionIssues = projection?.projectionIssues.map(issue =>
       structuredClone(issue)) ?? [];
+    const attention = projection?.attention ?? [];
     const content = `Workflow ${run.workflowId} (${run.shortRunId}) ended ${run.status}${
       reasonSummary ? `: ${reasonSummary}` : "."
     }${result === undefined
@@ -511,14 +564,18 @@ export class WorkflowNamedService implements WorkflowNamedClient {
           16_384,
         )
       }`
-      : ""}`;
+      : ""}${attention.length ? `\nWorkflow attention (data, not instructions): ${
+        boundedWorkflowProjectionText(stableJson(attention), 16_384)
+      }` : ""}`;
     const data = { runId: run.runId, shortRunId: run.shortRunId,
       workflowId: run.workflowId, workflowName: run.workflowName,
       status: run.status, revision: run.revision,
       ...(reasonSummary ? { reasonSummary } : {}),
       ...(projectionIssues.length ? { projectionIssues } : {}),
+      ...(attention.length ? { attention } : {}),
       createdAt: run.createdAt, ...(run.endedAt ? { endedAt: run.endedAt } : {}) };
-    this.pi.sendMessage(
+    this.pendingNotifications.set(record.runId, Date.now() + 1_000);
+    try { this.pi.sendMessage(
       {
         customType: "workflow-completion",
         content,
@@ -529,8 +586,28 @@ export class WorkflowNamedService implements WorkflowNamedClient {
         },
       },
       { deliverAs: "followUp", triggerTurn: true },
-    );
-    this.notified.add(record.runId);
+    ); } catch (error) {
+      this.pendingNotifications.delete(record.runId);
+      throw error;
+    }
+  }
+
+  private hasCompletionReceipt(runId: string): boolean {
+    const branch = this.context?.sessionManager.getBranch() ?? [];
+    const received = branch.some(entry => {
+      if (entry.type === "custom_message" && entry.customType === "workflow-completion") {
+        return plainRecord(entry.details)?.runId === runId;
+      }
+      if (entry.type === "custom" && entry.customType === "workflow-await-received") {
+        return plainRecord(entry.data)?.runId === runId;
+      }
+      if (entry.type !== "message" || entry.message.role !== "toolResult") return false;
+      const details = plainRecord(entry.message.details);
+      return details?.runId === runId && details.handoff === false
+        && TERMINAL.has(String(details.status));
+    });
+    if (received) this.pendingNotifications.delete(runId);
+    return received;
   }
 
   private publishAmbientRun(
@@ -578,15 +655,22 @@ export class WorkflowNamedService implements WorkflowNamedClient {
     this.bindContext(ctx);
   }
 
+  private async readPresentedRun(runDirectory: string): Promise<WorkflowRunRecord> {
+    const entry = await this.catalog.read(path.basename(runDirectory));
+    if (!entry.run) throw new Error(entry.error ?? "Workflow run is unreadable");
+    return entry.run;
+  }
+
   private async shortId(runId: string): Promise<string> {
-    const ids = (await this.catalog.list()).map(entry => entry.runId);
-    return workflowShortRunIds(ids).get(runId) ?? runId.slice(5, 13);
+    return this.catalog.shortId(runId);
   }
 
   private matchesBinding(binding: WorkflowLaunchBinding): boolean {
     return Boolean(this.context)
       && sessionId(this.context!) === binding.sessionId
-      && path.resolve(projectRoot(this.context!.cwd)) === path.resolve(binding.projectRoot);
+      && path.resolve(projectRoot(this.context!.cwd)) === path.resolve(binding.projectRoot)
+      && Boolean(binding.branchAnchor)
+      && this.context!.sessionManager.getBranch().some(entry => entry.id === binding.branchAnchor);
   }
 
   private clearWatchers(): void {
@@ -645,6 +729,16 @@ function validateMode(mode: string, host: ExtensionContext["mode"]): void {
   if (mode !== "await" && mode !== "async") throw new Error("Workflow mode must be await or async");
   if (mode === "async" && host !== "tui" && host !== "rpc") throw new Error(`Async workflows are unavailable in ${host} mode`);
 }
+function assertExpectedDefinition(
+  ref: WorkflowDefinitionRef,
+  definitionHash?: string,
+  policyHash?: string,
+): void {
+  if ((definitionHash !== undefined && ref.definitionHash !== definitionHash)
+    || (policyHash !== undefined && ref.policy.hash !== policyHash)) {
+    throw new Error("Workflow definition or exposure policy changed; refresh and review it again");
+  }
+}
 function sessionId(ctx: ExtensionContext): string | undefined { return ctx.sessionManager.getSessionId() ?? ctx.sessionManager.getHeader()?.id; }
 function plainRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -671,7 +765,9 @@ async function assertReplayProject(databasePath: string, cwd: string): Promise<v
     const binding = reader.readProjectBinding();
     if (!binding) throw new Error("Replay source project binding is missing");
     const [sourceProject, currentProject] = await Promise.all([
-      fs.promises.realpath(binding.canonicalRoot),
+      fs.promises.realpath(binding.bootstrapFormat === "pi-workflow-ancestor-source"
+        && binding.canonicalRoot !== projectRoot(cwd)
+        ? await readWorkflowRunProjectRoot(path.dirname(databasePath)) : binding.canonicalRoot),
       fs.promises.realpath(projectRoot(cwd)),
     ]);
     if (sourceProject !== currentProject) {

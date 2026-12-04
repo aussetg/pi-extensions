@@ -786,14 +786,15 @@ async function projectionDatabase(): Promise<ProjectionDatabaseFixture> {
         project_trusted, status, safety_concurrency,
         safety_maximum_agent_launches, safety_memory_bytes,
         safety_tasks, safety_cpu_quota_percent, safety_cpu_weight,
-        safety_output_bytes, safety_command_timeout_ms,
+        safety_output_bytes, safety_command_timeout_ms, safety_run_wall_clock_ms, safety_agent_wall_clock_ms,
+        safety_inference_requests_per_agent, safety_inference_cost_stop_cents, safety_inference_timeout_ms,
         root_scope_id, result_present, created_at, started_at,
         updated_at
       ) VALUES (
         1, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
         'user', 'interactive', 'await', 'projection-session', ?,
         ?, ?, 1, 'running', 64, 64, 1048576, 128, 100,
-        100, 1048576, 1000, ?, 0, ?, ?, ?
+        100, 1048576, 1000, 60000, 60000, 5, 5, 10000, ?, 0, ?, ?, ?
       )
     `).run(
       RUN_ID,

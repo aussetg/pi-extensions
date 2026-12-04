@@ -34,8 +34,10 @@ describe("async workflow completion delivery", () => {
     } as unknown as ExtensionAPI);
     service.bindContext({
       cwd: "/project",
+      isIdle: () => true, hasPendingMessages: () => false,
       sessionManager: {
         getSessionId: () => "session",
+        getBranch: () => [],
       },
       ui: { notify },
     } as unknown as ExtensionContext);
@@ -83,7 +85,7 @@ describe("async workflow completion delivery", () => {
       cwd: process.cwd(),
       sessionManager: {
         getSessionId: () => "session",
-        getEntries: () => [{
+        getBranch: () => [{
           type: "custom_message",
           customType: "workflow-completion",
           details: { runId: run.runId },
@@ -119,9 +121,10 @@ describe("async workflow completion delivery", () => {
     const run = completedRun();
     const ctx = {
       cwd: process.cwd(),
+      isIdle: () => true, hasPendingMessages: () => false,
       sessionManager: {
         getSessionId: () => "session",
-        getEntries: () => [{
+        getBranch: () => [{
           type: "custom",
           customType: "workflow-completion-state",
           data: { runId: run.runId },
@@ -151,8 +154,10 @@ describe("async workflow completion delivery", () => {
     } as unknown as ExtensionAPI);
     service.bindContext({
       cwd: "/project",
+      isIdle: () => true, hasPendingMessages: () => false,
       sessionManager: {
         getSessionId: () => "session",
+        getBranch: () => [],
       },
     } as unknown as ExtensionContext);
     const projectionIssues = [{
@@ -195,8 +200,10 @@ describe("async workflow completion delivery", () => {
     } as unknown as ExtensionAPI);
     service.bindContext({
       cwd: "/project",
+      isIdle: () => true, hasPendingMessages: () => false,
       sessionManager: {
         getSessionId: () => "session",
+        getBranch: () => [],
       },
     } as unknown as ExtensionContext);
     const deliver = service as unknown as {
@@ -309,10 +316,44 @@ describe("async workflow completion delivery", () => {
     );
 
     const rendered = component.render(120).join("\n");
-    expect(rendered).toContain("boom ↵ injected    red��");
+    expect(rendered).toContain("boom ↵ injected red��");
     expect(rendered).not.toMatch(
       /[\u0000-\u0009\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u,
     );
+  });
+
+  it.each(["short", "truncated"] as const)("renders a repeated %s failure once and retains distinct attention", size => {
+    const registerMessageRenderer = vi.fn();
+    registerWorkflowCompletionRenderers({
+      registerMessageRenderer,
+      registerEntryRenderer: vi.fn(),
+    } as unknown as ExtensionAPI);
+    const reason = "The private owner ended without a result."
+      + (size === "truncated" ? "x".repeat(4_096) : "");
+    const fg = vi.fn((_color: string, text: string) => text);
+    const component = registerMessageRenderer.mock.calls[0]![1](
+      {
+        customType: "workflow-completion",
+        content: "model context",
+        display: true,
+        details: {
+          shortRunId: "2bceecf0", workflowName: "package-audit", status: "failed",
+          reasonSummary: reason,
+          attention: [
+            { code: "interrupted-private-execution", summary: reason },
+            { code: "inspect", summary: "Inspect the retained evidence." },
+            { code: "inspect", summary: "Inspect the retained evidence." },
+          ],
+          createdAt: AT, endedAt: AT,
+        },
+      },
+      { expanded: false, outputPad: 1 },
+      { fg, bg: (_color: string, text: string) => text, bold: (text: string) => text },
+    );
+    const rendered = component.render(120).join("\n");
+    expect(rendered.match(/The private owner ended/gu) ?? []).toHaveLength(1);
+    expect(rendered.match(/Inspect the retained evidence\./gu)).toHaveLength(1);
+    expect(fg).toHaveBeenCalledWith("error", "failed");
   });
 });
 
@@ -358,6 +399,11 @@ function completedRun(): WorkflowRunRecord {
       cpuWeight: 1,
       outputBytes: 1,
       commandTimeoutMs: 1,
+      runWallClockMs: 1,
+      agentWallClockMs: 1,
+      inferenceRequestsPerAgent: 1,
+      inferenceCostStopCents: 1,
+      inferenceTimeoutMs: 1,
     },
     status: "completed",
     rootScopeId: "scope_root",

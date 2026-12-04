@@ -260,17 +260,20 @@ static int invocation_property(
 	if (result >= 0)
 		result = sd_bus_message_read_array(
 			reply, 'y', &bytes, &length);
-	if (result >= 0 && length != 16)
+	/* systemd clears this property when no invocation exists. Keep absence
+	 * distinct from an invented identity; active-instance users require 16.
+	 */
+	if (result >= 0 && length != 0 && length != 16)
 		result = -EPROTO;
 	if (result >= 0) {
 		static const char digits[] = "0123456789abcdef";
 		const uint8_t *identity = bytes;
-		for (size_t index = 0; index < 16; index++) {
+		for (size_t index = 0; index < length; index++) {
 			output[index * 2] = digits[identity[index] >> 4];
 			output[index * 2 + 1] =
 				digits[identity[index] & 0x0f];
 		}
-		output[32] = '\0';
+		output[length * 2] = '\0';
 	}
 	sd_bus_message_unref(reply);
 	sd_bus_error_free(&error);
@@ -517,7 +520,7 @@ static int string_array_property(
 
 static int exec_start(
 	sd_bus_message *message, const char *node,
-	const char *entry, const char *run_directory)
+	const char *entry, const char *run_id)
 {
 	int result = sd_bus_message_open_container(message, 'r', "sv");
 	if (result < 0)
@@ -533,7 +536,7 @@ static int exec_start(
 	    (result = sd_bus_message_open_container(message, 'a', "s")) < 0)
 		return result;
 	const char *arguments[] = {
-		node, entry, "--run-dir", run_directory,
+		node, entry, "--run-id", run_id,
 	};
 	for (size_t index = 0;
 	     index < sizeof(arguments) / sizeof(arguments[0]); index++)
@@ -549,7 +552,7 @@ static int exec_start(
 	return 0;
 }
 
-static int launch_coordinator(sd_bus *bus, int argc, char **argv)
+static int launch_private(sd_bus *bus, int argc, char **argv)
 {
 	if (argc != 14 || geteuid() != 0 ||
 	    !fixed_id(argv[2], "flow_", 32) ||
@@ -558,28 +561,21 @@ static int launch_coordinator(sd_bus *bus, int argc, char **argv)
 	    !safe_absolute_path(argv[5]) ||
 	    !safe_absolute_path(argv[6]) ||
 	    !safe_absolute_path(argv[7]) ||
-	    strcmp(argv[8], "/var/lib/pi-workflows/bindings") != 0 ||
+	    !safe_absolute_path(argv[8]) ||
 	    !safe_absolute_path(argv[9]) ||
 	    !safe_absolute_path(argv[10]) ||
 	    !fixed_hash(argv[11]) ||
-	    strcmp(
-		    argv[12],
-		    "/etc/pi-workflows/release-attestation.json") != 0 ||
+	    !safe_absolute_path(argv[12]) ||
 	    (strcmp(argv[13], "guest") != 0 &&
 	     strcmp(argv[13], "disposable-host") != 0))
 		return -EINVAL;
 	char release_suffix[65];
 	memcpy(release_suffix, argv[11] + 7, 64);
 	release_suffix[64] = '\0';
-	char expected_release[PATH_MAX];
-	const int release_length = snprintf(
-		expected_release, sizeof(expected_release),
-		"/usr/lib/pi-workflows/releases/%s", release_suffix);
-	if (release_length < 1 ||
-	    (size_t)release_length >= sizeof(expected_release) ||
-	    strcmp(argv[10], expected_release) != 0 ||
+	const char *release_leaf = strrchr(argv[10], '/');
+	if (release_leaf == NULL || strcmp(release_leaf + 1, release_suffix) != 0 ||
 	    !joined_path(
-		    argv[10], "src/runtime/coordinator-entry.js", argv[4]) ||
+		    argv[10], "src/runtime/privileged-launcher-entry.js", argv[4]) ||
 	    !contained_path(argv[6], argv[7]) ||
 	    !joined_path(argv[7], "workflow/runs", argv[9]) ||
 	    !joined_path(argv[9], argv[2], argv[5]))
@@ -639,8 +635,6 @@ static int launch_coordinator(sd_bus *bus, int argc, char **argv)
 		release_hash,
 		attestation,
 		release_root,
-		"XDG_RUNTIME_DIR=/run/user/1000",
-		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
 	};
 	sd_bus_message *call = NULL;
 	sd_bus_message *reply = NULL;
@@ -668,20 +662,48 @@ static int launch_coordinator(sd_bus *bus, int argc, char **argv)
 	PROPERTY(property_s(call, "ExitType", "cgroup"));
 	PROPERTY(property_s(call, "CollectMode", "inactive-or-failed"));
 	PROPERTY(property_s(call, "Slice", "system.slice"));
-	PROPERTY(property_s(call, "User", "1000"));
-	PROPERTY(property_s(call, "Group", "1000"));
+	/* Only the private physical owner runs as root. It admits no authored
+	 * control or SDK execution; all three workers drop into issued namespaces.
+	 * Every issued group stays below this unit, including owner-loss cleanup. */
+	PROPERTY(property_s(call, "User", "0"));
+	PROPERTY(property_s(call, "Group", "0"));
+	PROPERTY(property_b(call, "Delegate", 1));
+	PROPERTY(property_s(call, "DelegateSubgroup", "owner"));
 	PROPERTY(string_array_property(call, "SupplementaryGroups", NULL, 0));
-	PROPERTY(property_s(call, "KillMode", "control-group"));
-	PROPERTY(property_t(call, "TimeoutStopUSec", UINT64_C(10000000)));
+	/* Stop is graceful: SIGTERM reaches only the root owner, which forwards
+	 * it to authored control, cancels lanes and drains every issued group
+	 * itself. A second SIGTERM to the owner aborts without the graceful path. */
+	PROPERTY(property_s(call, "KillMode", "mixed"));
+	/* Stop is bounded. A worker blocked in the kernel (NFS, FUSE, a stuck
+	 * ioctl) keeps the owner draining forever. One timeout after the stop
+	 * request systemd SIGKILLs the owner tree; after two more it fails the
+	 * unit with only the stuck tasks left (measured on systemd 261). The
+	 * identity and intake leases are flocks held by the owner tree, so they
+	 * end with it. The unit stays loaded, and its name unusable, until the
+	 * stuck tasks exit; every absence check refuses meanwhile. */
+	PROPERTY(property_t(call, "TimeoutStopUSec", UINT64_C(60000000)));
+	PROPERTY(property_b(call, "SendSIGKILL", 1));
 	PROPERTY(property_u(call, "UMask", 0027));
 	PROPERTY(property_b(call, "NoNewPrivileges", 1));
-	PROPERTY(property_t(call, "CapabilityBoundingSet", ZERO_CAPABILITIES));
-	PROPERTY(property_t(call, "AmbientCapabilities", ZERO_CAPABILITIES));
+	const uint64_t owner_caps =
+		(UINT64_C(1) << CAP_CHOWN) | (UINT64_C(1) << CAP_DAC_OVERRIDE) |
+		(UINT64_C(1) << CAP_DAC_READ_SEARCH) | (UINT64_C(1) << CAP_FOWNER) |
+		(UINT64_C(1) << CAP_FSETID) | (UINT64_C(1) << CAP_KILL) |
+		(UINT64_C(1) << CAP_SETGID) | (UINT64_C(1) << CAP_SETUID) |
+		(UINT64_C(1) << CAP_SETPCAP) | (UINT64_C(1) << CAP_SETFCAP) |
+		(UINT64_C(1) << CAP_SYS_ADMIN) |
+		(UINT64_C(1) << CAP_SYS_CHROOT) | (UINT64_C(1) << CAP_SYS_RESOURCE);
+	PROPERTY(property_t(call, "CapabilityBoundingSet", owner_caps));
+	/* NNP must not lose bootstrap capabilities across Node/native exec.
+	 * The native worker clears all five sets before executing authored code. */
+	PROPERTY(property_t(call, "AmbientCapabilities", owner_caps));
 	PROPERTY(property_b(call, "ProtectClock", 1));
 	PROPERTY(property_b(call, "ProtectHostname", 1));
 	PROPERTY(property_b(call, "LockPersonality", 1));
-	PROPERTY(property_t(call, "TasksMax", UINT64_C(2048)));
-	PROPERTY(property_t(call, "MemoryMax", UINT64_C(8589934592)));
+	/* Whole-run ceiling above the default per-group budgets: four 4 GiB /
+	 * 512-task lanes plus control, owner and inference. */
+	PROPERTY(property_t(call, "TasksMax", UINT64_C(4096)));
+	PROPERTY(property_t(call, "MemoryMax", UINT64_C(34359738368)));
 	PROPERTY(property_t(call, "MemorySwapMax", 0));
 	PROPERTY(property_t(call, "MemoryZSwapMax", 0));
 	PROPERTY(property_t(
@@ -692,7 +714,7 @@ static int launch_coordinator(sd_bus *bus, int argc, char **argv)
 	PROPERTY(property_s(call, "WorkingDirectory", "/"));
 	PROPERTY(property_s(call, "StandardOutput", "journal"));
 	PROPERTY(property_s(call, "StandardError", "journal"));
-	PROPERTY(exec_start(call, argv[3], argv[4], argv[5]));
+	PROPERTY(exec_start(call, argv[3], argv[4], argv[2]));
 	PROPERTY(sd_bus_message_close_container(call));
 	PROPERTY(sd_bus_message_append(call, "a(sa(sv))", 0));
 #undef PROPERTY
@@ -881,7 +903,7 @@ finish:
 #else
 	const uid_t caller = geteuid();
 	const bool launch =
-		strcmp(argv[1], "launch-coordinator") == 0;
+		strcmp(argv[1], "launch-private") == 0;
 	const bool inspect =
 		strcmp(argv[1], "inspect") == 0 ||
 		strcmp(argv[1], "wait") == 0;
@@ -895,7 +917,7 @@ finish:
 	if (result < 0)
 		goto finish;
 	if (launch) {
-		result = launch_coordinator(bus, argc, argv);
+		result = launch_private(bus, argc, argv);
 		goto finish;
 	}
 	if (argc == 3 && strcmp(argv[1], "inspect") == 0 &&

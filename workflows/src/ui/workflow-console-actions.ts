@@ -1,11 +1,9 @@
 import { Ajv } from "ajv";
+import { compileSynchronousSchema } from "../utils/synchronous-schema.js";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DEFINITION_LIMITS } from "../definition/limits.js";
 import { boundedWorkflowProjectionText } from "../projection/run-projection.js";
-import type {
-  WorkflowDefinitionReviewProjection,
-  WorkflowRunProjection,
-} from "../projection/types.js";
+import type { WorkflowDefinitionReviewProjection } from "../projection/types.js";
 import type {
   WorkflowHumanChallenge,
   WorkflowNamedClient,
@@ -18,12 +16,10 @@ import type {
   WorkflowConsoleRunSummary,
   WorkflowConsoleSnapshot,
 } from "./workflow-console.js";
-
-const REPLAY_REUSE = "Replay with durable prefix reuse";
-const REPLAY_FRESH = "Start fresh without reuse";
-const REPLAY_CANCEL = "Cancel";
 const BLOCKED_STOP = "Stop run";
 const BLOCKED_LEAVE = "Leave waiting";
+
+import { consoleResultText } from "./workflow-console-run.js";
 
 export type WorkflowConsoleActionOutcome =
   | { status: "committed"; message: string; runId?: string }
@@ -37,11 +33,8 @@ export interface WorkflowConsoleActionDispatcherOptions {
    * intent through it before touching an authoritative service.
    */
   readSnapshot: () => Promise<WorkflowConsoleSnapshot>;
-  /** Reads one full, project-scoped run only when an action needs evidence. */
-  readRunDetail: (
-    runId: string,
-    shortRunId: string,
-  ) => Promise<WorkflowRunProjection>;
+  /** Dialogs have finished; only an asynchronous backend action remains. */
+  onActionPending?: () => void;
 }
 
 /**
@@ -55,17 +48,14 @@ export class WorkflowConsoleActionDispatcher {
   private readonly workflows: WorkflowNamedClient;
   private readonly context: ExtensionContext;
   private readonly readSnapshot: () => Promise<WorkflowConsoleSnapshot>;
-  private readonly readRunDetail: (
-    runId: string,
-    shortRunId: string,
-  ) => Promise<WorkflowRunProjection>;
   private busy = false;
+  private readonly onActionPending?: () => void;
 
   constructor(options: WorkflowConsoleActionDispatcherOptions) {
     this.workflows = options.workflows;
     this.context = options.context;
     this.readSnapshot = options.readSnapshot;
-    this.readRunDetail = options.readRunDetail;
+    this.onActionPending = options.onActionPending;
   }
 
   async dispatch(action: WorkflowConsoleAction): Promise<WorkflowConsoleActionOutcome> {
@@ -121,6 +111,17 @@ export class WorkflowConsoleActionDispatcher {
     }
 
     const run = requireRun(snapshot, action.runId);
+    if (action.kind === "insert") {
+      const text = consoleResultText(await this.workflows.open(run.runId, this.context));
+      if (!text) throw new Error("This run has no published result to insert");
+      // Appended to a draft, never over it.
+      const draft = this.context.ui.getEditorText();
+      this.context.ui.setEditorText(draft.trim() ? `${draft.trimEnd()}\n\n${text}` : text);
+      return { status: "committed", message: "Workflow result inserted into the editor" };
+    }
+    if ((action.kind === "pause" || action.kind === "resume") && run.privateExecution) {
+      throw new Error(`Private agent runs support only stop; ${action.kind} is unavailable`);
+    }
     if (action.kind === "pause") {
       if (run.status !== "queued" && run.status !== "running") {
         throw new Error(`Workflow run is ${run.status}, not active`);
@@ -152,15 +153,23 @@ export class WorkflowConsoleActionDispatcher {
       return { status: "cancelled", message: "Workflow launch cancelled" };
     }
 
-    const capabilities = definition.authority.capabilities.length
-      ? definition.authority.capabilities.join(" · ")
+    const prepared = await this.workflows.reviewLaunch({
+      name: definition.workflowId,
+      args: edited.value as JsonObject,
+      expectedDefinitionHash: definition.definitionHash,
+    }, this.context);
+    const reviewed = prepared.definition;
+    const capabilities = reviewed.authority.capabilities.length
+      ? reviewed.authority.capabilities.join(" · ")
       : "no effects";
     const confirmed = await this.context.ui.confirm(
-      `Start ${definition.title ?? definition.name}?`,
+      `Start ${reviewed.title ?? reviewed.name}?`,
       [
-        definition.workflowId,
+        reviewed.workflowId,
         `authority   ${capabilities}`,
-        `concurrency ${definition.concurrency ?? 1}`,
+        `concurrency ${reviewed.concurrency ?? 1}`,
+        ...(reviewed.launchBinding?.resources.map(resource =>
+          `resource    ${resource.kind} ${resource.resourceId} ${resource.snapshotHash}`) ?? []),
         "ownership   durable systemd run",
         "presentation start and return to the workflow console",
       ].join("\n"),
@@ -177,6 +186,8 @@ export class WorkflowConsoleActionDispatcher {
       },
       "user",
       this.context,
+      { expectedDefinitionHash: reviewed.definitionHash,
+        expectedPolicyHash: reviewed.policyHash, expectedLaunchHash: prepared.reviewHash },
     );
     return {
       status: "committed",
@@ -202,6 +213,8 @@ export class WorkflowConsoleActionDispatcher {
     if (!confirmed) {
       return { status: "cancelled", message: "Workflow stop cancelled" };
     }
+    this.onActionPending?.();
+    this.notify("Stopping workflow. You can reopen the console while it finishes.", "info");
     return committedSummary("Stop", await this.workflows.stop(run.runId, this.context));
   }
 
@@ -211,59 +224,15 @@ export class WorkflowConsoleActionDispatcher {
     if (!terminal(run.status)) {
       throw new Error(`Workflow run is ${run.status}, not terminal`);
     }
-    const choice = await this.context.ui.select(
-      `Replay ${run.title ?? run.workflowName} · ${run.shortRunId}`,
-      [REPLAY_REUSE, REPLAY_FRESH, REPLAY_CANCEL],
+    const confirmed = await this.context.ui.confirm(
+      `Replay ${run.title ?? run.workflowName} · ${run.shortRunId}?`,
+      "Starts a new run of the same workflow and arguments from scratch. Nothing is reused.",
     );
-    if (choice === undefined || choice === REPLAY_CANCEL) {
+    if (!confirmed) {
       return { status: "cancelled", message: "Workflow replay cancelled" };
     }
-    if (choice !== REPLAY_REUSE && choice !== REPLAY_FRESH) {
-      throw new Error("Unknown workflow replay choice");
-    }
-    let checkpointId: string | undefined;
-    if (choice === REPLAY_REUSE) {
-      const detail = await this.readRunDetail(run.runId, run.shortRunId);
-      if (!terminal(detail.status)) {
-        throw new Error(`Workflow run is ${detail.status}, not terminal`);
-      }
-      const boundaries = detail.operations
-        .filter(operation =>
-          operation.scopeKind === "root"
-          && operation.status === "completed"
-          && operation.checkpoint)
-        .sort((left, right) => right.ordinal - left.ordinal);
-      if (boundaries.length === 0) {
-        throw new Error(
-          "This run has no completed operation checkpoint to replay",
-        );
-      }
-      const labels = boundaries.map(operation =>
-        `${operation.path} · ${operation.checkpoint!.checkpointId}`);
-      const selected = await this.context.ui.select(
-        "Select the last operation to reuse",
-        labels,
-      );
-      if (selected === undefined) {
-        return { status: "cancelled", message: "Workflow replay cancelled" };
-      }
-      const index = labels.indexOf(selected);
-      if (index < 0) throw new Error("Unknown workflow replay boundary");
-      checkpointId = boundaries[index]!.checkpoint!.checkpointId;
-    }
     const result = await this.workflows.replay(
-      choice === REPLAY_FRESH
-        ? {
-            sourceRunRef: run.runId,
-            mode: "async",
-            fresh: true,
-          }
-        : {
-            sourceRunRef: run.runId,
-            mode: "async",
-            fresh: false,
-            checkpointId: requiredReplayCheckpoint(checkpointId),
-          },
+      { sourceRunRef: run.runId, mode: "async" },
       "user",
       this.context,
     );
@@ -292,20 +261,7 @@ export class WorkflowConsoleActionDispatcher {
     run: WorkflowConsoleRunSummary,
   ): Promise<WorkflowConsoleActionOutcome> {
     const prepared = await this.freshChallenge(attention, run, "ask");
-    const responseSchema = plainObject(prepared.request.responseSchema);
-    if (!responseSchema) {
-      throw new Error("Workflow ask has no readable response schema");
-    }
-    const prompt = textField(prepared.request, "prompt")
-      ?? "Workflow asks for human input";
-    const edited = await editJson({
-      context: this.context,
-      title: textField(prepared.request, "title") ?? "Workflow input",
-      label: prompt,
-      schema: responseSchema,
-      maximumBytes: DEFINITION_LIMITS.structuralValueBytes,
-      objectRequired: false,
-    });
+    const edited = await editWorkflowAskValue(prepared.request, this.context);
     if (!edited.committed) {
       return { status: "cancelled", message: "Workflow response left waiting" };
     }
@@ -388,6 +344,20 @@ type JsonEditorResult =
   | { committed: false }
   | { committed: true; value: JsonValue };
 
+export async function editWorkflowAskValue(
+  request: JsonObject,
+  context: ExtensionContext,
+): Promise<JsonEditorResult> {
+  const schema = plainObject(request.responseSchema);
+  if (!schema) throw new Error("Workflow ask has no readable response schema");
+  return await editJson({
+    context,
+    title: textField(request, "title") ?? "Workflow input",
+    label: typeof request.prompt === "string" ? request.prompt : "Workflow asks for human input",
+    schema, maximumBytes: DEFINITION_LIMITS.structuralValueBytes, objectRequired: false,
+  });
+}
+
 async function editJson(options: JsonEditorOptions): Promise<JsonEditorResult> {
   const ajv = new Ajv({
     strict: false,
@@ -395,11 +365,11 @@ async function editJson(options: JsonEditorOptions): Promise<JsonEditorResult> {
     allowUnionTypes: true,
     validateFormats: false,
   });
-  const validate = ajv.compile(options.schema);
+  const validate = compileSynchronousSchema(ajv, options.schema);
   let source = JSON.stringify(defaultJsonValue(options.schema), null, 2);
   for (;;) {
     const edited = await options.context.ui.editor(
-      boundedWorkflowProjectionText(options.title, 192),
+      `${boundedWorkflowProjectionText(options.title, 192)}\n${boundedWorkflowProjectionText(options.label, DEFINITION_LIMITS.structuralValueBytes)}`,
       source,
     );
     if (edited === undefined) return { committed: false };
@@ -540,11 +510,6 @@ function terminal(status: WorkflowConsoleRunSummary["status"]): boolean {
   return status === "completed"
     || status === "failed"
     || status === "stopped";
-}
-
-function requiredReplayCheckpoint(value: string | undefined): string {
-  if (!value) throw new Error("Workflow replay boundary is unavailable");
-  return value;
 }
 
 function plainObject(value: JsonValue | undefined): JsonObject | undefined {

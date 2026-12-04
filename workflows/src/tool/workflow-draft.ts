@@ -22,7 +22,7 @@ export function registerWorkflowDraftTool(pi: ExtensionAPI, drafts: WorkflowDraf
     name: "workflow_draft",
     label: "Workflow Draft",
     description: "Create, replace, or strictly validate an inert TypeScript .flow.ts draft. This tool cannot expose, promote, install, or execute source.",
-    promptSnippet: "Stage or strictly validate inert TypeScript workflow source; cannot promote it",
+    promptSnippet: "Create, replace, or validate workflow drafts without executing them.",
     promptGuidelines: [
       "Use workflow_draft only to create, compare-and-swap replace, or validate inert .flow.ts source; workflow_draft cannot promote, expose, install, or approve its draft.",
     ],

@@ -112,6 +112,11 @@ const SAFETY_FIELDS = [
   "cpuWeight",
   "outputBytes",
   "commandTimeoutMs",
+  "runWallClockMs",
+  "agentWallClockMs",
+  "inferenceRequestsPerAgent",
+  "inferenceCostStopCents",
+  "inferenceTimeoutMs",
 ] as const;
 const STATE_FIELDS = [
   "scheduleId",
@@ -205,7 +210,7 @@ export const WORKFLOW_SCHEDULE_RUNTIME_API_DESCRIPTOR = deepFreezeJson({
       maximumRuntime: "15min",
       addressFamilies: ["AF_UNIX"],
       processIdentity: ["exact-service-cgroup", "systemd-invocation-id"],
-      triggerMetadata: "best-effort-validated-evidence",
+      triggerMetadata: "realtime-elapse-required-for-admission",
       logicalOutcomesExitSuccessfully: true,
     },
     timerPolicy: {
@@ -284,6 +289,11 @@ export const WORKFLOW_SCHEDULE_RUNTIME_API_DESCRIPTOR = deepFreezeJson({
     renewalMayReviveExpiredAsPaused: true,
     manualOccurrencesAllowedWhilePaused: true,
     timerOccurrencesRequireEnabledState: true,
+    timerDeliveryGenerationRequired: true,
+    timerDeliveryIdentity: ["systemd-invocation-id", "definition-hash-and-realtime-elapse"],
+    duplicateTimerDelivery: "reuse-durable-disposition-without-new-run-or-budget",
+    staleTimerDelivery: "refuse-before-reservation",
+    databaseFormatVersion: 3,
     timerInactiveStatesAreNoop: ["paused", "blocked", "expired"],
     launchedOccurrenceResetsConsecutiveFailures: true,
   },

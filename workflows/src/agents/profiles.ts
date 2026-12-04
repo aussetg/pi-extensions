@@ -7,7 +7,6 @@ import { readBoundedTextFile } from "../persistence/safe-paths.js";
 import { stableHash } from "../utils/hashes.js";
 import type { AgentProfileSnapshot } from "./executor.js";
 import {
-  encodeAgentExtensionSelector,
   type AgentExtensionSelector,
 } from "./resource-capsule.js";
 import { FIXED_AGENT_TOOL_SETS, isFixedAgentTool } from "./tool-policy.js";
@@ -21,7 +20,7 @@ export interface AgentProfileDefinition {
   instructions: string;
   /** Maximum semantic tool policy. Launch authority may narrow it further. */
   tools?: string[];
-  /** Exact trusted extension sources admitted into this profile's capsule. */
+  /** Only an empty set is supported; worker extension code is unavailable. */
   extensions?: AgentExtensionSelector[];
 }
 
@@ -324,37 +323,10 @@ function parseTools(value: unknown): string[] | undefined {
 
 function parseExtensions(value: unknown): AgentExtensionSelector[] | undefined {
   if (value === undefined) return undefined;
-  if (
-    !Array.isArray(value)
-    || value.length > DEFINITION_LIMITS.profileExtensions
-  ) {
-    throw new Error(
-      `Agent profile extensions must be an array of at most ${DEFINITION_LIMITS.profileExtensions} selectors`,
-    );
+  if (!Array.isArray(value) || value.length !== 0) {
+    throw new Error("Worker extensions are unsupported");
   }
-  const result: AgentExtensionSelector[] = [];
-  const seen = new Set<string>();
-  for (const entry of value) {
-    if (
-      !entry
-      || typeof entry !== "object"
-      || Array.isArray(entry)
-      || Object.keys(entry).sort().join(",") !== "namespace,value"
-    ) {
-      throw new Error("Agent profile extension selector must contain namespace and value");
-    }
-    const selector = entry as unknown as AgentExtensionSelector;
-    const encoded = encodeAgentExtensionSelector(selector);
-    if (seen.has(encoded)) {
-      throw new Error(`Duplicate agent profile extension ${encoded}`);
-    }
-    seen.add(encoded);
-    result.push({
-      namespace: selector.namespace,
-      value: selector.value,
-    });
-  }
-  return result;
+  return [];
 }
 
 function requiredString(value: unknown, label: string, maximum: number): string {

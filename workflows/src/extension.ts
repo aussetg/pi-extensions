@@ -20,7 +20,7 @@ import {
 import { registerWorkflowNamedTool } from "./tool/named-workflow.js";
 import { registerWorkflowDraftTool } from "./tool/workflow-draft.js";
 import { FlowUiController } from "./ui/flow-ui-controller.js";
-import { registerWorkflowCompletionRenderers } from "./ui/workflow-completion-renderer.js";
+import { stableHash } from "./utils/hashes.js";
 
 const MODEL_BUILTINS = ["execute-plan", "goal", "optimize", "package-audit", "research"] as const;
 
@@ -55,9 +55,23 @@ export async function createWorkflowExtension(
     workflows,
   );
   registerWorkflowScheduleCommand(pi, schedules);
-  registerWorkflowCompletionRenderers(pi);
 
-  let namedToolRegistered = false;
+  let toolCatalogHash: string | undefined;
+  let toolCatalogGeneration = 0;
+  workflows.subscribeDefinitions(async ctx => {
+    const generation = ++toolCatalogGeneration;
+    const measurements = new MeasurementProfileRegistry();
+    await measurements.refresh(ctx.cwd, { includeProject: ctx.isProjectTrusted() });
+    if (generation !== toolCatalogGeneration) return;
+    const options = { definitions: registry.list(), measurementProfiles: measurements.list() };
+    const hash = stableHash({
+      definitions: options.definitions.map(ref => [ref.id, ref.definitionHash, ref.policy.hash, ref.exposure]),
+      measurements: options.measurementProfiles.map(profile => [profile.id, profile.hash]),
+    });
+    if (hash === toolCatalogHash) return;
+    registerWorkflowNamedTool(pi, workflows, options, ui);
+    toolCatalogHash = hash;
+  });
   let inboxPoll: NodeJS.Timeout | undefined;
   let inboxUnread = 0;
   let inboxGeneration = 0;
@@ -117,7 +131,11 @@ export async function createWorkflowExtension(
     inboxPoll = setInterval(() => {
       if (generation !== inboxGeneration || polling) return;
       polling = true;
-      void presentInbox(ctx, false)
+      // Sealed coordinators intentionally have no host-inbox authority.
+      // This host-side owner derives attention from durable run evidence.
+      void schedules.refreshInbox(ctx).then(() => {
+        if (generation === inboxGeneration) return presentInbox(ctx, false);
+      })
         .catch(() => undefined)
         .finally(() => {
           polling = false;
@@ -133,28 +151,21 @@ export async function createWorkflowExtension(
     ui.bind(ctx, { sessionId: sessionId(ctx), projectId: projectRoot(ctx.cwd) });
     await workflows.refreshDefinitions(ctx);
     assertDefinitionGate(registry);
-    if (!namedToolRegistered) {
-      const measurements = new MeasurementProfileRegistry();
-      await measurements.refresh(ctx.cwd, { includeProject: ctx.isProjectTrusted() });
-      registerWorkflowNamedTool(pi, workflows, {
-        definitions: registry.list(),
-        measurementProfiles: measurements.list(),
-      }, ui);
-      namedToolRegistered = true;
-    }
-    const active = pi.getActiveTools();
-    const required = ["workflow", "workflow_draft"];
-    if (required.some((tool) => !active.includes(tool))) {
-      pi.setActiveTools([...new Set([...active, ...required])]);
-    }
     await workflows.restoreAsyncNotifications(ctx);
     await startInboxPresentation(ctx);
   };
   pi.on("session_start", async (_event, ctx) => { await startSession(ctx); });
+  pi.on("before_agent_start", async (_event, ctx) => {
+    await workflows.refreshDefinitions(ctx);
+  });
 
   pi.on("session_info_changed", async (_event, ctx) => {
     workflows.bindContext(ctx);
     ui.bind(ctx, { sessionId: sessionId(ctx), projectId: projectRoot(ctx.cwd) });
+    await workflows.refreshDefinitions(ctx);
+  });
+  pi.on("session_tree", async (_event, ctx) => {
+    await workflows.restoreAsyncNotifications(ctx);
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {

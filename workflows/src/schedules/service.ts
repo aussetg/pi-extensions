@@ -6,10 +6,6 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { AgentExecutorDescriptor, AgentThinkingLevel } from "../agents/executor.js";
 import { sdkAgentWorkerDescriptor } from "../agents/sdk-descriptor.js";
-import {
-  snapshotAgentResourceModel,
-  type AgentResourceCapsuleModel,
-} from "../agents/resource-capsule.js";
 import type { HostCommandExecutorDescriptor } from "../commands/executor.js";
 import { sandboxedCommandExecutorDescriptor } from "../commands/executor-descriptor.js";
 import {
@@ -201,9 +197,7 @@ export interface WorkflowScheduleServiceOptions {
 
 interface ScheduleLaunchChoices {
   availableModels: readonly string[];
-  availableModelSnapshots: Readonly<
-    Record<string, AgentResourceCapsuleModel>
-  >;
+  availableModelSnapshots: Readonly<Record<string, unknown>>;
   agentDir: string;
   defaultModel?: string;
   thinking: AgentThinkingLevel;
@@ -1801,7 +1795,7 @@ function launchChoices(
   const availableModelSnapshots = Object.fromEntries(
     ctx.modelRegistry.getAvailable().map(model => [
       `${model.provider}/${model.id}`,
-      snapshotAgentResourceModel(model),
+      model,
     ]),
   );
   const selected = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;

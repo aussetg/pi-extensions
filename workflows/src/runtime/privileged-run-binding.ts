@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import crypto from "node:crypto";
 import path from "node:path";
 import {
   WorkflowRunDatabaseReader,
@@ -8,10 +9,6 @@ import type {
   WorkflowRunRecord,
 } from "../persistence/run-database-types.js";
 import {
-  normalizeWorkflowProposalRunContext,
-  type WorkflowProposalRunContext,
-} from "../proposals/run-context.js";
-import {
   workflowProposalAuthority,
   workflowUsesPrivilegedWorkspace,
   type WorkflowProposalAuthority,
@@ -20,7 +17,6 @@ import {
   readWorkflowInvocationSnapshot,
 } from "../persistence/workflow-invocation.js";
 import { workflowRunRoot } from "../persistence/paths.js";
-import { stableHash } from "../utils/hashes.js";
 import { stableJson } from "../utils/stable-json.js";
 import {
   assertExactWorkflowRunId,
@@ -34,11 +30,17 @@ import {
 import {
   WORKFLOW_STORAGE_POLICY_HASH,
 } from "../workspaces/storage-policy.js";
+import {
+  copyStorageDatabase,
+  storagePathIdentity,
+  type StoragePathIdentity,
+} from "./storage-admission-custody.js";
+import { openRootDirectory } from "./root-directory-custody.js";
+import { STORAGE_UID } from "./identities.js";
+import { DIR, READ, fd } from "./held.js";
 
 const HASH = /^sha256:[a-f0-9]{64}$/u;
 const ADMISSIONS = new Set(["guest", "disposable-host"]);
-const STORAGE_UID = 1_000;
-const STORAGE_GID = 1_000;
 
 export type WorkflowPrivilegedTestAdmission = "guest" | "disposable-host";
 
@@ -51,27 +53,8 @@ export interface WorkflowPrivilegedLaunchPolicy {
   agentDir: string;
   userHome: string;
   admission: WorkflowPrivilegedTestAdmission;
-  storageUid: 1000;
-  storageGid: 1000;
-}
-
-export interface WorkflowPrivilegedRunBinding {
-  format: "pi-workflow-privileged-run-binding";
-  formatVersion: 2;
-  productionAdmission: false;
-  testAdmission: WorkflowPrivilegedTestAdmission;
-  runId: string;
-  workflowId: string;
-  proposalAuthority: Exclude<WorkflowProposalAuthority, "ordinary">;
-  runDirectory: string;
-  databaseDevice: string;
-  databaseInode: string;
-  invocationSnapshotHash: string;
-  projectBindingHash: string;
-  proposalContextHash: string;
-  releaseHash: string;
-  boundAt: string;
-  bindingHash: string;
+  storageUid: typeof STORAGE_UID;
+  storageGid: typeof STORAGE_UID;
 }
 
 export interface PreparedWorkflowPrivilegedStorageRun {
@@ -80,17 +63,12 @@ export interface PreparedWorkflowPrivilegedStorageRun {
   run: WorkflowRunRecord;
   runDirectory: string;
   projectBinding: WorkflowProjectBindingRecord;
-}
-
-export interface PreparedWorkflowPrivilegedRun {
-  policy: WorkflowPrivilegedLaunchPolicy;
-  release: VerifiedWorkflowRelease;
-  run: WorkflowRunRecord;
-  runDirectory: string;
-  proposalContext: WorkflowProposalRunContext;
-  projectBinding: WorkflowProjectBindingRecord;
-  binding: WorkflowPrivilegedRunBinding;
-  existing: boolean;
+  directoryIdentity: StoragePathIdentity;
+  databaseIdentity: StoragePathIdentity;
+  validationDatabasePath: string;
+  directoryHandle: fs.promises.FileHandle;
+  databaseHandle: fs.promises.FileHandle;
+  dispose(): Promise<void>;
 }
 
 export class WorkflowPrivilegedRunBindingError extends Error {
@@ -153,7 +131,7 @@ export function workflowPrivilegedLaunchPolicyFromEnvironment(
     ),
     admission: admission as WorkflowPrivilegedTestAdmission,
     storageUid: STORAGE_UID,
-    storageGid: STORAGE_GID,
+    storageGid: STORAGE_UID,
   });
 }
 
@@ -165,6 +143,29 @@ export async function prepareWorkflowPrivilegedStorageRun(
     requireRootOwnership?: boolean;
     preverifiedRelease?: VerifiedWorkflowRelease;
   } = {},
+): Promise<PreparedWorkflowPrivilegedStorageRun> {
+  return prepareStorageInput(runId, policyInput, options, "ordinary");
+}
+
+/** Preparation only. Does not admit physical storage or issue a worker. */
+export async function prepareWorkflowPrivilegedWorkspaceInput(
+  runId: string,
+  policy: WorkflowPrivilegedLaunchPolicy,
+  options: { preverifiedRelease?: VerifiedWorkflowRelease } = {},
+): Promise<PreparedWorkflowPrivilegedStorageRun> {
+  return prepareStorageInput(runId, policy, {
+    ...(options.preverifiedRelease ? { preverifiedRelease: options.preverifiedRelease } : {}),
+  }, "workspace");
+}
+
+async function prepareStorageInput(
+  runId: string,
+  policyInput: WorkflowPrivilegedLaunchPolicy,
+  options: {
+    requireRoot?: boolean; requireRootOwnership?: boolean;
+    preverifiedRelease?: VerifiedWorkflowRelease;
+  },
+  route: "ordinary" | "workspace",
 ): Promise<PreparedWorkflowPrivilegedStorageRun> {
   assertExactWorkflowRunId(runId);
   const requireRoot = options.requireRoot ?? true;
@@ -205,6 +206,8 @@ export async function prepareWorkflowPrivilegedStorageRun(
   }
   await validatePolicyDirectories(policy, requireRootOwnership);
   const runDirectory = path.join(policy.runRoot, runId);
+  let directoryIdentity: StoragePathIdentity;
+  let databaseIdentity: StoragePathIdentity;
   try {
     const [runRootStatus, runStatus, realRun, databaseStatus] =
       await Promise.all([
@@ -229,6 +232,8 @@ export async function prepareWorkflowPrivilegedStorageRun(
     ) {
       throw new Error("Unsafe privileged workflow storage path");
     }
+    directoryIdentity = storagePathIdentity(runStatus);
+    databaseIdentity = storagePathIdentity(databaseStatus);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       throw new WorkflowPrivilegedRunBindingError(
@@ -245,52 +250,98 @@ export async function prepareWorkflowPrivilegedStorageRun(
     );
   }
   const databasePath = path.join(runDirectory, "run.sqlite");
-  const validationDatabasePath = requireRootOwnership
-    ? await snapshotRunDatabaseForValidation(
-        databasePath,
-        policy.bindingRoot,
-        runId,
-      )
-    : databasePath;
+  let validationDatabasePath = databasePath;
+  let directoryHandle: fs.promises.FileHandle | undefined;
+  let databaseHandle: fs.promises.FileHandle | undefined;
   let reader: WorkflowRunDatabaseReader | undefined;
+  let handedOff = false;
+  let preparationError: unknown;
+  async function disposeInput() {
+    const errors: unknown[] = [];
+    for (const dispose of [
+      () => validationDatabasePath !== databasePath ? removeValidationDatabase(validationDatabasePath) : undefined,
+      () => directoryHandle?.close(), () => databaseHandle?.close(),
+    ]) {
+      try { await dispose(); } catch (error) { errors.push(error); }
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length) throw new AggregateError(errors, "Storage input cleanup failed", { cause: errors[0] });
+  }
   try {
-    reader = WorkflowRunDatabaseReader.open(validationDatabasePath);
+    directoryHandle = await fs.promises.open(runDirectory, DIR);
+    databaseHandle = await fs.promises.open(`${fd(directoryHandle)}/run.sqlite`, READ);
+    if (stableJson(storagePathIdentity(await directoryHandle.stat())) !== stableJson(directoryIdentity)
+      || stableJson(storagePathIdentity(await databaseHandle.stat())) !== stableJson(databaseIdentity)) {
+      throw new Error("Storage admission handles changed validation identity");
+    }
+    if (requireRootOwnership) {
+      validationDatabasePath = await snapshotRunDatabaseForValidation(
+        databasePath, policy.bindingRoot, runId,
+        { directory: directoryHandle, source: databaseHandle },
+      );
+    }
+    reader = WorkflowRunDatabaseReader.open(validationDatabasePath, {
+      evidenceRunRoot: `${fd(directoryHandle)}`,
+    });
     reader.validateIntegrity();
     const run = reader.readRun();
     const projectBinding = reader.readProjectBinding();
     const quotas = reader.listRunStorageQuotas();
     const members = reader.listRunStorageQuotaMembers();
-    if (!projectBinding || !workflowOrdinaryStorageAuthorityIsAdmitted({
+    const ordinary = projectBinding && workflowOrdinaryStorageAuthorityIsAdmitted({
       run,
       projectBinding,
       quotaCount: quotas.length,
       quotas,
       memberCount: members.length,
       members,
-    })) {
+    });
+    const workspace = projectBinding
+      && workflowProposalAuthority(run.capabilities) !== "ordinary"
+      && projectBinding.bootstrapFormat === "pi-workflow-ancestor-source"
+      && run.status === "queued" && projectBinding.runId === run.runId
+      && projectBinding.bindingHash === run.projectBindingHash
+      && run.storagePolicyHash === WORKFLOW_STORAGE_POLICY_HASH
+      && !quotas.length && !members.length
+      && !reader.listSubvolumeActions().length && !reader.listSubvolumeObjects().length;
+    if (run.runId !== runId || !projectBinding || !(route === "ordinary" ? ordinary : workspace)) {
       throw new Error(
-        "Run database is not awaiting ordinary storage admission",
+        route === "ordinary" ? "Run database is not awaiting ordinary storage admission"
+          : "Run database is not awaiting private workspace intake",
       );
     }
+    reader.close();
+    reader = undefined;
+    handedOff = true;
     return {
       policy,
       release,
       run,
       runDirectory,
       projectBinding,
+      directoryIdentity,
+      databaseIdentity,
+      validationDatabasePath,
+      directoryHandle,
+      databaseHandle,
+      dispose: disposeInput,
     };
   } catch (error) {
-    if (error instanceof WorkflowPrivilegedRunBindingError) throw error;
-    throw new WorkflowPrivilegedRunBindingError(
+    preparationError = error instanceof WorkflowPrivilegedRunBindingError ? error : new WorkflowPrivilegedRunBindingError(
       "run-invalid",
       `Privileged workflow storage run ${runId} failed validation`,
       { cause: error },
     );
+    throw preparationError;
   } finally {
-    reader?.close();
-    if (validationDatabasePath !== databasePath) {
-      await removeValidationDatabase(validationDatabasePath);
+    const errors: unknown[] = [];
+    try { reader?.close(); } catch (error) { errors.push(error); }
+    if (!handedOff) {
+      try { await disposeInput(); } catch (error) { errors.push(error); }
     }
+    if (errors.length) throw new AggregateError(
+      [...(preparationError === undefined ? [] : [preparationError]), ...errors],
+      "Storage input validation and cleanup failed", { cause: preparationError ?? errors[0] });
   }
 }
 
@@ -334,279 +385,12 @@ export function workflowOrdinaryStorageAuthorityIsAdmitted(input: {
         === input.projectBinding.storageFilesystemUuid
       && quota.metadataUuid
         === input.projectBinding.storageMetadataUuid)
-    && input.memberCount <= 1
+    && input.memberCount <= (input.run.capabilities.includes("read-project") ? 2 : 1)
     && input.members.length === input.memberCount
     && input.members.every(member =>
       member.filesystemUuid
         === input.projectBinding.storageFilesystemUuid)
     && (input.memberCount === 0 || input.quotaCount === 1);
-}
-
-export async function prepareWorkflowPrivilegedRun(
-  runId: string,
-  policyInput: WorkflowPrivilegedLaunchPolicy,
-  options: {
-    requireRoot?: boolean;
-    requireRootOwnership?: boolean;
-    now?: () => Date;
-    preverifiedRelease?: VerifiedWorkflowRelease;
-    onStage?: (
-      stage:
-        | "release-authority"
-        | "policy-directories"
-        | "run-path"
-        | "database-snapshot"
-        | "database-validation"
-        | "proposal-context"
-        | "durable-binding",
-    ) => void;
-  } = {},
-): Promise<PreparedWorkflowPrivilegedRun> {
-  assertExactWorkflowRunId(runId);
-  const requireRoot = options.requireRoot ?? true;
-  const requireRootOwnership = options.requireRootOwnership ?? true;
-  if (requireRoot && (process.geteuid?.() ?? -1) !== 0) {
-    throw new WorkflowPrivilegedRunBindingError(
-      "peer-not-authorized",
-      "Privileged run binding requires root",
-    );
-  }
-  const policy = normalizePolicy(policyInput);
-  const release = options.preverifiedRelease
-    ? exactPreverifiedRelease(
-        options.preverifiedRelease,
-        policy,
-      )
-    : await (
-      requireRootOwnership
-        ? verifyInstalledWorkflowRelease(
-            policy.releaseRoot,
-            policy.releaseHash,
-            policy.releaseAttestationPath,
-            { requireRootOwnership: true },
-          )
-        : verifyWorkflowRelease(
-            policy.releaseRoot,
-            policy.releaseHash,
-          )
-    ).catch(error => {
-      throw new WorkflowPrivilegedRunBindingError(
-        "runtime-unavailable",
-        "Installed workflow release failed validation",
-        { cause: error },
-      );
-    });
-  options.onStage?.("release-authority");
-  if (release.manifest.productionAdmission !== false) {
-    throw new WorkflowPrivilegedRunBindingError(
-      "runtime-unavailable",
-      "Test boundary received a production-admitted release",
-    );
-  }
-  await validatePolicyDirectories(policy, requireRootOwnership);
-  options.onStage?.("policy-directories");
-  const runDirectory = path.join(policy.runRoot, runId);
-  let databaseStatus: fs.Stats;
-  try {
-    const [runRootStatus, runStatus, realRun, status] = await Promise.all([
-      fs.promises.lstat(policy.runRoot),
-      fs.promises.lstat(runDirectory),
-      fs.promises.realpath(runDirectory),
-      fs.promises.lstat(path.join(runDirectory, "run.sqlite")),
-    ]);
-    if (
-      !runRootStatus.isDirectory()
-      || runRootStatus.isSymbolicLink()
-      || !runStatus.isDirectory()
-      || runStatus.isSymbolicLink()
-      || realRun !== runDirectory
-      || !ownedByStorageOrRoot(runStatus, policy)
-      || (runStatus.mode & 0o007) !== 0
-      || !status.isFile()
-      || status.isSymbolicLink()
-      || status.nlink !== 1
-      || !ownedByStorageOrRoot(status, policy)
-      || (status.mode & 0o027) !== 0
-    ) {
-      throw new Error("Unsafe privileged workflow run path");
-    }
-    databaseStatus = status;
-    options.onStage?.("run-path");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      throw new WorkflowPrivilegedRunBindingError(
-        "run-not-found",
-        `Privileged workflow run ${runId} does not exist`,
-        { cause: error },
-      );
-    }
-    if (error instanceof WorkflowPrivilegedRunBindingError) throw error;
-    throw new WorkflowPrivilegedRunBindingError(
-      "run-invalid",
-      `Privileged workflow run ${runId} has unsafe storage`,
-      { cause: error },
-    );
-  }
-  const databasePath = path.join(runDirectory, "run.sqlite");
-  const validationDatabasePath = requireRootOwnership
-    ? await snapshotRunDatabaseForValidation(
-        databasePath,
-        policy.bindingRoot,
-        runId,
-      )
-    : databasePath;
-  options.onStage?.("database-snapshot");
-  let reader: WorkflowRunDatabaseReader | undefined;
-  let run: WorkflowRunRecord;
-  let projectBinding: WorkflowProjectBindingRecord;
-  try {
-    reader = WorkflowRunDatabaseReader.open(validationDatabasePath);
-    reader.validateIntegrity();
-    run = reader.readRun();
-    const storedProjectBinding = reader.readProjectBinding();
-    if (
-      run.runId !== runId
-      || !workflowUsesPrivilegedWorkspace(run.capabilities)
-      || !storedProjectBinding
-      || storedProjectBinding.runId !== runId
-      || storedProjectBinding.bootstrapFormat
-        !== "pi-workflow-ancestor-source"
-      || storedProjectBinding.bindingHash !== run.projectBindingHash
-      || !["queued", "running", "waiting", "paused"].includes(run.status)
-      || run.storagePolicyHash !== WORKFLOW_STORAGE_POLICY_HASH
-    ) {
-      throw new Error("Run database is not an admitted proposal workflow");
-    }
-    projectBinding = storedProjectBinding;
-  } catch (error) {
-    throw new WorkflowPrivilegedRunBindingError(
-      "run-invalid",
-      `Privileged workflow run ${runId} failed database validation`,
-      { cause: error },
-    );
-  } finally {
-    reader?.close();
-    if (validationDatabasePath !== databasePath) {
-      await removeValidationDatabase(validationDatabasePath);
-    }
-  }
-  options.onStage?.("database-validation");
-  let proposalContext: WorkflowProposalRunContext;
-  let invocation: Awaited<
-    ReturnType<typeof readPrivilegedProposalInvocation>
-  >;
-  try {
-    const [reviewedInvocation, context] = await Promise.all([
-      readPrivilegedProposalInvocation(
-        runDirectory,
-        release,
-      ),
-      readCanonicalProposalContext(runDirectory),
-    ]);
-    if (
-      reviewedInvocation.workflowId !== run.workflow.id
-      || reviewedInvocation.snapshotHash !== run.workflow.snapshotHash
-      || reviewedInvocation.definitionHash !== run.workflow.definitionHash
-      || stableJson(reviewedInvocation.capabilities)
-        !== stableJson(run.capabilities)
-      || reviewedInvocation.proposalAuthority
-        !== workflowProposalAuthority(run.capabilities)
-      || context.databasePath !== path.join(
-        runDirectory,
-        "proposal.sqlite",
-      )
-      || context.evidenceRoot !== path.join(
-        runDirectory,
-        "proposal-evidence",
-      )
-      || !contained(policy.userHome, context.hostProjectRoot)
-      || !contained(context.hostProjectRoot, context.hostProjectCwd)
-    ) {
-      throw new Error("Prepared proposal context differs from fixed policy");
-    }
-    await Promise.all([
-      assertRealStorageDirectory(context.hostProjectRoot, policy),
-      assertRealStorageDirectory(context.hostProjectCwd, policy),
-      assertRealStorageDirectory(context.evidenceRoot, policy),
-      assertControlledProposalDatabase(context.databasePath, policy),
-    ]);
-    invocation = reviewedInvocation;
-    proposalContext = context;
-  } catch (error) {
-    throw new WorkflowPrivilegedRunBindingError(
-      "run-invalid",
-      `Privileged workflow run ${runId} failed context validation`,
-      { cause: error },
-    );
-  }
-  options.onStage?.("proposal-context");
-  const bindingPath = workflowPrivilegedRunBindingPath(
-    policy.bindingRoot,
-    runId,
-  );
-  const semantic = {
-    format: "pi-workflow-privileged-run-binding" as const,
-    formatVersion: 2 as const,
-    productionAdmission: false as const,
-    testAdmission: policy.admission,
-    runId,
-    workflowId: run.workflow.id,
-    proposalAuthority: invocation.proposalAuthority,
-    runDirectory,
-    databaseDevice: String(databaseStatus.dev),
-    databaseInode: String(databaseStatus.ino),
-    invocationSnapshotHash: run.workflow.snapshotHash,
-    projectBindingHash: run.projectBindingHash,
-    proposalContextHash: proposalContext.contextHash,
-    releaseHash: release.manifest.releaseHash,
-  };
-  const existing = await readOptionalBinding(
-    bindingPath,
-    requireRootOwnership,
-  );
-  if (existing) {
-    const normalized = normalizeWorkflowPrivilegedRunBinding(existing);
-    const {
-      boundAt: _boundAt,
-      bindingHash: _bindingHash,
-      ...existingSemantic
-    } = normalized;
-    if (stableJson(existingSemantic) !== stableJson(semantic)) {
-      throw new WorkflowPrivilegedRunBindingError(
-        "run-invalid",
-        "Durable privileged run binding changed identity",
-      );
-    }
-    options.onStage?.("durable-binding");
-    return {
-      policy,
-      release,
-      run,
-      runDirectory,
-      proposalContext,
-      projectBinding,
-      binding: normalized,
-      existing: true,
-    };
-  }
-  const boundAt = (options.now?.() ?? new Date()).toISOString();
-  const body = { ...semantic, boundAt };
-  const binding = normalizeWorkflowPrivilegedRunBinding({
-    ...body,
-    bindingHash: stableHash(body),
-  });
-  await writeExclusiveBinding(bindingPath, binding);
-  options.onStage?.("durable-binding");
-  return {
-    policy,
-    release,
-    run,
-    runDirectory,
-    proposalContext,
-    projectBinding,
-    binding,
-    existing: false,
-  };
 }
 
 export async function readPrivilegedProposalInvocation(
@@ -678,88 +462,6 @@ function exactPreverifiedRelease(
   return release;
 }
 
-export async function assertCurrentWorkflowPrivilegedRunBinding(
-  runDirectoryInput: string,
-  run: WorkflowRunRecord,
-): Promise<WorkflowPrivilegedRunBinding> {
-  return await assertWorkflowPrivilegedRunBinding(
-    runDirectoryInput,
-    run,
-    "semantic",
-  );
-}
-
-export async function assertWorkflowPrivilegedRunBindingForCleanup(
-  runDirectoryInput: string,
-  run: WorkflowRunRecord,
-): Promise<WorkflowPrivilegedRunBinding> {
-  return await assertWorkflowPrivilegedRunBinding(
-    runDirectoryInput,
-    run,
-    "cleanup",
-  );
-}
-
-async function assertWorkflowPrivilegedRunBinding(
-  runDirectoryInput: string,
-  run: WorkflowRunRecord,
-  role: "semantic" | "cleanup",
-): Promise<WorkflowPrivilegedRunBinding> {
-  if (role === "cleanup") {
-    if ((process.geteuid?.() ?? -1) !== 0) {
-      throw new Error("Proposal cleanup is not running as root");
-    }
-  } else {
-    if ((process.geteuid?.() ?? -1) !== STORAGE_UID
-      || (process.getegid?.() ?? -1) !== STORAGE_GID) {
-      throw new Error(
-        "Proposal coordinator is not running as the semantic storage identity",
-      );
-    }
-    await assertSemanticCoordinatorCredentials();
-  }
-  const proposalAuthority = workflowProposalAuthority(run.capabilities);
-  if (proposalAuthority === "ordinary") {
-    throw new Error(
-      "Proposal boundary received a workflow without workspace authority",
-    );
-  }
-  const policy = workflowPrivilegedLaunchPolicyFromEnvironment();
-  const runDirectory = path.resolve(runDirectoryInput);
-  if (runDirectory !== path.join(policy.runRoot, run.runId)) {
-    throw new Error("Proposal coordinator run path differs from fixed policy");
-  }
-  const bindingInput = await readOptionalBinding(
-    workflowPrivilegedRunBindingPath(policy.bindingRoot, run.runId),
-    true,
-  );
-  if (!bindingInput) {
-    throw new Error("Proposal coordinator lacks a durable root binding");
-  }
-  const binding = normalizeWorkflowPrivilegedRunBinding(bindingInput);
-  const databaseStatus = await fs.promises.lstat(
-    path.join(runDirectory, "run.sqlite"),
-  );
-  if (
-    binding.runDirectory !== runDirectory
-    || binding.workflowId !== run.workflow.id
-    || binding.proposalAuthority !== proposalAuthority
-    || binding.invocationSnapshotHash !== run.workflow.snapshotHash
-    || binding.projectBindingHash !== run.projectBindingHash
-    || !workflowPrivilegedBindingReleaseIsAdmitted(
-      role,
-      binding.releaseHash,
-      policy.releaseHash,
-    )
-    || binding.testAdmission !== policy.admission
-    || binding.databaseDevice !== String(databaseStatus.dev)
-    || binding.databaseInode !== String(databaseStatus.ino)
-  ) {
-    throw new Error("Proposal coordinator run changed after privileged binding");
-  }
-  return binding;
-}
-
 export function workflowPrivilegedBindingReleaseIsAdmitted(
   role: "semantic" | "cleanup",
   bindingReleaseHash: string,
@@ -769,127 +471,12 @@ export function workflowPrivilegedBindingReleaseIsAdmitted(
     || bindingReleaseHash === activeReleaseHash;
 }
 
-async function assertSemanticCoordinatorCredentials(): Promise<void> {
-  const status = await fs.promises.readFile("/proc/self/status", "utf8");
-  const fields = new Map(status.split("\n").flatMap(line => {
-    const at = line.indexOf(":");
-    return at > 0 ? [[line.slice(0, at), line.slice(at + 1).trim()]] : [];
-  }));
-  if (
-    fields.get("Uid") !== "1000\t1000\t1000\t1000"
-    || fields.get("Gid") !== "1000\t1000\t1000\t1000"
-    || fields.get("NoNewPrivs") !== "1"
-    || ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"].some(
-      name => !/^0+$/u.test(fields.get(name) ?? ""),
-    )
-  ) {
-    throw new Error(
-      "Proposal coordinator retained privileged process credentials",
-    );
-  }
-}
-
-export function workflowPrivilegedRunBindingPath(
-  bindingRoot: string,
-  runId: string,
-): string {
-  assertExactWorkflowRunId(runId);
-  return path.join(path.resolve(bindingRoot), `${runId}.json`);
-}
-
-export function normalizeWorkflowPrivilegedRunBinding(
-  input: unknown,
-): WorkflowPrivilegedRunBinding {
-  if (!input || typeof input !== "object" || Array.isArray(input)) {
-    throw new TypeError("Privileged run binding is invalid");
-  }
-  const value = input as Record<string, unknown>;
-  const keys = [
-    "bindingHash",
-    "boundAt",
-    "databaseDevice",
-    "databaseInode",
-    "format",
-    "formatVersion",
-    "invocationSnapshotHash",
-    "productionAdmission",
-    "proposalAuthority",
-    "projectBindingHash",
-    "proposalContextHash",
-    "releaseHash",
-    "runDirectory",
-    "runId",
-    "testAdmission",
-    "workflowId",
-  ];
-  if (
-    Object.keys(value).sort().join(",") !== keys.sort().join(",")
-    || value.format !== "pi-workflow-privileged-run-binding"
-    || value.formatVersion !== 2
-    || value.productionAdmission !== false
-    || (value.testAdmission !== "guest"
-      && value.testAdmission !== "disposable-host")
-    || typeof value.runId !== "string"
-    || typeof value.workflowId !== "string"
-    || !/^(?:builtin|user|project):[a-z][a-z0-9_-]{0,63}$/u.test(
-      value.workflowId,
-    )
-    || (
-      value.proposalAuthority !== "workspace"
-      && value.proposalAuthority !== "settlement"
-    )
-    || typeof value.runDirectory !== "string"
-    || path.basename(value.runDirectory) !== value.runId
-    || !/^(?:0|[1-9][0-9]*)$/u.test(String(value.databaseDevice))
-    || !/^[1-9][0-9]*$/u.test(String(value.databaseInode))
-    || ![
-      value.invocationSnapshotHash,
-      value.projectBindingHash,
-      value.proposalContextHash,
-      value.releaseHash,
-      value.bindingHash,
-    ].every(item => typeof item === "string" && HASH.test(item))
-    || typeof value.boundAt !== "string"
-    || new Date(value.boundAt).toISOString() !== value.boundAt
-  ) {
-    throw new TypeError("Privileged run binding changed authority");
-  }
-  assertExactWorkflowRunId(value.runId);
-  const body = {
-    format: value.format,
-    formatVersion: value.formatVersion,
-    productionAdmission: value.productionAdmission,
-    testAdmission: value.testAdmission,
-    runId: value.runId,
-    workflowId: value.workflowId,
-    proposalAuthority: value.proposalAuthority,
-    runDirectory: path.resolve(value.runDirectory),
-    databaseDevice: value.databaseDevice as string,
-    databaseInode: value.databaseInode as string,
-    invocationSnapshotHash: value.invocationSnapshotHash as string,
-    projectBindingHash: value.projectBindingHash as string,
-    proposalContextHash: value.proposalContextHash as string,
-    releaseHash: value.releaseHash as string,
-    boundAt: value.boundAt,
-  };
-  if (
-    body.runDirectory !== value.runDirectory
-    || stableHash(body) !== value.bindingHash
-  ) {
-    throw new TypeError("Privileged run binding hash is invalid");
-  }
-  return structuredClone({
-    ...body,
-    bindingHash: value.bindingHash,
-  }) as WorkflowPrivilegedRunBinding;
-}
-
 function normalizePolicy(
   input: WorkflowPrivilegedLaunchPolicy,
 ): WorkflowPrivilegedLaunchPolicy {
   if (
     input.storageUid !== STORAGE_UID
-    || input.storageGid !== STORAGE_GID
+    || input.storageGid !== STORAGE_UID
     || !ADMISSIONS.has(input.admission)
     || !HASH.test(input.releaseHash)
   ) {
@@ -970,150 +557,48 @@ async function validatePolicyDirectories(
   }
 }
 
-async function readCanonicalProposalContext(
-  runDirectory: string,
-): Promise<WorkflowProposalRunContext> {
-  const target = path.join(runDirectory, "context", "proposal-project.json");
-  const status = await fs.promises.lstat(target);
-  if (
-    !status.isFile()
-    || status.isSymbolicLink()
-    || status.nlink !== 1
-    || status.size < 2
-    || status.size > 256 * 1024
-  ) {
-    throw new Error("Proposal run context is not a bounded regular file");
-  }
-  const source = await fs.promises.readFile(target, "utf8");
-  const parsed = JSON.parse(source);
-  if (`${stableJson(parsed)}\n` !== source) {
-    throw new Error("Proposal run context is not canonical");
-  }
-  return normalizeWorkflowProposalRunContext(parsed);
-}
-
-async function assertRealStorageDirectory(
-  target: string,
-  policy: WorkflowPrivilegedLaunchPolicy,
-): Promise<void> {
-  const [status, real] = await Promise.all([
-    fs.promises.lstat(target),
-    fs.promises.realpath(target),
-  ]);
-  if (
-    !status.isDirectory()
-    || status.isSymbolicLink()
-    || real !== target
-    || !ownedByStorageOrRoot(status, policy)
-    || (status.mode & 0o002) !== 0
-  ) {
-    throw new Error(`Unsafe privileged proposal directory: ${target}`);
-  }
-}
-
-async function assertControlledProposalDatabase(
-  target: string,
-  policy: WorkflowPrivilegedLaunchPolicy,
-): Promise<void> {
-  const status = await fs.promises.lstat(target);
-  if (
-    !status.isFile()
-    || status.isSymbolicLink()
-    || status.nlink !== 1
-    || !ownedByStorageOrRoot(status, policy)
-    || (status.mode & 0o027) !== 0
-  ) {
-    throw new Error("Unsafe proposal database");
-  }
-}
-
-async function readOptionalBinding(
-  target: string,
-  requireRootOwnership: boolean,
-): Promise<unknown | undefined> {
-  try {
-    const status = await fs.promises.lstat(target);
-    if (
-      !status.isFile()
-      || status.isSymbolicLink()
-      || status.nlink !== 1
-      || (requireRootOwnership && status.uid !== 0)
-      || (requireRootOwnership && status.gid !== 0)
-      || (status.mode & 0o022) !== 0
-      || status.size < 2
-      || status.size > 64 * 1024
-    ) {
-      throw new Error("Privileged run binding file is unsafe");
-    }
-    return JSON.parse(await fs.promises.readFile(target, "utf8"));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-}
-
-async function writeExclusiveBinding(
-  target: string,
-  binding: WorkflowPrivilegedRunBinding,
-): Promise<void> {
-  const handle = await fs.promises.open(
-    target,
-    fs.constants.O_WRONLY
-      | fs.constants.O_CREAT
-      | fs.constants.O_EXCL
-      | fs.constants.O_NOFOLLOW,
-    0o644,
-  );
-  try {
-    await handle.chmod(0o644);
-    await handle.writeFile(`${stableJson(binding)}\n`, "utf8");
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-  const directory = await fs.promises.open(path.dirname(target), "r");
-  try {
-    await directory.sync();
-  } finally {
-    await directory.close();
-  }
-}
-
 async function snapshotRunDatabaseForValidation(
   databasePath: string,
   bindingRoot: string,
   runId: string,
+  held?: { directory: fs.promises.FileHandle; source: fs.promises.FileHandle },
 ): Promise<string> {
-  const wal = await optionalDatabaseSidecar(`${databasePath}-wal`);
-  const shared = await optionalDatabaseSidecar(`${databasePath}-shm`);
-  if (
-    (wal && wal.size !== 0)
-    || (shared && shared.size > 1024 * 1024)
-  ) {
-    throw new Error("Privileged launch found an active run database");
+  const root = await openRootDirectory(bindingRoot);
+  const name = `.validate-${runId}-${crypto.randomUUID()}.sqlite`;
+  const target = path.join(bindingRoot, name);
+  const heldTarget = `${fd(root)}/${name}`;
+  let directory: fs.promises.FileHandle | undefined;
+  let source: fs.promises.FileHandle | undefined;
+  let copy: fs.promises.FileHandle | undefined;
+  try {
+    directory = held?.directory ?? await fs.promises.open(path.dirname(databasePath), DIR);
+    const heldSource = `${fd(directory)}/${path.basename(databasePath)}`;
+    source = held?.source ?? await fs.promises.open(heldSource, READ);
+    const before = await source.stat();
+    if (!before.isFile() || before.nlink !== 1
+      || !((before.uid === STORAGE_UID && before.gid === STORAGE_UID) || before.uid === 0)
+      || (before.mode & 0o027) !== 0) throw new Error("Validation database has unsafe custody");
+    async function assertInactive() {
+      const wal = await optionalDatabaseSidecar(`${heldSource}-wal`);
+      const shared = await optionalDatabaseSidecar(`${heldSource}-shm`);
+      if ((wal && wal.size !== 0) || (shared && shared.size > 1024 * 1024)) {
+        throw new Error("Privileged launch found an active run database");
+      }
+    }
+    await assertInactive();
+    copy = await fs.promises.open(heldTarget, "wx", 0o600);
+    await copyStorageDatabase(source, copy);
+    await assertInactive();
+    await root.sync();
+    return target;
+  } catch (error) {
+    if (copy) await fs.promises.unlink(heldTarget);
+    throw error;
+  } finally {
+    await copy?.close();
+    if (!held) await Promise.all([source?.close(), directory?.close()]);
+    await root.close();
   }
-  const before = await fs.promises.lstat(databasePath);
-  const target = path.join(
-    bindingRoot,
-    `.validate-${runId}-${process.pid}-${Date.now()}.sqlite`,
-  );
-  await fs.promises.copyFile(
-    databasePath,
-    target,
-    fs.constants.COPYFILE_EXCL,
-  );
-  await fs.promises.chmod(target, 0o600);
-  const after = await fs.promises.lstat(databasePath);
-  if (
-    before.dev !== after.dev
-    || before.ino !== after.ino
-    || before.size !== after.size
-    || before.mtimeMs !== after.mtimeMs
-  ) {
-    await removeValidationDatabase(target);
-    throw new Error("Run database changed while creating validation snapshot");
-  }
-  return target;
 }
 
 async function optionalDatabaseSidecar(
@@ -1126,7 +611,7 @@ async function optionalDatabaseSidecar(
       || status.isSymbolicLink()
       || status.nlink !== 1
       || !(
-        (status.uid === STORAGE_UID && status.gid === STORAGE_GID)
+        (status.uid === STORAGE_UID && status.gid === STORAGE_UID)
         || status.uid === 0
       )
       || (status.mode & 0o027) !== 0

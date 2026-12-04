@@ -22,6 +22,8 @@ import {
 import { workflowCoordinatorEntryPath } from "./entry-paths.js";
 import {
   encodeWorkflowPrivilegedLaunchRequest,
+  encodeWorkflowPrivilegedReconcileRequest,
+  encodeWorkflowPrivilegedStopRequest,
   parseWorkflowPrivilegedLaunchResponse,
   type WorkflowPrivilegedCoordinatorInspector,
   type WorkflowPrivilegedLaunchErrorCode,
@@ -60,8 +62,14 @@ export interface WorkflowCoordinatorInspection extends WorkflowUnitState {
   route: WorkflowCoordinatorRoute;
 }
 
+export type WorkflowReconcileStatus = "reconcile-started" | "already-active" | "already-terminal";
+
 export interface WorkflowCoordinatorRuntime {
   launch(runDirectory: string): Promise<WorkflowCoordinatorLaunchResult>;
+  /** Graceful stop of a private run. Ordinary runs stop by control request. */
+  stop(runDirectory: string): Promise<"stop-requested" | "not-active">;
+  /** Conclude a private run whose owner is gone. */
+  reconcile(runDirectory: string): Promise<WorkflowReconcileStatus>;
   inspect(runDirectory: string): Promise<WorkflowCoordinatorInspection>;
   waitForInactive(
     runDirectory: string,
@@ -75,6 +83,8 @@ export interface WorkflowCoordinatorBackend {
   launch(
     target: WorkflowCoordinatorTarget,
   ): Promise<WorkflowCoordinatorLaunchResult>;
+  stop?(target: WorkflowCoordinatorTarget): Promise<"stop-requested" | "not-active">;
+  reconcile?(target: WorkflowCoordinatorTarget): Promise<WorkflowReconcileStatus>;
   inspect(
     target: WorkflowCoordinatorTarget,
   ): Promise<WorkflowCoordinatorInspection>;
@@ -146,7 +156,6 @@ implements WorkflowCoordinatorBackend {
         id: target.runId,
         argv: [
           this.nodePath,
-          "--experimental-transform-types",
           this.entryPath,
           "--run-dir",
           target.runDirectory,
@@ -254,6 +263,36 @@ implements WorkflowCoordinatorBackend {
     };
   }
 
+  async stop(
+    target: WorkflowCoordinatorTarget,
+  ): Promise<"stop-requested" | "not-active"> {
+    assertTargetRoute(target, this.route);
+    const response = parseWorkflowPrivilegedLaunchResponse(
+      await this.transport.exchange(encodeWorkflowPrivilegedStopRequest(target.runId)),
+    );
+    if (response.status === "rejected") {
+      throw new WorkflowPrivilegedLaunchRejectedError(target.runId, response.code);
+    }
+    if (response.status !== "stop-requested" && response.status !== "not-active") {
+      throw new Error(`Privileged stop returned ${response.status}`);
+    }
+    return response.status;
+  }
+
+  async reconcile(target: WorkflowCoordinatorTarget): Promise<WorkflowReconcileStatus> {
+    assertTargetRoute(target, this.route);
+    const response = parseWorkflowPrivilegedLaunchResponse(
+      await this.transport.exchange(encodeWorkflowPrivilegedReconcileRequest(target.runId)),
+    );
+    if (response.status === "rejected") {
+      throw new WorkflowPrivilegedLaunchRejectedError(target.runId, response.code);
+    }
+    if (!["reconcile-started", "already-active", "already-terminal"].includes(response.status)) {
+      throw new Error(`Privileged reconciliation returned ${response.status}`);
+    }
+    return response.status as WorkflowReconcileStatus;
+  }
+
   async inspect(
     target: WorkflowCoordinatorTarget,
   ): Promise<WorkflowCoordinatorInspection> {
@@ -334,6 +373,20 @@ implements WorkflowCoordinatorRuntime {
   ): Promise<WorkflowCoordinatorLaunchResult> {
     const target = await this.resolve(runDirectory);
     return await this.backend(target).launch(target);
+  }
+
+  async stop(runDirectory: string): Promise<"stop-requested" | "not-active"> {
+    const target = await this.resolve(runDirectory);
+    const backend = this.backend(target);
+    if (!backend.stop) throw new Error(`Workflow ${target.workflowId} stops through its control request`);
+    return await backend.stop(target);
+  }
+
+  async reconcile(runDirectory: string): Promise<WorkflowReconcileStatus> {
+    const target = await this.resolve(runDirectory);
+    const backend = this.backend(target);
+    if (!backend.reconcile) throw new Error(`Workflow ${target.workflowId} is not a private run; only private runs are reconciled`);
+    return await backend.reconcile(target);
   }
 
   async inspect(

@@ -12,6 +12,7 @@ import {
   WorkflowScheduleRunner,
   type WorkflowScheduleAuthorityValidator,
   type WorkflowScheduleTimerActivation,
+  type WorkflowScheduleTimerDelivery,
   type WorkflowScheduleTimerRunResult,
 } from "./runner.js";
 import {
@@ -31,7 +32,7 @@ import {
 export interface WorkflowScheduleTimerRuntime {
   runTimer(
     scheduleId: WorkflowScheduleId,
-    activation: WorkflowScheduleTimerActivation,
+    activation: WorkflowScheduleTimerDelivery,
     authority: WorkflowScheduleAuthorityValidator,
   ): Promise<WorkflowScheduleTimerRunResult>;
 }
@@ -66,6 +67,11 @@ export async function workflowScheduleWorkerMain(
       ?? assertCurrentWorkflowScheduleWorkerProcessIdentity
   )(configuration.scheduleId);
   await assertWorkerDirectories(configuration);
+  if (!identity.nominalAt) throw new Error("Workflow timer delivery requires a realtime elapse");
+  // Capture authority before any schedule/admission lock wait. A replacement
+  // cannot lend its generation to this already-delivered activation.
+  const stored = await new WorkflowScheduleStore({ root: configuration.scheduleRoot })
+    .inspect(configuration.scheduleId);
 
   const runner = dependencies.runner ?? new WorkflowScheduleRunner({
     store: new WorkflowScheduleStore({
@@ -80,7 +86,7 @@ export async function workflowScheduleWorkerMain(
     ?? createStandaloneWorkflowScheduleAuthority(configuration.agentDir);
   await runner.runTimer(
     configuration.scheduleId,
-    identity,
+    { ...identity, nominalAt: identity.nominalAt, definitionHash: stored.definition.definitionHash },
     authority,
   );
   return 0;

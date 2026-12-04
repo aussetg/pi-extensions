@@ -177,7 +177,7 @@ async function validateResources(
       });
       await verifications.refresh(options.cwd, { includeProject, packageRoots });
     }
-    const resolvedVerifications = parsed.review.verificationProfiles.map(selector => verifications.resolve(selector));
+    for (const selector of parsed.review.verificationProfiles) verifications.resolve(selector);
 
     const selections = [
       ...parsed.descriptors.filter(value => value.kind === "agent-task").map(descriptor => ({
@@ -185,9 +185,6 @@ async function validateResources(
         access: descriptor.access,
         network: descriptor.network,
       })),
-      ...resolvedVerifications.flatMap(verification => "profile" in verification.adversarialReview
-        ? [{ selector: verification.adversarialReview.profile, access: "read" as const, network: "none" as const }]
-        : []),
     ];
     const resolved = selections.map(selection => ({ ...selection, profile: profiles.resolve(selection.selector) }));
     const unique = new Map<string, AgentProfileRef>();

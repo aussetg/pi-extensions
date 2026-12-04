@@ -1,6 +1,4 @@
 import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -16,12 +14,6 @@ import {
 import {
   WorkflowRunDatabase,
 } from "../src/persistence/run-database.js";
-import {
-  inspectWorkflowWorkspaceCheckpoint,
-} from "../src/workspaces/checkpoint-inspector.js";
-import type {
-  WorkflowWorkspaceCheckpointRoot,
-} from "../src/workspaces/workspace-graph.js";
 
 const roots: string[] = [];
 const FS_UUID = "11111111-1111-1111-1111-111111111111";
@@ -100,7 +92,7 @@ describe("workflow storage policy", () => {
     }
   });
 
-  it("persists exhaustion and recoverable quota cleanup", () => {
+  it("persists quota accounting under one durable identity", () => {
     const raw = new DatabaseSync(":memory:");
     raw.exec(`
       CREATE TABLE run_storage_quotas (
@@ -194,11 +186,6 @@ describe("workflow storage policy", () => {
       exclusiveBytes: "1024",
       observedAt: at,
     });
-    database.markRunStorageQuotaExceeded({
-      filesystemUuid: FS_UUID,
-      at: later,
-    });
-    expect(database.listRunStorageQuotas()[0]?.state).toBe("exceeded");
     database.recordRunStorageQuota({
       filesystemUuid: FS_UUID,
       metadataUuid: "22222222-2222-2222-2222-222222222222",
@@ -210,39 +197,14 @@ describe("workflow storage policy", () => {
       receiptHash: `sha256:${"d".repeat(64)}`,
       observedAt: later,
     });
-    expect(database.listRunStorageQuotas()[0]?.state).toBe("exceeded");
-    database.retireRunStorageQuotaMember({
-      filesystemUuid: FS_UUID,
-      subvolumeUuid: "33333333-3333-3333-3333-333333333333",
-      at: later,
-    });
-    database.beginRunStorageQuotaCleanup({
-      filesystemUuid: FS_UUID,
-      at: later,
-    });
-    database.recordRunStorageObservation({
-      filesystemUuid: FS_UUID,
-      kind: "cleanup",
-      capacityBytes: String(16 * 1024 ** 3),
-      availableBytes: String(9 * 1024 ** 3),
-      requiredReserveBytes: String(1024 ** 3),
-      referencedBytes: "512",
-      exclusiveBytes: "512",
-      observedAt: later,
-    });
-    database.completeRunStorageQuotaCleanup({
-      filesystemUuid: FS_UUID,
-      at: later,
-    });
-    expect(database.listRunStorageQuotas()[0]?.state).toBe("removed");
-    expect(database.listRunStorageQuotaMembers()[0]?.state).toBe("retired");
-    expect(database.listRunStorageObservations().map(value => value.kind))
-      .toEqual(["admission", "cleanup"]);
+    expect(database.listRunStorageQuotas()[0]).toMatchObject({ state: "active", exclusiveBytes: "512" });
+    expect(database.listRunStorageQuotaMembers()[0]?.state).toBe("assigned");
+    expect(database.listRunStorageObservations().map(value => value.kind)).toEqual(["admission"]);
     expect(() =>
       database.recordRunStorageQuota({
         filesystemUuid: FS_UUID,
         metadataUuid: "22222222-2222-2222-2222-222222222222",
-        qgroupId: String((1n << 48n) | 1n),
+        qgroupId: String((1n << 48n) | 2n),
         statusFlags: "1",
         referencedBytes: "0",
         exclusiveBytes: "0",
@@ -253,80 +215,4 @@ describe("workflow storage policy", () => {
     ).toThrow("durable identity");
     raw.close();
   });
-
-  it("rejects oversized sparse files before reading file data", async () => {
-    const before = await temporaryRoot();
-    const after = await temporaryRoot();
-    const sparse = path.join(after, "sparse.bin");
-    const handle = await fs.promises.open(sparse, "w");
-    try {
-      await handle.truncate(
-        WORKFLOW_STORAGE_POLICY.inventory.maximumFileLogicalBytes + 1,
-      );
-    } finally {
-      await handle.close();
-    }
-    await expect(inspectWorkflowWorkspaceCheckpoint({
-      sourceRoots: [checkpointRoot(before)],
-      checkpointRoots: [checkpointRoot(after)],
-      operationId: `operation_${"1".repeat(32)}`,
-      scopeId: `scope_${"2".repeat(32)}`,
-      objectId: `obj_${"3".repeat(32)}`,
-      signal: new AbortController().signal,
-    })).rejects.toThrow("file exceeds its bound");
-  });
-
-  it("rejects unsupported inode types", async () => {
-    const before = await temporaryRoot();
-    const after = await temporaryRoot();
-    await fs.promises.symlink("missing", path.join(after, "valid-link"));
-    // A Unix socket has no admitted project-state meaning.
-    const socket = await import("node:net").then(({ createServer }) =>
-      createServer().listen(path.join(after, "hostile.sock")));
-    try {
-      await expect(inspectWorkflowWorkspaceCheckpoint({
-        sourceRoots: [checkpointRoot(before)],
-        checkpointRoots: [checkpointRoot(after)],
-        operationId: `operation_${"4".repeat(32)}`,
-        scopeId: `scope_${"5".repeat(32)}`,
-        objectId: `obj_${"6".repeat(32)}`,
-        signal: new AbortController().signal,
-      })).rejects.toThrow("unsupported state");
-    } finally {
-      await new Promise<void>(resolve => socket.close(() => resolve()));
-    }
-  });
 });
-
-async function temporaryRoot(): Promise<string> {
-  const root = await fs.promises.mkdtemp(
-    path.join(os.tmpdir(), "workflow-storage-policy-"),
-  );
-  roots.push(root);
-  return root;
-}
-
-function checkpointRoot(root: string): WorkflowWorkspaceCheckpointRoot {
-  return {
-    semanticPath: ".",
-    objectParent: path.dirname(root),
-    projectRelative: ".",
-    path: root,
-    inspection: {
-      format: "pi-workflow-btrfs-inspection",
-      filesystemUuid: FS_UUID,
-      metadataUuid: "22222222-2222-2222-2222-222222222222",
-      subvolumeUuid: "33333333-3333-3333-3333-333333333333",
-      parentUuid: "44444444-4444-4444-4444-444444444444",
-      receivedUuid: "00000000-0000-0000-0000-000000000000",
-      readOnly: true,
-      subvolumeId: "256",
-      generation: "1",
-      changeTransaction: "1",
-      creationTransaction: "1",
-      rootItemFlags: "0",
-    },
-    authorityHash: `sha256:${"a".repeat(64)}`,
-    receiptHash: `sha256:${"b".repeat(64)}`,
-  };
-}

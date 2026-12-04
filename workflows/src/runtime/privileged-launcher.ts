@@ -1,4 +1,7 @@
 import fs from "node:fs";
+import { launchPrivateWorkflow } from "./private-launcher.js";
+import { withStorageAdmissionCustody } from "./storage-admission-custody.js";
+import { sealOrdinaryStorageAdmission } from "./storage-admission-seal.js";
 import path from "node:path";
 import readline from "node:readline";
 import { performance } from "node:perf_hooks";
@@ -16,7 +19,7 @@ import {
 } from "./privileged-launch-client.js";
 import {
   prepareWorkflowPrivilegedStorageRun,
-  prepareWorkflowPrivilegedRun,
+  prepareWorkflowPrivilegedWorkspaceInput,
   WorkflowPrivilegedRunBindingError,
   workflowPrivilegedLaunchPolicyFromEnvironment,
   type WorkflowPrivilegedLaunchPolicy,
@@ -30,204 +33,15 @@ import {
   WorkflowPrivilegedPhysicalBroker,
 } from "./privileged-physical-broker.js";
 import {
-  reconcileWorkflowProposalTerminalCleanupCatalog,
-  readWorkflowProposalFailedCleanup,
-  readWorkflowProposalTerminalCleanup,
-} from "./proposal-terminal-cleanup.js";
-import {
   WorkflowRunDatabase,
-  WorkflowRunDatabaseReader,
 } from "../persistence/run-database.js";
-import {
-  readWorkflowPrivilegedSourceSnapshot,
-} from "./privileged-physical-broker.js";
-import {
-  WorkflowPrivilegedPhysicalClient,
-} from "./privileged-physical-client.js";
-import type {
-  BtrfsSubvolumeInspection,
-} from "../workspaces/btrfs-native.js";
+import { requestPrivateReconciliation, withPrivateWorkspaceCompletion } from "./private-workspace.js";
+import { assessPrivateRunRecovery } from "./private-terminal-recovery.js";
 
 type PrivilegedLaunchStage =
   | "runtime-custody"
-  | "release-authority"
-  | "policy-directories"
-  | "run-path"
-  | "database-snapshot"
-  | "database-validation"
-  | "proposal-context"
-  | "durable-binding"
-  | "physical-store"
-  | "source-parent"
-  | "source-q"
-  | "source-paths"
-  | "source-receipt"
   | "unit-inspection"
-  | "unit-reconciliation"
   | "coordinator-start";
-
-const terminalCleanupMonitors = new Map<string, Promise<void>>();
-
-export async function deleteWorkflowPrivilegedProposalEvidence(
-  runId: string,
-  options: {
-    policy?: WorkflowPrivilegedLaunchPolicy;
-    release?: VerifiedWorkflowRelease;
-    systemdManagerPath?: string;
-  } = {},
-): Promise<WorkflowPrivilegedLaunchResponse> {
-  const policy = options.policy
-    ?? workflowPrivilegedLaunchPolicyFromEnvironment();
-  const release = options.release
-    ?? await verifyInstalledWorkflowRelease(
-      policy.releaseRoot,
-      policy.releaseHash,
-      policy.releaseAttestationPath,
-      { requireRootOwnership: true },
-    );
-  const state = await inspectPrivilegedCoordinatorSystemUnit(
-    runId,
-    options.systemdManagerPath
-      ?? "/usr/lib/pi-workflows/launcher/workflow-systemd-manager-worker",
-  );
-  if (active(state.activeState)) {
-    throw new WorkflowPrivilegedRunBindingError(
-      "launch-failed",
-      `Privileged workflow ${runId} is still active`,
-    );
-  }
-  await assertNoPrivilegedReplayReferences(policy.runRoot, runId);
-  const runDir = path.join(policy.runRoot, runId);
-  const database = WorkflowRunDatabaseReader.open(
-    path.join(runDir, "run.sqlite"),
-  );
-  try {
-    const run = database.readRun();
-    if (
-      run.runId !== runId
-      || !["completed", "failed", "stopped"].includes(run.status)
-    ) {
-      throw new WorkflowPrivilegedRunBindingError(
-        "run-invalid",
-        "Privileged evidence deletion requires a terminal run",
-      );
-    }
-    const terminalObjects = run.status === "completed"
-      ? (await readWorkflowProposalTerminalCleanup(
-          policy.bindingRoot,
-          runId,
-        )).evidence.objects
-      : (await readWorkflowProposalFailedCleanup(
-          policy.bindingRoot,
-          runId,
-        )).intent.objects;
-    const source = await readWorkflowPrivilegedSourceSnapshot(
-      policy.bindingRoot,
-      runId,
-    );
-    const expected = new Set(terminalObjects
-      .filter(object => object.role === "S")
-      .map(object => `${object.semanticRoot}\u0000${object.objectId}`));
-    const checkpoints = database.listPhysicalWorkspaceCheckpoints();
-    const actual = new Set(checkpoints.flatMap(checkpoint =>
-      checkpoint.roots.map(root =>
-        `${root.semanticPath}\u0000${checkpoint.objectId}`)));
-    if (
-      expected.size !== actual.size
-      || [...expected].some(key => !actual.has(key))
-    ) {
-      throw new Error(
-        "Privileged evidence deletion changed checkpoint coverage",
-      );
-    }
-    const physical = await WorkflowPrivilegedPhysicalClient.open(
-      release.root,
-    );
-    for (const checkpoint of checkpoints) {
-      for (const root of checkpoint.roots) {
-        const target = root.objectPath;
-        if (!await pathExists(target)) continue;
-        await physical.retireSubvolume({
-          parent: root.objectParent,
-          objectId: checkpoint.objectId,
-          inspection:
-            root.inspection as unknown as BtrfsSubvolumeInspection,
-        });
-      }
-    }
-    if (run.status === "completed") {
-      for (const quota of source.quotas) {
-        await physical.removeRunQuota({
-          root: quota.storeRoot,
-          runId,
-          filesystemUuid: quota.filesystemUuid,
-          metadataUuid: quota.metadataUuid,
-        });
-      }
-    }
-    const storage = [{
-      root: path.join(source.storeRoot, "runs", runId),
-      stop: path.join(source.storeRoot, "runs"),
-    }, ...source.auxiliaryRoots.map(root => ({
-      root: root.storageRoot,
-      stop: path.join(root.storeRoot, "runs"),
-    }))].sort((left, right) =>
-      right.root.length - left.root.length);
-    for (const entry of storage) {
-      await removeEmptyRootDirectory(path.join(entry.root, "receipts"));
-      await removeEmptyRootDirectory(path.join(entry.root, "trees"));
-      let current = entry.root;
-      while (
-        current !== entry.stop
-        && current.startsWith(`${entry.stop}${path.sep}`)
-      ) {
-        await removeEmptyRootDirectory(current);
-        current = path.dirname(current);
-      }
-    }
-    for (const target of [
-      path.join(policy.bindingRoot, `${runId}.terminal-files`),
-      path.join(
-        policy.bindingRoot,
-        `${runId}.terminal-cleanup.json`,
-      ),
-      path.join(
-        policy.bindingRoot,
-        `${runId}.terminal-evidence.json`,
-      ),
-      path.join(
-        policy.bindingRoot,
-        `${runId}.failed-cleanup.json`,
-      ),
-      path.join(
-        policy.bindingRoot,
-        `${runId}.failed-cleanup-intent.json`,
-      ),
-      path.join(
-        policy.bindingRoot,
-        `${runId}.source-snapshot.json`,
-      ),
-      path.join(policy.bindingRoot, `${runId}.json`),
-    ]) {
-      await fs.promises.rm(target, {
-        recursive: true,
-        force: true,
-      });
-    }
-    const bindingRoot = await fs.promises.open(
-      policy.bindingRoot,
-      "r",
-    );
-    try {
-      await bindingRoot.sync();
-    } finally {
-      await bindingRoot.close();
-    }
-    return { status: "evidence-deleted" };
-  } finally {
-    database.close();
-  }
-}
 
 export async function launchWorkflowPrivilegedProposalCoordinator(
   runId: string,
@@ -236,10 +50,10 @@ export async function launchWorkflowPrivilegedProposalCoordinator(
     systemdManagerPath?: string;
     nodePath?: string;
     release?: VerifiedWorkflowRelease;
-    physical?: WorkflowPrivilegedPhysicalBroker;
   } = {},
 ): Promise<WorkflowPrivilegedLaunchResponse> {
   const timing = launchTiming(runId);
+  if (process.geteuid?.() !== 0) throw new Error("Private service launch requires root");
   const policy = options.policy
     ?? workflowPrivilegedLaunchPolicyFromEnvironment();
   const systemdManagerPath = path.resolve(
@@ -252,95 +66,136 @@ export async function launchWorkflowPrivilegedProposalCoordinator(
     assertRootExecutable(nodePath),
   ]);
   timing.mark("runtime-custody");
-  const prepared = await prepareWorkflowPrivilegedRun(runId, policy, {
-    ...(options.release ? { preverifiedRelease: options.release } : {}),
-    onStage: timing.mark,
-  });
-  const physical = options.physical
-    ?? new WorkflowPrivilegedPhysicalBroker(prepared.release.root);
-  const projectStores = await physical.ensureProjectStores(
-    prepared.proposalContext,
-    prepared.projectBinding,
-  );
-  timing.mark("physical-store");
-  await physical.snapshotRunSource({
-    runId,
-    context: prepared.proposalContext,
-    bindingRoot: policy.bindingRoot,
-    projectStores,
-    onStage: timing.mark,
-  });
-  const unit = proposalCoordinatorUnitName(runId);
-  const existing = await inspectPrivilegedCoordinatorSystemUnit(
-    runId,
-    systemdManagerPath,
-  );
-  timing.mark("unit-inspection");
-  if (active(existing.activeState)) {
-    timing.finish("already-active");
-    return { status: "already-active" };
-  }
-  if (existing.loadState !== "not-found") {
-    await privilegedSystemCommand(systemdManagerPath, [
-      "stop",
-      unit,
-    ], 5_000);
-    await privilegedSystemCommand(systemdManagerPath, [
-      "reset-failed",
-      unit,
-    ], 5_000);
-  }
-  timing.mark("unit-reconciliation");
-  const entryPath = path.join(
-    prepared.release.root,
-    "src",
-    "runtime",
-    "coordinator-entry.js",
-  );
-  const args = [
-    "launch-coordinator",
-    runId,
-    nodePath,
-    entryPath,
-    prepared.runDirectory,
-    policy.userHome,
-    policy.agentDir,
-    policy.bindingRoot,
-    policy.runRoot,
-    policy.releaseRoot,
-    policy.releaseHash,
-    policy.releaseAttestationPath,
-    policy.admission,
-  ];
-  const launched = await privilegedSystemCommand(
-    systemdManagerPath,
-    args,
-    10_000,
-  );
-  if (launched.code !== 0) {
-    throw new WorkflowPrivilegedRunBindingError(
-      "launch-failed",
-      launched.stderr.trim()
-      || `Could not launch privileged proposal coordinator ${unit}`,
+  let prepared: Awaited<ReturnType<typeof prepareWorkflowPrivilegedWorkspaceInput>> | undefined;
+  try {
+    const existing = await inspectPrivilegedCoordinatorSystemUnit(
+      runId,
+      systemdManagerPath,
     );
-  }
-  timing.mark("coordinator-start");
-  monitorTerminalCleanup({
-    runId,
-    policy,
-    releaseRoot: prepared.release.root,
-    systemdManagerPath,
-  });
-  timing.finish("started");
-  return { status: "started" };
+    timing.mark("unit-inspection");
+    if (active(existing.activeState)) {
+      timing.finish("already-active");
+      return { status: "already-active" };
+    }
+    // A completed private owner needs terminal delivery, not fresh public
+    // source admission. Partial/changed intake refuses inside this leased read.
+    // Service startup grants no physical continuation; its run-ID entry checks
+    // the committed result again under the issued identity lease.
+    const completion = await withPrivateWorkspaceCompletion(runId, policy, async (_saved, input) => input.runDirectory, async workspace => {
+      await assessPrivateRunRecovery(workspace);
+      return workspace.input.runDirectory;
+    });
+    let release: VerifiedWorkflowRelease, runDirectory: string;
+    if (completion) {
+      release = options.release ?? await verifyInstalledWorkflowRelease(
+        policy.releaseRoot, policy.releaseHash, policy.releaseAttestationPath, { requireRootOwnership: true });
+      if (release.root !== policy.releaseRoot || release.manifest.releaseHash !== policy.releaseHash) {
+        throw new Error("Private completion service changed its admitted release");
+      }
+      runDirectory = completion.result;
+    } else {
+      prepared = await prepareWorkflowPrivilegedWorkspaceInput(runId, policy, {
+        ...(options.release ? { preverifiedRelease: options.release } : {}),
+      });
+      release = prepared.release;
+      runDirectory = prepared.runDirectory;
+    }
+    await startPrivateOwner(runId, { policy, release, runDirectory, systemdManagerPath, nodePath, existing });
+    timing.mark("coordinator-start");
+    timing.finish("started");
+    return { status: "started" };
+  } finally { await prepared?.dispose(); }
 }
 
-async function admitWorkflowOrdinaryStorage(
+/** Replace any dead unit of this run with a fresh run-ID owner. */
+async function startPrivateOwner(runId: string, input: {
+  policy: WorkflowPrivilegedLaunchPolicy; release: VerifiedWorkflowRelease; runDirectory: string;
+  systemdManagerPath: string; nodePath: string; existing: { loadState: string };
+}) {
+  const { policy, release, systemdManagerPath } = input;
+  const unit = proposalCoordinatorUnitName(runId);
+  if (input.existing.loadState !== "not-found") {
+    await privilegedSystemCommand(systemdManagerPath, ["stop", unit], 5_000);
+    await privilegedSystemCommand(systemdManagerPath, ["reset-failed", unit], 5_000);
+  }
+  const entryPath = path.join(release.root, "src", "runtime", "privileged-launcher-entry.js");
+  const launched = await privilegedSystemCommand(systemdManagerPath, [
+    "launch-private", runId, input.nodePath, entryPath, input.runDirectory,
+    policy.userHome, policy.agentDir, policy.bindingRoot, policy.runRoot,
+    policy.releaseRoot, policy.releaseHash, policy.releaseAttestationPath, policy.admission,
+  ], 10_000);
+  if (launched.code !== 0) {
+    throw new WorkflowPrivilegedRunBindingError("launch-failed",
+      launched.stderr.trim() || `Could not launch privileged proposal coordinator ${unit}`);
+  }
+}
+
+/** `/flow reconcile`: conclude a private run whose owner is gone. A fresh
+ * run-ID owner delivers a committed result, finishes a bundle-backed
+ * settlement, or, on the recorded request, fails an interrupted execution and
+ * seals its scratch. Nothing is ever relaunched, and retained state stays. */
+export async function reconcileWorkflowPrivilegedRun(
   runId: string,
   options: {
     policy?: WorkflowPrivilegedLaunchPolicy;
     release?: VerifiedWorkflowRelease;
-    physical?: WorkflowPrivilegedPhysicalBroker;
+    systemdManagerPath?: string;
+    nodePath?: string;
+  } = {},
+): Promise<WorkflowPrivilegedLaunchResponse> {
+  if (process.geteuid?.() !== 0) throw new Error("Private reconciliation requires root");
+  const policy = options.policy ?? workflowPrivilegedLaunchPolicyFromEnvironment();
+  const systemdManagerPath = path.resolve(
+    options.systemdManagerPath ?? "/usr/lib/pi-workflows/launcher/workflow-systemd-manager-worker");
+  const nodePath = path.resolve(options.nodePath ?? "/usr/bin/node");
+  await Promise.all([assertRootExecutable(systemdManagerPath), assertRootExecutable(nodePath)]);
+  const existing = await inspectPrivilegedCoordinatorSystemUnit(runId, systemdManagerPath);
+  if (active(existing.activeState)) return { status: "already-active" };
+  try {
+    await fs.promises.lstat(path.join(policy.bindingRoot, `${runId}.presentation`, "terminal.json"));
+    return { status: "already-terminal" };
+  } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  const runDirectory = await requestPrivateReconciliation(runId, policy);
+  if (!runDirectory) throw new WorkflowPrivilegedRunBindingError("run-not-admitted", `Private run ${runId} was never admitted`);
+  const release = options.release ?? await verifyInstalledWorkflowRelease(
+    policy.releaseRoot, policy.releaseHash, policy.releaseAttestationPath, { requireRootOwnership: true });
+  if (release.root !== policy.releaseRoot || release.manifest.releaseHash !== policy.releaseHash) {
+    throw new Error("Private reconciliation changed its admitted release");
+  }
+  await startPrivateOwner(runId, { policy, release, runDirectory, systemdManagerPath, nodePath, existing });
+  return { status: "reconcile-started" };
+}
+
+/** `/flow stop` for a private run. The unit uses KillMode=mixed, so StopUnit
+ * delivers SIGTERM to the root owner only; the owner forwards it to authored
+ * control, which commits `stopped`. Only an exact live unit is addressed. */
+export async function stopWorkflowPrivilegedRun(
+  runId: string,
+  options: { systemdManagerPath?: string } = {},
+): Promise<WorkflowPrivilegedLaunchResponse> {
+  if (process.geteuid?.() !== 0) throw new Error("Private run stop requires root");
+  const systemdManagerPath = path.resolve(
+    options.systemdManagerPath
+      ?? "/usr/lib/pi-workflows/launcher/workflow-systemd-manager-worker",
+  );
+  await assertRootExecutable(systemdManagerPath);
+  const unit = proposalCoordinatorUnitName(runId);
+  const existing = await inspectPrivilegedCoordinatorSystemUnit(runId, systemdManagerPath);
+  if (!active(existing.activeState)) return { status: "not-active" };
+  const stopped = await privilegedSystemCommand(systemdManagerPath, ["stop", unit], 5_000);
+  if (stopped.code !== 0) {
+    throw new WorkflowPrivilegedRunBindingError("launch-failed",
+      stopped.stderr.trim() || `Could not stop private run ${unit}`);
+  }
+  return { status: "stop-requested" };
+}
+
+export async function admitWorkflowOrdinaryStorage(
+  runId: string,
+  options: {
+    policy?: WorkflowPrivilegedLaunchPolicy;
+    release?: VerifiedWorkflowRelease;
+    physical?: Pick<WorkflowPrivilegedPhysicalBroker, "admitOrdinaryRunStorage">;
   } = {},
 ): Promise<void> {
   const policy = options.policy
@@ -356,121 +211,30 @@ async function admitWorkflowOrdinaryStorage(
   );
   const physical = options.physical
     ?? new WorkflowPrivilegedPhysicalBroker(prepared.release.root);
-  await fs.promises.chown(prepared.runDirectory, 0, 0);
-  await fs.promises.chown(
-    path.join(prepared.runDirectory, "run.sqlite"),
-    0,
-    0,
-  );
-  const databasePath = path.join(
-    prepared.runDirectory,
-    ".storage-admission.sqlite",
-  );
   try {
-    await fs.promises.rm(databasePath, { force: true });
-    await fs.promises.copyFile(
-      path.join(prepared.runDirectory, "run.sqlite"),
-      databasePath,
-      fs.constants.COPYFILE_EXCL,
-    );
-    await fs.promises.chmod(databasePath, 0o600);
-    const database = WorkflowRunDatabase.open(databasePath);
-    try {
-      await physical.admitOrdinaryRunStorage({
-        runId,
-        runDirectory: prepared.runDirectory,
-        projectBinding: prepared.projectBinding,
-        database,
-      });
-      database.validateIntegrity();
-      database.checkpointForHandoff();
-    } finally {
-      database.close();
-    }
-    await fs.promises.rename(
-      databasePath,
-      path.join(prepared.runDirectory, "run.sqlite"),
-    );
-    await fs.promises.chown(
-      path.join(prepared.runDirectory, "run.sqlite"),
-      prepared.policy.storageUid,
-      prepared.policy.storageGid,
-    );
-    await fs.promises.chmod(
-      path.join(prepared.runDirectory, "run.sqlite"),
-      0o600,
-    );
-    const directory = await fs.promises.open(
-      prepared.runDirectory,
-      "r",
-    );
-    try {
-      await directory.sync();
-    } finally {
-      await directory.close();
-    }
-  } finally {
-    await fs.promises.rm(databasePath, { force: true });
-    await fs.promises.chown(
-      path.join(prepared.runDirectory, "run.sqlite"),
-      prepared.policy.storageUid,
-      prepared.policy.storageGid,
-    ).catch(() => undefined);
-    await fs.promises.chown(
-      prepared.runDirectory,
-      prepared.policy.storageUid,
-      prepared.policy.storageGid,
-    ).catch(() => undefined);
-  }
-}
-
-function monitorTerminalCleanup(input: {
-  runId: string;
-  policy: WorkflowPrivilegedLaunchPolicy;
-  releaseRoot: string;
-  systemdManagerPath: string;
-}): void {
-  if (terminalCleanupMonitors.has(input.runId)) return;
-  const monitor = (async () => {
-    const unit = proposalCoordinatorUnitName(input.runId);
-    const settled = await privilegedSystemCommand(
-      input.systemdManagerPath,
-      ["wait", unit, "inactive", "43200000"],
-      43_201_000,
-    );
-    if (settled.code === 0) {
-      const results =
-        await reconcileWorkflowProposalTerminalCleanupCatalog({
-          runRoot: input.policy.runRoot,
-          bindingRoot: input.policy.bindingRoot,
-          releaseRoot: input.releaseRoot,
+    await withStorageAdmissionCustody(prepared, async (databasePath, staging) => {
+      const database = WorkflowRunDatabase.open(databasePath);
+      try {
+        database.validateIntegrity();
+        if (stableJson(database.readRun()) !== stableJson(prepared.run)
+          || stableJson(database.readProjectBinding()) !== stableJson(prepared.projectBinding)) {
+          throw new Error("Retained storage admission changed durable run authority");
+        }
+        await physical.admitOrdinaryRunStorage({
+          runId,
+          runDirectory: prepared.runDirectory,
+          runDirectoryHandle: prepared.directoryHandle,
+          admissionDirectoryHandle: staging,
+          projectBinding: prepared.projectBinding,
+          database,
         });
-      const failed = results.find(result =>
-        result.runId === input.runId && result.status === "failed");
-      if (failed) {
-        process.stderr.write(
-          `Privileged terminal cleanup ${input.runId} failed: ${
-            failed.error ?? "unknown cleanup failure"
-          }\n`,
-        );
-      }
-      return;
-    }
-    process.stderr.write(
-      `Privileged terminal cleanup monitor expired for ${input.runId}: ${
-        settled.stderr.trim() || `manager status ${String(settled.code)}`
-      }\n`,
-    );
-  })().catch(error => {
-    process.stderr.write(
-      `Privileged terminal cleanup monitor ${input.runId} failed: ${
-        error instanceof Error ? error.message : String(error)
-      }\n`,
-    );
-  }).finally(() => {
-    terminalCleanupMonitors.delete(input.runId);
-  });
-  terminalCleanupMonitors.set(input.runId, monitor);
+        database.validateIntegrity();
+        database.checkpointForHandoff();
+      } finally { database.close(); }
+    }, undefined, staging => sealOrdinaryStorageAdmission(staging, runId, prepared.policy.releaseHash));
+  } finally {
+    await prepared.dispose();
+  }
 }
 
 export async function workflowPrivilegedBrokerMain(): Promise<number> {
@@ -483,20 +247,6 @@ export async function workflowPrivilegedBrokerMain(): Promise<number> {
     { requireRootOwnership: true },
   );
   const physical = new WorkflowPrivilegedPhysicalBroker(release.root);
-  const cleanup = await reconcileWorkflowProposalTerminalCleanupCatalog({
-    runRoot: policy.runRoot,
-    bindingRoot: policy.bindingRoot,
-    releaseRoot: release.root,
-  });
-  for (const result of cleanup) {
-    if (result.status === "failed") {
-      process.stderr.write(
-        `Privileged terminal cleanup ${result.runId} failed: ${
-          result.error ?? "unknown cleanup failure"
-        }\n`,
-      );
-    }
-  }
   if (!process.stdout.write("ready-v1\n")) {
     await new Promise<void>(resolve =>
       process.stdout.once("drain", resolve));
@@ -515,22 +265,19 @@ export async function workflowPrivilegedBrokerMain(): Promise<number> {
       response = request.operation === "launch"
         ? await launchWorkflowPrivilegedProposalCoordinator(
             request.runId,
-            { policy, release, physical },
+            { policy, release },
           )
-        : request.operation === "storage"
-          ? await admitWorkflowOrdinaryStorage(
-              request.runId,
-              { policy, release, physical },
-            ).then(() => ({ status: "storage-admitted" as const }))
-          : await deleteWorkflowPrivilegedProposalEvidence(
-              request.runId,
-              { policy, release },
-            );
+        : request.operation === "stop"
+        ? await stopWorkflowPrivilegedRun(request.runId)
+        : request.operation === "reconcile"
+        ? await reconcileWorkflowPrivilegedRun(request.runId, { policy, release })
+        : await admitWorkflowOrdinaryStorage(
+            request.runId,
+            { policy, release, physical },
+          ).then(() => ({ status: "storage-admitted" as const }));
     } catch (error) {
       process.stderr.write(
-        `Privileged workflow launch rejected: ${
-          error instanceof Error ? error.message : "unknown launch failure"
-        }\n`,
+        `Privileged workflow launch rejected: ${launchFailure(error)}\n`,
       );
       response = {
         status: "rejected",
@@ -551,35 +298,37 @@ export async function workflowPrivilegedBrokerMain(): Promise<number> {
 
 export async function workflowPrivilegedLauncherMain(
   args: readonly string[],
+  options: Parameters<typeof launchPrivateWorkflow>[1] = {},
 ): Promise<number> {
-  let response: WorkflowPrivilegedLaunchResponse;
+  // systemd stop (KillMode=mixed) sends SIGTERM here only. The first one asks
+  // authored control to commit `stopped`; a second one, or SIGINT, aborts and
+  // leaves the run for reconciliation.
+  const cancellation = new AbortController(), graceful = new AbortController();
+  const abort = () => cancellation.abort(new Error("Private launcher interrupted"));
+  const term = () => {
+    if (graceful.signal.aborted) abort();
+    else graceful.abort(new Error("Private run stop requested"));
+  };
+  process.on("SIGTERM", term); process.once("SIGINT", abort);
   try {
-    if (
-      args.length !== 2
-      || args[0] !== "--run-id"
-      || !args[1]
-    ) {
-      response = { status: "rejected", code: "invalid-request" };
-    } else {
-      response = await launchWorkflowPrivilegedProposalCoordinator(args[1]);
-    }
+    if (args.length !== 2 || args[0] !== "--run-id" || !args[1]) throw new Error("Invalid private run-ID command");
+    const outcome = await launchPrivateWorkflow(args[1], {
+      ...options, stop: options.stop ? AbortSignal.any([options.stop, graceful.signal]) : graceful.signal,
+      signal: options.signal
+        ? AbortSignal.any([options.signal, cancellation.signal]) : cancellation.signal,
+    });
+    process.stdout.write(JSON.stringify({ runId: args[1], outcome, productionAdmission: false }) + "\n");
+    return outcome.status === "completed" ? 0 : 1;
   } catch (error) {
     process.stderr.write(
-      `Privileged workflow launch rejected: ${
-        error instanceof Error ? error.message : "unknown launch failure"
-      }\n`,
+      `Privileged workflow launch rejected: ${launchFailure(error)}\n`,
     );
-    response = {
-      status: "rejected",
-      code: error instanceof WorkflowPrivilegedRunBindingError
-        ? error.code
-        : "launch-failed",
-    };
+    process.stdout.write(encodeWorkflowPrivilegedLaunchResponse({ status: "rejected",
+      code: error instanceof WorkflowPrivilegedRunBindingError ? error.code : "launch-failed" }));
+    return 1;
+  } finally {
+    process.removeListener("SIGTERM", term); process.removeListener("SIGINT", abort);
   }
-  process.stdout.write(
-    encodeWorkflowPrivilegedLaunchResponse(response),
-  );
-  return 0;
 }
 
 async function assertRootExecutable(target: string): Promise<void> {
@@ -603,68 +352,6 @@ function active(value: string): boolean {
   return ["active", "activating", "deactivating", "reloading"].includes(
     value,
   );
-}
-
-async function removeEmptyRootDirectory(target: string): Promise<void> {
-  let status: fs.Stats;
-  try {
-    status = await fs.promises.lstat(target);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw error;
-  }
-  if (!status.isDirectory() || status.isSymbolicLink()) {
-    throw new Error(`Privileged evidence directory is unsafe: ${target}`);
-  }
-  await fs.promises.rmdir(target);
-}
-
-async function pathExists(target: string): Promise<boolean> {
-  try {
-    await fs.promises.lstat(target);
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-    throw error;
-  }
-}
-
-async function assertNoPrivilegedReplayReferences(
-  runRoot: string,
-  sourceRunId: string,
-): Promise<void> {
-  const names = await fs.promises.readdir(runRoot);
-  for (const name of names) {
-    if (
-      name === sourceRunId
-      || !/^flow_[a-f0-9]{32}$/u.test(name)
-    ) {
-      continue;
-    }
-    const target = path.join(
-      runRoot,
-      name,
-      "context",
-      "replay.json",
-    );
-    let source: string;
-    try {
-      source = await fs.promises.readFile(target, "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-      throw error;
-    }
-    const replay = JSON.parse(source) as Record<string, unknown>;
-    if (
-      replay.fresh === false
-      && replay.sourceRunId === sourceRunId
-    ) {
-      throw new WorkflowPrivilegedRunBindingError(
-        "run-not-admitted",
-        `Workflow ${sourceRunId} is retained by replay ${name}`,
-      );
-    }
-  }
 }
 
 function launchTiming(runId: string): {
@@ -701,4 +388,19 @@ function launchTiming(runId: string): {
 
 function milliseconds(value: number): number {
   return Math.round(value * 1_000) / 1_000;
+}
+
+/** The message and every nested cause, one per line, so the journal says
+ * why a run needs reconciliation instead of only that it does. */
+function launchFailure(error: unknown, depth = 0, seen = new Set<unknown>()): string {
+  if (!(error instanceof Error)) return "unknown launch failure";
+  if (seen.has(error) || depth > 4) return error.message.slice(0, 512);
+  seen.add(error);
+  const nested = [
+    ...(error instanceof AggregateError ? error.errors : []),
+    ...(error.cause !== undefined ? [error.cause] : []),
+  ].slice(0, 16);
+  const indent = "  ".repeat(depth + 1);
+  return [error.message.slice(0, 1_024),
+    ...nested.map(inner => `${indent}- ${launchFailure(inner, depth + 1, seen)}`)].join("\n");
 }

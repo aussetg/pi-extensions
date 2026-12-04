@@ -37,8 +37,16 @@ const ReviewOutcome = s.object({
 });
 type ReviewOutcome = Infer<typeof ReviewOutcome>;
 
-const WorkflowResult = s.object({
+const Summary = s.object({
   summary: s.string({ minLength: 1, maxLength: 8_000 }),
+});
+const WorkflowResult = s.object({
+  status: s.enum(["completed", "blocked", "budget-exhausted"]),
+  summary: s.string({ minLength: 1, maxLength: 8_000 }),
+  executionSummary: s.string({ minLength: 1, maxLength: 8_000 }),
+  blocker: s.nullable(s.string({ minLength: 1, maxLength: 4_000 })),
+  nextWork: s.array(s.string({ minLength: 1, maxLength: 2_000 }), { maxItems: 16 }),
+  outputs: s.array(OutputDescriptor, { maxItems: 64 }),
 });
 
 const inspectGoal = agent({
@@ -56,15 +64,15 @@ const implementGoal = agent({
 
 const reviewGoal = agent({
   profile: "builtin:reviewer",
-  access: "write",
+  access: "read",
   output: ReviewOutcome,
 });
 
 const finalize = agent({
   profile: "builtin:implementer",
-  access: "write",
+  access: "read",
   network: "research",
-  output: WorkflowResult,
+  output: Summary,
 });
 
 export default workflow({
@@ -83,6 +91,8 @@ export default workflow({
     let readCompleted = false;
     let mutationRequired = false;
     let readLimitReached = false;
+    let status: "completed" | "blocked" | "budget-exhausted" = "budget-exhausted";
+    let blocker: string | null = null;
 
     for (
       let iteration = 0;
@@ -109,12 +119,15 @@ export default workflow({
 
       if (worker.output.outcome === "completed") {
         readCompleted = true;
+        status = "completed";
       } else if (
         worker.output.outcome === "handoff"
         && worker.output.nextWorkspace === "proposal"
       ) {
         mutationRequired = true;
       } else if (worker.output.outcome === "blocked") {
+        status = "blocked";
+        blocker = worker.output.blocker ?? summary.slice(0, 4_000);
         readLimitReached = true;
         break;
       }
@@ -174,12 +187,18 @@ export default workflow({
         if (!latestProposalWorker) {
           throw new Error("Proposal worker loop produced no evidence.");
         }
+        if (latestProposalWorker.output.outcome === "blocked") {
+          status = "blocked";
+          blocker = latestProposalWorker.output.blocker ?? summary.slice(0, 4_000);
+          break;
+        }
         if (!attemptCompleted) {
           summary =
             "The shared proposal worker handoff limit was reached.";
           nextWork = [
             "Review the accumulated work and complete the remaining objective.",
           ];
+          break;
         }
 
         const review: AgentResult<ReviewOutcome> =
@@ -202,13 +221,18 @@ export default workflow({
         nextWork = review.output.nextWork;
         if (review.output.status === "passed") {
           proposalCompleted = true;
+          status = "completed";
+        } else if (review.output.status === "blocked") {
+          status = "blocked";
+          blocker = summary.slice(0, 4_000);
+          break;
         } else {
           correctionCount++;
         }
       }
-      if (!proposalCompleted) {
+      if (!proposalCompleted && status === "budget-exhausted") {
         summary =
-          `Goal correction limit reached. Last review: ${summary}`;
+          `Goal correction limit reached. Last review: ${summary}`.slice(0, 8_000);
       }
     }
 
@@ -221,12 +245,20 @@ export default workflow({
         `Final summary: ${summary}`,
         `Accumulated outputs: ${JSON.stringify(outputs)}`,
         `Remaining work: ${JSON.stringify(nextWork)}`,
-        "Inspect accumulated W and run any still-relevant bounded final checks.",
+        `Execution status: ${status}`,
+        "Inspect accumulated W without editing it. Summarize existing check evidence and disclose checks that remain unrun.",
         "Do not redo completed work.",
         "Finish with a concise downstream handoff. The runtime owns final capture and settlement.",
       ].join("\n\n"),
     });
 
-    return produced.output;
+    return {
+      status,
+      summary: produced.output.summary,
+      executionSummary: summary,
+      blocker,
+      nextWork: [...nextWork],
+      outputs,
+    };
   },
 });

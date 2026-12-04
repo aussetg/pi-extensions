@@ -73,14 +73,6 @@ export async function writeWorkflowScheduleLaunchTemplate(
     >>();
     for (const binding of [
       ...Object.values(template.staticResources.agents),
-      ...Object.values(template.staticResources.verifications)
-        .flatMap(binding => {
-          const reviewer = binding.authority.reviewer;
-          return reviewer && typeof reviewer === "object"
-            && !Array.isArray(reviewer)
-            ? [{ authority: reviewer }]
-            : [];
-        }),
     ]) {
       const capsule = assertAgentResourceCapsuleBinding(
         binding.authority.capsule,
@@ -175,14 +167,6 @@ async function verifyStoredCapsules(
   const expected = new Set<string>();
   for (const binding of [
     ...Object.values(template.staticResources.agents),
-    ...Object.values(template.staticResources.verifications)
-      .flatMap(binding => {
-        const reviewer = binding.authority.reviewer;
-        return reviewer && typeof reviewer === "object"
-          && !Array.isArray(reviewer)
-          ? [{ authority: reviewer }]
-          : [];
-      }),
   ]) {
     const capsule = assertAgentResourceCapsuleBinding(
       binding.authority.capsule,
@@ -242,14 +226,6 @@ function agentCapsuleBindings(
   const bindings = new Map<string, JsonValue>();
   for (const binding of [
     ...Object.values(template.staticResources.agents),
-    ...Object.values(template.staticResources.verifications)
-      .flatMap(binding => {
-        const reviewer = binding.authority.reviewer;
-        return reviewer && typeof reviewer === "object"
-          && !Array.isArray(reviewer)
-          ? [{ authority: reviewer }]
-          : [];
-      }),
   ]) {
     const capsule = assertAgentResourceCapsuleBinding(
       binding.authority.capsule,

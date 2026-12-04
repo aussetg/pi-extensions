@@ -8,6 +8,7 @@ import {
   WorkflowScheduleUnitManager,
 } from "../systemd/schedule-units.js";
 import { stableJson } from "../utils/stable-json.js";
+import { removeScheduleStorage } from "./remove-storage.js";
 import { mapWithBoundedConcurrency } from "./bounded-concurrency.js";
 import {
   clearWorkflowScheduleDeletionIntent,
@@ -45,6 +46,8 @@ export type WorkflowScheduleDeploymentFaultPoint =
   | "after-intent-clear"
   | "delete-after-intent"
   | "delete-after-unit-removal"
+  | "delete-after-detach"
+  | "delete-during-storage-removal"
   | "delete-after-storage-removal";
 
 export interface WorkflowScheduleDeletionRecovery {
@@ -281,36 +284,34 @@ export class WorkflowScheduleDeploymentManager {
     intent: WorkflowScheduleDeletionIntent,
   ): Promise<void> {
     const scheduleId = intent.challenge.scheduleId;
-    const scheduleDirectory = path.join(this.store.root, scheduleId);
-    await this.units.remove(scheduleId);
-    await this.fault?.("delete-after-unit-removal");
-    let stat: fs.Stats | undefined;
-    try {
-      stat = await fs.promises.lstat(scheduleDirectory);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-    if (stat) {
-      if (!stat.isDirectory() || stat.isSymbolicLink()) {
-        throw new Error(
-          `Workflow schedule ${scheduleId} storage is unsafe`,
-        );
+    await this.store.withScheduleLock(scheduleId, async () => {
+      const intentPath = workflowScheduleDeletionIntentPath(this.store.root, scheduleId);
+      const current = await readWorkflowScheduleDeletionIntent(intentPath);
+      if (!current) return; // another recovery completed under the same lock
+      if (current.intentHash !== intent.intentHash) throw new Error("Schedule deletion intent changed");
+      const live = path.join(this.store.root, scheduleId);
+      const detached = path.join(this.store.root, `${scheduleId}.deleting`);
+      await this.units.remove(scheduleId);
+      await this.fault?.("delete-after-unit-removal");
+      const exists = async (file: string) => {
+        try { await fs.promises.lstat(file); return true; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+      };
+      if (await exists(live)) {
+        if (await exists(detached)) throw new Error("Schedule deletion has both live and detached storage");
+        const stored = await this.store.inspect(scheduleId, { allowPendingDeletion: true });
+        assertDeletionChallenge(stored, intent.challenge);
+        await fs.promises.rename(live, detached);
+        await syncDirectory(this.store.root);
+        await this.fault?.("delete-after-detach");
       }
-      const stored = await this.store.inspect(scheduleId, {
-        allowPendingDeletion: true,
-      });
-      assertDeletionChallenge(stored, intent.challenge);
-      await fs.promises.rm(scheduleDirectory, {
-        recursive: true,
-        force: false,
-      });
-      await syncDirectory(this.store.root);
-    }
-    await this.fault?.("delete-after-storage-removal");
-    await clearWorkflowScheduleDeletionIntent(
-      workflowScheduleDeletionIntentPath(this.store.root, scheduleId),
-      intent.intentHash,
-    );
+      if (await exists(detached)) {
+        await removeScheduleStorage(detached, () => this.fault?.("delete-during-storage-removal"));
+        await syncDirectory(this.store.root);
+      }
+      await this.fault?.("delete-after-storage-removal");
+      await clearWorkflowScheduleDeletionIntent(intentPath, intent.intentHash);
+    });
   }
 }
 

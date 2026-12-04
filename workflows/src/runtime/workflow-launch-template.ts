@@ -1,7 +1,4 @@
 import type { AgentExecutorDescriptor, AgentThinkingLevel } from "../agents/executor.js";
-import type {
-  AgentResourceCapsuleModel,
-} from "../agents/resource-capsule.js";
 import type { HostCommandExecutorDescriptor } from "../commands/executor.js";
 import { deepFreezeJson } from "../definition/canonical-json.js";
 import type { MeasurementEnvironmentDescriptor } from "../measurements/environment.js";
@@ -22,9 +19,7 @@ export interface PrepareWorkflowLaunchTemplateOptions {
   cwd: string;
   projectTrusted: boolean;
   availableModels: readonly string[];
-  availableModelSnapshots: Readonly<
-    Record<string, AgentResourceCapsuleModel>
-  >;
+  availableModelSnapshots: Readonly<Record<string, unknown>>;
   agentDir: string;
   defaultModel?: string;
   thinking: AgentThinkingLevel;

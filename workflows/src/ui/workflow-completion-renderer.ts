@@ -4,7 +4,8 @@ import type {
   WorkflowProjectionIssue,
 } from "../projection/types.js";
 import { sanitizeRenderedLine } from "../utils/truncate.js";
-import { StaticTextComponent } from "./simple-components.js";
+import type { JsonValue } from "../types.js";
+import { renderResult, wrap } from "./workflow-receipt.js";
 import {
   workflowProjectionIssueHeadline,
 } from "./workflow-run-presentation.js";
@@ -13,7 +14,7 @@ import {
 export function registerWorkflowCompletionRenderers(pi: ExtensionAPI): void {
   pi.registerMessageRenderer(
     "workflow-completion",
-    (message, { outputPad }, theme) => {
+    (message, { outputPad, expanded }, theme) => {
       const details = completionDetails(message.details);
       const box = new Box(
         outputPad,
@@ -32,9 +33,11 @@ export function registerWorkflowCompletionRenderers(pi: ExtensionAPI): void {
 
       const statusColor = details.status === "failed"
         ? "error"
-        : details.status === "completed"
-          ? "success"
-          : "muted";
+        : details.attention.length
+          ? "warning"
+          : details.status === "completed"
+            ? "success"
+            : "muted";
       const elapsed = details.endedAt
         ? ` · ${formatElapsed(details.createdAt, details.endedAt)}`
         : "";
@@ -48,11 +51,8 @@ export function registerWorkflowCompletionRenderers(pi: ExtensionAPI): void {
         0,
       ));
       if (details.reasonSummary) {
-        box.addChild(new Text(
-          `  ${theme.fg("error", details.reasonSummary)}`,
-          0,
-          0,
-        ));
+        const reason = details.reasonSummary;
+        box.addChild(indented(width => wrap(reason, width).map(line => theme.fg("error", line))));
       }
       for (const issue of details.projectionIssues) {
         box.addChild(new Text(
@@ -66,18 +66,28 @@ export function registerWorkflowCompletionRenderers(pi: ExtensionAPI): void {
           0,
         ));
       }
+      for (const item of details.attention) {
+        box.addChild(indented(width => wrap(item, width).map(line => theme.fg("warning", line))));
+      }
+      if (details.result !== undefined) {
+        const result = details.result;
+        // The same fields the receipt shows, drawn at the box's width.
+        box.addChild({
+          render: (width: number) => ["", ...renderResult(result, { width, expanded, theme })],
+          invalidate: () => {},
+        });
+      }
       return box;
     },
   );
-  // Older TUI-only completion entries and legacy delivery markers stay hidden.
-  pi.registerEntryRenderer(
-    "workflow-completion",
-    () => new StaticTextComponent([]),
-  );
-  pi.registerEntryRenderer(
-    "workflow-completion-state",
-    () => new StaticTextComponent([]),
-  );
+}
+
+/** Two-column indent that wrapped lines keep. */
+function indented(lines: (width: number) => string[]) {
+  return {
+    render: (width: number) => lines(Math.max(8, width - 2)).map(line => `  ${line}`),
+    invalidate: () => {},
+  };
 }
 
 interface WorkflowCompletionDetails {
@@ -86,8 +96,10 @@ interface WorkflowCompletionDetails {
   status: string;
   reasonSummary?: string;
   projectionIssues: readonly WorkflowProjectionIssue[];
+  attention: string[];
   createdAt: string;
   endedAt?: string;
+  result?: JsonValue;
 }
 
 function completionDetails(value: unknown): WorkflowCompletionDetails | undefined {
@@ -103,6 +115,12 @@ function completionDetails(value: unknown): WorkflowCompletionDetails | undefine
   ) {
     return undefined;
   }
+  const reasonSummary = typeof candidate.reasonSummary === "string"
+    ? sanitizeRenderedLine(candidate.reasonSummary, 16_384)
+    : undefined;
+  // Private projections include the failure in their attention list too.
+  // Compare at the attention limit so a truncated copy is not printed again.
+  const seen = new Set(reasonSummary ? [sanitizeRenderedLine(reasonSummary, 2_048)] : []);
   return {
     shortRunId: candidate.shortRunId,
     workflowName: candidate.workflowName,
@@ -111,17 +129,19 @@ function completionDetails(value: unknown): WorkflowCompletionDetails | undefine
     projectionIssues: completionProjectionIssues(
       candidate.projectionIssues,
     ),
+    attention: Array.isArray(candidate.attention) ? candidate.attention.slice(0, 16).flatMap(item => {
+      const record = item && typeof item === "object" ? item as Record<string, unknown> : undefined;
+      return typeof record?.summary === "string" ? [sanitizeRenderedLine(record.summary, 2_048)] : [];
+    }).filter(summary => {
+      if (seen.has(summary)) return false;
+      seen.add(summary);
+      return true;
+    }) : [],
     ...(typeof candidate.endedAt === "string"
       ? { endedAt: candidate.endedAt }
       : {}),
-    ...(typeof candidate.reasonSummary === "string"
-      ? {
-          reasonSummary: sanitizeRenderedLine(
-            candidate.reasonSummary,
-            16_384,
-          ),
-        }
-      : {}),
+    ...(reasonSummary === undefined ? {} : { reasonSummary }),
+    ...(candidate.result === undefined ? {} : { result: candidate.result as JsonValue }),
   };
 }
 

@@ -29,6 +29,7 @@ import type {
   WorkflowScheduleId,
 } from "../schedules/types.js";
 import { stableHash } from "../utils/hashes.js";
+import { withFileLock } from "../utils/file-lock.js";
 
 const UNIT_FILE_LIMIT = 64 * 1024;
 const DEFAULT_OPERATION_TIMEOUT_MS = 10_000;
@@ -65,6 +66,7 @@ export interface WorkflowScheduleManagedUnitState {
   unitFileState: string;
   fragmentPath?: string;
   needDaemonReload: boolean;
+  dropInPaths: string;
 }
 
 export interface WorkflowScheduleUnitInspection {
@@ -458,7 +460,7 @@ export class WorkflowScheduleUnitManager {
     const result = await this.systemctl([
       "show",
       unit,
-      "--property=LoadState,ActiveState,UnitFileState,FragmentPath,NeedDaemonReload",
+      "--property=LoadState,ActiveState,UnitFileState,FragmentPath,NeedDaemonReload,DropInPaths",
       "--no-pager",
     ], true);
     if (result.code !== 0) return missingManagedUnit(unit);
@@ -473,6 +475,7 @@ export class WorkflowScheduleUnitManager {
       unitFileState: properties.UnitFileState || "",
       ...(fragmentPath ? { fragmentPath } : {}),
       needDaemonReload: properties.NeedDaemonReload === "yes",
+      dropInPaths: properties.DropInPaths ?? "(unavailable)",
     });
   }
 
@@ -589,31 +592,7 @@ export class WorkflowScheduleUnitManager {
   private async withUnitLock<T>(body: () => Promise<T>): Promise<T> {
     await ensureCanonicalUnitDirectory(this.unitDirectory);
     const lock = path.join(this.unitDirectory, UNIT_LOCK);
-    for (let attempt = 0; ; attempt++) {
-      try {
-        await fs.promises.mkdir(lock, { mode: 0o700 });
-        break;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST"
-          || attempt >= 500) {
-          throw new Error("Could not acquire workflow schedule unit lock", {
-            cause: error,
-          });
-        }
-        await clearStaleLock(lock);
-        await delay(10);
-      }
-    }
-    try {
-      await fs.promises.writeFile(
-        path.join(lock, "owner"),
-        `${process.pid}\n`,
-        { mode: 0o600, flag: "wx" },
-      );
-      return await body();
-    } finally {
-      await fs.promises.rm(lock, { recursive: true, force: true });
-    }
+    return await withFileLock(`${lock}.flock`, body);
   }
 }
 
@@ -640,7 +619,6 @@ function scheduleServiceContents(
     "Type=exec",
     `ExecStart=${[
       unitWord(input.nodePath),
-      unitWord("--experimental-transform-types"),
       unitWord(input.workerEntryPath),
       unitWord("--schedule-id"),
       "\"schedule_%i\"",
@@ -702,7 +680,6 @@ function scheduleReconcileServiceContents(input: {
     "Type=oneshot",
     `ExecStart=${[
       unitWord(input.nodePath),
-      unitWord("--experimental-transform-types"),
       unitWord(input.reconcileEntryPath),
       unitWord("--schedule-root"),
       unitWord(input.scheduleRoot),
@@ -794,7 +771,6 @@ function unitPath(value: string): string {
   }
   return value;
 }
-
 function assertExactProjection(
   inspection: WorkflowScheduleUnitInspection,
 ): void {
@@ -811,6 +787,7 @@ function managedProjectionIsCurrent(
 ): boolean {
   return state.loadState === "loaded"
     && !state.needDaemonReload
+    && state.dropInPaths === ""
     && state.fragmentPath === path.resolve(expectedPath);
 }
 
@@ -823,6 +800,7 @@ function missingManagedUnit(
     activeState: "inactive",
     unitFileState: "",
     needDaemonReload: false,
+    dropInPaths: "",
   });
 }
 
@@ -983,28 +961,6 @@ function parseProperties(source: string): Record<string, string> {
   return result;
 }
 
-async function clearStaleLock(lock: string): Promise<void> {
-  try {
-    const source = await fs.promises.readFile(path.join(lock, "owner"), "utf8");
-    const pid = Number(source.trim());
-    if (Number.isSafeInteger(pid) && pid > 0 && processExists(pid)) return;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return;
-    const stat = await fs.promises.lstat(lock).catch(() => undefined);
-    if (stat && Date.now() - stat.mtimeMs < 30_000) return;
-  }
-  await fs.promises.rm(lock, { recursive: true, force: true });
-}
-
-function processExists(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
 async function syncDirectory(directory: string): Promise<void> {
   const handle = await fs.promises.open(directory, fs.constants.O_RDONLY);
   try {
@@ -1055,11 +1011,4 @@ function boundedInteger(
     );
   }
   return value;
-}
-
-function delay(milliseconds: number): Promise<void> {
-  return new Promise(resolve => {
-    const timer = setTimeout(resolve, milliseconds);
-    timer.unref?.();
-  });
 }

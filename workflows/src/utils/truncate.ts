@@ -169,7 +169,7 @@ function stripAnsiExceptSgr(text: string): string {
     if (text.charCodeAt(i) === 0x1b) {
       const end = readAnsiSequenceEnd(text, i) ?? i + 1;
       const sequence = text.slice(i, end);
-      if (isSafeSgrSequence(sequence)) out += sequence;
+      if (isSafeSgrSequence(sequence) || isSafeHyperlinkSequence(sequence)) out += sequence;
       i = end;
       continue;
     }
@@ -182,7 +182,18 @@ function stripAnsiExceptSgr(text: string): string {
   return out;
 }
 
-function appendSgrResetIfOpen(text: string, maxBytes?: number): string {
+const HYPERLINK_CLOSE = "\u001b]8;;\u001b\\";
+
+/** A cut inside an OSC 8 link must not leave the rest of the screen linked. */
+function closeOpenHyperlink(text: string): string {
+  const last = text.lastIndexOf("\u001b]8;;");
+  if (last < 0) return text;
+  const end = readAnsiSequenceEnd(text, last) ?? text.length;
+  return end - last > HYPERLINK_CLOSE.length ? text + HYPERLINK_CLOSE : text;
+}
+
+function appendSgrResetIfOpen(input: string, maxBytes?: number): string {
+  const text = closeOpenHyperlink(input);
   if (!hasOpenSgr(text)) return text;
   if (maxBytes === undefined || byteLength(text + SGR_RESET) <= maxBytes) return text + SGR_RESET;
 
@@ -293,6 +304,12 @@ function extendedColorParameterCount(parameters: readonly string[], index: numbe
   if (mode === 5) return Math.min(2, parameters.length - index - 1);
   if (mode === 2) return Math.min(4, parameters.length - index - 1);
   return 0;
+}
+
+/** OSC 8 open (printable URL, no parameters) or close, ended by ST or BEL.
+ * Untrusted text cannot carry ESC this far; only renderers emit these. */
+function isSafeHyperlinkSequence(sequence: string): boolean {
+  return sequence.length <= 2_100 && /^\u001b\]8;;[\x21-\x7e]*(?:\u0007|\u001b\\)$/u.test(sequence);
 }
 
 function isSafeSgrSequence(sequence: string): boolean {

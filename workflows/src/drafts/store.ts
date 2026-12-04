@@ -187,7 +187,8 @@ export class WorkflowDraftStore {
       await fs.promises.mkdir(targetDirectory, { recursive: true, mode: 0o700 });
       await assertRegularDirectory(targetDirectory, "Workflow registry target");
       return await this.withLock(path.join(targetDirectory, ".registry-promotion.lock"), async () => {
-        const recovered = await this.recoverPromotion(current, input);
+        const receiptPath = path.join(location.directory, "promotion-commit.json");
+        const recovered = await this.recoverPromotion(current, input, receiptPath);
         if (recovered) {
           await this.consumeInstalledDraft(location);
           return recovered;
@@ -219,6 +220,8 @@ export class WorkflowDraftStore {
         await this.promotionFault?.("after-source");
         await atomicWrite(path.join(targetDirectory, WORKFLOW_REGISTRY_POLICY_FILE), `${stableJson(nextPolicy)}\n`, 0o600);
         await this.promotionFault?.("after-policy");
+        // Retain the exact authority across registry reopening and draft consumption.
+        await atomicWrite(receiptPath, `${stableJson(marker)}\n`, 0o600);
         await fs.promises.rm(markerPath);
         await syncDirectory(targetDirectory);
         await this.promotionFault?.("after-commit");
@@ -242,7 +245,9 @@ export class WorkflowDraftStore {
       const current = await this.readCurrent(location, true) as WorkflowDraftRevision;
       const targetDirectory = path.dirname(current.targetPath);
       return await this.withLock(path.join(targetDirectory, ".registry-promotion.lock"), async () => {
-        const marker = await readPromotionMarker(path.join(targetDirectory, WORKFLOW_REGISTRY_PROMOTION_FILE));
+        const receiptPath = path.join(location.directory, "promotion-commit.json");
+        const marker = await readPromotionMarker(path.join(targetDirectory, WORKFLOW_REGISTRY_PROMOTION_FILE))
+          ?? await readPromotionMarker(receiptPath);
         if (!marker) return undefined;
         if (marker.challengeHash !== input.challengeHash || marker.exposure !== input.exposure
           || marker.namespace !== input.namespace || marker.name !== input.name
@@ -258,7 +263,7 @@ export class WorkflowDraftStore {
           exposure: marker.exposure,
           reviewHash: marker.reviewHash,
           challengeHash: marker.challengeHash,
-        });
+        }, receiptPath);
         if (!recovered) throw new Error("Workflow promotion marker disappeared during recovery");
         await this.consumeInstalledDraft(location);
         return { ...recovered, reviewHash: marker.reviewHash };
@@ -383,10 +388,12 @@ export class WorkflowDraftStore {
       reviewHash: string;
       challengeHash: string;
     },
+    receiptPath: string,
   ): Promise<{ sourceHash: string; targetPath: string; exposure: WorkflowExposure; policyHash: string } | undefined> {
     const targetDirectory = path.dirname(current.targetPath);
     const markerPath = path.join(targetDirectory, WORKFLOW_REGISTRY_PROMOTION_FILE);
-    const marker = await readPromotionMarker(markerPath);
+    const pending = await readPromotionMarker(markerPath);
+    const marker = pending ?? await readPromotionMarker(receiptPath);
     if (!marker) return undefined;
     if (marker.namespace !== input.namespace || marker.name !== input.name
       || marker.targetPath !== current.targetPath || marker.draftHash !== input.expectedDraftHash
@@ -396,20 +403,34 @@ export class WorkflowDraftStore {
       throw new Error("Another incomplete workflow promotion blocks this registry");
     }
     const installed = await readInstalledHash(current.targetPath);
-    if (installed === marker.installedSourceHash) await atomicInstall(current.targetPath, current.source);
-    else if (installed !== marker.draftHash) throw new Error("Workflow promotion source changed during recovery");
+    if (!pending) {
+      const policy = await readWorkflowRegistryPolicy(targetDirectory, input.namespace);
+      if (installed !== marker.draftHash || policy.hash !== marker.nextPolicyHash) {
+        throw new Error("Committed workflow promotion changed before draft consumption");
+      }
+      return {
+        sourceHash: current.sourceHash, targetPath: current.targetPath,
+        exposure: marker.exposure, policyHash: marker.nextPolicyHash,
+      };
+    }
+    if (installed !== marker.installedSourceHash && installed !== marker.draftHash) {
+      throw new Error("Workflow promotion source changed during recovery");
+    }
     const policy = await readWorkflowRegistryPolicy(targetDirectory, input.namespace, { ignorePendingPromotion: true });
+    if (policy.hash !== marker.previousPolicyHash && policy.hash !== marker.nextPolicyHash) {
+      throw new Error("Workflow promotion policy changed during recovery");
+    }
+    if (installed === marker.installedSourceHash) await atomicInstall(current.targetPath, current.source);
     if (policy.hash === marker.previousPolicyHash) {
       await atomicWrite(
         path.join(targetDirectory, WORKFLOW_REGISTRY_POLICY_FILE),
         `${stableJson(marker.nextPolicy)}\n`,
         0o600,
       );
-    } else if (policy.hash !== marker.nextPolicyHash) {
-      throw new Error("Workflow promotion policy changed during recovery");
     }
     const finalPolicy = await readWorkflowRegistryPolicy(targetDirectory, input.namespace, { ignorePendingPromotion: true });
     if (finalPolicy.hash !== marker.nextPolicyHash) throw new Error("Workflow promotion recovery produced another policy");
+    await atomicWrite(receiptPath, `${stableJson(marker)}\n`, 0o600);
     await fs.promises.rm(markerPath);
     await syncDirectory(targetDirectory);
     return {

@@ -1,32 +1,7 @@
 #!/usr/bin/env node
 
-// Node 22 strips TypeScript but does not remap TypeScript's emitted `.js`
-// specifiers back to source `.ts` files. Keep the durable physical entry able
-// to execute both the source tree and the built distribution.
-import fs from "node:fs";
-import { registerHooks } from "node:module";
-import { fileURLToPath, pathToFileURL } from "node:url";
-
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier.endsWith(".js") && context.parentURL?.startsWith("file:")) {
-      const javascriptPath = fileURLToPath(new URL(specifier, context.parentURL));
-      const typeScriptPath = `${javascriptPath.slice(0, -3)}.ts`;
-      if (!fs.existsSync(javascriptPath) && fs.existsSync(typeScriptPath)) {
-        return nextResolve(pathToFileURL(typeScriptPath).href, context);
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-});
-
 try {
-  const implementation = fs.existsSync(
-    new URL("./reconciler.js", import.meta.url),
-  )
-    ? "./reconciler.js"
-    : "./reconciler.ts";
-  const { workflowScheduleReconcilerMain } = await import(implementation);
+  const { workflowScheduleReconcilerMain } = await import("./reconciler.js");
   process.exitCode = await workflowScheduleReconcilerMain(
     process.argv.slice(2),
   );

@@ -8,7 +8,6 @@ import {
   workflowRunPaths,
 } from "../persistence/run-catalog.js";
 import {
-  WorkflowProposalDatabase,
   WorkflowRunDatabase,
   WorkflowRunDatabaseReader,
 } from "../persistence/run-database.js";
@@ -18,6 +17,11 @@ import {
   type WorkflowLaunchOriginInput,
 } from "../persistence/workflow-launch-origin.js";
 import { projectRoot } from "../persistence/paths.js";
+import { snapshotProjectIgnores } from "../workspaces/project-ignore.js";
+import {
+  WORKFLOW_RUN_PROJECT_FILE,
+  workflowRunProjectSource,
+} from "../persistence/run-project-root.js";
 import {
   writePreparedWorkflowInvocationSnapshot,
   writeWorkflowInvocationSnapshot,
@@ -31,9 +35,6 @@ import {
 } from "../workspaces/btrfs-project-storage.js";
 import type { WorkflowLaunchTemplate } from "./workflow-launch-template.js";
 import {
-  createWorkflowProposalRunContext,
-} from "../proposals/run-context.js";
-import {
   workflowUsesPrivilegedWorkspace,
 } from "../proposals/workflow-authority.js";
 import {
@@ -43,9 +44,6 @@ import {
   BtrfsNativeHelper,
   btrfsPhysicalAuthority,
 } from "../workspaces/btrfs-native.js";
-import {
-  readWorkflowAuxiliaryRoots,
-} from "../workspaces/auxiliary-roots.js";
 import {
   admitWorkflowPrivilegedStorage,
 } from "./privileged-launch-client.js";
@@ -58,18 +56,11 @@ import {
   readAgentResourceCapsuleManifest,
 } from "../agents/resource-capsule.js";
 
-export type WorkflowReplayBinding = {
+/** `context/replay.json`: the run this one re-runs from scratch. */
+export interface WorkflowReplayBinding {
   sourceRunId: string;
   sourceRunDir: string;
-} & (
-  | { fresh: true }
-  | {
-      fresh: false;
-      checkpointId: string;
-      checkpointHash: string;
-      boundaryHash: string;
-    }
-);
+}
 
 export interface MaterializeWorkflowRunOptions {
   catalog: WorkflowRunCatalog;
@@ -82,8 +73,6 @@ export interface MaterializeWorkflowRunOptions {
   replay?: WorkflowReplayBinding;
   createdAt?: string;
   signal?: AbortSignal;
-  /** Test/standalone callers may bind the machine-local proposal authority. */
-  proposalAgentDir?: string;
   admitOrdinaryStorage?: (runId: string) => Promise<void>;
   /** Monotonic completion marks for startup measurement. */
   onStage?: (stage: WorkflowRunMaterializationStage) => void;
@@ -94,11 +83,9 @@ export type WorkflowRunMaterializationStage =
   | "project-paths"
   | "invocation-snapshot"
   | "run-layout"
-  | "auxiliary-roots"
   | "ancestor-authority"
   | "context-files"
   | "run-database"
-  | "workspace-source"
   | "database-handoff"
   | "durability-barrier"
   | "catalog-publication"
@@ -108,12 +95,17 @@ export const DEFAULT_WORKFLOW_SAFETY_CONFIGURATION: Readonly<SafetyConfiguration
   Object.freeze({
     concurrency: 4,
     maximumAgentLaunches: 128,
-    memoryBytes: 2 * 1024 * 1024 * 1024,
-    tasks: 256,
+    memoryBytes: 4 * 1024 * 1024 * 1024,
+    tasks: 512,
     cpuQuotaPercent: 400,
     cpuWeight: 100,
     outputBytes: 64 * 1024 * 1024,
     commandTimeoutMs: 10 * 60_000,
+    runWallClockMs: 6 * 3_600_000,
+    agentWallClockMs: 3_600_000,
+    inferenceRequestsPerAgent: 200,
+    inferenceCostStopCents: 2000,
+    inferenceTimeoutMs: 10 * 60_000,
   });
 
 /**
@@ -147,7 +139,6 @@ export async function materializeWorkflowRun(
     `.launch-${runId}-${crypto.randomUUID()}`,
   );
   let database: WorkflowRunDatabase | undefined;
-  let proposalDatabase: WorkflowProposalDatabase | undefined;
   let published = false;
   let nativeObjectPresent = false;
   const capsules: Array<{
@@ -193,14 +184,6 @@ export async function materializeWorkflowRun(
     >>();
     for (const binding of [
       ...Object.values(options.template.staticResources.agents),
-      ...Object.values(options.template.staticResources.verifications)
-        .flatMap(binding => {
-          const reviewer = binding.authority.reviewer;
-          return reviewer && typeof reviewer === "object"
-            && !Array.isArray(reviewer)
-            ? [{ authority: reviewer }]
-            : [];
-        }),
     ]) {
       const authority = binding.authority;
       const capsule = assertAgentResourceCapsuleBinding(
@@ -270,21 +253,6 @@ export async function materializeWorkflowRun(
         manifest: preparedManifest,
       });
     }
-    const auxiliaryRoots = proposalNative
-      ? await readWorkflowAuxiliaryRoots(sourceRoot)
-      : undefined;
-    options.onStage?.("auxiliary-roots");
-    const proposalContext = proposalNative
-      ? createWorkflowProposalRunContext({
-          hostProjectRoot: sourceRoot,
-          hostProjectCwd: sourceCwd,
-          auxiliaryRoots: auxiliaryRoots!.roots.map(entry => entry.path),
-          auxiliaryRootsHash: auxiliaryRoots!.declarationHash,
-          databasePath: path.join(paths.root, "proposal.sqlite"),
-          evidenceRoot: path.join(paths.root, "proposal-evidence"),
-          createdAt,
-        })
-      : undefined;
     const ancestor = proposalNative
       ? await inspectWorkflowBtrfsAncestor({
         projectRoot: sourceRoot,
@@ -325,12 +293,12 @@ export async function materializeWorkflowRun(
         options.template.staticResources,
         !proposalNative,
       ),
-      ...(proposalContext
-        ? [writeCanonical(
-            path.join(temporaryPaths.context, "proposal-project.json"),
-            proposalContext,
-            false,
-          )]
+      ...(proposalNative
+        ? [snapshotProjectIgnores(sourceRoot, options.signal).then(({ ignored, ignorePolicy }) => fs.promises.writeFile(
+            path.join(temporary, WORKFLOW_RUN_PROJECT_FILE),
+            workflowRunProjectSource(sourceRoot, ignored, ignorePolicy),
+            { flag: "wx", mode: 0o600 },
+          ))]
         : []),
       ...(options.replay
         ? [writeCanonical(
@@ -350,9 +318,7 @@ export async function materializeWorkflowRun(
       contextIdentityHash: stableHash({
         prepared: options.template.contextIdentityHash,
         projectId: projectBinding.projectId,
-        ...(proposalContext
-          ? { proposalProjectId: proposalContext.projectId }
-          : {}),
+        ...(proposalNative ? { projectRoot: sourceRoot } : {}),
       }),
       origin,
       safety: options.safety,
@@ -364,23 +330,6 @@ export async function materializeWorkflowRun(
       })),
     });
     options.onStage?.("run-database");
-    if (proposalNative) {
-      await fs.promises.mkdir(path.join(temporary, "proposal-evidence"), {
-        mode: 0o700,
-      });
-      proposalDatabase = WorkflowProposalDatabase.create(
-        path.join(temporary, "proposal.sqlite"),
-        { createdAt, deferredDurability: true },
-      );
-      proposalDatabase.checkpointForHandoff();
-      proposalDatabase.close();
-      proposalDatabase = undefined;
-    } else {
-      // Root probes existing qgroup support before creating Q. The published
-      // run path lets the broker reconstruct all authority from sealed
-      // release policy and this durable database.
-    }
-    options.onStage?.("workspace-source");
     if (!proposalNative) database.validateIntegrity();
     database.checkpointForHandoff();
     database.close();
@@ -394,8 +343,10 @@ export async function materializeWorkflowRun(
     }
     options.onStage?.("durability-barrier");
     await fs.promises.rename(temporary, paths.root);
-    await syncDirectory(options.catalog.root);
+    // The public name is visible now, even if the parent fsync fails.
+    // Another component may already hold this run: never roll it back by name.
     published = true;
+    await syncDirectory(options.catalog.root);
     options.onStage?.("catalog-publication");
     if (!proposalNative) {
       // A failed or interrupted broker call may already have created native
@@ -424,9 +375,8 @@ export async function materializeWorkflowRun(
             (quotas.length === 0 && members.length === 0)
             || (
               quotas.length === 1
-              && members.length === 1
-              && members[0]!.filesystemUuid
-                === quotas[0]!.filesystemUuid
+              && members.length === (admitted.readRun().capabilities.includes("read-project") ? 2 : 1)
+              && members.every(member => member.filesystemUuid === quotas[0]!.filesystemUuid)
             )
           )
         ) {
@@ -453,9 +403,17 @@ export async function materializeWorkflowRun(
       reader.close();
     }
   } catch (error) {
-    database?.close();
-    proposalDatabase?.close();
-    const cleanupRoot = published ? paths.root : temporary;
+    const failures: unknown[] = [error];
+    try { database?.close(); } catch (failure) { failures.push(failure); }
+    const cause = failures.length === 1 ? error
+      : new AggregateError(failures, "Workflow materialization and database cleanup failed", { cause: error });
+    if (published) {
+      throw new Error(
+        `Workflow materialization failed; retained ${paths.root} for reconciliation`,
+        { cause },
+      );
+    }
+    const cleanupRoot = temporary;
     nativeObjectPresent ||= await fs.promises.readdir(
       path.join(cleanupRoot, "trees"),
     ).then(entries => entries.length > 0).catch(() => false);
@@ -471,10 +429,10 @@ export async function materializeWorkflowRun(
     if (nativeObjectPresent) {
       throw new Error(
         `Workflow launch failed after publishing native storage; retained ${cleanupRoot} for reconciliation`,
-        { cause: error },
+        { cause },
       );
     }
-    throw error;
+    throw cause;
   }
 }
 

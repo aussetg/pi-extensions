@@ -23,8 +23,8 @@
 
 #define STORAGE_UID 1000U
 #define STORAGE_GID 1000U
-#define MINIMUM_REQUEST_BYTES 48U
-#define MAXIMUM_REQUEST_BYTES 49U
+#define MINIMUM_REQUEST_BYTES 46U
+#define MAXIMUM_REQUEST_BYTES 51U
 #define RESPONSE_BYTES 64U
 #define LISTEN_FD 3
 
@@ -242,6 +242,8 @@ static int read_request(
 	output[length] = '\0';
 	static const char launch[] = "launch-v1 flow_";
 	static const char storage[] = "storage-v1 flow_";
+	static const char stop[] = "stop-v1 flow_";
+	static const char reconcile[] = "reconcile-v1 flow_";
 	size_t prefix_length;
 	if (length == 48 &&
 	    memcmp(output, launch, sizeof(launch) - 1) == 0) {
@@ -251,6 +253,16 @@ static int read_request(
 		memcmp(output, storage, sizeof(storage) - 1) == 0
 	) {
 		prefix_length = sizeof(storage) - 1;
+	} else if (
+		length == 46 &&
+		memcmp(output, stop, sizeof(stop) - 1) == 0
+	) {
+		prefix_length = sizeof(stop) - 1;
+	} else if (
+		length == 51 &&
+		memcmp(output, reconcile, sizeof(reconcile) - 1) == 0
+	) {
+		prefix_length = sizeof(reconcile) - 1;
 	} else {
 		return EPROTO;
 	}

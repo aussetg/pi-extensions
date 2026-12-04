@@ -1,39 +1,27 @@
 import crypto from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { WorkflowRunCatalog, workflowShortRunIds, type WorkflowRunCatalogEntry } from "../persistence/run-catalog.js";
+import { WorkflowRunCatalog, type WorkflowRunCatalogEntry } from "../persistence/run-catalog.js";
 import {
   WorkflowRunDatabase,
   WorkflowRunDatabaseReader,
 } from "../persistence/run-database.js";
 import { SqliteChangeWaiter } from "../persistence/sqlite-change-waiter.js";
 import type { JsonValue } from "../types.js";
-import { stableHash } from "../utils/hashes.js";
+import type { WorkflowRunRecord } from "../persistence/run-database-types.js";
 import {
   WorkflowCoordinatorAlreadyRunningError,
+  WorkflowPrivilegedLaunchRejectedError,
   type WorkflowCoordinatorRuntime,
 } from "./coordinator-service.js";
-import type { WorkflowDeletionChallenge, WorkflowHumanChallenge, WorkflowRunSummary } from "./named-workflow-types.js";
-import {
-  WorkflowPrivilegedPhysicalClient,
-} from "./privileged-physical-client.js";
-import type {
-  BtrfsSubvolumeInspection,
-} from "../workspaces/btrfs-native.js";
-import {
-  workflowUsesPrivilegedWorkspace,
-} from "../proposals/workflow-authority.js";
-import {
-  deleteWorkflowPrivilegedEvidence,
-} from "./privileged-launch-client.js";
-import {
-  inspectWorkflowStorageReserve,
-  WorkflowStorageExhaustionError,
-} from "../workspaces/storage-policy.js";
+import type { WorkflowHumanChallenge, WorkflowRunSummary } from "./named-workflow-types.js";
+import { workflowUsesPrivilegedWorkspace } from "../proposals/workflow-authority.js";
 
 const CONTROL_WAIT_TIMEOUT_MS = 10_000;
+/** A graceful private stop cancels lanes and drains their groups. */
+const PRIVATE_STOP_WAIT_MS = 30_000;
+/** Reconciliation may re-measure trees and finish a live application. */
+const PRIVATE_RECONCILE_WAIT_MS = 120_000;
+const TERMINAL = new Set(["completed", "failed", "stopped"]);
 
 export class WorkflowControlClient {
   constructor(
@@ -45,8 +33,40 @@ export class WorkflowControlClient {
   resume(runRef: string, ctx: ExtensionContext) { return this.simple(runRef, "resume", ctx); }
   stop(runRef: string, ctx: ExtensionContext) { return this.simple(runRef, "stop", ctx); }
 
+  /** Conclude a private run whose owner is gone. Root starts a fresh run-ID
+   * owner that delivers, recovers or fails it; nothing is relaunched. */
+  async reconcile(runRef: string, ctx: ExtensionContext): Promise<WorkflowRunSummary> {
+    const entry = await this.catalog.resolve(runRef);
+    if (!isPrivate(entry)) throw new Error(`Workflow run ${entry.runId} is not private; only private runs are reconciled`);
+    let status;
+    try { status = await this.coordinator.reconcile(entry.paths.root); }
+    catch (error) {
+      if (error instanceof WorkflowPrivilegedLaunchRejectedError && error.code === "run-not-admitted") {
+        throw new Error(`Private workflow run ${entry.runId} was never admitted; there is nothing to reconcile`);
+      }
+      if (error instanceof WorkflowPrivilegedLaunchRejectedError && error.code === "launch-failed") {
+        throw new Error(`Could not start an owner to reconcile ${entry.runId}. If the run was wedged, its stuck `
+          + `tasks still hold the unit until they exit; /flow open ${entry.runId} lists them`);
+      }
+      throw error;
+    }
+    if (status === "already-active") {
+      throw new Error(`Private workflow run ${entry.runId} still has a live owner; stop it with /flow stop first`);
+    }
+    if (status === "reconcile-started") {
+      await this.coordinator.waitForInactive(entry.paths.root, PRIVATE_RECONCILE_WAIT_MS, ctx.signal);
+    }
+    const summary = await this.summary(entry);
+    if (!TERMINAL.has(summary.status)) {
+      throw new Error(`Reconciliation did not conclude ${entry.runId} (still ${summary.status}); `
+        + `journalctl -u pi-workflow-proposal-coordinator-${entry.runId.slice(5)}.service shows why`);
+    }
+    return summary;
+  }
+
   async stopEffect(runRef: string, operationRef: string, ctx: ExtensionContext): Promise<WorkflowRunSummary> {
     const entry = await this.catalog.resolve(runRef);
+    refusePrivate(entry, "stop-effect");
     const database = WorkflowRunDatabase.open(entry.paths.database);
     let requestId: string;
     try {
@@ -59,6 +79,7 @@ export class WorkflowControlClient {
 
   async humanChallenge(runRef: string, kind: "ask", _ctx: ExtensionContext): Promise<WorkflowHumanChallenge> {
     const entry = await this.catalog.resolve(runRef);
+    refusePrivate(entry, "respond");
     const database = WorkflowRunDatabase.open(entry.paths.database);
     try {
       const interactions = database.listWaitingHumanInteractions().filter(value => value.kind === kind);
@@ -83,6 +104,7 @@ export class WorkflowControlClient {
     ctx: ExtensionContext,
   ): Promise<WorkflowRunSummary> {
     const entry = await this.catalog.resolve(runRef);
+    refusePrivate(entry, "respond");
     const database = WorkflowRunDatabase.open(entry.paths.database);
     let requestId: string;
     try {
@@ -99,48 +121,32 @@ export class WorkflowControlClient {
     return await this.summary(entry);
   }
 
-  async deletionChallenge(runRef: string, _ctx: ExtensionContext): Promise<WorkflowDeletionChallenge> {
-    const entry = await this.catalog.resolve(runRef);
-    const database = WorkflowRunDatabase.open(entry.paths.database);
-    try {
-      const summary = await this.summaryFrom(database);
-      if (!new Set(["completed", "failed", "stopped"]).has(summary.status)) throw new Error("Workflow run is not terminal");
-      return { summary, token: stableHash({ kind: "run-deletion", runId: summary.runId, revision: summary.revision }) };
-    } finally { database.close(); }
-  }
-
-  async deleteRun(runRef: string, challenge: string, ctx: ExtensionContext): Promise<void> {
-    const prepared = await this.deletionChallenge(runRef, ctx);
-    if (prepared.token !== challenge) throw new Error("Workflow deletion challenge is stale");
-    const entry = await this.catalog.resolve(prepared.summary.runId);
-    const state = await this.coordinator.inspect(entry.paths.root);
-    if (["active", "activating", "deactivating", "reloading"].includes(state.activeState)) throw new Error("Workflow coordinator is active");
-    await this.catalog.assertNotRetained(prepared.summary.runId);
-    const reader = WorkflowRunDatabaseReader.open(entry.paths.database);
-    const proposalNative = (() => {
-      try {
-        return workflowUsesPrivilegedWorkspace(
-          reader.readRun().capabilities,
-        );
-      } finally {
-        reader.close();
-      }
-    })();
-    if (proposalNative) {
-      await deleteWorkflowPrivilegedEvidence(prepared.summary.runId);
-    } else {
-      await retireRunPhysicalAuthority(entry, ctx.signal);
-    }
-    await this.catalog.delete(prepared.summary.runId);
-  }
-
   private async simple(runRef: string, kind: "pause" | "resume" | "stop", ctx: ExtensionContext) {
     const entry = await this.catalog.resolve(runRef);
+    if (kind === "stop" && isPrivate(entry)) return await this.stopPrivate(entry, ctx.signal);
+    refusePrivate(entry, kind);
     const database = WorkflowRunDatabase.open(entry.paths.database);
     let requestId: string;
     try { requestId = this.enqueue(database, kind, ctx); } finally { database.close(); }
     await this.awaitControlRequest(entry, requestId, ctx.signal);
     return await this.summary(entry);
+  }
+
+  /** The private owner commits `stopped` itself; this only asks systemd to
+   * deliver the request and waits a bounded time for the unit to drain. Its
+   * run.sqlite is the admitted image and is never written. */
+  private async stopPrivate(entry: WorkflowRunCatalogEntry, signal?: AbortSignal): Promise<WorkflowRunSummary> {
+    if (await this.coordinator.stop(entry.paths.root) === "stop-requested") {
+      await this.coordinator.waitForInactive(entry.paths.root, PRIVATE_STOP_WAIT_MS, signal);
+      return await this.summary(entry);
+    }
+    const run = (await this.catalog.read(entry.runId)).run;
+    if (run && ["completed", "failed", "stopped"].includes(run.status)) {
+      throw new Error(`Workflow run is already ${run.status}`);
+    }
+    throw new Error(run?.status === "queued"
+      ? "Private workflow run was never admitted; there is no live run to stop"
+      : `Private workflow run has no live owner; its retained state needs reconciliation: /flow reconcile ${entry.runId}`);
   }
 
   private enqueue(
@@ -284,16 +290,19 @@ export class WorkflowControlClient {
   }
 
   private async summary(entry: WorkflowRunCatalogEntry): Promise<WorkflowRunSummary> {
-    const database = WorkflowRunDatabase.open(entry.paths.database);
-    try { return await this.summaryFrom(database); } finally { database.close(); }
+    const current = await this.catalog.read(entry.runId);
+    if (!current.run) throw new Error(current.error ?? `Workflow run ${entry.runId} is unreadable`);
+    return await this.summaryOf(current.run);
   }
 
   private async summaryFrom(database: WorkflowRunDatabase): Promise<WorkflowRunSummary> {
-    const run = database.readRun();
-    const ids = (await this.catalog.list()).map(entry => entry.runId);
+    return await this.summaryOf(database.readRun());
+  }
+
+  private async summaryOf(run: WorkflowRunRecord): Promise<WorkflowRunSummary> {
     return {
       runId: run.runId,
-      shortRunId: workflowShortRunIds(ids).get(run.runId) ?? run.runId.slice(5, 13),
+      shortRunId: await this.catalog.shortId(run.runId),
       workflowId: run.workflow.id,
       workflowName: run.workflow.name,
       status: run.status,
@@ -307,198 +316,15 @@ export class WorkflowControlClient {
   }
 }
 
-async function retireRunPhysicalAuthority(
-  entry: WorkflowRunCatalogEntry,
-  signal?: AbortSignal,
-): Promise<void> {
-  const database = WorkflowRunDatabase.open(entry.paths.database);
-  try {
-    const run = database.readRun();
-    const objects = new Map<string, {
-      parent: string;
-      objectId: string;
-      inspection: BtrfsSubvolumeInspection;
-    }>();
-    const add = (
-      parent: string,
-      objectId: string,
-      inspection: BtrfsSubvolumeInspection,
-    ) => {
-      const key = path.join(parent, objectId);
-      const prior = objects.get(key);
-      if (
-        prior
-        && prior.inspection.subvolumeUuid !== inspection.subvolumeUuid
-      ) {
-        throw new Error(
-          `Workflow deletion found conflicting physical authority at ${key}`,
-        );
-      }
-      objects.set(key, { parent, objectId, inspection });
-    };
-    for (const checkpoint of database.listPhysicalWorkspaceCheckpoints()) {
-      for (const root of checkpoint.roots) {
-        add(
-          root.objectParent,
-          checkpoint.objectId,
-          root.inspection as unknown as BtrfsSubvolumeInspection,
-        );
-      }
-    }
-    for (const generation of database.listWorkspaceGenerations()) {
-      for (const root of generation.roots) {
-        add(
-          root.objectParent,
-          generation.storageName,
-          root.inspection as unknown as BtrfsSubvolumeInspection,
-        );
-      }
-    }
-    for (const object of database.listSubvolumeObjects()) {
-      add(
-        entry.paths.trees,
-        object.storageName,
-        object.inspection as BtrfsSubvolumeInspection,
-      );
-    }
-    if (!objects.size && !database.listRunStorageQuotas().length) return;
-    const physical = await WorkflowPrivilegedPhysicalClient.open(
-      physicalReleaseRoot(),
-      {
-        requireRootOwnership: Boolean(
-          process.env.PI_WORKFLOW_RELEASE_ROOT,
-        ),
-      },
-    );
-    const quotaRoots = new Map<string, string>();
-    for (const object of [...objects.values()].sort((left, right) =>
-      Number(left.inspection.readOnly)
-        - Number(right.inspection.readOnly))) {
-      signal?.throwIfAborted();
-      quotaRoots.set(object.inspection.filesystemUuid, object.parent);
-      const target = path.join(object.parent, object.objectId);
-      if (await pathExists(target)) {
-        await physical.retireSubvolume({
-          ...object,
-          ...(signal ? { signal } : {}),
-        });
-      }
-      database.retireRunStorageQuotaMember({
-        filesystemUuid: object.inspection.filesystemUuid,
-        subvolumeUuid: object.inspection.subvolumeUuid,
-        at: new Date().toISOString(),
-      });
-    }
-    for (const durableQuota of database.listRunStorageQuotas()) {
-      if (durableQuota.state === "removed") continue;
-      let quota = durableQuota;
-      const root = quotaRoots.get(quota.filesystemUuid);
-      if (!root || !await pathExists(root)) {
-        throw new Error(
-          `Workflow deletion lost quota root ${quota.filesystemUuid}`,
-        );
-      }
-      if (quota.state !== "cleanup-pending") {
-        try {
-          const current = await physical.inspectRunQuota({
-            root,
-            runId: run.runId,
-            filesystemUuid: quota.filesystemUuid,
-            metadataUuid: quota.metadataUuid,
-            ...(signal ? { signal } : {}),
-          });
-          const observedAt = new Date().toISOString();
-          quota = database.recordRunStorageQuota({
-            filesystemUuid: quota.filesystemUuid,
-            metadataUuid: quota.metadataUuid,
-            qgroupId: current.qgroupId,
-            statusFlags: current.statusFlags,
-            referencedBytes: current.referencedBytes,
-            exclusiveBytes: current.exclusiveBytes,
-            maximumExclusiveBytes: current.maximumExclusiveBytes,
-            receiptHash: stableHash({
-              format: "pi-workflow-run-quota-cleanup-observation",
-              runId: run.runId,
-              ...current,
-              observedAt,
-            }),
-            observedAt,
-          });
-        } catch (error) {
-          if (
-            !(error instanceof WorkflowStorageExhaustionError)
-            || error.kind !== "quota"
-          ) {
-            throw error;
-          }
-          quota = database.markRunStorageQuotaExceeded({
-            filesystemUuid: quota.filesystemUuid,
-            at: new Date().toISOString(),
-          });
-        }
-        const reserve = await inspectWorkflowStorageReserve(
-          root,
-          "mutation",
-        );
-        const observedAt = new Date().toISOString();
-        database.recordRunStorageObservation({
-          filesystemUuid: quota.filesystemUuid,
-          kind: "cleanup",
-          capacityBytes: reserve.capacityBytes,
-          availableBytes: reserve.availableBytes,
-          requiredReserveBytes: reserve.requiredBytes,
-          ...(quota.referencedBytes
-            ? { referencedBytes: quota.referencedBytes }
-            : {}),
-          ...(quota.exclusiveBytes
-            ? { exclusiveBytes: quota.exclusiveBytes }
-            : {}),
-          observedAt,
-        });
-        quota = database.beginRunStorageQuotaCleanup({
-          filesystemUuid: quota.filesystemUuid,
-          at: observedAt,
-        });
-      }
-      await physical.removeRunQuota({
-        root,
-        runId: run.runId,
-        filesystemUuid: quota.filesystemUuid,
-        metadataUuid: quota.metadataUuid,
-        ...(signal ? { signal } : {}),
-      });
-      database.completeRunStorageQuotaCleanup({
-        filesystemUuid: quota.filesystemUuid,
-        at: new Date().toISOString(),
-      });
-    }
-  } finally {
-    database.close();
-  }
+function isPrivate(entry: WorkflowRunCatalogEntry): boolean {
+  return Boolean(entry.run && workflowUsesPrivilegedWorkspace(entry.run.capabilities));
 }
 
-function physicalReleaseRoot(): string {
-  const configured = process.env.PI_WORKFLOW_RELEASE_ROOT;
-  if (
-    configured
-    && path.isAbsolute(configured)
-    && path.resolve(configured) === configured
-  ) {
-    return configured;
-  }
-  return path.resolve(
-    path.dirname(fileURLToPath(import.meta.url)),
-    "../..",
-  );
-}
-
-async function pathExists(target: string): Promise<boolean> {
-  try {
-    await fs.promises.lstat(target);
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-    throw error;
+/** Private agent runs have one control: a graceful stop. Their engine runs on
+ * a private database that public control requests never reach. */
+function refusePrivate(entry: WorkflowRunCatalogEntry, kind: string): void {
+  if (isPrivate(entry)) {
+    throw new Error(`Private agent runs support only stop and reconcile; ${kind} is unavailable for ${entry.runId}`);
   }
 }
 

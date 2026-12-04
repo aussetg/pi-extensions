@@ -7,10 +7,12 @@ import {
   WorkflowRunDatabaseReader,
 } from "./run-database.js";
 import type { WorkflowRunRecord } from "./run-database-types.js";
+import { PrivateRunPresentation } from "../runtime/private-run-publication.js";
 
 const RUN_ID = /^flow_[a-f0-9]{32}$/u;
 const CATALOG_CACHE_LIMIT = 512;
 const CATALOG_READ_CONCURRENCY = 32;
+type CatalogReadMode = "lookup" | "scan";
 
 interface WorkflowRunCatalogCacheEntry {
   catalogRoot: string;
@@ -32,7 +34,9 @@ interface WorkflowRunCatalogPendingLoad {
  * Every catalog instance shares this bounded read-through cache. Run
  * databases are content-authoritative; the cache key includes the durable
  * database and WAL identities, so a commit, checkpoint, replacement, repair,
- * or deletion forces the next list to reopen that one database.
+ * or deletion forces the next read to reopen that one database. Scans fill
+ * free slots but never evict: a history larger than the cache must not
+ * displace entries it is about to reuse, or a run opened by a focused lookup.
  */
 const catalogCache = new Map<string, WorkflowRunCatalogCacheEntry>();
 const catalogLoads = new Map<string, WorkflowRunCatalogPendingLoad>();
@@ -53,13 +57,40 @@ export interface WorkflowRunPaths {
 export interface WorkflowRunCatalogEntry {
   runId: string;
   paths: WorkflowRunPaths;
+  /** Effective run: private runs carry their published status, not the
+   * admitted queued image stored in run.sqlite. */
   run?: WorkflowRunRecord;
   error?: string;
 }
 
 export class WorkflowRunCatalog {
   readonly root: string;
-  constructor(root = workflowRunRoot()) { this.root = path.resolve(root); }
+  readonly privateRuns: PrivateRunPresentation;
+  constructor(root = workflowRunRoot(), options: { privateRuns?: PrivateRunPresentation } = {}) {
+    this.root = path.resolve(root);
+    this.privateRuns = options.privateRuns ?? new PrivateRunPresentation();
+  }
+
+  /** Effective status of a run record read from run.sqlite. Status readers
+   * use this (or catalog entries) instead of the raw record. */
+  async present(run: WorkflowRunRecord): Promise<WorkflowRunRecord> {
+    return await this.privateRuns.present(run);
+  }
+
+  /** One exact run, with the same effective status as list(). */
+  async read(runId: string): Promise<WorkflowRunCatalogEntry> {
+    if (!RUN_ID.test(runId)) throw new TypeError("Invalid workflow run id");
+    return await this.effective(await readCatalogEntry(this.root, runId));
+  }
+
+  private async effective(entry: WorkflowRunCatalogEntry): Promise<WorkflowRunCatalogEntry> {
+    if (!entry.run) return entry;
+    try { return { ...entry, run: await this.privateRuns.present(entry.run) }; }
+    catch (error) {
+      return { runId: entry.runId, paths: entry.paths,
+        error: `Private run presentation is unavailable or invalid: ${bounded(error)}` };
+    }
+  }
 
   async ensureRoot(): Promise<void> {
     await fs.promises.mkdir(this.root, { recursive: true, mode: 0o700 });
@@ -80,34 +111,36 @@ export class WorkflowRunCatalog {
     return { runId, paths: workflowRunPaths(this.root, runId) };
   }
 
+  /** Directory identities only; no SQLite or private presentation reads. */
+  async listIds(): Promise<string[]> {
+    const ids = await catalogRootExists(this.root)
+      ? (await fs.promises.readdir(this.root, { withFileTypes: true }))
+        .filter(entry => entry.isDirectory() && !entry.isSymbolicLink() && RUN_ID.test(entry.name))
+        .map(entry => entry.name).sort()
+      : [];
+    pruneCatalogCache(this.root, new Set(ids.map(runId => workflowRunPaths(this.root, runId).database)));
+    return ids;
+  }
+
+  async shortId(runId: string): Promise<string> {
+    if (!RUN_ID.test(runId)) throw new TypeError("Invalid workflow run id");
+    return shortRunId(runId, await this.listIds());
+  }
+
   async list(): Promise<WorkflowRunCatalogEntry[]> {
-    let root: fs.Stats;
-    try { root = await fs.promises.lstat(this.root); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
-    if (!root.isDirectory() || root.isSymbolicLink()) {
-      throw new Error("Unsafe workflow run root");
-    }
-    let entries: fs.Dirent[];
-    entries = await fs.promises.readdir(this.root, { withFileTypes: true });
-    const directories = entries.filter(entry =>
-      entry.isDirectory()
-      && !entry.isSymbolicLink()
-      && RUN_ID.test(entry.name));
-    const retained = new Set(directories.map(entry =>
-      workflowRunPaths(this.root, entry.name).database));
-    pruneCatalogCache(this.root, retained);
+    const ids = await this.listIds();
     const result: WorkflowRunCatalogEntry[] = [];
     for (
       let offset = 0;
-      offset < directories.length;
+      offset < ids.length;
       offset += CATALOG_READ_CONCURRENCY
     ) {
-      const batch = directories.slice(
+      const batch = ids.slice(
         offset,
         offset + CATALOG_READ_CONCURRENCY,
       );
-      result.push(...await Promise.all(batch.map(entry =>
-        readCatalogEntry(this.root, entry.name))));
+      result.push(...await Promise.all(batch.map(async runId =>
+        await this.effective(await readCatalogEntry(this.root, runId, "scan")))));
     }
     return result.sort((left, right) => Date.parse(right.run?.createdAt ?? "") - Date.parse(left.run?.createdAt ?? "")
       || right.runId.localeCompare(left.runId));
@@ -115,51 +148,30 @@ export class WorkflowRunCatalog {
 
   async resolve(reference: string): Promise<WorkflowRunCatalogEntry> {
     if (!/^(?:flow_)?[a-f0-9]{4,32}$/u.test(reference)) throw new TypeError("Invalid workflow run reference");
-    const entries = await this.list();
-    const exact = entries.find(entry => entry.runId === reference);
-    if (exact) return exact;
     const body = reference.startsWith("flow_") ? reference.slice(5) : reference;
-    const matches = entries.filter(entry => entry.runId.slice(5).startsWith(body));
-    if (matches.length !== 1) throw new Error(matches.length ? `Ambiguous workflow run ${reference}` : `Unknown workflow run ${reference}`);
-    return matches[0]!;
-  }
-
-  async delete(runId: string): Promise<void> {
-    if (!RUN_ID.test(runId)) throw new TypeError("Invalid workflow run id");
-    await this.assertNotRetained(runId);
-    const target = workflowRunPaths(this.root, runId).root;
-    catalogCache.delete(workflowRunPaths(this.root, runId).database);
-    const quarantine = path.join(this.root, `.deleting-${runId}-${crypto.randomUUID()}`);
-    await fs.promises.rename(target, quarantine);
-    await makeRemovable(quarantine);
-    await fs.promises.rm(quarantine, { recursive: true, force: false });
-  }
-
-  async assertNotRetained(runId: string): Promise<void> {
-    if (!RUN_ID.test(runId)) throw new TypeError("Invalid workflow run id");
-    for (const entry of await this.list()) {
-      if (entry.runId === runId) continue;
-      const replayPath = path.join(entry.paths.context, "replay.json");
-      let replay: unknown;
-      try {
-        replay = JSON.parse(await fs.promises.readFile(replayPath, "utf8"));
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-        throw error;
+    if (body.length === 32) {
+      const runId = `flow_${body}`;
+      if (await catalogRootExists(this.root)) {
+        let stat: fs.Stats | undefined;
+        try { stat = await fs.promises.lstat(workflowRunPaths(this.root, runId).root); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+        if (stat?.isDirectory() && !stat.isSymbolicLink()) return this.read(runId);
       }
-      if (
-        replay
-        && typeof replay === "object"
-        && !Array.isArray(replay)
-        && (replay as Record<string, unknown>).fresh === false
-        && (replay as Record<string, unknown>).sourceRunId === runId
-      ) {
-        throw new Error(
-          `Workflow run ${runId} is retained by replay ${entry.runId}`,
-        );
-      }
+      throw new Error(`Unknown workflow run ${reference}`);
     }
+    const matches = (await this.listIds()).filter(runId => runId.slice(5).startsWith(body));
+    if (matches.length !== 1) throw new Error(matches.length ? `Ambiguous workflow run ${reference}` : `Unknown workflow run ${reference}`);
+    return this.read(matches[0]!);
   }
+
+}
+
+async function catalogRootExists(root: string): Promise<boolean> {
+  let stat: fs.Stats;
+  try { stat = await fs.promises.lstat(root); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("Unsafe workflow run root");
+  return true;
 }
 
 function assertRunRoot(stat: fs.Stats): void {
@@ -202,19 +214,20 @@ export function workflowRunPaths(rootInput: string, runId: string): WorkflowRunP
 }
 
 export function workflowShortRunIds(runIds: readonly string[]): ReadonlyMap<string, string> {
-  const result = new Map<string, string>();
-  for (const runId of runIds) {
-    const body = runId.slice(5);
-    let length = 8;
-    while (length < 32 && runIds.some(other => other !== runId && other.slice(5).startsWith(body.slice(0, length)))) length += 2;
-    result.set(runId, body.slice(0, length));
-  }
-  return result;
+  return new Map(runIds.map(runId => [runId, shortRunId(runId, runIds)]));
+}
+
+function shortRunId(runId: string, runIds: readonly string[]): string {
+  const body = runId.slice(5);
+  let length = 8;
+  while (length < 32 && runIds.some(other => other !== runId && other.slice(5).startsWith(body.slice(0, length)))) length += 2;
+  return body.slice(0, length);
 }
 
 async function readCatalogEntry(
   catalogRoot: string,
   runId: string,
+  mode: CatalogReadMode = "lookup",
 ): Promise<WorkflowRunCatalogEntry> {
   const paths = workflowRunPaths(catalogRoot, runId);
   const key = paths.database;
@@ -240,7 +253,7 @@ async function readCatalogEntry(
         catalogRoot,
         fingerprint,
         entry: loaded.entry,
-      });
+      }, mode);
     }
     return cloneCatalogEntry(loaded.entry);
   } finally {
@@ -338,7 +351,9 @@ function touchCatalogCache(
 function writeCatalogCache(
   key: string,
   entry: WorkflowRunCatalogCacheEntry,
+  mode: CatalogReadMode,
 ): void {
+  if (mode === "scan" && !catalogCache.has(key) && catalogCache.size >= CATALOG_CACHE_LIMIT) return;
   touchCatalogCache(key, entry);
   while (catalogCache.size > CATALOG_CACHE_LIMIT) {
     const oldest = catalogCache.keys().next().value as string | undefined;
@@ -356,14 +371,6 @@ function pruneCatalogCache(
       catalogCache.delete(key);
     }
   }
-}
-
-async function makeRemovable(target: string): Promise<void> {
-  const stat = await fs.promises.lstat(target);
-  if (stat.isDirectory() && !stat.isSymbolicLink()) {
-    await fs.promises.chmod(target, 0o700);
-    for (const name of await fs.promises.readdir(target)) await makeRemovable(path.join(target, name));
-  } else if (!stat.isSymbolicLink()) await fs.promises.chmod(target, 0o600).catch(() => undefined);
 }
 
 function bounded(error: unknown): string {

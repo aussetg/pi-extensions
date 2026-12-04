@@ -3,7 +3,6 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { agentWorkerEntryPath } from "../dist/src/agents/entry-paths.js";
 import { workflowCoordinatorEntryPath } from "../dist/src/runtime/entry-paths.js";
 
 const manifest = JSON.parse(
@@ -24,10 +23,17 @@ const [extension, agentWorker, coordinator, inboxRuntime] = await Promise.all([
   import("../dist/src/inbox/database.js"),
 ]);
 if (typeof extension.createWorkflowExtension !== "function"
-  || typeof agentWorker.agentWorkerMain !== "function"
+  || typeof agentWorker.runSdkAgentWorker !== "function"
   || typeof coordinator.workflowCoordinatorMain !== "function"
   || typeof inboxRuntime.WorkflowScheduleInboxDatabase?.open !== "function") {
   throw new Error("Compiled workflow runtime exports are incomplete");
+}
+// The bundled ordinary coordinator must load its runtime and refuse a
+// missing run directory before touching any state.
+const coordinatorProbe = await run("/usr/bin/node", [workflowCoordinatorEntryPath()]);
+if (coordinatorProbe.code !== 1
+  || !coordinatorProbe.stderr.includes("Usage: coordinator-entry.js --run-dir ABSOLUTE_RUN_DIRECTORY")) {
+  throw new Error(`Compiled coordinator startup probe failed: ${JSON.stringify(coordinatorProbe)}`);
 }
 
 const smokeRoot = await fs.promises.mkdtemp(
@@ -46,7 +52,10 @@ try {
   await fs.promises.rm(smokeRoot, { recursive: true, force: true });
 }
 
-for (const entryPath of [agentWorkerEntryPath(), workflowCoordinatorEntryPath()]) {
+for (const entryPath of [
+  fileURLToPath(new URL("../dist/src/agents/private-scoped-sdk-entry.js", import.meta.url)),
+  workflowCoordinatorEntryPath(),
+]) {
   if (!entryPath.includes("/dist/src/") || !fs.statSync(entryPath).isFile()) {
     throw new Error(`Compiled physical entry is unavailable: ${entryPath}`);
   }
@@ -71,12 +80,13 @@ const launcherProbe = await run(
   [privilegedLauncher, "--run-id", "invalid"],
 );
 if (
-  launcherProbe.code !== 0
-  || launcherProbe.stdout !== "error-v1 run-not-admitted\n"
+  launcherProbe.code !== 1
+  || launcherProbe.stdout !== "error-v1 launch-failed\n"
   || !launcherProbe.stderr.includes(
-    "Privileged launch policy lacks release root",
+    process.geteuid?.() === 0
+      ? "Invalid private launch run ID"
+      : "Private launcher requires root",
   )
-  || launcherProbe.stdout.includes("launch-failed")
 ) {
   throw new Error(
     `Compiled privileged launcher startup probe failed: ${
@@ -84,6 +94,9 @@ if (
     }`,
   );
 }
+
+await import("./extension-smoke.mjs");
+await import("./tool-resume-smoke.mjs");
 
 async function run(executable, args) {
   return await new Promise((resolve, reject) => {

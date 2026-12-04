@@ -29,6 +29,7 @@ const CONSOLE_MAXIMUM_ROWS = 40;
 export async function openWorkflowConsole(
   workflows: WorkflowNamedClient,
   ctx: ExtensionContext,
+  options: { signal?: AbortSignal; onOpen?(): void; onActionPending?(): void } = {},
 ): Promise<void> {
   if (ctx.mode !== "tui") {
     ctx.ui.notify("The workflow console requires Pi's interactive TUI", "error");
@@ -39,6 +40,7 @@ export async function openWorkflowConsole(
   await workflows.refreshDefinitions(ctx);
   const reader = new WorkflowConsoleReadModel({
     registry: workflows.registry,
+    presentation: { open: runId => workflows.open(runId, ctx) },
   });
   try {
     const request = {
@@ -57,11 +59,13 @@ export async function openWorkflowConsole(
       workflows,
       context: ctx,
       readSnapshot,
-      readRunDetail,
+      onActionPending: options.onActionPending,
     });
     let viewState: WorkflowConsoleViewState | undefined;
 
     for (;;) {
+      if (options.signal?.aborted) return;
+      options.onOpen?.();
       const presentation = await showWorkflowConsole(
         ctx,
         snapshot,
@@ -78,6 +82,9 @@ export async function openWorkflowConsole(
       if (!presentation.action) return;
 
       await dispatcher.dispatch(presentation.action);
+      if (options.signal?.aborted) return;
+      // The result now waits in the editor: get out of its way.
+      if (presentation.action.kind === "insert") return;
       try {
         snapshot = await readSnapshot();
       } catch (error) {

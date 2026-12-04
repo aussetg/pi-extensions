@@ -12,7 +12,7 @@ import type {
   WorkflowStructureProjection,
   WorkflowWorklistFacetProjection,
 } from "../projection/types.js";
-import { boundedWorkflowProjectionText } from "../projection/run-projection.js";
+import { boundedWorkflowProjectionText } from "../utils/projection-text.js";
 
 export type WorkflowUiTheme = Pick<Theme, "fg" | "bold">;
 
@@ -304,8 +304,20 @@ function selectSignal(
   return {
     source: "lifecycle",
     disposition: run.status,
-    headline: lifecycleHeadline(run.status),
+    headline: run.privateExecution?.details === "retained-privately" && run.status === "running"
+      ? "Running privately"
+      : lifecycleHeadline(run.status),
+    ...(run.privateExecution && privateDetail(run.privateExecution) ? { detail: privateDetail(run.privateExecution)! } : {}),
   };
+}
+
+function privateDetail(execution: NonNullable<WorkflowRunProjection["privateExecution"]>): string | undefined {
+  const report = execution.report;
+  if (report) {
+    const agents = report.agents.length + report.agentOmittedCount;
+    return `${agents} ${agents === 1 ? "agent" : "agents"} · $${report.usage.cost.toFixed(3)}`;
+  }
+  return execution.details === "published" ? undefined : "Execution details are retained privately.";
 }
 
 function projectionIssueSignal(
@@ -964,18 +976,40 @@ function structureProgress(structure: WorkflowStructureProjection): string {
   return ` ${settled}/${structure.lanes.length}`;
 }
 
-function agentProgress(
-  agent: NonNullable<WorkflowRunProjection["observability"]["attempts"][number]["agent"]> | undefined,
-): string | undefined {
-  if (!agent) return undefined;
+type AgentTelemetry = NonNullable<WorkflowRunProjection["observability"]["attempts"][number]["agent"]>;
+
+/** What a running agent is doing now: its own progress message, else the
+ * tool it runs, else whether it is thinking. Raw telemetry stays out. */
+export function agentActivityText(agent: AgentTelemetry): string | undefined {
   const progress = agent.progress;
-  const counter = progress.current !== undefined && progress.total !== undefined
-    ? ` ${progress.current}/${progress.total}`
-    : "";
-  if (progress.message) return `${clean(progress.message, 512)}${counter}`;
-  if (progress.currentTool) return `using ${clean(progress.currentTool, 128)}`;
-  const activity = agent.recentActivity.at(-1)?.summary;
-  return activity ? clean(activity, 512) : clean(agent.lastEventType.replaceAll("-", " "), 256);
+  if (progress.message) {
+    const counter = progress.total ? ` (${progress.current ?? 0}/${progress.total})` : "";
+    return clean(`${progress.message}${counter}`, 512);
+  }
+  // The newest tool start says what it is about ("read src/true.c").
+  const started = [...agent.recentActivity].reverse().find(activity => activity.type === "tool-start");
+  const describe = started && !started.summary.endsWith(" started") ? clean(started.summary, 256) : undefined;
+  switch (agent.phase) {
+    case "tool":
+      if (describe && progress.currentTool && describe.startsWith(`${progress.currentTool} `)) return describe;
+      return progress.currentTool ? clean(`running ${progress.currentTool}`, 256) : "running a tool";
+    case "model": return "thinking";
+    case "retrying": return `retrying${progress.retries ? ` (${progress.retries})` : ""}`;
+    case "starting": return "starting";
+    default: {
+      // Between events: name the last tool it reached for.
+      const last = describe ?? [...agent.recentActivity].reverse()
+        .filter(activity => activity.type === "tool-start" || activity.type === "tool-end")
+        .map(activity => /^(.+) (?:started|finished|failed)$/u.exec(activity.summary)?.[1])
+        .find(Boolean);
+      const calls = progress.toolCount ? plural(progress.toolCount, "tool call") : undefined;
+      return [calls, last ? `last ${clean(last, 64)}` : undefined].filter(Boolean).join(" · ") || undefined;
+    }
+  }
+}
+
+function agentProgress(agent: AgentTelemetry | undefined): string | undefined {
+  return agent ? agentActivityText(agent) : undefined;
 }
 
 function effectProgress(
@@ -1052,10 +1086,7 @@ function activeExecutionDetail(
   if (hostProgress) parts.push(hostProgress);
   const reportedAgentProgress = agentProgress(agent);
   if (reportedAgentProgress) parts.push(reportedAgentProgress);
-  if (activeAgentCount) parts.push(plural(activeAgentCount, "agent"));
-  if (agent?.progress.toolCount) {
-    parts.push(plural(agent.progress.toolCount, "tool"));
-  }
+  if (activeAgentCount > 1) parts.push(`${activeAgentCount} agents active`);
   return parts.length ? parts.join(" · ") : undefined;
 }
 

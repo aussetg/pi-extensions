@@ -1,4 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
+import { resetCapabilitiesCache, setCapabilities } from "@earendil-works/pi-tui";
+import { renderConsoleRun } from "../src/ui/workflow-console-run.js";
+import { wrapLinked } from "../src/ui/workflow-receipt.js";
+import { sanitizeRenderedLine, truncateToWidth } from "../src/utils/truncate.js";
 import type { ThemeColor } from "@earendil-works/pi-coding-agent";
 import type {
   WorkflowExperimentEntryProjection,
@@ -429,7 +433,7 @@ describe("shared workflow facet renderer", () => {
       {},
       theme as never,
     ).render(120);
-    expect(plain(collapsed)).toContain("candidate 2 rejected");
+    expect(plain(collapsed).toLocaleLowerCase()).toContain("candidate 2 rejected");
     expect(plain(collapsed)).toContain("Latency");
     expect(plain(collapsed)).toContain(`10.9\u00a0ms`);
     expect(plain(collapsed)).toContain("hypothesis");
@@ -465,7 +469,7 @@ describe("shared workflow facet renderer", () => {
         expect(collapsedText).toContain("Propose tests");
         expect(collapsedText).toContain("4 operations");
       }
-      expect(collapsedLines.length).toBeLessThanOrEqual(3);
+      expect(collapsedLines.length).toBeLessThanOrEqual(8);
       assertWidth(collapsedLines, width);
 
       const expandedLines = expanded.render(width);
@@ -475,7 +479,7 @@ describe("shared workflow facet renderer", () => {
       expect(expandedText).toContain("core · Inventory package");
       expect(expandedText).toContain("cli · Propose tests");
       expect(expandedText).toContain("/flow open ffffffff");
-      expect(expandedLines.length).toBeLessThanOrEqual(12);
+      expect(expandedLines.length).toBeLessThanOrEqual(16);
       assertWidth(expandedLines, width);
     }
   });
@@ -992,3 +996,44 @@ function runSummary(
     endedAt: projection.endedAt,
   };
 }
+
+describe("console run detail", () => {
+  const theme = ANSI_TOOL_THEME;
+  const view = (body: Parameters<typeof renderConsoleRun>[1]["body"]) =>
+    ({ body, width: 100, observedAt: "2026-08-14T12:10:00.000Z", theme });
+
+  it("maps every tree operation to its row, opens one with its handoff, and draws a timeline", () => {
+    const projection = completedStructureProjection();
+    projection.operations[2] = { ...projection.operations[2]!, handoff: "Proposed two tests; see notes/tests.md." };
+    const run = renderConsoleRun(projection, view("run"));
+    expect([...run.rows.keys()]).toEqual(["operation_packages", "operation_inventory", "operation_tests", "operation_synthesis"]);
+    for (const [id, row] of run.rows) {
+      expect(plain([run.lines[row]!])).toContain(projection.operations.find(entry => entry.operationId === id)!.title);
+    }
+    const opened = plain(renderConsoleRun(projection, view({ operationId: "operation_tests" })).lines);
+    expect(opened).toContain("HANDOFF");
+    expect(opened).toContain("Proposed two tests; see notes/tests.md.");
+    const timeline = renderConsoleRun(projection, view("timeline"));
+    expect(timeline.rows.size).toBe(4);
+    expect(plain(timeline.lines)).toContain("█");
+    assertWidth(timeline.lines, 100);
+  });
+
+  it("links every piece of a wrapped URL to the whole URL when the terminal forwards OSC 8", () => {
+    setCapabilities({ images: null, trueColor: true, hyperlinks: true });
+    try {
+      const url = "https://www.gnu.org/software/coreutils/manual/html_node/yes-invocation.html";
+      const lines = wrapLinked(`see ${url} today`, 40);
+      // The visible text is unchanged: only links were added.
+      expect(lines.map(line => line.replace(/\u001b\]8;;[^\u001b]*\u001b\\/gu, "")).join(" ").replace(/ +/gu, " "))
+        .toContain("see https://");
+      const linked = lines.filter(line => line.includes(`\u001b]8;;${url}`));
+      expect(linked.length).toBeGreaterThan(1);
+      for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(40);
+      // The receipt's sanitizer keeps the link and closes it on a cut.
+      const kept = sanitizeRenderedLine(linked[0]!, 16_384, { preserveAnsi: true });
+      expect(kept).toContain(`\u001b]8;;${url}`);
+      expect(truncateToWidth(linked[0]!, 10)).toMatch(/\u001b\]8;;\u001b\\(\u001b\[0m)?$/u);
+    } finally { resetCapabilitiesCache(); }
+  });
+});

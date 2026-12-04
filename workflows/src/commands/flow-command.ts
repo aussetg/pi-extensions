@@ -17,9 +17,9 @@ import {
 import { boundedWorkflowProjectionText as sanitizeProjectionText } from "../projection/run-projection.js";
 import { openWorkflowInspector } from "../ui/flow-inspector.js";
 import { openWorkflowConsole } from "../ui/workflow-console-host.js";
+import { editWorkflowAskValue } from "../ui/workflow-console-actions.js";
 import {
   appendWorkflowStatus,
-  registerWorkflowStatusRenderer,
 } from "../ui/workflow-status-renderer.js";
 import {
   renderDraftPromotionConfirmation,
@@ -34,20 +34,27 @@ export interface FlowCommandDependencies {
 }
 
 export function registerFlowCommand(pi: ExtensionAPI, dependencies: FlowCommandDependencies): void {
-  registerWorkflowStatusRenderer(pi);
-  let consoleOpen = false;
+  let consoleSession: { controller: AbortController; pendingAction: boolean } | undefined;
   const showConsole = async (ctx: ExtensionContext): Promise<void> => {
-    if (consoleOpen) {
+    if (consoleSession && !consoleSession.pendingAction) {
       ctx.ui.notify("The workflow console is already open", "warning");
       return;
     }
-    consoleOpen = true;
+    // A hidden console awaiting a backend action no longer owns the UI.
+    // Supersede only its return-to-console loop, never the durable action.
+    consoleSession?.controller.abort();
+    const session = { controller: new AbortController(), pendingAction: false };
+    consoleSession = session;
     try {
-      await openWorkflowConsole(dependencies.workflows, ctx);
+      await openWorkflowConsole(dependencies.workflows, ctx, {
+        signal: session.controller.signal,
+        onOpen: () => { session.pendingAction = false; },
+        onActionPending: () => { session.pendingAction = true; },
+      });
     } catch (error) {
       ctx.ui.notify(`Workflow console failed: ${safeError(error)}`, "error");
     } finally {
-      consoleOpen = false;
+      if (consoleSession === session) consoleSession = undefined;
     }
   };
 
@@ -81,6 +88,10 @@ export function registerFlowCommand(pi: ExtensionAPI, dependencies: FlowCommandD
       }
       if (ctx.mode === "tui" && appendWorkflowStatus(pi, envelope)) return;
       emitFlowEnvelope(ctx, envelope);
+      if (["flow-run", "flow-fresh-run"].includes(envelope.kind)
+        && envelope.projection && ["completed", "failed", "stopped"].includes(envelope.projection.status)) {
+        pi.appendEntry("workflow-await-received", { runId: envelope.projection.runId });
+      }
     },
   });
 }
@@ -153,24 +164,13 @@ export async function routeFlowCommand(
       );
       return runEnvelope("flow-run", result.summary, await workflows.open(result.runId, ctx), result.result);
     }
-    case "replay":
     case "fresh-run": {
-      const input = command.action === "fresh-run"
-        ? {
-            sourceRunRef: command.sourceRunRef,
-            ...(command.args ? { args: command.args as JsonObject } : {}),
-            mode: command.mode,
-            fresh: true as const,
-          }
-        : {
-            sourceRunRef: command.sourceRunRef,
-            ...(command.args ? { args: command.args as JsonObject } : {}),
-            mode: command.mode,
-            fresh: false as const,
-            checkpointId: command.checkpointId,
-          };
-      const result = await workflows.replay(input, authority(ctx), ctx);
-      return runEnvelope(`flow-${command.action}`, result.summary, await workflows.open(result.runId, ctx), result.result);
+      const result = await workflows.replay({
+        sourceRunRef: command.sourceRunRef,
+        ...(command.args ? { args: command.args as JsonObject } : {}),
+        mode: command.mode,
+      }, authority(ctx), ctx);
+      return runEnvelope("flow-fresh-run", result.summary, await workflows.open(result.runId, ctx), result.result);
     }
     case "status": {
       if (command.runRef) {
@@ -194,6 +194,10 @@ export async function routeFlowCommand(
     case "stop": {
       const summary = await workflows[command.action](command.runRef, ctx);
       return projectionEnvelope(`flow-${command.action}`, `${command.action} request committed for ${summary.shortRunId}`, await workflows.open(summary.runId, ctx));
+    }
+    case "reconcile": {
+      const summary = await workflows.reconcile(command.runRef, ctx);
+      return projectionEnvelope("flow-reconcile", `${summary.shortRunId} is ${summary.status} after reconciliation`, await workflows.open(summary.runId, ctx));
     }
     case "stop-effect": {
       const summary = await workflows.stopEffect(command.runRef, command.operationRef, ctx);
@@ -227,8 +231,6 @@ export async function routeFlowCommand(
     case "discard-draft":
       await dependencies.drafts.discard(command.draftId, ctx, command.expectedHash);
       return envelope("flow-draft-discarded", `Discarded ${command.draftId}`);
-    case "delete":
-      return await deleteRun(command, workflows, ctx);
   }
 }
 
@@ -240,7 +242,7 @@ async function respond(
   const prepared = await workflows.humanChallenge(command.runRef, "ask", ctx);
   let value: JsonValue;
   if (ctx.mode === "tui") {
-    const collected = await collectAskValue(prepared.request, ctx);
+    const collected = await editWorkflowAskValue(prepared.request, ctx);
     if (!collected.committed) return envelope("flow-respond-cancelled", "Ask response cancelled", prepared.summary);
     value = collected.value;
   } else {
@@ -268,6 +270,14 @@ async function promote(
   dependencies: FlowCommandDependencies,
   ctx: ExtensionCommandContext,
 ): Promise<FlowProtocolEnvelope> {
+  // An exact retry must reach durable recovery before reviewing the blocked registry.
+  if (command.challenge) {
+    const promoted = await dependencies.drafts.promote(
+      command.draftId, command.exposure, command.challenge, ctx,
+    );
+    await dependencies.workflows.refreshDefinitions(ctx);
+    return envelope("flow-draft-promoted", `Promoted ${promoted.id} · ${promoted.sourceHash}`, promoted);
+  }
   const prepared = await dependencies.drafts.promotionChallenge(command.draftId, command.exposure, ctx);
   const { projectWorkflowDraftPromotion } = await import("../projection/approval-inspectors.js");
   if (ctx.mode === "tui") {
@@ -292,32 +302,6 @@ async function promote(
   );
   await dependencies.workflows.refreshDefinitions(ctx);
   return envelope("flow-draft-promoted", `Promoted ${promoted.id} · ${promoted.sourceHash}`, promoted);
-}
-
-async function deleteRun(
-  command: Extract<FlowCommand, { action: "delete" }>,
-  workflows: WorkflowNamedClient,
-  ctx: ExtensionCommandContext,
-): Promise<FlowProtocolEnvelope> {
-  const prepared = await workflows.deletionChallenge(command.runRef, ctx);
-  if (ctx.mode === "tui") {
-    const confirmed = await ctx.ui.confirm(
-      "Delete this terminal workflow run?",
-      `${prepared.summary.workflowId} · ${prepared.summary.runId}\nstatus ${prepared.summary.status}\nchallenge ${prepared.token}`,
-    );
-    if (!confirmed) return envelope("flow-delete-cancelled", "Run deletion cancelled", prepared.summary);
-  } else if (!command.challenge) {
-    return challengeEnvelope("flow-delete-challenge", "Run deletion requires an exact second submission", {
-      kind: "run-deletion",
-      runId: prepared.summary.runId,
-      shortRunId: prepared.summary.shortRunId,
-      revision: prepared.summary.revision,
-      token: prepared.token,
-      summary: `Permanently delete terminal ${prepared.summary.workflowId} evidence`,
-    });
-  }
-  await workflows.deleteRun(command.runRef, command.challenge ?? prepared.token, ctx);
-  return envelope("flow-delete", `Deleted workflow run ${prepared.summary.shortRunId}`);
 }
 
 export function emitFlowEnvelope(ctx: ExtensionCommandContext, value: FlowProtocolEnvelope): void {
@@ -355,7 +339,9 @@ function runEnvelope(
   projection: import("../projection/types.js").WorkflowRunProjection,
   result?: JsonValue,
 ): FlowProtocolEnvelope {
-  return createFlowEnvelope({ kind, ok: true, message: summaryMessage(summary), projection, data: {
+  return createFlowEnvelope({ kind, ok: true, message: `${summaryMessage(summary)}${
+    projection.attention.length ? ` · ${projection.attention[0]!.summary}` : ""
+  }`, projection, data: {
     summary,
     ...(result !== undefined ? { result } : {}),
   } as unknown as JsonValue });
@@ -371,15 +357,6 @@ function projectionMessage(projection: import("../projection/types.js").Workflow
 
 function authority(ctx: ExtensionCommandContext): "user" | "rpc" { return ctx.mode === "rpc" ? "rpc" : "user"; }
 function terminal(status: string): boolean { return status === "completed" || status === "failed" || status === "stopped" || status === "corrupt"; }
-
-async function collectAskValue(
-  request: JsonObject,
-  ctx: ExtensionCommandContext,
-): Promise<{ committed: false } | { committed: true; value: JsonValue }> {
-  const edited = await ctx.ui.editor(String(request.prompt ?? "Workflow asks for input"), "null");
-  if (edited === undefined) return { committed: false };
-  return { committed: true, value: JSON.parse(edited) as JsonValue };
-}
 
 function safeError(error: unknown): string {
   return sanitizeProjectionText(error instanceof Error ? error.message : String(error), 2_048);

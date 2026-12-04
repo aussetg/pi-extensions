@@ -96,7 +96,9 @@ describe("agent web tools", () => {
       safety: {
         concurrency: 1, maximumAgentLaunches: 1, memoryBytes: 1024 * 1024,
         tasks: 16, cpuQuotaPercent: 100, cpuWeight: 100,
-        outputBytes: 64_000, commandTimeoutMs: 1_000,
+        outputBytes: 64_000, commandTimeoutMs: 1_000, runWallClockMs: 60_000,
+        agentWallClockMs: 60_000, inferenceRequestsPerAgent: 5, inferenceCostStopCents: 5,
+        inferenceTimeoutMs: 10_000,
       },
       payload: { query: "Pi tools" },
       signal: new AbortController().signal,

@@ -1,3 +1,4 @@
+import type { PrivateRunReport } from "../runtime/private-run-report.js";
 import type { WorkflowCapability } from "../definition/workflow-types.js";
 import type {
   WorkflowArtifactRecord,
@@ -84,6 +85,8 @@ export interface WorkflowOperationProjection {
     effect?: "read-only" | "temporary";
   };
   title?: string;
+  /** Start of a completed agent's handoff to its successors. */
+  handoff?: string;
   replay?: {
     sourceRunId: string;
     sourceOperationId: string;
@@ -372,6 +375,15 @@ export interface WorkflowObservabilityProjection {
 }
 
 export interface WorkflowRunProjection {
+  /** Run-only presentation; no exported operation rows or physical authority. */
+  privateExecution?: {
+    disposition: "semantic-result-not-workspace-acceptance";
+    /** `published`: the run's live projection replaces the queued image. */
+    details: "retained-privately" | "published";
+    resultPreview?: string;
+    /** Per-agent outcome and usage reported by the finished private run. */
+    report?: PrivateRunReport;
+  };
   runId: string;
   shortRunId: string;
   workflowId: string;

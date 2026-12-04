@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { Ajv } from "ajv";
+import { compileSynchronousSchema } from "../utils/synchronous-schema.js";
 import type { MeasurementProfileSnapshot } from "../measurements/profiles.js";
 import { canonicalJsonObject, deepFreezeJson } from "../definition/canonical-json.js";
 import { DEFINITION_LIMITS, FLOW_NAME_PATTERN } from "../definition/limits.js";
@@ -661,7 +662,7 @@ function persistedInvocationKeys(value: PersistedWorkflowInvocation): string[] {
 
 function validateInvocationInput(workflowId: string, schema: JsonSchema, input: JsonObject): void {
   const ajv = new Ajv({ strict: false, allErrors: true, allowUnionTypes: true, validateFormats: false });
-  const validate = ajv.compile(schema);
+  const validate = compileSynchronousSchema(ajv, schema);
   if (!validate(input)) throw new Error(`Invalid arguments for ${workflowId}: ${ajv.errorsText(validate.errors)}`);
 }
 

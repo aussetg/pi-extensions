@@ -5,7 +5,6 @@ import {
 } from "./coordinator-identity.js";
 import {
   encodeWorkflowPrivilegedStorageRequest,
-  encodeWorkflowPrivilegedDeleteRequest,
   parseWorkflowPrivilegedLaunchResponse,
 } from "./privileged-launch-contract.js";
 import type {
@@ -41,10 +40,10 @@ implements WorkflowPrivilegedLaunchTransport {
   async exchange(request: Uint8Array): Promise<Uint8Array> {
     if (
       !(request instanceof Uint8Array)
-      || ![48, 49].includes(request.byteLength)
+      || ![46, 48, 49, 51].includes(request.byteLength)
     ) {
       throw new TypeError(
-        "Privileged launch transport requires 48 or 49 bytes",
+        "Privileged launch transport requires a 46, 48, 49 or 51 byte request",
       );
     }
     return await new Promise<Uint8Array>((resolve, reject) => {
@@ -116,32 +115,6 @@ export async function admitWorkflowPrivilegedStorage(
   }
 }
 
-export async function deleteWorkflowPrivilegedEvidence(
-  runId: string,
-  options: {
-    transport?: WorkflowPrivilegedLaunchTransport;
-  } = {},
-): Promise<void> {
-  const transport = options.transport
-    ?? new UnixWorkflowPrivilegedLaunchTransport();
-  const response = parseWorkflowPrivilegedLaunchResponse(
-    await transport.exchange(
-      encodeWorkflowPrivilegedDeleteRequest(runId),
-    ),
-  );
-  if (response.status === "rejected") {
-    throw new Error(
-      `Privileged workflow evidence deletion rejected ${runId}: ${
-        response.code
-      }`,
-    );
-  }
-  if (response.status !== "evidence-deleted") {
-    throw new Error(
-      `Privileged workflow evidence deletion returned ${response.status}`,
-    );
-  }
-}
 
 export class SystemdWorkflowPrivilegedCoordinatorInspector
 implements WorkflowPrivilegedCoordinatorInspector {

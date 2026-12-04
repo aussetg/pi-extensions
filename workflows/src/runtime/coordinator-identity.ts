@@ -1,7 +1,4 @@
 import fs from "node:fs";
-import type {
-  WorkflowProposalAuthority,
-} from "../proposals/workflow-authority.js";
 
 const RUN_ID = /^flow_[a-f0-9]{32}$/;
 
@@ -15,53 +12,20 @@ export function proposalCoordinatorUnitName(runId: string): string {
   return `pi-workflow-proposal-coordinator-${runId.slice(5)}.service`;
 }
 
-export function coordinatorUnitNameForAuthority(
-  runId: string,
-  authority: WorkflowProposalAuthority,
-): string {
-  return authority !== "ordinary"
-    ? proposalCoordinatorUnitName(runId)
-    : coordinatorUnitName(runId);
-}
-
-export interface CoordinatorProcessIdentity {
-  expectedUnit?: string;
-  invocationId?: string;
-  cgroupText: string;
-}
-
-/**
- * The transient systemd service is the ownership claim. The process refuses
- * to coordinate a run unless its environment and cgroup name the same exact
- * deterministic unit; no second ownership mechanism exists.
- */
-export function assertCoordinatorProcessIdentity(
-  runId: string,
-  authority: WorkflowProposalAuthority,
-  identity: CoordinatorProcessIdentity,
-): string {
-  const unit = coordinatorUnitNameForAuthority(runId, authority);
-  if (identity.expectedUnit !== unit) throw new Error(`Coordinator expected unit is not ${unit}`);
-  if (!identity.invocationId || !/^[a-f0-9]{32}$/.test(identity.invocationId)) {
+/** Consistency check for the ordinary user coordinator: the expected unit
+ * from systemd's environment must match the run and the process cgroup. */
+export async function assertCurrentCoordinatorProcessIdentity(runId: string): Promise<string> {
+  const unit = coordinatorUnitName(runId);
+  if (process.env.PI_WORKFLOW_COORDINATOR_UNIT !== unit) throw new Error(`Coordinator expected unit is not ${unit}`);
+  const invocationId = process.env.INVOCATION_ID;
+  if (!invocationId || !/^[a-f0-9]{32}$/.test(invocationId)) {
     throw new Error("Coordinator has no valid systemd invocation identity");
   }
-  const cgroup = unifiedCgroup(identity.cgroupText);
+  const cgroup = unifiedCgroup(await fs.promises.readFile("/proc/self/cgroup", "utf8"));
   if (!cgroup.split("/").includes(unit)) {
     throw new Error(`Coordinator process is not running in ${unit}`);
   }
   return unit;
-}
-
-export async function assertCurrentCoordinatorProcessIdentity(
-  runId: string,
-  authority: WorkflowProposalAuthority,
-): Promise<string> {
-  const cgroupText = await fs.promises.readFile("/proc/self/cgroup", "utf8");
-  return assertCoordinatorProcessIdentity(runId, authority, {
-    expectedUnit: process.env.PI_WORKFLOW_COORDINATOR_UNIT,
-    invocationId: process.env.INVOCATION_ID,
-    cgroupText,
-  });
 }
 
 function unifiedCgroup(source: string): string {

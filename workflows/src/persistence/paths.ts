@@ -33,36 +33,6 @@ export function workflowScheduleInboxRoot(agentDir = getAgentDir()): string {
   return path.join(workflowRoot(agentDir), "inbox");
 }
 
-/** Kernel-backed locks serializing live-project mutation across coordinators. */
-export function workflowApplyLockRoot(agentDir = getAgentDir()): string {
-  return path.join(workflowRoot(agentDir), "locks");
-}
-
-/** Project-global accepted proposal lineage and its managed Q/W/P/C/F tree. */
-export function workflowProposalRoot(agentDir = getAgentDir()): string {
-  return path.join(workflowRoot(agentDir), "projects");
-}
-
-export function workflowProposalProjectRoot(
-  projectId: string,
-  agentDir = getAgentDir(),
-): string {
-  if (!/^project_[a-f0-9]{32}$/u.test(projectId)) {
-    throw new TypeError("Invalid workflow proposal project id");
-  }
-  return path.join(workflowProposalRoot(agentDir), projectId);
-}
-
-export function workflowProposalDatabasePath(
-  projectId: string,
-  agentDir = getAgentDir(),
-): string {
-  return path.join(
-    workflowProposalProjectRoot(projectId, agentDir),
-    "proposal.sqlite",
-  );
-}
-
 export function userWorkflowDir(agentDir = getAgentDir()): string {
   return workflowRoot(agentDir);
 }

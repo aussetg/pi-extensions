@@ -86,6 +86,10 @@ export interface CreateWorkflowScheduleOccurrenceInput {
   occurrenceId: WorkflowScheduleOccurrenceId;
   trigger: WorkflowScheduleOccurrenceTrigger;
   runId?: string;
+  /** Exact reviewed definition required when reserving a run. */
+  definition?: WorkflowScheduleDefinition;
+  /** Timer delivery must retain the generation captured before waiting. */
+  expectedDefinitionHash?: string;
   at: string;
 }
 
@@ -246,6 +250,37 @@ export class WorkflowScheduleDatabaseReader implements Disposable {
     } catch (error) {
       throw asCorruption("Preparing workflow schedule occurrence is corrupt", error);
     }
+  }
+
+  readTimerDelivery(input: {
+    definitionHash: string; systemdInvocationId: string; nominalAt: string;
+  }): WorkflowScheduleOccurrence | undefined {
+    this.assertOpen();
+    assertHash(input.definitionHash, "timer definition hash");
+    assertIsoDate(input.nominalAt, "timer nominal time");
+    if (!/^[a-f0-9]{32}$/u.test(input.systemdInvocationId)) throw state("Invalid timer invocation");
+    const rows = this.database.prepare(`SELECT DISTINCT o.* FROM schedule_occurrences o
+      LEFT JOIN schedule_timer_deliveries d ON d.occurrence_id=o.occurrence_id
+      WHERE o.trigger_kind='timer' AND
+      (o.systemd_invocation_id=? OR d.systemd_invocation_id=? OR (o.definition_hash=? AND o.nominal_at=?))`)
+      .all(input.systemdInvocationId, input.systemdInvocationId, input.definitionHash, input.nominalAt) as SqlRow[];
+    if (rows.length > 1) throw state("Timer delivery identities disagree");
+    const occurrence = rows[0] ? occurrenceFromRow(rows[0]) : undefined;
+    if (occurrence && (occurrence.definitionHash !== input.definitionHash
+      || occurrence.trigger.nominalAt !== input.nominalAt)) throw state("Timer invocation changed generation or elapse");
+    return occurrence;
+  }
+
+  listDispatches(occurrenceId: WorkflowScheduleOccurrenceId): Array<{
+    outcome: "acknowledged" | "unconfirmed"; reason?: WorkflowScheduleReason; at: string;
+  }> {
+    assertWorkflowScheduleOccurrenceId(occurrenceId);
+    return (this.database.prepare("SELECT * FROM schedule_dispatches WHERE occurrence_id = ? ORDER BY sequence")
+      .all(occurrenceId) as SqlRow[]).map(row => ({
+        outcome: requiredString(row, "outcome") as "acknowledged" | "unconfirmed",
+        ...(row.reason_json ? { reason: jsonColumn<JsonObject>(row, "reason_json") as unknown as WorkflowScheduleReason } : {}),
+        at: requiredString(row, "recorded_at"),
+      }));
   }
 
   listOccurrencesPage(options: {
@@ -570,6 +605,19 @@ export class WorkflowScheduleDatabase extends WorkflowScheduleDatabaseReader {
     assertIsoDate(input.at, "workflow schedule occurrence creation time");
     return this.mutate(() => {
       const current = this.readState();
+      if (input.trigger.kind === "timer") {
+        if (!input.expectedDefinitionHash || !input.trigger.nominalAt || !input.trigger.systemdInvocationId) {
+          throw state("Timer reservation requires exact generation and elapse");
+        }
+        const existing = this.readTimerDelivery({ definitionHash: input.expectedDefinitionHash,
+          nominalAt: input.trigger.nominalAt, systemdInvocationId: input.trigger.systemdInvocationId });
+        if (existing) {
+          this.rememberTimerInvocation(existing, input.trigger.systemdInvocationId);
+          return { state: current, occurrence: existing };
+        }
+        if (input.expectedDefinitionHash !== current.definitionHash
+          || input.trigger.nominalAt <= current.updatedAt) throw state("Timer delivery predates current enabled authority");
+      }
       const occurrence = normalizeWorkflowScheduleOccurrence({
         occurrenceId: input.occurrenceId,
         scheduleId: current.scheduleId,
@@ -596,6 +644,13 @@ export class WorkflowScheduleDatabase extends WorkflowScheduleDatabaseReader {
       if (this.readPreparingOccurrence()) {
         throw state("Workflow schedule already has a preparing occurrence");
       }
+      // Skips may record an expired trigger. Only a run-bearing reservation
+      // spends standing authority; already committed reservations replay above.
+      if (input.runId) {
+        const definition = normalizeWorkflowScheduleDefinition(input.definition);
+        if (definition.definitionHash !== current.definitionHash) throw state("Occurrence definition changed authority");
+        assertReplacementLeaseIsLive(definition, current, input.at);
+      }
       assertAtOrAfter(input.at, current.updatedAt, "Workflow schedule occurrence creation");
       assertAtOrAfter(
         input.at,
@@ -618,6 +673,28 @@ export class WorkflowScheduleDatabase extends WorkflowScheduleDatabaseReader {
       updateState(this.database, current.revision, nextState);
       return { state: nextState, occurrence };
     });
+  }
+
+  /** Persist alternate invocation IDs that delivered an already claimed elapse.
+   * They cannot later be reused to mint a different occurrence. */
+  retainTimerDelivery(input: {
+    definitionHash: string; nominalAt: string; systemdInvocationId: string;
+  }): WorkflowScheduleOccurrence | undefined {
+    return this.mutate(() => {
+      const existing = this.readTimerDelivery(input);
+      if (existing) this.rememberTimerInvocation(existing, input.systemdInvocationId);
+      return existing;
+    });
+  }
+
+  private rememberTimerInvocation(occurrence: WorkflowScheduleOccurrence, invocation: string): void {
+    if (occurrence.trigger.systemdInvocationId === invocation
+      || this.database.prepare("SELECT 1 FROM schedule_timer_deliveries WHERE systemd_invocation_id=?").get(invocation)) return;
+    const aliases = this.database.prepare("SELECT count(*) AS total FROM schedule_timer_deliveries WHERE occurrence_id=?")
+      .get(occurrence.occurrenceId) as { total: number };
+    if (aliases.total >= 64) throw state("Timer delivery alias retention requires reconciliation");
+    this.database.prepare("INSERT INTO schedule_timer_deliveries(systemd_invocation_id,occurrence_id) VALUES(?,?)")
+      .run(invocation, occurrence.occurrenceId);
   }
 
   finishOccurrence(
@@ -672,9 +749,7 @@ export class WorkflowScheduleDatabase extends WorkflowScheduleDatabaseReader {
       });
       const failures = input.status === "failed"
         ? currentState.consecutiveFailures + 1
-        : input.status === "launched"
-          ? 0
-          : currentState.consecutiveFailures;
+        : currentState.consecutiveFailures;
       const tripped = failures >= WORKFLOW_SCHEDULE_MAXIMUM_CONSECUTIVE_FAILURES;
       const breakerReason: WorkflowScheduleReason | undefined = tripped ? {
         code: "consecutive-failures",
@@ -703,6 +778,38 @@ export class WorkflowScheduleDatabase extends WorkflowScheduleDatabaseReader {
       updateOccurrence(this.database, current.revision, occurrence);
       updateState(this.database, currentState.revision, nextState);
       return { state: nextState, occurrence };
+    });
+  }
+
+  recordCoordinatorDispatch(input: {
+    occurrenceId: WorkflowScheduleOccurrenceId;
+    outcome: "acknowledged" | "unconfirmed";
+    reason?: WorkflowScheduleReason;
+    at: string;
+  }): WorkflowScheduleState {
+    assertIsoDate(input.at, "workflow schedule dispatch time");
+    return this.mutate(() => {
+      const current = this.readState(), occurrence = this.readOccurrence(input.occurrenceId);
+      if (occurrence?.status !== "launched" || !occurrence.runId) throw state("Dispatch requires one admitted run");
+      if (current.status === "blocked") throw state("Workflow schedule dispatch is blocked");
+      const failures = input.outcome === "acknowledged" ? 0 : current.consecutiveFailures + 1;
+      const tripped = failures >= WORKFLOW_SCHEDULE_MAXIMUM_CONSECUTIVE_FAILURES;
+      const { reason: _reason, ...body } = current;
+      const next = normalizeWorkflowScheduleState({
+        ...body, revision: current.revision + 1, consecutiveFailures: failures,
+        status: tripped ? "blocked" : current.status, updatedAt: input.at,
+        ...(tripped ? { reason: {
+          code: "consecutive-failures", summary: "Workflow schedule reached its dispatch failure limit", retryable: false,
+          details: { occurrenceId: input.occurrenceId, runId: occurrence.runId,
+            failure: input.reason as unknown as JsonObject },
+        } } : current.reason ? { reason: current.reason } : {}),
+      });
+      assertAtOrAfter(input.at, current.updatedAt, "Workflow schedule dispatch");
+      this.database.prepare(`INSERT INTO schedule_dispatches(occurrence_id, outcome, reason_json, recorded_at)
+        VALUES (?, ?, ?, ?)`).run(input.occurrenceId, input.outcome,
+          input.reason ? stableJson(input.reason) : null, input.at);
+      updateState(this.database, current.revision, next);
+      return next;
     });
   }
 

@@ -6,7 +6,7 @@ import { stableHash } from "../utils/hashes.js";
  * Keep this module free of Pi runtime imports. The privileged launch broker
  * verifies this policy and must not pull the coding-agent SDK into its bundle.
  */
-export const AGENT_CAPSULE_PI_VERSION = "0.83.0";
+export const AGENT_CAPSULE_PI_VERSION = "1.3.0";
 
 export const AGENT_CAPSULE_VIRTUAL_MODULES = Object.freeze([
   "@earendil-works/pi-agent-core",

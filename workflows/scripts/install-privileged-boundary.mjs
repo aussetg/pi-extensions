@@ -6,6 +6,9 @@ import { pathToFileURL } from "node:url";
 import {
   retainedPrivilegedRunBindingReleaseHash,
 } from "./privileged-run-binding-retention.mjs";
+import { assertOfflineReleaseReplacement, stageApprovedRelease } from "./approved-release.mjs";
+import { withReleaseLock } from "./release-io.mjs";
+import { assertEmptyOfflineAuthority, holdOfflinePrivateIdentity, readOfflineWorkflowUnits, withOfflineAdmission } from "./offline-authority.mjs";
 
 const FIXED_RELEASE_ROOT = "/usr/lib/pi-workflows/releases";
 const FIXED_LAUNCHER_ROOT = "/usr/lib/pi-workflows/launcher";
@@ -15,12 +18,8 @@ const FIXED_SYSTEMD_ROOT = "/etc/systemd/system";
 const FIXED_LAUNCHER_FILES = Object.freeze([
   "workflow-btrfs-helper-worker",
   "workflow-btrfs-quota-client",
-  "workflow-btrfs-send-broker-worker",
-  "workflow-idmap-mount-worker",
   "workflow-physical-broker",
   "workflow-privileged-launcher",
-  "workflow-proposal-inventory-runner-worker",
-  "workflow-proposal-publisher-runner-worker",
   "workflow-systemd-manager-worker",
 ]);
 const FIXED_SYSTEMD_FILES = Object.freeze([
@@ -48,18 +47,23 @@ if ((process.geteuid?.() ?? -1) !== 0) {
 
 const options = parseArguments(process.argv.slice(2));
 const source = path.resolve(options.release);
+await controlledDirectory(FIXED_CONFIG_ROOT, 0o700);
+await withReleaseLock(path.join(FIXED_CONFIG_ROOT, "install.flock"), async () => {
+const staging = await fs.promises.mkdtemp(path.join(FIXED_CONFIG_ROOT, ".approved-release-"));
+let offlineIdentity;
+try {
+const approvedManifest = await stageApprovedRelease(source, staging, options.manifestSha256);
+// Only operator-approved, root-private bytes may now supply executable code.
 const verifier = await import(pathToFileURL(path.join(
-  source,
+  staging,
   "src",
   "runtime",
   "release-manifest.js",
 )).href);
 const verifiedSource = await verifier.verifyWorkflowRelease(
-  source,
-  undefined,
-  {
-    dependencyRoot: path.join(path.dirname(source), "node_modules"),
-  },
+  staging,
+  approvedManifest.releaseHash,
+  { requireRootOwnership: true },
 );
 const releaseHash = verifiedSource.manifest.releaseHash;
 const releaseName = releaseHash.slice("sha256:".length);
@@ -68,6 +72,10 @@ const workflowRoot = path.join(options.agentDir, "workflow");
 const runRoot = path.join(workflowRoot, "runs");
 
 await validateStorageIdentity(options.userHome, options.agentDir);
+// Refuse before stopping a live owner, not only before overwriting workers.
+// All retained run/private/schedule state is opaque unresolved authority.
+await assertNoRetainedAuthority();
+offlineIdentity = await holdOfflinePrivateIdentity();
 await Promise.all([
   controlledDirectory(FIXED_RELEASE_ROOT, 0o755),
   controlledDirectory(FIXED_LAUNCHER_ROOT, 0o755),
@@ -79,6 +87,11 @@ await Promise.all([
   ),
 ]);
 assertReleaseOmitsRetiredArchitecture(verifiedSource.manifest);
+// Admission and boot activation stop before the first singleton replacement.
+// A failed/interrupted install leaves the boundary offline for an exact retry.
+await withOfflineAdmission(async () => {
+await assertNoRetainedAuthority();
+await assertOfflineReplacement(releaseHash);
 await removeStaleReleaseInstallTrees();
 await removeStaleRegularInstallFiles(
   FIXED_CONFIG_ROOT,
@@ -97,12 +110,7 @@ await prepareExactFileProjection({
   managed: name => name.startsWith("pi-workflow-"),
   label: "systemd",
 });
-await installRelease(source, installedRelease, verifiedSource.manifest);
-const nodeCompileCache = await installNodeCompileCache(
-  installedRelease,
-  releaseName,
-  options.userHome,
-);
+await installRelease(staging, installedRelease, verifiedSource.manifest, verifier);
 const verifiedInstalled = await verifier.verifyWorkflowRelease(
   installedRelease,
   releaseHash,
@@ -190,6 +198,7 @@ await command("/usr/bin/systemctl", [
   "pi-workflow-privileged-launch.socket",
   "pi-workflow-privileged-launch.service",
 ], true);
+await assertNoRetainedAuthority();
 await command("/usr/bin/systemctl", [
   "enable",
   "--now",
@@ -211,56 +220,33 @@ process.stdout.write(`${JSON.stringify({
   bindingRoot: FIXED_BINDING_ROOT,
   socket: "/run/pi-workflows/launch.sock",
   physicalSocket: "/run/pi-workflows/physical.sock",
-  nodeCompileCache,
 })}\n`);
+}, stopAdmission);
+} finally {
+  await offlineIdentity?.close();
+  await fs.promises.rm(staging, { recursive: true, force: true });
+}
+});
 
-async function installNodeCompileCache(releaseRoot, releaseName, userHome) {
-  const parent = "/var/cache/pi-workflows/node";
-  const target = path.join(parent, releaseName);
-  await controlledDirectory("/var/cache/pi-workflows", 0o755);
-  await controlledDirectory(parent, 0o755);
-  await fs.promises.rm(target, { recursive: true, force: true });
-  await fs.promises.mkdir(target, { mode: 0o700 });
-  await fs.promises.chown(target, 1_000, 1_000);
-  const entry = path.join(
-    releaseRoot,
-    "src",
-    "agents",
-    "agent-worker-entry.js",
-  );
-  await new Promise((resolve, reject) => {
-    const child = spawn("/usr/bin/node", [
-      "--experimental-transform-types",
-      entry,
-      "--config",
-      "/nonexistent/pi-workflow-worker-config.json",
-    ], {
-      cwd: "/",
-      uid: 1_000,
-      gid: 1_000,
-      stdio: "ignore",
-      env: {
-        HOME: userHome,
-        PATH: "/usr/bin",
-        LANG: "C.UTF-8",
-        LC_ALL: "C.UTF-8",
-        NODE_COMPILE_CACHE: target,
-        NODE_NO_WARNINGS: "1",
-      },
-    });
-    child.once("error", reject);
-    child.once("close", () => resolve());
-  });
-  const cache = await rootOwnReadOnlyTree(target);
-  if (
-    cache.files < 1
-    || cache.files > 16
-    || cache.bytes < 1
-    || cache.bytes > 64 * 1024 * 1024
-  ) {
-    throw new Error("Node compile cache changed its bounded shape");
+/** Disable and stop every boundary unit systemd knows. A unit it has never
+ * loaded (a first install, or one after a state reset) cannot be running. */
+async function stopAdmission() {
+  const loaded = [];
+  for (const unit of FIXED_SYSTEMD_FILES) {
+    const { stdout } = await command("/usr/bin/systemctl", ["show", unit, "--property=LoadState", "--value"]);
+    if (stdout !== "not-found") loaded.push(unit);
   }
-  return target;
+  if (loaded.length) await command("/usr/bin/systemctl", ["disable", "--now", ...loaded]);
+}
+
+async function assertNoRetainedAuthority() {
+  const units = await readOfflineWorkflowUnits();
+  await assertEmptyOfflineAuthority({
+    bindingRoot: FIXED_BINDING_ROOT,
+    runRoot: path.join(options.agentDir, "workflow/runs"),
+    scheduleRoot: path.join(options.agentDir, "workflow/schedules"),
+    units,
+  });
 }
 
 async function ensureHelperIdentity() {
@@ -273,7 +259,7 @@ async function ensureHelperIdentity() {
       || fields[2] !== "2000"
       || (fields[3] ?? "") !== ""
     ) {
-      throw new Error("Dedicated collector/publisher group 2000 is invalid");
+      throw new Error("Dedicated private worker group 2000 is invalid");
     }
   } else {
     await command("/usr/bin/groupadd", [
@@ -293,7 +279,7 @@ async function ensureHelperIdentity() {
       || fields[5] !== "/nonexistent"
       || fields[6] !== "/usr/bin/nologin"
     ) {
-      throw new Error("Dedicated collector/publisher user 2000 is invalid");
+      throw new Error("Dedicated private worker user 2000 is invalid");
     }
   } else {
     await command("/usr/bin/useradd", [
@@ -325,33 +311,8 @@ async function ensureHelperIdentity() {
     || verifiedGroupFields[2] !== "2000"
     || (verifiedGroupFields[3] ?? "") !== ""
   ) {
-    throw new Error("Dedicated collector/publisher identity changed");
+    throw new Error("Dedicated private worker identity changed");
   }
-}
-
-async function rootOwnReadOnlyTree(root) {
-  let files = 0;
-  let bytes = 0;
-  const entries = await fs.promises.readdir(root, { withFileTypes: true });
-  for (const entry of entries) {
-    const target = path.join(root, entry.name);
-    if (entry.isDirectory()) {
-      const child = await rootOwnReadOnlyTree(target);
-      files += child.files;
-      bytes += child.bytes;
-    } else if (!entry.isFile() || entry.isSymbolicLink()) {
-      throw new Error("Node compile cache produced an unsafe entry");
-    } else {
-      const status = await fs.promises.lstat(target);
-      files++;
-      bytes += status.size;
-      await fs.promises.chown(target, 0, 0);
-      await fs.promises.chmod(target, 0o444);
-    }
-  }
-  await fs.promises.chown(root, 0, 0);
-  await fs.promises.chmod(root, 0o555);
-  return { files, bytes };
 }
 
 function parseArguments(args) {
@@ -368,6 +329,7 @@ function parseArguments(args) {
     "--admission",
     "--agent-dir",
     "--release",
+    "--manifest-sha256",
     "--user-home",
   ];
   if (
@@ -380,17 +342,20 @@ function parseArguments(args) {
   if (admission !== "guest" && admission !== "disposable-host") {
     throw new Error("Admission must be guest or disposable-host");
   }
+  const manifestSha256 = values.get("--manifest-sha256");
+  if (!/^sha256:[a-f0-9]{64}$/u.test(manifestSha256)) throw usage();
   return {
     admission,
     agentDir: exactAbsolute(values.get("--agent-dir"), "agent directory"),
     release: exactAbsolute(values.get("--release"), "release"),
+    manifestSha256,
     userHome: exactAbsolute(values.get("--user-home"), "user home"),
   };
 }
 
 function usage() {
   return new Error(
-    "Usage: install-privileged-boundary.mjs --release ABSOLUTE_DIST --agent-dir ABSOLUTE_AGENT_DIR --user-home ABSOLUTE_HOME --admission guest|disposable-host",
+    "Usage: install-privileged-boundary.mjs --release ABSOLUTE_DIST --manifest-sha256 sha256:OPERATOR_APPROVED_DIGEST --agent-dir ABSOLUTE_AGENT_DIR --user-home ABSOLUTE_HOME --admission guest|disposable-host",
   );
 }
 
@@ -419,7 +384,7 @@ async function validateStorageIdentity(userHome, agentDir) {
   await fs.promises.chmod(agentDir, 0o700);
 }
 
-async function installRelease(source, target, manifest) {
+async function installRelease(source, target, manifest, verifier) {
   try {
     const status = await fs.promises.lstat(target);
     if (!status.isDirectory() || status.isSymbolicLink()) {
@@ -431,14 +396,14 @@ async function installRelease(source, target, manifest) {
   }
   const temporary = `${target}.install-${process.pid}`;
   await fs.promises.rm(temporary, { recursive: true, force: true });
-  await fs.promises.mkdir(temporary, { mode: 0o755 });
+  await fs.promises.mkdir(temporary, { mode: 0o700 });
   try {
     for (const entry of manifest.files) {
       const from = path.join(source, entry.path);
       const to = path.join(temporary, entry.path);
       await fs.promises.mkdir(path.dirname(to), {
         recursive: true,
-        mode: 0o755,
+        mode: 0o700,
       });
       await fs.promises.copyFile(from, to, fs.constants.COPYFILE_EXCL);
       await fs.promises.chown(to, 0, 0);
@@ -452,12 +417,39 @@ async function installRelease(source, target, manifest) {
     );
     await fs.promises.chown(releaseManifest, 0, 0);
     await fs.promises.chmod(releaseManifest, 0o600);
+    // Reverify these exact private copies before exposing readable names.
+    await verifier.verifyWorkflowRelease(temporary, manifest.releaseHash, { requireRootOwnership: true });
+    await sealInstalledRelease(path.join(temporary, "native", "workflow-fsverity"), {
+      root: temporary, manifestPath: releaseManifest, manifest,
+    });
     await chownDirectories(temporary);
     await fs.promises.rename(temporary, target);
   } catch (error) {
     await fs.promises.rm(temporary, { recursive: true, force: true });
     throw error;
   }
+}
+
+async function assertOfflineReplacement(nextHash) {
+  let current;
+  try {
+    current = JSON.parse(await fs.promises.readFile(FIXED_RELEASE_ATTESTATION, "utf8")).releaseHash;
+  } catch (error) { if (error.code !== "ENOENT") throw error; }
+  const retained = [];
+  for (const entry of await fs.promises.readdir(FIXED_BINDING_ROOT, { withFileTypes: true })) {
+    if (!/^flow_[a-f0-9]{32}\.json$/u.test(entry.name)) continue;
+    const target = path.join(FIXED_BINDING_ROOT, entry.name);
+    const status = await fs.promises.lstat(target);
+    if (!status.isFile() || status.isSymbolicLink() || status.nlink !== 1
+      || status.uid !== 0 || status.gid !== 0 || status.size > 64 * 1024) {
+      throw new Error("Unsafe retained run binding");
+    }
+    retained.push(retainedPrivilegedRunBindingReleaseHash(
+      JSON.parse(await fs.promises.readFile(target, "utf8")),
+      entry.name.slice(0, -5),
+    ));
+  }
+  assertOfflineReleaseReplacement(current, nextHash, retained);
 }
 
 function assertReleaseOmitsRetiredArchitecture(manifest) {
@@ -562,10 +554,6 @@ async function retireObsoleteReleases(current) {
       continue;
     }
     await fs.promises.rm(release.target, { recursive: true });
-    await fs.promises.rm(
-      path.join("/var/cache/pi-workflows/node", release.name),
-      { recursive: true, force: true },
-    );
   }
 }
 

@@ -316,7 +316,7 @@ export function createProposalExperimentSettlementReceipt(input: {
   };
 }
 
-export function normalizeProposalExperimentSettlementReceipt(
+function normalizeProposalExperimentSettlementReceipt(
   value: unknown,
 ): ProposalExperimentSettlementReceipt {
   const receipt = object(value, "proposal experiment settlement receipt");
@@ -573,7 +573,7 @@ export function normalizeProposalExperimentSettlementResult(
   });
 }
 
-export function normalizeProposalMeasurementObservations(
+function normalizeProposalMeasurementObservations(
   value: unknown,
   metricDefinitions: readonly ProposalMetricDefinition[],
 ): JsonObject {
@@ -640,7 +640,7 @@ export function normalizeProposalMeasurementObservations(
   return canonicalJsonObject(normalized, limits());
 }
 
-export function normalizeProposalMeasurementEvaluation(
+function normalizeProposalMeasurementEvaluation(
   value: unknown,
 ): ProposalMeasurementEvaluation {
   const evaluation = object(value, "proposal measurement evaluation");
@@ -716,7 +716,7 @@ export function assertComparableProposalMeasurementAuthority(
   }
 }
 
-export function assertComparableProposalMeasurements(
+function assertComparableProposalMeasurements(
   baseline: ProposalMeasurementResult,
   current: ProposalMeasurementResult,
 ): void {
@@ -833,7 +833,7 @@ export function proposalMeasurementIdentity(input: {
   return `measurement_${stableHash(input).slice(7, 39)}`;
 }
 
-export function proposalMeasurementObservationValue(
+function proposalMeasurementObservationValue(
   observations: JsonObject,
   output: string,
 ): number {

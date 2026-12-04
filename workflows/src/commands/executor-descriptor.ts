@@ -7,11 +7,15 @@ export interface CommandExecutableDiagnostic {
 
 export interface HostCommandExecutorDescriptor {
   id: string;
-  sandbox: "systemd-native" | "fake";
+  sandbox: "systemd-native" | "private-native" | "fake";
   executables?: {
     systemdRun: CommandExecutableDiagnostic;
     systemctl: CommandExecutableDiagnostic;
   };
+}
+
+export function privateCommandExecutorDescriptor(): HostCommandExecutorDescriptor {
+  return { id: "private-native-command-v1", sandbox: "private-native" };
 }
 
 export interface SandboxedCommandExecutorOptions {
@@ -27,7 +31,7 @@ export function sandboxedCommandExecutorDescriptor(
   const systemdRun = options.systemdRunPath ?? "/usr/bin/systemd-run";
   const systemctl = options.systemctlPath ?? "/usr/bin/systemctl";
   return Object.freeze({
-    id: `systemd-command:${options.systemdScope ?? "user"}`,
+    id: `systemd-command-v2:${options.systemdScope ?? "user"}`,
     sandbox: "systemd-native",
     executables: {
       systemdRun: executableDiagnostic(systemdRun, ["--version"]),

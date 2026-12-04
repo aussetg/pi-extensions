@@ -7,24 +7,16 @@ import {
 import { SqliteChangeWaiter } from "../persistence/sqlite-change-waiter.js";
 import {
   assertCurrentCoordinatorProcessIdentity,
-  coordinatorUnitNameForAuthority,
+  coordinatorUnitName,
 } from "./coordinator-identity.js";
 import { COORDINATOR_TELEMETRY_LIMITS } from "./agent-progress-limits.js";
 import { executePreparedWorkflowRun } from "./prepared-workflow-run.js";
-import {
-  assertCurrentWorkflowPrivilegedRunBinding,
-} from "./privileged-run-binding.js";
-import {
-  workflowProposalAuthority,
-} from "../proposals/workflow-authority.js";
+import { workflowUsesPrivilegedWorkspace } from "../proposals/workflow-authority.js";
 
 const SETTLED = new Set(["waiting", "paused", "completed", "failed", "stopped"]);
 
 export interface WorkflowRunCoordinatorOptions {
-  processIdentityCheck?: false | ((
-    runId: string,
-    authority: ReturnType<typeof workflowProposalAuthority>,
-  ) => void | Promise<void>);
+  processIdentityCheck?: false | ((runId: string) => void | Promise<void>);
   execute?: (database: WorkflowRunDatabase, signal: AbortSignal) => Promise<unknown>;
   inbox?: false | {
     recordRunDirectory(runDirectory: string): Promise<number>;
@@ -45,8 +37,8 @@ export class WorkflowRunCoordinator {
   constructor(runDir: string, options: WorkflowRunCoordinatorOptions = {}) {
     this.runDir = path.resolve(runDir);
     this.identityCheck = options.processIdentityCheck === undefined
-      ? async (runId, authority) => {
-          await assertCurrentCoordinatorProcessIdentity(runId, authority);
+      ? async runId => {
+          await assertCurrentCoordinatorProcessIdentity(runId);
         }
       : options.processIdentityCheck;
     this.execute = options.execute ?? (async (database, signal) =>
@@ -57,6 +49,7 @@ export class WorkflowRunCoordinator {
   }
 
   async run(signal?: AbortSignal): Promise<{ runId: string; status: string; processed: number }> {
+    signal?.throwIfAborted();
     await assertRunDirectory(this.runDir);
     const databasePath = path.join(this.runDir, "run.sqlite");
     const database = WorkflowRunDatabase.open(databasePath);
@@ -71,30 +64,14 @@ export class WorkflowRunCoordinator {
     let observation: { unit: string; pid: number } | undefined;
     try {
       const initial = database.readRun();
-      const proposalAuthority = workflowProposalAuthority(
-        initial.capabilities,
-      );
       if (path.basename(this.runDir) !== initial.runId) throw new Error("Coordinator run directory and database identity differ");
-      if (proposalAuthority !== "ordinary") {
-        await assertCurrentWorkflowPrivilegedRunBinding(
-          this.runDir,
-          initial,
-        );
-      } else if ((process.geteuid?.() ?? -1) === 0) {
-        throw new Error(
-          "Root coordinator may execute only workflows with reviewed workspace authority",
-        );
+      if (workflowUsesPrivilegedWorkspace(initial.capabilities)) {
+        throw new Error(`Run ${initial.runId} reads the project; the ordinary coordinator does not execute private runs`);
       }
-      if (this.identityCheck) {
-        await this.identityCheck(initial.runId, proposalAuthority);
-      }
-      const coordinator = {
-        unit: coordinatorUnitNameForAuthority(
-          initial.runId,
-          proposalAuthority,
-        ),
-        pid: process.pid,
-      };
+      if ((process.geteuid?.() ?? -1) === 0) throw new Error("The ordinary coordinator must not run as root");
+      if (this.identityCheck) await this.identityCheck(initial.runId);
+      signal?.throwIfAborted();
+      const coordinator = { unit: coordinatorUnitName(initial.runId), pid: process.pid };
       try {
         database.startCoordinatorTelemetry({
           ...coordinator,
@@ -180,7 +157,9 @@ export class WorkflowRunCoordinator {
           await this.execute(database, execution.signal);
         } catch (error) {
           const currentAfterFailure = database.readRun();
-          if (!signal?.aborted && !SETTLED.has(currentAfterFailure.status)) {
+          if (database.readCompletionIntent()) {
+            throw error;
+          } else if (!signal?.aborted && !SETTLED.has(currentAfterFailure.status)) {
             await failRun(database, error);
           } else if (signal?.aborted) {
             throw error;

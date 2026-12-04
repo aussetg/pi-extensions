@@ -1,6 +1,7 @@
 import type { WorkflowMeasurementResourceBinding } from "./workflow-invocation.js";
 import type { JsonObject, JsonValue } from "../types.js";
 import type {
+  AgentFinishRecord,
   AgentProgress,
   SafetyConfiguration,
 } from "../runtime/durable-types.js";
@@ -12,33 +13,6 @@ import type {
   WorkflowWorklistStatus,
   WorkflowWorklistItemStatus,
 } from "../runtime/worklist-contract.js";
-import type {
-  ProposalSettlementCommandAttempt,
-  ProposalSettlementCommandResult,
-  ProposalObservedInventory,
-  ProposalPhysicalObservation,
-  ProposalProtectedSet,
-  ProposalRecoveryRecord,
-  ProposalSelection,
-  ProposalSourceCheckpointReference,
-  ProposalSettlementReservation,
-  ProposalSettlementState,
-} from "../proposals/settlement-types.js";
-import type {
-  WorkflowProposalAcceptedObjectObservation,
-  WorkflowProposalAcceptedObjectRecovery,
-  WorkflowProposalPhysicalAccounting,
-  WorkflowProposalStorageObservation,
-  WorkflowProposalWorkflowSettlementRecord,
-} from "../proposals/settlement.js";
-import type {
-  WorkflowProposalLiveApplicationRecord,
-} from "../proposals/live-apply.js";
-
-export type {
-  WorkflowProposalLiveApplicationRecord,
-} from "../proposals/live-apply.js";
-
 export type WorkflowRunStatus =
   | "queued"
   | "running"
@@ -47,6 +21,24 @@ export type WorkflowRunStatus =
   | "completed"
   | "failed"
   | "stopped";
+
+/** SDK completion only. No checkpoint, handoff, semantic result or permission. */
+export interface WorkflowAgentCompletionRecord {
+  runId: string;
+  operationId: string;
+  attemptId: string;
+  executionId: string;
+  finish: AgentFinishRecord;
+  sessionArtifactDigest: string;
+  inputIndexHash: string;
+  usage: JsonObject;
+  resources?: JsonObject;
+  transcriptComplete: boolean;
+  recordedAt: string;
+  /** A separate live coordinator owns finalization. This completion must not
+   * suspend the whole run or replace another lane's current operation. */
+  finalization?: "scope-local";
+}
 
 export type WorkflowScopeKind = "root" | "parallel-branch" | "map-item";
 export type WorkflowScopeStatus = "active" | "completed" | "failed" | "cancelled";
@@ -105,6 +97,17 @@ export interface WorkflowRunRecord {
   startedAt?: string;
   updatedAt: string;
   endedAt?: string;
+}
+
+/** Semantic completion only. This record grants no physical permission. */
+export interface WorkflowRunCompletionIntent {
+  runId: string;
+  rootScopeId: string;
+  authorityHash: string;
+  terminalKey: string;
+  result: JsonValue;
+  recordedAt: string;
+  intentHash: string;
 }
 
 export interface WorkflowRunEvent {
@@ -201,7 +204,7 @@ export interface WorkflowHumanInteractionRecord {
   runId: string;
   operationId: string;
   kind: "ask";
-  status: "waiting" | "answered";
+  status: "waiting" | "answered" | "cancelled";
   challengeHash: string;
   request: JsonObject;
   response?: JsonValue;
@@ -712,188 +715,6 @@ export interface WorkflowProjectBindingRecord {
   launchObjectId: string;
   bindingHash: string;
   admittedAt: string;
-}
-
-/** Initial immutable Q and policy binding for one managed project. */
-export interface WorkflowManagedProjectRecord {
-  format: "pi-workflow-managed-project";
-  formatVersion: 1;
-  projectId: string;
-  initialSource: ProposalSourceCheckpointReference;
-  policyHash: string;
-  registeredAt: string;
-  projectHash: string;
-}
-
-/** Current accepted pointer. History is retained at every revision. */
-export interface WorkflowAcceptedLineageRecord {
-  format: "pi-workflow-accepted-lineage";
-  formatVersion: 1;
-  projectId: string;
-  revision: number;
-  acceptedObjectId: string;
-  acceptedObjectReceiptHash: string;
-  acceptedAuthorityHash: string;
-  lineageHash: string;
-  sourceTransitionId: string | null;
-  policyHash: string;
-  acceptedAt: string;
-  recordHash: string;
-}
-
-export type WorkflowProposalArtifactKind =
-  | "observed-inventory"
-  | "protected-set";
-
-/** Verified content-addressed body kept outside SQLite. */
-export interface WorkflowProposalArtifactRecord {
-  digest: string;
-  kind: WorkflowProposalArtifactKind;
-  mediaType: "application/json";
-  bytes: number;
-  bodyName: string;
-  contentHash: string;
-  recordHash: string;
-  createdAt: string;
-  verifiedAt: string;
-}
-
-export interface WorkflowProposalArtifactOrphanRecord {
-  bodyName: string;
-  digest: string;
-  bytes: number;
-}
-
-export interface WorkflowProposalInventoryArtifacts {
-  inventory: WorkflowProposalArtifactRecord;
-  protectedSet: WorkflowProposalArtifactRecord;
-}
-
-/** Bounded SQLite projection of one immutable inventory entry. */
-export interface WorkflowProposalInventoryIndexRecord {
-  ordinal: number;
-  changeId: string;
-  path: string;
-  operation: "create" | "delete" | "replace";
-  beforeKind:
-    | "absent"
-    | "directory"
-    | "file"
-    | "symlink"
-    | "unsupported";
-  afterKind: WorkflowProposalInventoryIndexRecord["beforeKind"];
-  protected: boolean;
-  protectionReasons: string[];
-  dependencyCount: number;
-  changeHash: string;
-}
-
-export interface WorkflowProposalInventoryPage {
-  entries: WorkflowProposalInventoryIndexRecord[];
-  nextOrdinal?: number;
-}
-
-export interface WorkflowProposalSettlementMutation {
-  state: ProposalSettlementState;
-  attempt: ProposalSettlementCommandResult;
-  replayedAttempt: boolean;
-}
-
-export interface WorkflowProposalSettlementMutationInput {
-  attempt: ProposalSettlementCommandAttempt;
-  inventoryArtifacts?: WorkflowProposalInventoryArtifacts;
-}
-
-export type WorkflowProposalRetentionClassification =
-  | "accepted"
-  | "active-proposal"
-  | "retained-rejected"
-  | "unresolved"
-  | "orphaned";
-
-export interface WorkflowProposalRetentionRecord {
-  classificationId: string;
-  transitionId: string | null;
-  objectId: string;
-  role: "Q" | "W" | "P" | "C" | "F" | null;
-  classification: WorkflowProposalRetentionClassification;
-  exists: boolean;
-  readOnly: boolean | null;
-  createdAt: string;
-  ageMilliseconds: number;
-  logicalBytes: string | null;
-  sizeComplete: boolean;
-  recoveryHash: string | null;
-  classificationHash: string;
-  classifiedAt: string;
-}
-
-export interface WorkflowProposalStartupObservation {
-  settlements: Array<{
-    transitionId: string;
-    objects: ProposalPhysicalObservation[];
-  }>;
-  orphanedObjects: ProposalPhysicalObservation[];
-  acceptedObjects?: WorkflowProposalAcceptedObjectObservation[];
-  accounting?: WorkflowProposalPhysicalAccounting[];
-  storage?: WorkflowProposalStorageObservation;
-}
-
-export interface WorkflowProposalStartupReconciliation {
-  recoveries: ProposalRecoveryRecord[];
-  acceptedRecoveries: WorkflowProposalAcceptedObjectRecovery[];
-  retention: WorkflowProposalRetentionRecord[];
-}
-
-export interface WorkflowProposalDatabaseSnapshot {
-  managedProjects: WorkflowManagedProjectRecord[];
-  acceptedLineages: WorkflowAcceptedLineageRecord[];
-  settlements: ProposalSettlementState[];
-  liveApplications: WorkflowProposalLiveApplicationRecord[];
-}
-
-export interface WorkflowProposalSettlementInput {
-  attempt: ProposalSettlementCommandAttempt;
-  physicalObjects: ProposalPhysicalObservation[];
-  acceptedSource: WorkflowProposalAcceptedObjectObservation;
-  storage: WorkflowProposalStorageObservation;
-}
-
-export interface WorkflowProposalSettlementApplication {
-  application: WorkflowProposalSettlementMutation;
-  workflowSettlement: WorkflowProposalWorkflowSettlementRecord;
-}
-
-export interface WorkflowProposalInventoryArtifactInput {
-  inventory: ProposalObservedInventory;
-  protectedSet: ProposalProtectedSet;
-  createdAt: string;
-}
-
-export interface WorkflowProposalSettlementSummary {
-  reservation: ProposalSettlementReservation;
-  status: ProposalSettlementState["status"];
-  revision: number;
-  stateHash: string;
-  inventoryHash: string | null;
-  protectedSetHash: string | null;
-  currentSelection: ProposalSelection | null;
-}
-
-export interface WorkflowProposalLiveApplicationInput {
-  transitionId: string;
-  acceptedLineageHash: string;
-  finalObjectId: string;
-  finalObjectReceiptHash: string;
-  selectionId: string;
-  manifestHash: string;
-  changedPaths: string[];
-  createdAt: string;
-}
-
-export interface WorkflowProposalLiveApplicationUpdate {
-  expectedRecordHash: string;
-  record: WorkflowProposalLiveApplicationRecord;
 }
 
 export interface ClaimWorkflowOperationInput {

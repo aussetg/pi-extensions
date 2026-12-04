@@ -10,7 +10,7 @@ import {
 } from "./btrfs-native.js";
 
 const NOT_SUBVOLUME_ERRNOS = new Set([22, 25]);
-export const WORKFLOW_BTRFS_ANCESTOR_STORE_NAME =
+const WORKFLOW_BTRFS_ANCESTOR_STORE_NAME =
   WORKFLOW_BTRFS_STORE_NAME;
 
 export interface WorkflowBtrfsAncestor {

@@ -48,8 +48,20 @@ interface LedgerEntry {
   summary: string;
 }
 
-const WorkflowResult = s.object({
+const Summary = s.object({
   summary: s.string({ minLength: 1, maxLength: 8_000 }),
+});
+const WorkflowResult = s.object({
+  status: s.enum(["completed", "incomplete", "blocked", "failed", "budget-exhausted"]),
+  summary: s.string({ minLength: 1, maxLength: 8_000 }),
+  executionSummary: s.string({ minLength: 1, maxLength: 8_000 }),
+  nextWork: s.array(Check, { maxItems: 64 }),
+  ledger: s.array(s.object({
+    planRevision: s.integer({ minimum: 1, maximum: 9 }),
+    pointId: s.id(),
+    outcome: s.enum(["completed", "skipped", "blocked", "replan", "failed"]),
+    summary: s.string({ minLength: 1, maxLength: 8_000 }),
+  }), { maxItems: 64 }),
 });
 
 const createPlan = agent({
@@ -67,16 +79,16 @@ const executePoint = agent({
 
 const revisePlan = agent({
   profile: "builtin:implementer",
-  access: "write",
+  access: "read",
   network: "research",
   output: Plan,
 });
 
 const finalize = agent({
   profile: "builtin:implementer",
-  access: "write",
+  access: "read",
   network: "research",
-  output: WorkflowResult,
+  output: Summary,
 });
 
 function duplicatePointId(
@@ -114,6 +126,9 @@ export default workflow({
     let status: "ready" | "blocked" | "failed" = "ready";
     let summary = plan.summary;
     let ledger: LedgerEntry[] = [];
+    const completed = new Map<string, PlanPoint>();
+    let nextWork: string[] = [];
+    let budgetExhausted = false;
 
     const initialDuplicate = duplicatePointId(plan.points);
     if (initialDuplicate !== undefined) {
@@ -177,6 +192,7 @@ export default workflow({
             summary = matches
               ? result.output.summary
               : `Point agent returned ${result.output.pointId} while executing ${point.id}.`;
+            nextWork = [...result.output.nextWork];
             ledger = [...ledger, {
               planRevision,
               pointId: point.id,
@@ -185,6 +201,7 @@ export default workflow({
             }].slice(-64);
 
             if (outcome === "completed" || outcome === "skipped") {
+              if (outcome === "completed") completed.set(point.id, point);
               pointIndex++;
               continue;
             }
@@ -193,7 +210,8 @@ export default workflow({
               return result;
             }
             status = outcome === "failed" ? "failed" : "blocked";
-            summary = result.output.blocker ?? summary;
+            if (matches) summary = result.output.blocker ?? summary;
+            budgetExhausted = outcome === "replan" && replans >= 8;
             admissions++;
             return null;
           }
@@ -212,13 +230,25 @@ export default workflow({
           `Completed-point ledger: ${JSON.stringify(ledger)}`,
           "Inspect current proposal W but do not edit it.",
           "Return a fresh plan for only the remaining work.",
-          "Omit completed point IDs unless new evidence genuinely requires revisiting them.",
+          "Completed point IDs are final. Use a new ID for any correction to completed work.",
+          "A retained completed ID must keep its exact objective and checks.",
         ].join("\n\n"),
       });
       const duplicate = duplicatePointId(replanned.output.points);
       if (duplicate !== undefined) {
         status = "failed";
         summary = `Replanned plan contains duplicate point ID ${duplicate}.`;
+        continue;
+      }
+      const changedCompleted = replanned.output.points.find(point => {
+        const prior = completed.get(point.id);
+        return prior && (prior.objective !== point.objective
+          || JSON.stringify(prior.checks) !== JSON.stringify(point.checks));
+      });
+      if (changedCompleted) {
+        status = "failed";
+        summary = `Replan changes completed point ${changedCompleted.id}; correction work requires a new ID.`;
+        nextWork = [changedCompleted.objective, ...nextWork].slice(0, 64);
         continue;
       }
       plan = replanned.output;
@@ -231,26 +261,40 @@ export default workflow({
     if (
       status === "ready"
       && pointIndex < plan.points.length
-      && admissions >= 64
     ) {
       status = "blocked";
+      budgetExhausted = true;
       summary = "The point admission limit was reached.";
     }
 
+    const remainingWork = [
+      ...nextWork,
+      ...plan.points.filter(point => !completed.has(point.id)).map(point => point.objective),
+    ].filter((work, index, all) => all.indexOf(work) === index).slice(0, 64);
+    const outcome = budgetExhausted ? "budget-exhausted"
+      : status !== "ready" ? status
+      : remainingWork.length ? "incomplete" : "completed";
     const produced = await flow.agent(finalize, {
       prompt: [
         `Objective: ${objective}`,
-        `Execution status: ${status}`,
+        `Execution status: ${outcome}`,
         `Execution summary: ${summary}`,
         `Plan revision: ${planRevision}`,
         `Ledger: ${JSON.stringify(ledger)}`,
         `Final checks: ${JSON.stringify(plan.finalChecks)}`,
-        "Inspect the accumulated proposal W and run any still-relevant bounded final checks.",
+        "Inspect the accumulated proposal W without editing it.",
+        "Summarize existing check evidence and disclose checks that remain unrun.",
         "Do not redo completed point work.",
         "Finish with a concise downstream handoff. The runtime owns final capture and settlement.",
       ].join("\n\n"),
     });
 
-    return produced.output;
+    return {
+      status: outcome,
+      summary: produced.output.summary,
+      executionSummary: summary,
+      nextWork: remainingWork,
+      ledger,
+    };
   },
 });

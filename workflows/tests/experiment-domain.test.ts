@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import fs from "node:fs";
+import { privateMeasurementAssociation } from "../src/evidence/private-measurement.js";
 import {
   aggregateMetricSamples,
   normalizeMetricDefinition,
@@ -14,7 +15,6 @@ import {
   evaluateProposalExperimentPolicy,
   normalizeProposalExperimentReport,
   normalizeProposalExperimentSettlementResult,
-  normalizeProposalExperimentSettlementReceipt,
   normalizeProposalMeasurementResult,
   proposalExperimentSettlementIdentity,
   proposalMeasurementIdentity,
@@ -32,13 +32,24 @@ import { stableHash } from "../src/utils/hashes.js";
 import {
   normalizeWorkspaceCheckpoint,
 } from "../src/workspaces/workspace-graph.js";
-import {
-  WorkflowProposalExperimentEffectAdapter,
-} from "../src/proposals/experiment-effects.js";
 
 const AT = "2026-08-14T12:00:00.000Z";
 
 describe("proposal experiment domain", () => {
+  it("binds private measurement evidence without creating physical checkpoint authority", () => {
+    const baseline = measurement(1, 10, { isBaseline: true, acceptable: true, targetReached: false });
+    expect(privateMeasurementAssociation(baseline)).toEqual({
+      format: "pi-workflow-private-measurement-association",
+      operationId: baseline.operationId, scopeId: baseline.checkpoint.scopeId,
+      checkpointHash: baseline.checkpoint.checkpointHash, resultHash: stableHash(baseline),
+    });
+    expect(() => privateMeasurementAssociation({
+      ...baseline, checkpoint: { ...baseline.checkpoint, stateHash: stableHash("forged") },
+    })).toThrow();
+    expect(() => privateMeasurementAssociation({
+      ...baseline, observations: { score: { value: 20, samples: [20] } },
+    })).toThrow();
+  });
   it("pins the report and settlement receipt in runtime API identity", () => {
     expect(WORKFLOW_RUNTIME_API_DESCRIPTOR).toMatchObject({
       experimentSettlement: {
@@ -242,106 +253,7 @@ describe("proposal experiment domain", () => {
       finalStateHash: rejected.finalStateHash,
       restorationReceiptHash: rejected.restorationReceiptHash,
     });
-    expect(normalizeProposalExperimentSettlementReceipt(receipt))
-      .toEqual(receipt);
-  });
-
-  it("keeps the physical restoration hash distinct in result and artifact", async () => {
-    const baseline = measurement(1, 10, {
-      isBaseline: true,
-      acceptable: true,
-      targetReached: false,
-    });
-    const candidate = measurement(3, 9, {
-      isBaseline: false,
-      acceptable: false,
-      targetReached: false,
-      baselineMeasurement: baseline,
-      reference: baseline,
-    });
-    const prior = [
-      completedMeasurement(1, baseline),
-      completedSettlement(2, acceptedSettlement(2, baseline)),
-      completedMeasurement(3, candidate),
-    ];
-    const exactRestorationReceiptHash = hash("5");
-    let artifactValue: unknown;
-    const adapter = new WorkflowProposalExperimentEffectAdapter({
-      database: {
-        readOperation: (id: string) =>
-          prior.find(operation => operation.operationId === id),
-        listExperimentOperations: () => prior,
-        listOperationsBetween: () => [],
-        readWorkspaceReplacementByOperation: () => undefined,
-      },
-      artifacts: {
-        putJson: async (input: { value: unknown }) => {
-          artifactValue = structuredClone(input.value);
-          return { record: { digest: hash("9") } };
-        },
-      },
-      physical: {
-        restoreExperiment: async () => ({
-          stateHash: baseline.checkpoint.stateHash,
-          receiptHash: exactRestorationReceiptHash,
-        }),
-      },
-      lifecycle: { state: () => ({}) },
-    } as never);
-    const report: ProposalExperimentReport = {
-      hypothesis: "The candidate should improve the score.",
-      intervention: "Applied one candidate change.",
-      conclusion: "The authored check did not justify acceptance.",
-    };
-    expect(() => adapter.semanticInput({
-      input: {
-        measurement: candidate,
-        disposition: "rejected",
-        learned: "Legacy settlement input",
-      },
-    } as never)).toThrow("invalid fields");
-    const semanticInput = adapter.semanticInput({
-      input: {
-        measurement: candidate,
-        disposition: "rejected",
-        report,
-      },
-    } as never);
-    const changedSemanticInput = adapter.semanticInput({
-      input: {
-        measurement: candidate,
-        disposition: "rejected",
-        report: {
-          ...report,
-          conclusion: "A different authored conclusion.",
-        },
-      },
-    } as never);
-    expect(stableHash(changedSemanticInput))
-      .not.toBe(stableHash(semanticInput));
-    const result = normalizeProposalExperimentSettlementResult(
-      await adapter.execute({
-        input: {
-          measurement: candidate,
-          disposition: "rejected",
-          report,
-        },
-        operation: operation(4, "record-experiment", "running"),
-        signal: new AbortController().signal,
-      } as never),
-    );
-
-    expect(result.report).toEqual(report);
-    expect(result.finalStateHash).toBe(baseline.checkpoint.stateHash);
-    expect(result.restorationReceiptHash)
-      .toBe(exactRestorationReceiptHash);
-    expect(result.receiptHash).not.toBe(exactRestorationReceiptHash);
-    expect(artifactValue).toMatchObject({
-      report,
-      finalStateHash: baseline.checkpoint.stateHash,
-      restorationReceiptHash: exactRestorationReceiptHash,
-      receiptHash: result.receiptHash,
-    });
+    expect(receipt).toMatchObject({ measurementId: rejected.measurementId, disposition: rejected.disposition });
   });
 
   it("round-trips self-describing metric roles and sampling", () => {

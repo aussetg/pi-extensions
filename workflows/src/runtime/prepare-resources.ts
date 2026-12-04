@@ -1,3 +1,4 @@
+import path from "node:path";
 import type {
   AgentExecutorDescriptor,
   AgentThinkingLevel,
@@ -10,11 +11,13 @@ import {
   completeAgentResourceCapsuleBinding,
   previewAgentResourceCapsule,
   snapshotAgentResourceModel,
-  type AgentResourceCapsuleModel,
 } from "../agents/resource-capsule.js";
-import { AgentRouteRegistry } from "../agents/routes.js";
+import { assertHostResearchConfigured } from "../agents/host-research.js";
+import { AgentRouteRegistry, workflowRouteFile } from "../agents/routes.js";
 import { resolveAgentTools } from "../agents/tool-policy.js";
 import type { HostCommandExecutorDescriptor } from "../commands/executor.js";
+import { privateCommandExecutorDescriptor } from "../commands/executor-descriptor.js";
+import { workflowUsesPrivilegedWorkspace } from "../proposals/workflow-authority.js";
 import { assertCommandEffectAllowed, CommandProfileRegistry } from "../commands/profiles.js";
 import type { ParsedWorkflow } from "../definition/workflow-types.js";
 import type { MeasurementEnvironmentDescriptor } from "../measurements/environment.js";
@@ -35,9 +38,8 @@ export interface PrepareWorkflowResourcesOptions {
   includeProject: boolean;
   availableModels: readonly string[];
   defaultModel?: string;
-  availableModelSnapshots: Readonly<
-    Record<string, AgentResourceCapsuleModel>
-  >;
+  /** Registry candidates stay untrusted until their exact route is selected. */
+  availableModelSnapshots: Readonly<Record<string, unknown>>;
   agentDir: string;
   thinking: AgentThinkingLevel;
   agentExecutor: AgentExecutorDescriptor;
@@ -56,8 +58,13 @@ export interface PreparedWorkflowResources {
 export async function prepareWorkflowResources(
   options: PrepareWorkflowResourcesOptions,
 ): Promise<PreparedWorkflowResources> {
+  const commandExecutor = workflowUsesPrivilegedWorkspace(options.workflow.review.capabilities)
+    ? privateCommandExecutorDescriptor() : options.commandExecutor;
   const profiles = new AgentProfileRegistry();
-  await profiles.refresh(options.cwd, { includeProject: options.includeProject });
+  await profiles.refresh(options.cwd, {
+    includeProject: options.includeProject,
+    userDir: path.join(options.agentDir, "agents"),
+  });
   const invalidProfile = profiles.listInvalid()[0];
   if (invalidProfile) throw new Error(`Invalid agent profile ${invalidProfile.path}: ${invalidProfile.error}`);
 
@@ -69,16 +76,15 @@ export async function prepareWorkflowResources(
   if (options.workflow.review.verificationProfiles.length) {
     const packageRoots = await discoverVerificationPackageRoots(options.cwd, {
       includeProject: options.includeProject,
+      agentDir: options.agentDir,
     });
     await verifications.refresh(options.cwd, {
       includeProject: options.includeProject,
+      userDir: path.join(options.agentDir, "verifications"),
       packageRoots,
     });
   }
   const verificationProfiles = options.workflow.review.verificationProfiles.map(selector => verifications.resolve(selector));
-  for (const verification of verificationProfiles) {
-    if ("profile" in verification.adversarialReview) agentSelectors.add(verification.adversarialReview.profile);
-  }
 
   const snapshots = new Map<string, ReturnType<typeof snapshotAgentProfile>>();
   const selectorIds = new Map<string, string>();
@@ -93,6 +99,7 @@ export async function prepareWorkflowResources(
   const routes = new AgentRouteRegistry();
   if (snapshots.size) {
     await routes.refresh({
+      filePath: workflowRouteFile(options.agentDir),
       defaults: Object.fromEntries([...snapshots.keys()].map(id => [id, {
         model: options.defaultModel!, thinking: options.thinking,
       }])),
@@ -142,6 +149,7 @@ export async function prepareWorkflowResources(
       access: descriptor.access,
       network: descriptor.network,
     }, options.agentExecutor);
+    if (tools.some(tool => tool.name === "web_search")) assertHostResearchConfigured(options.agentDir);
     const capsule = capsuleBindings.get(profileId);
     if (!capsule) throw new Error(`No resource capsule for ${descriptor.profile}`);
     agentBindings[descriptor.identity.sourceSite] = {
@@ -161,7 +169,10 @@ export async function prepareWorkflowResources(
 
   const commands = new CommandProfileRegistry();
   if (options.workflow.review.commandProfiles.length) {
-    await commands.refresh(options.cwd, { includeProject: options.includeProject });
+    await commands.refresh(options.cwd, {
+      includeProject: options.includeProject,
+      userDir: path.join(options.agentDir, "commands"),
+    });
   }
   const commandBindings: Record<string, { selector: string; authority: JsonObject }> = {};
   for (const descriptor of options.workflow.descriptors.filter(value => value.kind === "command-task")) {
@@ -171,45 +182,24 @@ export async function prepareWorkflowResources(
       selector: descriptor.profile,
       authority: jsonObject({
         profile,
-        executor: options.commandExecutor,
+        executor: commandExecutor,
         profileHash: profile.hash,
-        executorHash: stableHash(options.commandExecutor),
+        executorHash: stableHash(commandExecutor),
       }),
     };
   }
 
   const verificationBindings: Record<string, { selector: string; authority: JsonObject }> = {};
   for (const profile of verificationProfiles) {
-    let reviewer: JsonObject | undefined;
-    if ("profile" in profile.adversarialReview) {
-      const profileId = selectorIds.get(profile.adversarialReview.profile)!;
-      const agentProfile = snapshots.get(profileId)!;
-      const route = routesByProfile.get(profileId)!;
-      const tools = resolveAgentTools(agentProfile, { access: "read", network: "none" }, options.agentExecutor);
-      const capsule = capsuleBindings.get(profileId);
-      if (!capsule) {
-        throw new Error(
-          `No reviewer resource capsule for ${profile.adversarialReview.profile}`,
-        );
-      }
-      reviewer = jsonObject({
-        profile: agentProfile, route, tools, executor: options.agentExecutor,
-        capsule,
-        profileHash: agentProfile.hash, routeHash: route.hash,
-        capsuleHash: capsule.hash,
-      });
-    }
     const environmentHash = stableHash({
       profileHash: profile.hash,
-      commandExecutor: options.commandExecutor,
-      reviewer: reviewer ?? null,
+      commandExecutor,
     });
     verificationBindings[profile.id] = {
       selector: profile.id,
       authority: jsonObject({
         profile,
-        commandExecutor: options.commandExecutor,
-        ...(reviewer ? { reviewer } : {}),
+        commandExecutor,
         profileHash: profile.hash,
         environmentHash,
       }),
@@ -220,7 +210,10 @@ export async function prepareWorkflowResources(
     operation.method === "measureProposal");
   const measurements = new MeasurementProfileRegistry();
   if (usesMeasurements) {
-    await measurements.refresh(options.cwd, { includeProject: options.includeProject });
+    await measurements.refresh(options.cwd, {
+      includeProject: options.includeProject,
+      userDir: path.join(options.agentDir, "measurements"),
+    });
   }
   const staticMeasurements = Object.fromEntries(options.workflow.review.measurementProfiles.map(selector => {
     const profile = measurements.resolve(selector);
@@ -235,7 +228,7 @@ export async function prepareWorkflowResources(
     measurements: staticMeasurements,
     ...(usesMeasurements ? {
       measurementRuntime: {
-        executor: options.commandExecutor as unknown as JsonObject,
+        executor: commandExecutor as unknown as JsonObject,
         environment: options.measurementEnvironment as unknown as JsonObject,
       },
     } : {}),

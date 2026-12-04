@@ -1,4 +1,5 @@
 import { Ajv } from "ajv";
+import { compileSynchronousSchema } from "../utils/synchronous-schema.js";
 import { canonicalJsonObject, deepFreezeJson } from "../definition/canonical-json.js";
 import { DEFINITION_LIMITS } from "../definition/limits.js";
 import type { JsonObject } from "../types.js";
@@ -167,7 +168,7 @@ function validateDiagnostic(value: unknown, profile: MeasurementProfileSnapshot)
     throw new MeasurementOutputError(`Measurement diagnostic is not bounded JSON: ${message(error)}`);
   }
   const ajv = new Ajv({ strict: false, allErrors: true, allowUnionTypes: true });
-  const validate = ajv.compile(profile.diagnostics.schema);
+  const validate = compileSynchronousSchema(ajv, profile.diagnostics.schema);
   if (!validate(diagnostic)) {
     throw new MeasurementOutputError(`Measurement diagnostic failed schema: ${ajv.errorsText(validate.errors)}`);
   }

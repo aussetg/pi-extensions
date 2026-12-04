@@ -15,17 +15,14 @@ RestartSec=250ms
 UMask=0077
 NoNewPrivileges=yes
 LockPersonality=yes
-# Mount-namespace hardening is intentionally absent. The reviewed broker must
-# attach idmapped views in PID 1's namespace before systemd binds them into the
-# transient collector and publisher services. RestrictSUIDSGID is also absent
-# because systemd 261 turns the broker's descriptor-confined openat2 into ENOSYS.
+# No mount-namespace hardening: the Btrfs worker snapshots project trees
+# wherever they live on the host. RestrictSUIDSGID is absent because systemd
+# 261 turns the broker's descriptor-confined openat2 into ENOSYS.
 RestrictAddressFamilies=AF_UNIX
 SystemCallArchitectures=native
-# Retirement receives one descriptor for an already-open exact object parent.
-# View requests admit only the fixed command grammar and execute only the
-# installed reviewed native worker. The systemd worker drops all capabilities
-# before making fixed direct D-Bus calls. This is the only long-lived process
-# that retains host CAP_SYS_ADMIN.
+# Only root peers are served: ordinary storage admission inside the privileged
+# launcher. The grammar is run quota requests plus one fixed, installed Btrfs
+# worker. This is the only long-lived process that retains host CAP_SYS_ADMIN.
 CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SETGID CAP_SETFCAP CAP_SETPCAP CAP_SETUID CAP_SYS_ADMIN
 AmbientCapabilities=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SETGID CAP_SETFCAP CAP_SETPCAP CAP_SETUID CAP_SYS_ADMIN
 TasksMax=64

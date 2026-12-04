@@ -32,6 +32,7 @@ export function registerWorkflowAliasCommand(
             ...(result.result !== undefined ? { result: result.result } : {}),
           } as unknown as JsonValue,
         }));
+        if (!result.handoff) pi.appendEntry("workflow-await-received", { runId: result.runId });
       } catch (error) {
         const message = sanitizeProjectionText(error instanceof Error ? error.message : error, 2_048);
         emitFlowEnvelope(ctx, createFlowEnvelope({

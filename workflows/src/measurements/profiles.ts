@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { Ajv } from "ajv";
+import { compileSynchronousSchema } from "../utils/synchronous-schema.js";
 import { canonicalJsonObject, deepFreezeJson } from "../definition/canonical-json.js";
 import { DEFINITION_LIMITS, FLOW_NAME_PATTERN } from "../definition/limits.js";
 import { getAgentDir, projectRoot, PROJECT_CONFIG_DIR_NAME } from "../persistence/paths.js";
@@ -38,6 +39,9 @@ export interface MeasurementProfileDefinition {
   title?: string;
   description: string;
   argv: string[];
+  /** Complete trusted Node evaluator bundle, relative to the project root.
+   * Relative imports resolve here; candidate code is an explicit subject input. */
+  evaluator?: { entry: string; files: string[] };
   timeoutMs: number;
   /** Pin samples to one logical CPU from each selected physical core. */
   cpuAffinity?: { physicalCores: number };
@@ -73,7 +77,7 @@ export interface MeasurementProfileRegistryRefreshOptions {
   builtins?: readonly MeasurementProfileDefinition[];
 }
 
-const PROFILE_FIELDS = new Set(["name", "title", "description", "argv", "timeoutMs", "cpuAffinity", "outputs", "diagnostics", "env"]);
+const PROFILE_FIELDS = new Set(["name", "title", "description", "argv", "evaluator", "timeoutMs", "cpuAffinity", "outputs", "diagnostics", "env"]);
 const CPU_AFFINITY_FIELDS = new Set(["physicalCores"]);
 const OUTPUT_FIELDS = new Set(["extract"]);
 const DIAGNOSTIC_FIELDS = new Set(["extract", "schema"]);
@@ -189,6 +193,7 @@ export function normalizeMeasurementProfile(value: unknown, filePath = "<profile
   const title = optionalBoundedString(profile.title, "measurement profile title", 192);
   const description = requiredBoundedString(profile.description, "measurement profile description", 2_000);
   const argv = normalizeArgv(profile.argv);
+  const evaluator = normalizeEvaluator(profile.evaluator, argv);
   const timeoutMs = boundedInteger(profile.timeoutMs, "measurement timeoutMs", 1, DEFINITION_LIMITS.commandTimeoutMs);
   const cpuAffinity = normalizeCpuAffinity(profile.cpuAffinity);
   const outputsRecord = strictRecord(profile.outputs, undefined, "measurement outputs");
@@ -218,12 +223,39 @@ export function normalizeMeasurementProfile(value: unknown, filePath = "<profile
     ...(title ? { title } : {}),
     description,
     argv,
+    ...(evaluator ? { evaluator } : {}),
     timeoutMs,
     ...(cpuAffinity ? { cpuAffinity } : {}),
     outputs,
     ...(diagnostics ? { diagnostics } : {}),
     ...(env ? { env } : {}),
   }, profileJsonLimits())) as unknown as MeasurementProfileDefinition;
+}
+
+function normalizeEvaluator(value: unknown, argv: string[]): MeasurementProfileDefinition["evaluator"] {
+  if (value === undefined) return undefined;
+  const bundle = strictRecord(value, new Set(["entry", "files"]), "measurement evaluator bundle");
+  const relative = (value: unknown): string => {
+    if (typeof value !== "string" || Buffer.byteLength(value) > 1024
+      || /[\u0000-\u001f\u007f\\]/u.test(value)
+      || value.split("/").some(p => !p || p === "." || p === "..")) {
+      throw new Error("Evaluator files must be canonical project-relative paths");
+    }
+    return value;
+  };
+  const entry = relative(bundle.entry);
+  if (!entry.endsWith(".mjs") || argv.length !== 2 || argv[0] !== "/usr/bin/node" || argv[1] !== entry) {
+    throw new Error("Pinned evaluators require /usr/bin/node and one declared .mjs entry");
+  }
+  if (!Array.isArray(bundle.files) || !bundle.files.length || bundle.files.length > 256) {
+    throw new Error("Evaluator bundle requires 1–256 files");
+  }
+  const files = bundle.files.map(relative).sort();
+  if (new Set(files).size !== files.length || !files.includes(entry)
+    || files.some(file => files.some(other => other.startsWith(`${file}/`)))) {
+    throw new Error("Evaluator bundle has duplicate, missing entry or conflicting files");
+  }
+  return { entry, files };
 }
 
 function normalizeCpuAffinity(value: unknown): MeasurementProfileDefinition["cpuAffinity"] {
@@ -240,7 +272,7 @@ function normalizeDiagnostics(value: unknown): NonNullable<MeasurementProfileDef
   const schema = deepFreezeJson(canonicalJsonObject(diagnostics.schema, schemaLimits())) as JsonSchema;
   const ajv = new Ajv({ strict: false, allErrors: true, allowUnionTypes: true, validateSchema: true });
   if (!ajv.validateSchema(schema)) throw new Error(`Measurement diagnostic schema is invalid: ${ajv.errorsText(ajv.errors)}`);
-  ajv.compile(schema);
+  compileSynchronousSchema(ajv, schema);
   return { extract, schema };
 }
 

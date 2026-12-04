@@ -1,14 +1,5 @@
 import type { JsonObject, JsonValue } from "../types.js";
 
-export type AgentSessionStatus =
-  | "queued"
-  | "running"
-  | "waiting"
-  | "paused"
-  | "completed"
-  | "failed"
-  | "stopped";
-
 export type ReasonCategory =
   | "control"
   | "human-input"
@@ -32,7 +23,9 @@ export interface StructuredReason {
   details?: JsonObject;
 }
 
-/** Host-owned containment limits; never workflow invocation authority. */
+/** Host-owned containment limits; never workflow invocation authority.
+ * memoryBytes, tasks and the CPU values bound each sandboxed process group
+ * (agent lane, control, command, verifier); the transient unit bounds the sum. */
 export interface SafetyConfiguration {
   concurrency: number;
   maximumAgentLaunches: number;
@@ -42,6 +35,15 @@ export interface SafetyConfiguration {
   cpuWeight: number;
   outputBytes: number;
   commandTimeoutMs: number;
+  /** Whole semantic run (the private control process). */
+  runWallClockMs: number;
+  /** One agent lane, including its tools and inference waits. */
+  agentWallClockMs: number;
+  inferenceRequestsPerAgent: number;
+  /** Run-wide estimated provider cost after which no new request starts. */
+  inferenceCostStopCents: number;
+  /** One provider request. */
+  inferenceTimeoutMs: number;
 }
 
 /** Observed provider and host use. These values never authorize admission. */
@@ -144,23 +146,3 @@ export type AgentTerminalToolName =
 
 export type AgentMediatedToolName = "web_search";
 export type AgentProtocolToolName = AgentTerminalToolName | AgentMediatedToolName;
-
-/** Minimal durable agent-session shape used by the restart supervisor. */
-export interface AgentSessionRecord {
-  agentSessionId: string;
-  runId: string;
-  operationId: string;
-  profileId: string;
-  routeId: string;
-  piSessionPath: string;
-  workspace: WorkspaceRef;
-  network: "none" | "research";
-  status: AgentSessionStatus;
-  reason?: StructuredReason;
-  receiptlessStrikes: number;
-  currentExecutionId?: string;
-  progress: AgentProgress;
-  finish?: AgentFinishRecord;
-  createdAt: string;
-  updatedAt: string;
-}

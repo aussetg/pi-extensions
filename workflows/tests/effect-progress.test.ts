@@ -6,7 +6,6 @@ import {
   workflowDefinitionHash,
 } from "../src/definition/workflow-identity.js";
 import { parseWorkflow } from "../src/definition/workflow-frontend.js";
-import { runMeasurementInvocations } from "../src/measurements/progress.js";
 import {
   WORKFLOW_EFFECT_PROGRESS_LIMITS,
   WorkflowRunDatabase,
@@ -30,6 +29,8 @@ import {
   workflowExposure,
 } from "../src/registry/workflow-policy.js";
 import { SqliteChangeWaiter } from "../src/persistence/sqlite-change-waiter.js";
+import { WorkflowArtifactStore } from "../src/artifacts/store.js";
+import type { WorkflowAgentCompletionRecord } from "../src/persistence/run-database-types.js";
 import { renderNamedWorkflowResult } from "../src/ui/flow-tool-renderer.js";
 import {
   WORKFLOW_STORAGE_POLICY_HASH,
@@ -259,39 +260,131 @@ describe("host-effect progress persistence", () => {
   });
 });
 
-describe("measurement invocation progress", () => {
-  it("reports warmups and samples from 0/total through total/total", async () => {
-    const events: string[] = [];
-    const result = await runMeasurementInvocations(
-      { warmups: 2, samples: 3 },
-      async (ordinal, phase) => {
-        events.push(`execute:${phase}:${ordinal}`);
-        return ordinal;
-      },
-      progress => {
-        events.push(
-          `progress:${progress.message}:${progress.current}/${
-            progress.total
-          }`,
-        );
-      },
-    );
+describe("SDK completion transaction (scripted database fixtures)", () => {
+  async function completionFixture() {
+    const f = await progressDatabase();
+    const attempt = f.writer.insertAttempt(f.writer.readRun().revision, {
+      attemptId: `attempt_${"5".repeat(32)}`, runId: RUN_ID,
+      operationId: AGENT_OPERATION_ID, executionId: `execution_${"6".repeat(32)}`,
+      number: 1, effect: "agent", status: "running", usage: {}, createdAt: AT, updatedAt: AT,
+    });
+    const artifact = await new WorkflowArtifactStore(path.dirname(f.databasePath), f.writer)
+      .putBytes({ kind: "agent-session", bytes: Buffer.from("scripted unit fixture, not an SDK transcript\n") });
+    const completion: WorkflowAgentCompletionRecord = {
+      runId: RUN_ID, operationId: AGENT_OPERATION_ID, attemptId: attempt.attemptId,
+      executionId: attempt.executionId!, inputIndexHash: HASH,
+      sessionArtifactDigest: artifact.record.digest, usage: {}, transcriptComplete: true, recordedAt: AT,
+      finish: { toolCallId: "unit_finish", schemaHash: HASH, outputSchemaHash: HASH,
+        value: { summary: "unit fixture" }, handoff: "unit fixture", artifacts: [], committedAt: AT },
+    };
+    return { ...f, completion };
+  }
 
-    expect(result).toEqual([0, 1, 2, 3, 4]);
-    expect(events).toEqual([
-      "progress:warmup:0/5",
-      "execute:warmup:0",
-      "progress:warmup:1/5",
-      "execute:warmup:1",
-      "progress:warmup:2/5",
-      "progress:sample:2/5",
-      "execute:sample:2",
-      "progress:sample:3/5",
-      "execute:sample:3",
-      "progress:sample:4/5",
-      "execute:sample:4",
-      "progress:sample:5/5",
-    ]);
+  it("atomically leaves run, operation and attempt waiting without settlement", async () => {
+    const f = await completionFixture();
+    try {
+      f.writer.recordAgentCompletion(f.completion);
+      expect(f.reader.readAgentCompletion(AGENT_OPERATION_ID)).toEqual(f.completion);
+      expect(f.reader.readRun()).toMatchObject({ status: "waiting",
+        reason: { code: "agent-awaiting-finalization", retryable: false } });
+      expect(f.reader.readOperation(AGENT_OPERATION_ID)).toMatchObject({ status: "waiting" });
+      expect(f.reader.readAttempt(f.completion.attemptId)).toMatchObject({ status: "waiting" });
+      expect(f.reader.readAgentHandoff(AGENT_OPERATION_ID)).toBeUndefined();
+      expect(f.reader.readEffectSettlement(AGENT_OPERATION_ID)).toBeUndefined();
+      const reopened = WorkflowRunDatabase.open(f.databasePath);
+      try { expect(reopened.readAgentCompletion(AGENT_OPERATION_ID)).toEqual(f.completion); }
+      finally { reopened.close(); }
+    } finally { f.close(); }
+  });
+
+  it("records a scoped SDK completion without suspending other work or moving the run cursor", async () => {
+    const f = await completionFixture();
+    try {
+      const before = f.writer.readRun();
+      const completion = { ...f.completion, finalization: "scope-local" as const };
+      f.writer.recordAgentCompletion(completion);
+      expect(f.reader.readAgentCompletion(AGENT_OPERATION_ID)).toEqual(completion);
+      expect(f.reader.readRun()).toMatchObject({ status: "running", revision: before.revision + 1 });
+      expect(f.reader.readRun().currentOperationId).toBe(before.currentOperationId);
+      expect(f.reader.readOperation(AGENT_OPERATION_ID)?.status).toBe("running");
+      expect(f.reader.readAttempt(completion.attemptId)?.status).toBe("running");
+      expect(f.reader.readOperation(EFFECT_OPERATION_ID)?.status).toBe("running");
+      expect(() => f.writer.completeAttempt({
+        expectedRevision: f.writer.readRun().revision, attemptId: completion.attemptId,
+        status: "completed", usage: {}, at: AT,
+      })).toThrow("finalized handoff");
+      expect(() => f.writer.insertAttempt(f.writer.readRun().revision, {
+        ...f.writer.readAttempt(completion.attemptId)!, attemptId: `attempt_${"7".repeat(32)}`,
+        number: 2, status: "running",
+      })).toThrow("cannot restart");
+      f.writer.completeAttempt({
+        expectedRevision: f.writer.readRun().revision, attemptId: completion.attemptId,
+        status: "failed", usage: {}, at: AT,
+      });
+      expect(f.reader.readAttempt(completion.attemptId)?.status).toBe("failed");
+      expect(f.reader.readAgentCompletion(AGENT_OPERATION_ID)).toEqual(completion);
+      expect(f.reader.readRun().status).toBe("running");
+    } finally { f.close(); }
+  });
+
+  it("rolls back scoped completion if preserving per-attempt usage fails", async () => {
+    const f = await completionFixture(), raw = new DatabaseSync(f.databasePath);
+    try {
+      raw.exec("CREATE TRIGGER reject_scoped BEFORE UPDATE ON attempts BEGIN SELECT RAISE(ABORT, 'injected scoped failure'); END");
+      const before = f.writer.readRun();
+      expect(() => f.writer.recordAgentCompletion({ ...f.completion, finalization: "scope-local" })).toThrow();
+      expect(f.reader.readRun()).toEqual(before);
+      expect(f.reader.readAgentCompletion(AGENT_OPERATION_ID)).toBeUndefined();
+      expect(f.reader.readAttempt(f.completion.attemptId)?.status).toBe("running");
+    } finally { raw.close(); f.close(); }
+  });
+
+  it("retains identical completion and refuses changed replay or generic restart", async () => {
+    const f = await completionFixture();
+    try {
+      f.writer.recordAgentCompletion(f.completion);
+      const revision = f.writer.readRun().revision;
+      f.writer.recordAgentCompletion(f.completion);
+      expect(f.writer.readRun().revision).toBe(revision);
+      expect(() => f.writer.recordAgentCompletion({ ...f.completion, transcriptComplete: false })).toThrow("changed on replay");
+      expect(() => f.writer.transitionRun(revision, { status: "queued", at: AT })).toThrow("private finalizer");
+      expect(() => f.writer.completeAttempt({ expectedRevision: revision, attemptId: f.completion.attemptId,
+        status: "completed", usage: {}, at: AT })).toThrow("private finalization");
+      expect(() => f.writer.insertAttempt(revision, { ...f.writer.readAttempt(f.completion.attemptId)!,
+        attemptId: `attempt_${"7".repeat(32)}`, number: 2, status: "running" })).toThrow("cannot restart");
+    } finally { f.close(); }
+  });
+
+  it("rolls back the entire waiting transition when an SQL update fails", async () => {
+    const f = await completionFixture(), raw = new DatabaseSync(f.databasePath);
+    try {
+      raw.exec("CREATE TRIGGER reject_completion BEFORE UPDATE ON attempts BEGIN SELECT RAISE(ABORT, 'injected update failure'); END");
+      const before = f.writer.readRun();
+      expect(() => f.writer.recordAgentCompletion(f.completion)).toThrow();
+      expect(f.writer.readRun()).toEqual(before);
+      expect(f.writer.readAgentCompletion(AGENT_OPERATION_ID)).toBeUndefined();
+      expect(f.writer.readOperation(AGENT_OPERATION_ID)?.status).toBe("running");
+      expect(f.writer.readAttempt(f.completion.attemptId)?.status).toBe("running");
+    } finally { raw.close(); f.close(); }
+  });
+
+  it("refuses a changed durable completion record", async () => {
+    const f = await completionFixture(), raw = new DatabaseSync(f.databasePath);
+    try {
+      f.writer.recordAgentCompletion(f.completion);
+      raw.exec(`UPDATE agent_completions SET record_json = json_set(record_json, '$.executionId', 'other')`);
+      expect(() => f.writer.readAgentCompletion(AGENT_OPERATION_ID)).toThrow("changed identity");
+    } finally { raw.close(); f.close(); }
+  });
+  it("binds a pending completion to the run's current operation", async () => {
+    const f = await completionFixture();
+    try {
+      f.writer.recordAgentCompletion(f.completion);
+      expect(f.reader.readRun()).toMatchObject({
+        currentOperationId: f.completion.operationId,
+        reason: { operationId: f.completion.operationId },
+      });
+    } finally { f.close(); }
   });
 });
 
@@ -336,14 +429,15 @@ async function progressDatabase(): Promise<ProgressDatabaseFixture> {
         exposure, policy_hash, project_trusted, status,
         safety_concurrency, safety_maximum_agent_launches,
         safety_memory_bytes, safety_tasks, safety_cpu_quota_percent,
-        safety_cpu_weight, safety_output_bytes, safety_command_timeout_ms,
+        safety_cpu_weight, safety_output_bytes, safety_command_timeout_ms, safety_run_wall_clock_ms, safety_agent_wall_clock_ms,
+        safety_inference_requests_per_agent, safety_inference_cost_stop_cents, safety_inference_timeout_ms,
         root_scope_id, result_present, created_at, started_at, updated_at
       ) VALUES (
         1, ?, 1,
         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
         'user', 'interactive', 'await', 'progress-session', ?,
         ?, ?, 1, 'running',
-        1, 1, 1048576, 8, 100, 100, 1048576, 1000,
+        1, 1, 1048576, 8, 100, 100, 1048576, 1000, 60000, 60000, 5, 5, 10000,
         ?, 0, ?, ?, ?
       )
     `).run(

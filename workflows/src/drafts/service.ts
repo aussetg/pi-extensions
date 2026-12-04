@@ -2,7 +2,8 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import type { AgentExecutorDescriptor } from "../agents/executor.js";
 import type { WorkflowExposure } from "../registry/workflow-policy.js";
 import { stableHash } from "../utils/hashes.js";
-import type { WorkflowDraftReviewOptions } from "./review.js";
+// A native ESM lazy import can bypass Pi's virtual SDK modules.
+import { reviewWorkflowDraft, type WorkflowDraftReviewOptions } from "./review.js";
 import { WorkflowDraftStore, type WorkflowDraftStoreOptions } from "./store.js";
 import type {
   WorkflowDraftId,
@@ -64,14 +65,12 @@ export class WorkflowDraftService {
 
   async validate(selector: string, ctx: ExtensionContext): Promise<WorkflowDraftReviewRecord> {
     const draft = await this.inspect(selector, ctx);
-    const { reviewWorkflowDraft } = await import("./review.js");
     return await reviewWorkflowDraft(draft, await this.reviewOptions(ctx));
   }
 
   async list(ctx: ExtensionContext, namespace?: WorkflowDraftNamespace): Promise<WorkflowDraftSummary[]> {
     if (namespace) this.assertNamespaceAllowed(namespace, ctx);
-    const drafts = await this.store.list(ctx.cwd, namespace);
-    return drafts.filter(draft => draft.namespace !== "project" || ctx.isProjectTrusted());
+    return await this.store.list(ctx.cwd, namespace ?? (ctx.isProjectTrusted() ? undefined : "user"));
   }
 
   async inspect(selector: string, ctx: ExtensionContext): Promise<WorkflowDraftRevision> {

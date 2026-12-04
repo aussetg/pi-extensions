@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { assertHostResearchConfigured, hostResearchConfigFile } from "../agents/host-research.js";
 import { getAgentDir } from "../persistence/paths.js";
 import type { JsonObject } from "../types.js";
 import type {
@@ -30,7 +31,7 @@ implements WorkflowScheduleReadinessProbe {
     const checks = [
       await this.inspectProject(input),
       await this.inspectModels(input),
-      inspectMediatedNetwork(input),
+      inspectMediatedNetwork(input, this.agentDir),
     ];
     return Object.freeze(checks);
   }
@@ -105,6 +106,7 @@ implements WorkflowScheduleReadinessProbe {
 
 function inspectMediatedNetwork(
   input: WorkflowScheduleReadinessProbeInput,
+  agentDir: string,
 ): WorkflowScheduleReadinessCheck {
   if (!input.template.invocation.review.usesMediatedNetwork) {
     return ready(
@@ -112,33 +114,23 @@ function inspectMediatedNetwork(
       "Workflow does not request mediated network access",
     );
   }
-  const value = process.env.PI_WORKFLOW_KAGI_API_KEY
-    ?? process.env.KAGI_API_KEY;
-  if (!value
-    || value.length > 4_096
-    || /[\u0000\r\n]/u.test(value)) {
+  try {
+    assertHostResearchConfigured(agentDir);
+  } catch {
     return blocked(
       "mediated-network",
-      "Kagi credentials are unavailable for unattended research",
+      `Research unavailable: ${hostResearchConfigFile(agentDir)} is missing or invalid`,
     );
   }
-  return ready(
-    "mediated-network",
-    "Kagi credentials are available to the scheduler process",
-  );
+  return ready("mediated-network", "Host research configuration is readable");
 }
 
 function pinnedModelIds(
   template: WorkflowScheduleReadinessProbeInput["template"],
 ): string[] {
   const result = new Set<string>();
-  for (const binding of [
-    ...Object.values(template.staticResources.agents),
-    ...Object.values(template.staticResources.verifications),
-  ]) {
+  for (const binding of Object.values(template.staticResources.agents)) {
     addRouteModel(result, binding.authority.route);
-    const reviewer = record(binding.authority.reviewer);
-    addRouteModel(result, reviewer?.route);
   }
   return [...result].sort();
 }

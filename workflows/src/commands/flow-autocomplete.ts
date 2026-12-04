@@ -21,13 +21,8 @@ export function createFlowArgumentCompletions(registry: WorkflowRegistry) {
     }
     if (command === "list" && complete.at(-1) === "--namespace") return prefixed(["builtin", "user", "project"], current);
     if (command === "drafts" && complete.at(-1) === "--namespace") return prefixed(["user", "project"], current);
-    if (["run", "replay", "fresh-run"].includes(command) && current.startsWith("--")) {
-      return prefixed([
-        "--await",
-        "--async",
-        "--args",
-        ...(command === "replay" ? ["--checkpoint"] : []),
-      ], current);
+    if ((command === "run" || command === "fresh-run") && current.startsWith("--")) {
+      return prefixed(["--await", "--async", "--args"], current);
     }
     return null;
   };

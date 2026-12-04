@@ -7,8 +7,9 @@ import {
   WORKFLOW_STORAGE_POLICY_HASH,
 } from "../src/workspaces/storage-policy.js";
 import {
-  encodeWorkflowPrivilegedDeleteRequest,
   encodeWorkflowPrivilegedLaunchResponse,
+  encodeWorkflowPrivilegedReconcileRequest,
+  encodeWorkflowPrivilegedStopRequest,
   parseWorkflowPrivilegedLaunchRequest,
   parseWorkflowPrivilegedLaunchResponse,
 } from "../src/runtime/privileged-launch-contract.js";
@@ -17,16 +18,29 @@ const OLD_RELEASE = `sha256:${"a".repeat(64)}`;
 const ACTIVE_RELEASE = `sha256:${"b".repeat(64)}`;
 
 describe("privileged run binding release roles", () => {
-  it("binds explicit evidence deletion to one exact run id", () => {
+  it("encodes private reconciliation as one exact 51-byte request", () => {
     const runId = `flow_${"1".repeat(32)}`;
-    expect(parseWorkflowPrivilegedLaunchRequest(
-      encodeWorkflowPrivilegedDeleteRequest(runId),
-    )).toEqual({ operation: "delete", runId });
-    expect(parseWorkflowPrivilegedLaunchResponse(
-      encodeWorkflowPrivilegedLaunchResponse({
-        status: "evidence-deleted",
-      }),
-    )).toEqual({ status: "evidence-deleted" });
+    const request = encodeWorkflowPrivilegedReconcileRequest(runId);
+    expect(request.byteLength).toBe(51);
+    expect(parseWorkflowPrivilegedLaunchRequest(request)).toEqual({ operation: "reconcile", runId });
+    for (const status of ["reconcile-started", "already-active", "already-terminal"] as const) {
+      expect(parseWorkflowPrivilegedLaunchResponse(encodeWorkflowPrivilegedLaunchResponse({ status })))
+        .toEqual({ status });
+    }
+    expect(() => parseWorkflowPrivilegedLaunchRequest(Buffer.from(`delete-v1 ${runId}\n`))).toThrow();
+  });
+
+  it("encodes a graceful private stop as one exact 46-byte request", () => {
+    const runId = `flow_${"2".repeat(32)}`;
+    const request = encodeWorkflowPrivilegedStopRequest(runId);
+    expect(request.byteLength).toBe(46);
+    expect(parseWorkflowPrivilegedLaunchRequest(request)).toEqual({ operation: "stop", runId });
+    for (const status of ["stop-requested", "not-active"] as const) {
+      expect(parseWorkflowPrivilegedLaunchResponse(encodeWorkflowPrivilegedLaunchResponse({ status })))
+        .toEqual({ status });
+    }
+    expect(() => parseWorkflowPrivilegedLaunchRequest(Buffer.from(`stop-v1 ${runId}x\n`))).toThrow();
+    expect(() => parseWorkflowPrivilegedLaunchRequest(Buffer.from(`stop-v2 ${runId}\n`))).toThrow();
   });
 
   it("requires the active release for semantic execution", () => {

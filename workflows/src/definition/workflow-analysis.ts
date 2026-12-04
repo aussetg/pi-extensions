@@ -206,6 +206,16 @@ export function analyzeWorkflowSource(
     internalSites,
     dynamicResources,
   );
+  if (capabilities.has("human-input")
+    && (capabilities.has("read-project") || capabilities.has("proposal-write"))) {
+    // Agent and proposal workflows run on the private route, whose database
+    // no public response reaches. Refuse at review, not mid-run.
+    const ask = internalSites.find((site) => site.method === "ask")!;
+    throw new WorkflowScriptError(
+      `flow.ask at ${ask.function} (${ask.sourceSite}) cannot run in a workflow with agents or proposal writes: private agent runs have no human response channel`,
+      location(ask.node),
+    );
+  }
   if (capabilities.has("proposal-write")) {
     verificationProfiles.add("builtin:coding");
   }

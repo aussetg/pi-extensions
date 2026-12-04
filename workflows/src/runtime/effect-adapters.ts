@@ -1,4 +1,6 @@
 import { Ajv } from "ajv";
+import { compileSynchronousSchema } from "../utils/synchronous-schema.js";
+import { WorkflowAgentFinalizationSuspension } from "./agent-finalization-wait.js";
 import {
   canonicalJsonObject,
   canonicalJsonValue,
@@ -30,6 +32,7 @@ import { stableJson } from "../utils/stable-json.js";
 import { zeroUsage } from "./durable-types.js";
 import {
   WorkflowHumanSuspension,
+  WorkflowSemanticDriftError,
   type WorkflowEffectAdapterContext,
   type WorkflowEffectIdentity,
   type WorkflowEffectRestoreContext,
@@ -338,6 +341,7 @@ export interface WorkflowCommandExecutionResult {
   stderrPreview?: string;
   usage?: JsonObject;
   resources?: JsonObject;
+  published?: WorkflowArtifactRecord[];
 }
 
 export interface WorkflowCommandEffectExecutor {
@@ -387,7 +391,7 @@ export class WorkflowAgentEffectAdapter implements WorkflowSemanticEffectAdapter
   >();
 
   constructor(
-    private readonly options: AdapterOptions & { executor: WorkflowAgentEffectExecutor },
+    private readonly options: AdapterOptions & { executor?: WorkflowAgentEffectExecutor },
   ) {
     this.now = options.now ?? (() => new Date());
   }
@@ -414,6 +418,7 @@ export class WorkflowAgentEffectAdapter implements WorkflowSemanticEffectAdapter
   async execute(
     context: WorkflowEffectAdapterContext & { operation: WorkflowOperationRecord },
   ): Promise<JsonValue> {
+    if (!this.options.executor) throw new Error("Private continuation cannot execute the SDK");
     const resolved = this.resolved.get(context.operation.operationId)
       ?? this.resolve(context.input);
     const attempt = await admitAttempt(
@@ -470,7 +475,7 @@ export class WorkflowAgentEffectAdapter implements WorkflowSemanticEffectAdapter
       );
       return result as unknown as JsonValue;
     } catch (error) {
-      if (error instanceof WorkflowHumanSuspension) throw error;
+      if (error instanceof WorkflowHumanSuspension || error instanceof WorkflowAgentFinalizationSuspension) throw error;
       const usage = error instanceof WorkflowAgentEffectExecutionError
         ? error.usage
         : observedUsage;
@@ -565,6 +570,7 @@ interface StoredCommandResult {
   output: JsonValue;
   stderrPreview?: string;
   artifactDigest: string;
+  publishedDigests?: string[];
 }
 
 export class WorkflowCommandEffectAdapter implements WorkflowSemanticEffectAdapter {
@@ -649,6 +655,8 @@ export class WorkflowCommandEffectAdapter implements WorkflowSemanticEffectAdapt
           ? { stderrPreview: executed.stderrPreview }
           : {}),
         artifactDigest: outputArtifact.record.digest,
+        ...(executed.published?.length ? { publishedDigests: executed.published.map(record =>
+          requireStoredArtifact(this.options.database, record).digest) } : {}),
       };
       await finishAttempt(
         this.options.database,
@@ -676,7 +684,7 @@ export class WorkflowCommandEffectAdapter implements WorkflowSemanticEffectAdapt
     return {
       artifacts: artifactLinks(
         this.options.database,
-        [storedCommand(context.result).artifactDigest],
+        [storedCommand(context.result).artifactDigest, ...(storedCommand(context.result).publishedDigests ?? [])],
       ),
     };
   }
@@ -836,7 +844,15 @@ async function admitAttempt(
     effect,
   }).slice(7, 39)}`;
   const existing = database.readAttempt(attemptId);
-  if (existing) return existing;
+  if (existing) {
+    if (existing.status !== "running" && existing.status !== "waiting") {
+      throw new WorkflowSemanticDriftError(
+        `Workflow attempt ${attemptId} is ${existing.status} without an effect settlement; requires reconciliation`,
+        operation.path,
+      );
+    }
+    return existing;
+  }
   return await revisionRetry(() => database.insertAttempt(
     database.readRun().revision,
     {
@@ -933,7 +949,7 @@ function storedCommand(value: JsonValue): StoredCommandResult {
   const result = plainRecord(value, "workflow stored command result") as unknown as StoredCommandResult;
   exactKeys(
     result,
-    ["ok", "exitCode", "durationMs", "output", "stderrPreview", "artifactDigest"],
+    ["ok", "exitCode", "durationMs", "output", "stderrPreview", "artifactDigest", "publishedDigests"],
     "workflow stored command result",
     true,
   );
@@ -945,7 +961,7 @@ function storedCommand(value: JsonValue): StoredCommandResult {
 
 function validateSchema(schema: JsonSchema, value: unknown, label: string): void {
   const ajv = new Ajv({ strict: false, allErrors: true, validateFormats: false });
-  const validate = ajv.compile(schema);
+  const validate = compileSynchronousSchema(ajv, schema);
   if (!validate(value)) {
     throw new TypeError(`Invalid workflow ${label}: ${ajv.errorsText(validate.errors)}`);
   }

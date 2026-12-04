@@ -34,6 +34,8 @@ export interface WorkflowInteractiveLaunchOrigin {
   mode: "await" | "async";
   sessionId: string;
   projectRoot: string;
+  /** Persistent session entry; legacy unanchored runs require manual inspection. */
+  branchAnchor?: string;
 }
 
 export interface WorkflowScheduleLaunchOrigin {
@@ -68,6 +70,7 @@ const INTERACTIVE_FIELDS = [
   "mode",
   "sessionId",
   "projectRoot",
+  "branchAnchor",
 ] as const;
 
 const SCHEDULE_FIELDS = [
@@ -116,7 +119,8 @@ export function assertWorkflowLaunchOrigin(
 ): asserts value is WorkflowLaunchOrigin {
   const origin = plainRecord(value);
   if (origin.kind === "interactive") {
-    exactKeys(origin, INTERACTIVE_FIELDS, "Interactive workflow launch origin");
+    exactKeys(origin, INTERACTIVE_FIELDS.filter(field =>
+      field !== "branchAnchor" || origin.branchAnchor !== undefined), "Interactive workflow launch origin");
     if (!WORKFLOW_INTERACTIVE_LAUNCH_AUTHORITIES.includes(
       origin.authority as WorkflowInteractiveLaunchAuthority,
     )) {
@@ -129,6 +133,10 @@ export function assertWorkflowLaunchOrigin(
       throw new TypeError("Interactive workflow launch session is invalid");
     }
     assertText(origin.sessionId, "workflow launch session", 256);
+    if (origin.branchAnchor !== undefined) {
+      if (typeof origin.branchAnchor !== "string") throw new TypeError("Workflow launch branch anchor is invalid");
+      assertText(origin.branchAnchor, "workflow launch branch anchor", 256);
+    }
     if (typeof origin.projectRoot !== "string"
       || !path.isAbsolute(origin.projectRoot)
       || path.resolve(origin.projectRoot) !== origin.projectRoot) {

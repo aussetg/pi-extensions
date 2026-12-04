@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const release = JSON.parse(await fs.readFile(
@@ -55,12 +56,8 @@ for (const term of [
 for (const name of [
   "workflow-btrfs-helper-worker",
   "workflow-btrfs-quota-client",
-  "workflow-btrfs-send-broker-worker",
-  "workflow-idmap-mount-worker",
   "workflow-physical-broker",
   "workflow-privileged-launcher",
-  "workflow-proposal-inventory-runner-worker",
-  "workflow-proposal-publisher-runner-worker",
   "workflow-systemd-manager-worker",
 ]) {
   if (!release.files.some(entry => entry.path === `native/${name}`)) {
@@ -74,6 +71,14 @@ const generatedRuntimeArtifacts = new Set([
 ].map(relative => path.resolve(root, "dist", relative)));
 
 const retiredPaths = [
+  "src/agents/sdk-executor.ts",
+  "src/agents/supervisor.ts",
+  "src/agents/credential-snapshot.ts",
+  "src/agents/entry-paths.ts",
+  "src/agents/agent-worker-entry.js",
+  "src/agents/agent-worker-release-entry.ts",
+  "src/runtime/coordinator-release-entry.ts",
+  "src/runtime/privileged-launcher-release-entry.ts",
   "native/workflow-btrfs-observer.bpf.c",
   "native/workflow-btrfs-observer-broker.c",
   "native/workflow-btrfs-observer-client.c",
@@ -103,6 +108,40 @@ const retiredPaths = [
   "src/systemd/proposal-writer-native.ts",
   "src/systemd/proposal-writer.ts",
   "tests/conformance",
+  "src/agents/private-sdk-entry.ts",
+  "src/agents/proposal-inventory-parser-entry.js",
+  "src/runtime/coordinator-bootstrap.js",
+  "src/runtime/private-finalizer-entry.ts",
+  "native/workflow-coordinator-channel.c",
+  "native/workflow-btrfs-delete-broker.c",
+  "native/workflow-btrfs-send-client.c",
+  "native/workflow-idmap-client.c",
+  "native/workflow-idmap-mount.c",
+  "native/workflow-proposal-collector.c",
+  "native/workflow-proposal-inventory-runner.c",
+  "native/workflow-proposal-publisher.c",
+  "native/workflow-proposal-publisher-runner.c",
+  "src/ui/workflow-proposal-read-model.ts",
+  "src/proposals/run-context.ts",
+  "src/proposals/settlement.ts",
+  "src/proposals/settlement-state.ts",
+  "src/proposals/live-apply.ts",
+  "src/proposals/projection-policy.ts",
+  "src/workspaces/auxiliary-roots.ts",
+  "native/workflow-btrfs-send-broker.c",
+  "native/workflow-private-send.c",
+  "src/proposals/btrfs-send-delta.ts",
+  "src/proposals/btrfs-send-request.ts",
+  "src/proposals/btrfs-send-stream.ts",
+  "src/proposals/inventory-policy.ts",
+  "src/runtime/private-final-parser.ts",
+  "src/runtime/private-final-send.ts",
+  "src/runtime/private-final-proposal.ts",
+  "src/runtime/private-final-inventory.ts",
+  "src/runtime/private-final-verification.ts",
+  "src/runtime/private-final-settlement.ts",
+  "src/runtime/private-final-apply.ts",
+  "src/runtime/run-deletion.ts",
 ];
 
 for (const relative of retiredPaths) {
@@ -155,6 +194,8 @@ const retiredTerms = [
   "run-waiting-apply",
   "approvalId",
   "workspace replay is retired",
+  "delete-v1",
+  "assertWorkflowRunDeletionSupported",
   "workflow-writer-launcher",
   "pi-workflow-writer",
   "proposal-writer",
@@ -170,6 +211,11 @@ const retiredTerms = [
   "WRITER_GID",
   "Producer summary:",
   "runtime curates",
+  "WorkflowProposalDatabase",
+  "proposal.sqlite",
+  "proposal-project.json",
+  "pi-workflow-auxiliary-roots",
+  "--checkpoint",
 ];
 for (const term of [
   "credentialMode",
@@ -188,6 +234,8 @@ for (const term of [
     }
   }
 }
+
+await assertShortPrivateFunctions(150);
 
 const coordinatorSource = await fs.readFile(
   path.join(root, "src", "runtime", "coordinator-service.ts"),
@@ -211,20 +259,21 @@ for (const marker of [
   }
 }
 
-const agentExecutorSource = await fs.readFile(
-  path.join(root, "src", "agents", "sdk-executor.ts"),
+const agentWorkerSource = await fs.readFile(
+  path.join(root, "src", "agents", "sdk-worker.ts"),
   "utf8",
 );
-for (const pathMarker of [
-  "/usr/lib/node_modules",
-  "/opt/pi-coding-agent",
-  "/usr/lib/pi-workflows/releases",
-]) {
-  if (!agentExecutorSource.includes(pathMarker)) {
-    throw new Error(
-      `Agent isolation does not mask mutable package path ${pathMarker}`,
-    );
+for (const file of await walk(path.join(root, "src", "agents"))) {
+  const source = await fs.readFile(file, "utf8");
+  for (const term of ["takeCredential", "refreshCredential", "credential-refresh", "createCredentialedRuntime"]) {
+    if (source.includes(term)) {
+      throw new Error(`Retired worker credential channel remains in ${path.relative(root, file)}`);
+    }
   }
+}
+if (!agentWorkerSource.includes("inference: SdkWorkerInference;")
+  || !agentWorkerSource.includes("protocol: AgentWorkerProtocol;")) {
+  throw new Error("SDK execution must require private inference and tool authority");
 }
 
 const runSchemaSource = await fs.readFile(
@@ -237,13 +286,10 @@ const worklistContractSource = await fs.readFile(
 );
 if (
   !runSchemaSource.includes(
-    "WORKFLOW_RUN_DATABASE_FORMAT_VERSION = 12 as const",
+    "WORKFLOW_RUN_DATABASE_FORMAT_VERSION = 19 as const",
   )
-  || !runSchemaSource.includes(
-    "WORKFLOW_PROPOSAL_DATABASE_FORMAT_VERSION = 7 as const",
-  )
-  || !runSchemaSource.includes("CHECK (format_version = 12)")
-  || !runSchemaSource.includes("CHECK (format_version = 7)")
+  || runSchemaSource.includes("proposal_database_metadata")
+  || !runSchemaSource.includes("CHECK (format_version = ${WORKFLOW_RUN_DATABASE_FORMAT_VERSION})")
   || !runSchemaSource.includes("CREATE TABLE worklist_groups (")
   || !runSchemaSource.includes("CREATE TABLE worklist_items (")
   || !runSchemaSource.includes("worklist_items_worklist_status")
@@ -301,6 +347,15 @@ for (const file of await walk(path.join(root, "src"))) {
       `Standalone runtime source may not execute Pi as Node: ${path.relative(root, file)}`,
     );
   }
+  // The sealed-bundle define exists only for the vendored Pi extension loader.
+  // Runtime code must behave the same in source and in the sealed bundle.
+  if (body.toString("utf8").includes("PI_WORKFLOW_SEALED")) {
+    throw new Error(`Runtime source branches on the sealed bundle: ${path.relative(root, file)}`);
+  }
+  if (body.toString("utf8").includes("registerHooks")
+    || body.toString("utf8").includes("--experimental-transform-types")) {
+    throw new Error(`Runtime entry still contains source-resolution hooks: ${path.relative(root, file)}`);
+  }
 }
 
 for (const relative of retiredSourceRoots) {
@@ -344,15 +399,10 @@ for (const file of maintainedFiles) {
 
 for (const relative of [
   "dist/native/btrfs-helper.json",
-  "dist/native/proposal-inventory.json",
-  "dist/native/proposal-projection.json",
+  "dist/native/privileged-physical-api.json",
   "dist/native/workflow-btrfs-helper",
+  "dist/native/workflow-btrfs-helper-client",
   "dist/native/workflow-btrfs-quota-client",
-  "dist/native/workflow-idmap-mount",
-  "dist/native/workflow-proposal-collector",
-  "dist/native/workflow-proposal-inventory-runner",
-  "dist/native/workflow-proposal-publisher",
-  "dist/native/workflow-proposal-publisher-runner",
 ]) {
   const target = path.join(root, relative);
   const status = await fs.lstat(target).catch(error => {
@@ -360,11 +410,105 @@ for (const relative of [
     throw error;
   });
   if (!status?.isFile()) {
-    throw new Error(`Required proposal-native build output is absent: ${relative}`);
+    throw new Error(`Required native build output is absent: ${relative}`);
   }
 }
 
+await assertNoUnreachableModules(release.bundledRuntime.entrypoints);
+
 console.log("Workflow source audit passed");
+
+/**
+ * Every src module must be reachable from a live root, so abandoned
+ * lifecycles cannot stay compiled, bundled and sealed. Roots are the extension,
+ * the builtins and entry files named by the native launchers. Edges are
+ * imports, plus entry files that live code names by path because it launches
+ * them as separate processes. The release inventory lists files to verify, not
+ * to launch, so its names are not edges.
+ */
+async function assertNoUnreachableModules(bundledEntrypoints) {
+  const sourceRoot = path.join(root, "src");
+  const inventory = path.join(sourceRoot, "runtime", "release-manifest.ts");
+  const modules = (await walk(sourceRoot))
+    .filter(file => /\.(?:ts|js)$/u.test(file) && !file.endsWith(".d.ts"));
+  const known = new Set(modules);
+  const byName = new Map();
+  for (const file of modules) {
+    const name = path.basename(file).replace(/\.ts$/u, ".js");
+    byName.set(name, [...byName.get(name) ?? [], file]);
+  }
+  const launched = text => [...text.matchAll(/["'`/]([a-z0-9-]+-(?:entry|worker))\.js["'`]/gu)]
+    .map(match => `${match[1]}.js`);
+  const edges = new Map();
+  for (const file of modules) {
+    const text = await fs.readFile(file, "utf8");
+    const targets = [];
+    for (const { fileName } of ts.preProcessFile(text, true, true).importedFiles) {
+      if (!fileName.startsWith(".")) continue;
+      const base = path.resolve(path.dirname(file), fileName);
+      const target = [base.replace(/\.js$/u, ".ts"), base].find(candidate => known.has(candidate));
+      if (target) targets.push(target);
+    }
+    if (file !== inventory) {
+      for (const name of launched(text)) {
+        targets.push(...(byName.get(name) ?? []).filter(target => target !== file));
+      }
+    }
+    edges.set(file, targets);
+  }
+  const reached = new Set();
+  const pending = [
+    path.join(sourceRoot, "extension.ts"),
+    // index.ts loads the history renderers before the runtime.
+    path.join(sourceRoot, "ui/history-renderers.ts"),
+    ...modules.filter(file => file.endsWith(".flow.ts")),
+  ];
+  for (const file of (await walk(path.join(root, "native"))).filter(name => name.endsWith(".c"))) {
+    for (const name of launched(await fs.readFile(file, "utf8"))) pending.push(...byName.get(name) ?? []);
+  }
+  while (pending.length) {
+    const file = pending.pop();
+    if (reached.has(file)) continue;
+    reached.add(file);
+    pending.push(...edges.get(file) ?? []);
+  }
+  const unreachable = modules.filter(file => !reached.has(file));
+  if (unreachable.length) {
+    throw new Error(`Unreachable source modules: ${
+      unreachable.map(file => path.relative(root, file)).join(", ")
+    }`);
+  }
+  for (const entry of bundledEntrypoints) {
+    if (entry === "src/agents/image-resize-worker.js") continue; // Pi SDK asset
+    const source = [entry.replace(/\.js$/u, ".ts"), entry]
+      .map(relative => path.join(root, relative))
+      .find(candidate => known.has(candidate));
+    if (!source || !reached.has(source)) {
+      throw new Error(`Bundled entry point has no live launcher: ${entry}`);
+    }
+  }
+}
+
+/** The private runtime stays readable: no function body, closures included,
+ * spans more than `limit` lines. */
+async function assertShortPrivateFunctions(limit) {
+  const directory = path.join(root, "src", "runtime");
+  const long = [];
+  for (const name of (await fs.readdir(directory)).filter(name => /^private-.*\.ts$/u.test(name)).sort()) {
+    const file = path.join(directory, name);
+    const source = ts.createSourceFile(file, await fs.readFile(file, "utf8"), ts.ScriptTarget.Latest, true);
+    const visit = node => {
+      if (ts.isFunctionLike(node) && node.body) {
+        const first = source.getLineAndCharacterOfPosition(node.getStart(source)).line;
+        const last = source.getLineAndCharacterOfPosition(node.end).line;
+        if (last - first + 1 > limit) long.push(`src/runtime/${name}:${first + 1} (${last - first + 1} lines)`);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+  }
+  if (long.length) throw new Error(`Private runtime functions exceed ${limit} lines:\n  ${long.join("\n  ")}`);
+}
 
 async function assertPackageScripts(manifest) {
   const scripts = manifest?.scripts;

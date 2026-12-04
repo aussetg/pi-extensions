@@ -1,9 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { AgentExecutorDescriptor, AgentThinkingLevel } from "../agents/executor.js";
-import type {
-  AgentResourceCapsuleModel,
-} from "../agents/resource-capsule.js";
 import type { HostCommandExecutorDescriptor } from "../commands/executor.js";
 import type { MeasurementEnvironmentDescriptor } from "../measurements/environment.js";
 import { projectRoot } from "../persistence/paths.js";
@@ -29,9 +26,7 @@ export interface ValidateWorkflowScheduleAuthorityOptions {
   registry: WorkflowRegistry;
   registryRefreshOptions?: Omit<WorkflowRegistryRefreshOptions, "includeProject">;
   availableModels: readonly string[];
-  availableModelSnapshots: Readonly<
-    Record<string, AgentResourceCapsuleModel>
-  >;
+  availableModelSnapshots: Readonly<Record<string, unknown>>;
   agentDir: string;
   agentExecutor: AgentExecutorDescriptor;
   commandExecutor: HostCommandExecutorDescriptor;
@@ -186,10 +181,6 @@ function pinnedRouteChoices(
   const routes: Array<{ model: string; thinking: AgentThinkingLevel }> = [];
   for (const binding of Object.values(template.staticResources.agents)) {
     addRoute(routes, binding.authority.route);
-  }
-  for (const binding of Object.values(template.staticResources.verifications)) {
-    const reviewer = record(binding.authority.reviewer);
-    if (reviewer) addRoute(routes, reviewer.route);
   }
   if (!routes.length) return Object.freeze([{ thinking: "off" }]);
   const unique = new Map<string, PinnedRouteChoice>();

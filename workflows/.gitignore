@@ -1,5 +1,8 @@
 node_modules/
-dist/
+dist
 .dist-*/
 coverage/
 *.tsbuildinfo
+/.build.flock
+/.build-inputs-*/
+/.workflow-builds/

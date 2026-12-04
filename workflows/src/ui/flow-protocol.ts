@@ -6,7 +6,7 @@ import type { WorkflowRunProjection } from "../projection/types.js";
 export const FLOW_PROTOCOL_MAX_BYTES = 256 * 1024;
 
 export interface FlowChallengeProjection {
-  kind: "ask-response" | "run-deletion";
+  kind: "ask-response";
   runId: string;
   shortRunId: string;
   revision: number;
@@ -30,6 +30,8 @@ export interface FlowToolResultDetails {
   runId?: string;
   projection?: WorkflowRunProjection;
   resultPreview?: string;
+  /** The authored result of a completed awaited run. */
+  result?: JsonValue;
   handoff?: boolean;
   challenge?: FlowChallengeProjection;
   error?: { name: string; message: string };

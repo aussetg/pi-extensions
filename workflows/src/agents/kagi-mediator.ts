@@ -6,6 +6,8 @@ const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 
 export interface KagiWebMediatorOptions {
   apiKey?: string;
+  /** Trusted host configuration only; localhost is for isolated lab fixtures. */
+  baseUrl?: string;
   fetch?: typeof globalThis.fetch;
   timeoutMs?: number;
 }
@@ -15,6 +17,7 @@ export class KagiWebMediator implements AgentWebMediator {
   private readonly apiKey: string;
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly timeoutMs: number;
+  private readonly baseUrl: string;
 
   constructor(options: KagiWebMediatorOptions = {}) {
     this.apiKey = options.apiKey ?? process.env.PI_WORKFLOW_KAGI_API_KEY ?? process.env.KAGI_API_KEY ?? "";
@@ -22,6 +25,12 @@ export class KagiWebMediator implements AgentWebMediator {
       throw new Error("Kagi mediated research requires a valid KAGI_API_KEY");
     }
     this.fetchImpl = options.fetch ?? globalThis.fetch;
+    this.baseUrl = options.baseUrl ?? KAGI_API_ROOT;
+    const url = new URL(this.baseUrl);
+    if (url.username || url.password || url.search || url.hash
+      || (this.baseUrl !== KAGI_API_ROOT && !(url.protocol === "http:"
+        && ["127.0.0.1", "[::1]", "localhost"].includes(url.hostname)
+        && url.pathname === "/api/v1"))) throw new Error("Unsafe Kagi endpoint");
     this.timeoutMs = options.timeoutMs ?? 15_000;
     if (!Number.isSafeInteger(this.timeoutMs) || this.timeoutMs < 1_000 || this.timeoutMs > 60_000) {
       throw new TypeError("Kagi mediator timeout is invalid");
@@ -58,7 +67,7 @@ export class KagiWebMediator implements AgentWebMediator {
 
   private async request(endpoint: "/search", body: unknown, signal: AbortSignal): Promise<unknown> {
     const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]);
-    const response = await this.fetchImpl(`${KAGI_API_ROOT}${endpoint}`, {
+    const response = await this.fetchImpl(`${this.baseUrl}${endpoint}`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${this.apiKey}`,
@@ -67,14 +76,35 @@ export class KagiWebMediator implements AgentWebMediator {
       },
       body: JSON.stringify(body),
       signal: requestSignal,
+      redirect: "error",
     });
-    const bytes = Buffer.from(await response.arrayBuffer());
-    if (bytes.length > MAX_RESPONSE_BYTES) throw new Error("Kagi API response exceeded its bound");
+    const reader = response.body?.getReader();
+    if (!reader) throw new Error("Kagi API returned no body");
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    const cancel = () => { void reader.cancel().catch(() => {}); };
+    requestSignal.addEventListener("abort", cancel, { once: true });
+    try {
+      for (;;) {
+        requestSignal.throwIfAborted();
+        const part = await reader.read();
+        requestSignal.throwIfAborted();
+        if (part.done) break;
+        size += part.value.byteLength;
+        if (size > MAX_RESPONSE_BYTES) throw new Error("Kagi API response exceeded its bound");
+        chunks.push(part.value);
+      }
+    } catch (error) { await reader.cancel().catch(() => {}); throw error; }
+    finally {
+      requestSignal.removeEventListener("abort", cancel);
+      reader.releaseLock();
+    }
+    const bytes = Buffer.concat(chunks);
     let value: unknown;
     try { value = JSON.parse(bytes.toString("utf8")); }
     catch { throw new Error(`Kagi API returned non-JSON status ${response.status}`); }
     if (!response.ok) {
-      throw new Error(`Kagi API returned ${response.status}: ${bounded(errorMessage(value), 2_000)}`);
+      throw new Error(`Kagi API returned status ${response.status}`);
     }
     return value;
   }
@@ -92,11 +122,4 @@ function array(value: unknown, label: string): unknown[] {
 
 function bounded(value: string, scalars: number): string {
   return Array.from(value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "�")).slice(0, scalars).join("");
-}
-
-function errorMessage(value: unknown): string {
-  if (!value || typeof value !== "object") return String(value);
-  const recordValue = value as Record<string, unknown>;
-  const errors = recordValue.errors ?? recordValue.error;
-  return typeof errors === "string" ? errors : JSON.stringify(errors ?? value);
 }

@@ -158,7 +158,6 @@ describe("workflow console lazy run details", () => {
       workflows: { pause } as unknown as WorkflowNamedClient,
       context: { ui: { notify } } as unknown as ExtensionContext,
       readSnapshot,
-      readRunDetail: vi.fn(),
     });
 
     const outcome = await dispatcher.dispatch({
@@ -173,6 +172,26 @@ describe("workflow console lazy run details", () => {
       expect.stringContaining("Pause committed"),
       "info",
     );
+  });
+
+  it("releases the hidden console only after stop confirmation, before the backend finishes", async () => {
+    const run = { ...runSummary("1", 1), status: "running" as const, privateExecution: true as const };
+    let confirm!: (value: boolean) => void, complete!: (value: WorkflowRunSummary) => void;
+    const pending = vi.fn(), stop = vi.fn(() => new Promise<WorkflowRunSummary>(resolve => { complete = resolve; }));
+    const dispatcher = new WorkflowConsoleActionDispatcher({
+      workflows: { stop } as unknown as WorkflowNamedClient,
+      context: { ui: { confirm: () => new Promise<boolean>(resolve => { confirm = resolve; }), notify: vi.fn() } } as unknown as ExtensionContext,
+      readSnapshot: async () => consoleSnapshot([run]),
+      onActionPending: pending,
+    });
+    const action = dispatcher.dispatch({ kind: "stop", runId: run.runId });
+    await vi.waitFor(() => expect(confirm).toBeTypeOf("function"));
+    expect(pending).not.toHaveBeenCalled();
+    confirm(true);
+    await vi.waitFor(() => expect(stop).toHaveBeenCalledOnce());
+    expect(pending).toHaveBeenCalledOnce();
+    complete(namedSummary(run, "stopped"));
+    expect(await action).toMatchObject({ status: "committed" });
   });
 
   it("reuses unchanged summaries and invalidates them on a SQLite data version change", async () => {
@@ -328,6 +347,11 @@ function completedRun(projectRoot: string): WorkflowRunRecord {
       cpuWeight: 1,
       outputBytes: 1,
       commandTimeoutMs: 1,
+      runWallClockMs: 1,
+      agentWallClockMs: 1,
+      inferenceRequestsPerAgent: 1,
+      inferenceCostStopCents: 1,
+      inferenceTimeoutMs: 1,
     },
     status: "completed",
     rootScopeId: "scope_root",

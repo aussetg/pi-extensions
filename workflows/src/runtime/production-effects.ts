@@ -18,7 +18,6 @@ import type { CommandProfileSnapshot } from "../commands/profiles.js";
 import { DEFINITION_LIMITS } from "../definition/limits.js";
 import type { JsonObject, JsonValue } from "../types.js";
 import { stableHash } from "../utils/hashes.js";
-import { stableJson } from "../utils/stable-json.js";
 import type { WorkflowRunDatabase } from "../persistence/run-database.js";
 import type {
   WorkflowOperationRecord,
@@ -27,16 +26,15 @@ import {
   WorkflowAgentEffectExecutionError,
   type WorkflowAgentEffectExecutor,
   type WorkflowAgentExecutionRequest,
+  type WorkflowAgentExecutionResult,
   type WorkflowAskExecutor,
   type WorkflowCommandEffectExecutor,
   type WorkflowStaticEffectBinding,
 } from "./effect-adapters.js";
 import { WorkflowHumanSuspension } from "./semantic-engine.js";
 import type { AgentFinishRecord } from "./durable-types.js";
-import {
-  finalizeAgentEvidence,
-  materializeAgentEvidence,
-} from "../evidence/agent-evidence.js";
+import { materializeAgentEvidence, type PrivateJoinedWorkspaceEvidence } from "../evidence/agent-evidence.js";
+import { WorkflowAgentFinalizationSuspension } from "./agent-finalization-wait.js";
 import {
   AGENT_RESOURCE_CAPSULE_MANIFEST,
   AGENT_RESOURCE_CAPSULE_MOUNT,
@@ -44,15 +42,22 @@ import {
   assertAgentResourceCapsuleBinding,
   verifyAgentResourceCapsule,
 } from "../agents/resource-capsule.js";
+import { READ } from "./held.js";
 
 export interface WorkflowProductionAgentExecutorOptions {
+  /** Private workers mount the bounded admitted collection, not one role. */
+  capsuleCollection?: boolean;
+  /** Independent SDK storage and owner-fenced completion. Omitted by the
+   * legacy one-epoch process, which must still suspend for an outer fence. */
+  scopedExecution?: {
+    stateRoot: string;
+    notesRoot: string;
+    joinedWorkspaces: readonly PrivateJoinedWorkspaceEvidence[];
+    finalize(request: WorkflowAgentExecutionRequest): Promise<WorkflowAgentExecutionResult>;
+  };
   resolveWorkspace: (
     request: WorkflowAgentExecutionRequest,
   ) => AgentWorkspaceHandle | Promise<AgentWorkspaceHandle>;
-  afterFinish: (
-    request: WorkflowAgentExecutionRequest,
-    finish: AgentFinishRecord,
-  ) => JsonObject | Promise<JsonObject>;
   resolveEvidenceWorkspace?: (
     request: WorkflowAgentExecutionRequest,
     operation: WorkflowOperationRecord,
@@ -66,20 +71,29 @@ export interface WorkflowProductionAgentExecutorOptions {
   ) => Promise<{ root: string }>;
 }
 
-/** Production bridge from reviewed agent descriptors to the supervised SDK worker. */
+/** Connect reviewed agent descriptors to the private worker owner and evidence. */
 export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecutor {
   constructor(
     private readonly executor: AgentExecutor,
     private readonly protocol: AgentProtocolServer,
-    private readonly eventSink: AgentEventSink = { emit: async () => undefined },
+    private readonly eventSink: AgentEventSink = protocol.eventSink,
     private readonly options: WorkflowProductionAgentExecutorOptions,
   ) {}
 
-  async execute(request: WorkflowAgentExecutionRequest) {
+  async execute(request: WorkflowAgentExecutionRequest): Promise<WorkflowAgentExecutionResult> {
+    request.signal.throwIfAborted();
     const authority = agentAuthority(request.binding);
     const executionId = request.attempt.executionId;
     if (!executionId) throw new Error("Workflow agent attempt lacks an execution id");
+    const completion = this.protocol.database.readAgentCompletion(request.operation.operationId);
+    if (completion) {
+      if (completion.attemptId !== request.attempt.attemptId || completion.executionId !== executionId) {
+        throw new Error("Agent completion belongs to another execution");
+      }
+      throw new WorkflowAgentFinalizationSuspension(request.operation.operationId);
+    }
     const persistedFinish = await this.protocol.finish(executionId);
+    if (persistedFinish) throw new Error("Unfinalized SDK finish requires reconciliation, not agent restart");
     let observed: AgentExecutionResult | undefined;
     let protocolHandle: AgentProtocolHandle | undefined;
     try {
@@ -97,6 +111,8 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
         operation: request.operation,
         executionId,
         instruction: prompt,
+        notesDirectory: path.join(this.options.scopedExecution?.notesRoot ?? "/evidence", "current/notes"),
+        ...(this.options.scopedExecution ? { privateJoinedWorkspaces: this.options.scopedExecution.joinedWorkspaces } : {}),
         authority: {
           staticBindingHash: request.binding.hash,
           descriptor: {
@@ -143,7 +159,7 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
             }
           : {}),
       });
-      let finish = persistedFinish;
+      let finish: AgentFinishRecord | undefined;
       let workspace: AgentWorkspaceHandle | undefined;
       if (!finish) {
         workspace = await this.options.resolveWorkspace(request);
@@ -176,11 +192,9 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
         const capsuleId = agentResourceCapsuleId(
           capsuleBinding.capsuleHash,
         );
-        const capsuleRoot = path.join(
-          this.protocol.runDir,
-          "resources",
-          capsuleId,
-        );
+        const capsuleRoot = this.options.capsuleCollection
+          ? `${AGENT_RESOURCE_CAPSULE_MOUNT}/${capsuleId}` as const
+          : AGENT_RESOURCE_CAPSULE_MOUNT;
         const capsuleManifest = await verifyAgentResourceCapsule(
           capsuleRoot,
           capsuleBinding.capsuleHash,
@@ -194,7 +208,7 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
           throw new Error("Agent resource capsule model differs from its route");
         }
         const sessionPath = path.join(
-          this.protocol.runDir,
+          this.options.scopedExecution?.stateRoot ?? "/state",
           "sessions",
           executionId,
           "session.jsonl",
@@ -210,6 +224,7 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
             if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
             throw error;
           });
+        if (resume && this.options.scopedExecution) throw new Error("Private scoped SDK cannot resume an existing session");
         const commonRequest = {
           runId: request.run.runId,
           operationId: request.operation.operationId,
@@ -228,11 +243,11 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
             capsuleId,
             capsuleHash: capsuleManifest.capsuleHash,
             hostRoot: capsuleRoot,
-            root: AGENT_RESOURCE_CAPSULE_MOUNT,
+            root: capsuleRoot,
             manifestPath:
-              `${AGENT_RESOURCE_CAPSULE_MOUNT}/${AGENT_RESOURCE_CAPSULE_MANIFEST}`,
+              `${capsuleRoot}/${AGENT_RESOURCE_CAPSULE_MANIFEST}`,
             entrypoints: capsuleManifest.extensions.map(extension =>
-              `${AGENT_RESOURCE_CAPSULE_MOUNT}/${extension.entrypoint}`),
+              `${capsuleRoot}/${extension.entrypoint}`),
             model: capsuleManifest.models[0]!,
           },
           protocol: protocolHandle!,
@@ -261,11 +276,17 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
                 resume: false,
               },
             };
+        request.signal.throwIfAborted();
         const handle = await this.executor.start(executionRequest, this.eventSink);
-        try {
-          observed = await handle.wait();
-        } finally {
-          await handle.dispose?.().catch(() => undefined);
+        let executionError: unknown;
+        try { observed = await handle.wait(); }
+        catch (error) { executionError = error; throw error; }
+        finally {
+          try { await handle.dispose?.(); }
+          catch (error) {
+            if (executionError !== undefined) throw new AggregateError([executionError, error], "Agent execution and disposal failed");
+            throw error;
+          }
         }
         if (observed.outcome !== "finished") {
           throw new WorkflowAgentEffectExecutionError(
@@ -290,130 +311,60 @@ export class WorkflowProductionAgentExecutor implements WorkflowAgentEffectExecu
       ) {
         throw new Error("Workflow agent completed without its finish_work receipt");
       }
-      await this.executor.assertQuiescent({
-        runId: request.run.runId,
-        executionId,
-        signal: request.signal,
-      });
-      const checkpoint = await this.options.afterFinish(request, finish);
-      if (!checkpoint || typeof checkpoint.checkpointId !== "string") {
-        throw new Error("Successful workflow agent lacks its physical checkpoint");
+      if (!observed || observed.outcome !== "finished" || !observed.transcriptComplete) {
+        throw new Error("SDK completion lacks a complete observed transcript; retain for reconciliation");
       }
-      const physicalCheckpoint = this.protocol.database
-        .readPhysicalWorkspaceCheckpoint(checkpoint.checkpointId);
-      if (
-        !physicalCheckpoint
-        || physicalCheckpoint.ownerOperationId
-          !== request.operation.operationId
-        || physicalCheckpoint.checkpointHash !== checkpoint.checkpointHash
-      ) {
-        throw new Error(
-          "Successful workflow agent changed its physical checkpoint",
-        );
-      }
-      const published = await this.protocol.published(executionId);
-      const outputArtifact = await this.protocol.artifacts.putJson({
-        kind: "agent-output",
-        value: structuredClone(finish.value),
-      });
-      const telemetryUsage = this.protocol.database
-        .readAgentTelemetry(request.attempt.attemptId)?.progress.usage;
-      const persistedObservation = await readPersistedAgentObservation(
-        this.protocol.runDir,
-        executionId,
-        finish,
+      request.signal.throwIfAborted();
+      // Snapshot the actual SDK session into durable evidence while still
+      // unprivileged. This is semantic evidence, not a writer fence. Root must
+      // drain the whole issued group before any physical checkpoint.
+      const session = await fs.promises.open(
+        path.join(this.options.scopedExecution?.stateRoot ?? "/state", "sessions", executionId, "session.jsonl"), READ,
       );
-      const usage = observed?.usage
-        ?? telemetryUsage
-        ?? persistedObservation?.usage
-        ?? {
-          inputTokens: 0,
-          outputTokens: 0,
-          cacheReadTokens: 0,
-          cacheWriteTokens: 0,
-          providerRequests: 0,
-          cost: 0,
-          elapsedMs: 0,
-          complete: false,
-        };
-      const resources = observed?.resources
-        ?? persistedObservation?.resources;
-      const boundary = await finalizeAgentEvidence({
-        evidence,
-        runDir: this.protocol.runDir,
-        database: this.protocol.database,
-        operation: request.operation,
-        attempt: request.attempt,
-        finish,
-        checkpoint: physicalCheckpoint,
-        usage: structuredClone(usage) as unknown as JsonObject,
-        ...(resources
-          ? {
-              resources: structuredClone(
-                resources,
-              ) as unknown as JsonObject,
-            }
-          : {}),
-        transcriptComplete: observed?.transcriptComplete
-          ?? persistedObservation?.transcriptComplete
-          ?? false,
-        artifacts: [
-          {
-            role: "output",
-            ordinal: 0,
-            artifact: outputArtifact.record,
-            bodyPath: outputArtifact.bodyPath,
-          },
-          ...await Promise.all(published.map(async (artifact, ordinal) => {
-            const stored = await this.protocol.artifacts.read(artifact);
-            const name = artifact.metadata.name;
-            return {
-              role: "evidence" as const,
-              ordinal,
-              ...(typeof name === "string" ? { name } : {}),
-              artifact: stored.record,
-              bodyPath: stored.bodyPath,
-            };
-          })),
-        ],
+      let bytes: Buffer;
+      let sessionFailure: unknown;
+      try {
+        const before = await session.stat();
+        if (!before.isFile() || before.nlink !== 1 || before.size === 0
+          || before.size > Math.min(request.run.safety.outputBytes, 64 * 1024 * 1024)) {
+          throw new Error("SDK completion session is unsafe or exceeds its bound");
+        }
+        const buffer = Buffer.alloc(before.size + 1);
+        let used = 0;
+        while (used < buffer.length) {
+          const chunk = await session.read(buffer, used, buffer.length - used, used);
+          if (chunk.bytesRead === 0) break;
+          used += chunk.bytesRead;
+        }
+        bytes = buffer.subarray(0, used);
+        const after = await session.stat();
+        if (bytes.length !== before.size || before.size !== after.size
+          || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) {
+          throw new Error("SDK completion session changed during preservation");
+        }
+      } catch (error) { sessionFailure = error; throw error; }
+      finally {
+        try { await session.close(); }
+        catch (error) {
+          if (sessionFailure !== undefined) throw new AggregateError([sessionFailure, error], "SDK session preservation and close failed");
+          throw error;
+        }
+      }
+      const stored = await this.protocol.artifacts.putBytes({ kind: "agent-session", bytes });
+      request.signal.throwIfAborted();
+      this.protocol.database.recordAgentCompletion({
+        runId: request.run.runId, operationId: request.operation.operationId,
+        attemptId: request.attempt.attemptId, executionId, finish,
+        sessionArtifactDigest: stored.record.digest, inputIndexHash: evidence.inputIndexHash,
+        usage: structuredClone(observed.usage) as unknown as JsonObject,
+        ...(observed.resources ? { resources: structuredClone(observed.resources) as unknown as JsonObject } : {}),
+        transcriptComplete: observed.transcriptComplete, recordedAt: new Date().toISOString(),
+        ...(this.options.scopedExecution ? { finalization: "scope-local" as const } : {}),
       });
-      this.protocol.database.recordAgentHandoff({
-        operationId: request.operation.operationId,
-        attemptId: request.attempt.attemptId,
-        executionId,
-        toolCallId: finish.toolCallId,
-        instructionHash: stableHash({
-          format: "pi-workflow-agent-instruction",
-          instruction: prompt,
-        }),
-        outputSchemaHash: finish.outputSchemaHash,
-        finishSchemaHash: finish.schemaHash,
-        evidenceBoundaryHash: boundary.hash,
-        checkpointId: checkpoint.checkpointId,
-        output: structuredClone(finish.value) as JsonObject,
-        handoff: finish.handoff,
-        committedAt: finish.committedAt,
-      });
-      return {
-        finish: {
-          receiptId: `${executionId}-${finish.toolCallId}`,
-          outputSchemaHash: finish.outputSchemaHash,
-          output: finish.value as JsonObject,
-          handoff: finish.handoff,
-        },
-        published,
-        usage: structuredClone(usage) as unknown as JsonObject,
-        ...(resources
-          ? { resources: structuredClone(resources) as unknown as JsonObject }
-          : {}),
-        checkpoint,
-      };
+      if (this.options.scopedExecution) return await this.options.scopedExecution.finalize(request);
+      throw new WorkflowAgentFinalizationSuspension(request.operation.operationId);
     } finally {
       if (protocolHandle) this.protocol.revoke(executionId);
-      await removeWorkflowAgentTransientStaging({
-        runDir: this.protocol.runDir,
-        executionId,
-      }).catch(() => undefined);
     }
   }
 }
@@ -548,78 +499,6 @@ function agentAuthority(binding: WorkflowStaticEffectBinding): {
   return { profile, route, tools, capsule };
 }
 
-async function readPersistedAgentObservation(
-  runDir: string,
-  executionId: string,
-  finish: AgentFinishRecord,
-): Promise<{
-  transcriptComplete: boolean;
-  usage: JsonObject;
-  resources?: JsonObject;
-} | undefined> {
-  const target = path.join(
-    path.resolve(runDir),
-    "sessions",
-    executionId,
-    "worker-result.json",
-  );
-  let source: string;
-  try {
-    const status = await fs.promises.lstat(target);
-    if (
-      !status.isFile()
-      || status.isSymbolicLink()
-      || status.size < 2
-      || status.size > 2 * 1024 * 1024
-    ) {
-      throw new Error("Persisted agent observation is unsafe");
-    }
-    source = await fs.promises.readFile(target, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return undefined;
-    }
-    throw error;
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(source);
-  } catch {
-    throw new Error("Persisted agent observation is invalid JSON");
-  }
-  const value = record(parsed, "persisted agent observation");
-  const persistedFinish = record(
-    value.finish,
-    "persisted agent finish",
-  );
-  if (
-    source !== `${stableJson(parsed)}\n`
-    || value.outcome !== "finished"
-    || stableJson(persistedFinish) !== stableJson(finish)
-    || typeof value.transcriptComplete !== "boolean"
-    || !value.usage
-    || typeof value.usage !== "object"
-    || Array.isArray(value.usage)
-    || value.resources !== undefined
-      && (
-        !value.resources
-        || typeof value.resources !== "object"
-        || Array.isArray(value.resources)
-      )
-  ) {
-    throw new Error("Persisted agent observation changed identity");
-  }
-  return {
-    transcriptComplete: value.transcriptComplete,
-    usage: structuredClone(value.usage) as JsonObject,
-    ...(value.resources
-      ? {
-          resources: structuredClone(value.resources) as JsonObject,
-        }
-      : {}),
-  };
-}
-
 function commandValue(
   mode: "summary" | "text" | "json",
   result: HostCommandResult,
@@ -660,20 +539,4 @@ function timestamp(now: () => Date): string {
     throw new TypeError("Workflow effect clock is invalid");
   }
   return value.toISOString();
-}
-
-async function removeWorkflowAgentTransientStaging(options: {
-  runDir: string;
-  executionId: string;
-}): Promise<void> {
-  const runDir = path.resolve(options.runDir);
-  const sessionRoot = path.join(runDir, "sessions", options.executionId);
-  const transient = [
-    path.join(runDir, "outputs", options.executionId),
-    path.join(sessionRoot, "worker-config.json"),
-    path.join(sessionRoot, "worker-result.json"),
-    path.join(sessionRoot, "home"),
-  ];
-  await Promise.all(transient.map(target =>
-    fs.promises.rm(target, { recursive: true, force: true })));
 }

@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { WorkflowAgentFinalizationSuspension } from "./agent-finalization-wait.js";
 import { canonicalJsonObject, canonicalJsonValue, deepFreezeJson } from "../definition/canonical-json.js";
 import { DEFINITION_LIMITS } from "../definition/limits.js";
 import type {
@@ -27,7 +28,6 @@ import {
   workflowOperationIdentity,
   workflowStructuralJoinKey,
 } from "./causal-identity.js";
-import type { WorkflowCausalReplay } from "./causal-replay.js";
 import { SemanticConcurrencyLimiter } from "./semantic-engine-concurrency.js";
 
 const MAX_REVISION_RETRIES = 16;
@@ -47,6 +47,7 @@ export type WorkflowSemanticEngineFaultPoint =
   | "after-lane-scope-failure"
   | "after-lane-scope-cancelled"
   | "after-structural-join"
+  | "after-completion-intent"
   | "after-root-scope-complete"
   | "after-root-scope-failure";
 
@@ -132,7 +133,6 @@ export type WorkflowSemanticRunOutcome<T extends JsonValue = JsonValue> =
   | { status: "stopped"; failure: JsonObject };
 
 export interface WorkflowSemanticEngineOptions {
-  replay?: WorkflowCausalReplay;
   signal?: AbortSignal;
   operationAdmissionLimit?: number;
   now?: () => Date;
@@ -167,11 +167,6 @@ export interface WorkflowSemanticEngineOptions {
       signal: AbortSignal;
     }): Promise<void>;
   };
-  beforeComplete?: (input: {
-    result: JsonValue;
-    terminalKey: string;
-    signal: AbortSignal;
-  }) => Promise<void>;
   faultInjector?: (
     point: WorkflowSemanticEngineFaultPoint,
     operation?: WorkflowOperationRecord,
@@ -284,6 +279,7 @@ export class WorkflowSemanticEngine {
     adapters: readonly WorkflowSemanticEffectAdapter[],
     readonly options: WorkflowSemanticEngineOptions = {},
   ) {
+    if (process.geteuid?.() === 0) throw new Error("Workflow semantics must run unprivileged");
     this.now = options.now ?? (() => new Date());
     this.operationAdmissionLimit = boundedOperationAdmissionLimit(
       options.operationAdmissionLimit ?? DEFINITION_LIMITS.semanticOperations,
@@ -313,6 +309,10 @@ export class WorkflowSemanticEngine {
     this.running = true;
     this.used = true;
     try {
+      const saved = this.database.readCompletionIntent();
+      if (saved && this.database.readRun().status === "completed") {
+        return { status: "completed", result: structuredClone(saved.result) as T, terminalKey: saved.terminalKey };
+      }
       await this.startRun();
       const root = this.database.readScope(this.database.readRun().rootScopeId);
       if (!root) throw new Error("Workflow root scope is missing");
@@ -325,21 +325,35 @@ export class WorkflowSemanticEngine {
       };
       this.controlContexts.add(scope);
       try {
-        const raw = await this.storage.run(scope, async () => await body(this.flowApi()));
+        const raw = saved ? saved.result : await this.storage.run(scope, async () => await body(this.flowApi()));
         if (this.fatalFault !== undefined) throw this.fatalFault;
         if (this.controller.signal.aborted) throw this.controller.signal.reason;
         const result = canonical(raw) as T;
-        const terminalKey = scope.previousCallKey;
-        await this.options.beforeComplete?.({
-          result,
-          terminalKey,
-          signal: this.controller.signal,
-        });
+        const terminalKey = saved?.terminalKey ?? scope.previousCallKey;
+        this.database.recordCompletionIntent({ result, terminalKey, at: this.timestamp() });
+        await this.fault("after-completion-intent");
+        this.controller.signal.throwIfAborted();
+        // A concurrent control request can still pause or stop the run here.
+        const current = this.database.readRun();
+        if (current.status === "paused" || current.status === "stopped") {
+          return { status: current.status, failure: current.reason ?? failureReason(
+            "control", current.status, `Workflow ${current.status} during final completion`, current.status === "paused",
+          ) };
+        }
         await this.completeRootScope(scope, terminalKey);
         await this.transitionRun("completed", undefined, terminalKey, result);
         return { status: "completed", result: structuredClone(result), terminalKey };
       } catch (error) {
         if (this.fatalFault !== undefined) throw this.fatalFault;
+        if (error instanceof WorkflowAgentFinalizationSuspension) {
+          const completion = this.database.readAgentCompletion(error.operationId);
+          const current = this.database.readRun();
+          if (!completion || current.status !== "waiting"
+            || current.reason?.code !== "agent-awaiting-finalization") {
+            throw new WorkflowSemanticDriftError("Agent suspension lacks durable completion");
+          }
+          return { status: "waiting", failure: structuredClone(error.failure) };
+        }
         if (error instanceof WorkflowHumanSuspension) {
           const current = this.database.readRun();
           if (current.status !== "waiting") {
@@ -347,7 +361,7 @@ export class WorkflowSemanticEngine {
           }
           return { status: "waiting", failure: structuredClone(error.failure) };
         }
-        if (isPassthrough(error)) throw error;
+        if (isWorkflowControlBoundary(error)) throw error;
         if (error instanceof WorkflowRunDatabaseAdmissionError) {
           const failure = failureReason("workflow", `admission-${error.limit}`, error.message, true);
           await this.transitionRun("paused", failure);
@@ -361,6 +375,10 @@ export class WorkflowSemanticEngine {
           await this.transitionRun("paused", failure);
           return { status: "paused", failure };
         }
+        // Authored control has returned and its exact result is committed.
+        // A physical completion failure must retain that prefix for recovery,
+        // not rewrite the root as failed or reexecute authored control.
+        if (this.database.readCompletionIntent()) throw error;
         const failure = failureFromError(error);
         try {
           await this.failRootScope(scope, failure);
@@ -448,27 +466,6 @@ export class WorkflowSemanticEngine {
       return await this.completeSettlement(scope, adapter, invocation.input, semanticInput, operation, settlement);
     }
 
-    if (this.options.replay) {
-      const decision = await this.options.replay.tryReplayCall({
-        operationId: operation.operationId,
-        semanticKey: identity.semanticKey,
-        completionAuthority: identity.completionAuthority,
-        replayPolicy: identity.replayPolicy,
-        at: this.timestamp(),
-        signal: scope.signal,
-      });
-      if (decision.kind === "hit" || decision.kind === "failure") {
-        const current = this.database.readOperation(operation.operationId)!;
-        await this.fault(
-          decision.kind === "hit"
-            ? "after-operation-complete"
-            : "after-operation-failure",
-          current,
-        );
-        return await this.restoreCommitted(scope, adapter, invocation.input, semanticInput, current, identity);
-      }
-    }
-
     let result: JsonValue;
     try {
       if (scope.signal.aborted) throw scope.signal.reason;
@@ -522,7 +519,7 @@ export class WorkflowSemanticEngine {
         lease.release();
       }
     } catch (error) {
-      if (isPassthrough(error)) throw error;
+      if (isWorkflowControlBoundary(error)) throw error;
       if (scope.signal.aborted) throw error;
       const failure = failureFromError(error, kind);
       const settled = await this.settle(operation, {
@@ -937,7 +934,7 @@ export class WorkflowSemanticEngine {
         value,
       };
     } catch (error) {
-      if (isPassthrough(error) || error instanceof WorkflowRunDatabaseAdmissionError) throw error;
+      if (isWorkflowControlBoundary(error) || error instanceof WorkflowRunDatabaseAdmissionError) throw error;
       if (this.fatalFault !== undefined) throw this.fatalFault;
       if (this.controller.signal.aborted) throw error;
       if (signal.aborted && signal.reason instanceof WorkflowSiblingCancellation) {
@@ -1057,15 +1054,6 @@ export class WorkflowSemanticEngine {
       artifacts?: WorkflowCallArtifactInput[];
     },
   ): Promise<string> {
-    if (this.options.replay) {
-      const completed = this.options.replay.completeStructuralJoin({
-        operationId: operation.operationId,
-        ...input,
-        kind: operation.kind as "parallel" | "map",
-        at: this.timestamp(),
-      });
-      return completed.joinKey;
-    }
     const joinKey = workflowStructuralJoinKey({
       previousCallKey: input.previousCallKey,
       operation: workflowOperationIdentity(operation),
@@ -1281,6 +1269,9 @@ export class WorkflowSemanticEngine {
   }
 
   private async startRun(): Promise<void> {
+    if (!this.database.readCompletionIntent() && this.database.hasAgentCompletion()) {
+      throw new Error("Agent completion requires a private finalizer, not semantic replay");
+    }
     const run = this.database.readRun();
     if (run.status === "running") return;
     if (run.status !== "queued" && run.status !== "paused") {
@@ -1636,8 +1627,9 @@ function linkedController(parent: AbortSignal): AbortController & { dispose(): v
   return controller;
 }
 
-function isPassthrough(error: unknown): boolean {
+export function isWorkflowControlBoundary(error: unknown): boolean {
   return error instanceof WorkflowSemanticEngineCrashError
     || error instanceof WorkflowSemanticDriftError
+    || error instanceof WorkflowAgentFinalizationSuspension
     || error instanceof WorkflowHumanSuspension;
 }

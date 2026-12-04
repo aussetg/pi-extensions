@@ -35,7 +35,10 @@ import {
 } from "../src/runtime/effect-adapters.js";
 import {
   WorkflowExecutableRuntime,
+  type WorkflowExecutableRuntimeOptions,
 } from "../src/runtime/executable-runtime.js";
+import { WorkflowSemanticEngine } from "../src/runtime/semantic-engine.js";
+import { WorkflowAgentFinalizationSuspension } from "../src/runtime/agent-finalization-wait.js";
 import {
   WorkflowLaunchAuthority,
 } from "../src/runtime/launch-authority.js";
@@ -88,6 +91,92 @@ afterEach(async () => {
 });
 
 describe("workflow structural titles", () => {
+  it("schedules lanes serially at concurrency 1 without changing authored order or nested joins", async () => {
+    const fixture = await runtimeFixture(SOURCE, "serial-lanes");
+    const visits: string[] = [];
+    let active = 0;
+    const engine = new WorkflowSemanticEngine(fixture.database, []);
+    try {
+      expect(await engine.run(async flow => {
+        const result = await flow.parallel({
+          zulu: async () => await flow.map(["b", "a"], async value => {
+            expect(active++).toBe(0);
+            visits.push(String(value));
+            await new Promise(resolve => setTimeout(resolve, 5));
+            active--;
+            return value;
+          }, { sourceSite: "map-1", key: value => String(value), concurrency: 1 }),
+          alpha: async () => { expect(active).toBe(0); visits.push("alpha"); return true; },
+        }, { sourceSite: "parallel-1", concurrency: 1 });
+        return { result };
+      })).toMatchObject({ status: "completed", result: { result: { zulu: ["b", "a"], alpha: true } } });
+      expect(visits).toEqual(["b", "a", "alpha"]);
+      fixture.database.validateIntegrity();
+    } finally { fixture.close(); }
+  });
+
+  it("keeps worklist items active across private finalization suspension", async () => {
+    const source = `
+      import { agent, schema as s, workflow } from "pi/workflows";
+      const inspect = agent({ profile: "builtin:auditor", access: "read", output: s.object({ total: s.integer() }) });
+      export default workflow({
+        description: "Worklist suspension.", input: s.object({}), output: s.object({ total: s.integer() }),
+        async run(flow, _args) {
+          return await flow.unroll([{ key: "first", label: "First" }, { key: "next", label: "Next" }], async () =>
+            (await flow.item("first", async () => await flow.agent(inspect, { prompt: "Inspect." }))).output);
+        }
+      });
+    `;
+    const fixture = await runtimeFixture(source, "private-worklist", {
+      agent: { async execute(request) { throw new WorkflowAgentFinalizationSuspension(request.operation.operationId); } },
+    });
+    try {
+      // Deliberately no fabricated SDK completion. The engine must reject that
+      // missing record, but wrappers must not misrecord suspension as failure.
+      await expect(fixture.runtime.run()).rejects.toThrow("Agent suspension lacks durable completion");
+      expect(fixture.database.listWorklists()).toMatchObject([{ status: "active", activeOrdinal: 0 }]);
+      const worklist = fixture.database.listWorklists()[0]!;
+      expect(fixture.database.listWorklistItems(worklist.worklistId).map(item => item.status))
+        .toEqual(["active", "pending"]);
+    } finally { fixture.close(); }
+  });
+
+  it.each(["collect", "fail-fast"] as const)("preserves serial lane %s failure policy", async errors => {
+    const fixture = await runtimeFixture(SOURCE, `serial-${errors}`);
+    const engine = new WorkflowSemanticEngine(fixture.database, []);
+    let secondRan = false;
+    try {
+      const outcome = await engine.run(async flow => {
+        const result = await flow.parallel({
+          first: async () => { throw new Error("Branch failed"); },
+          second: async () => { secondRan = true; return 2; },
+        }, { sourceSite: "parallel-1", concurrency: 1, errors });
+        if (errors === "collect") expect(result).toMatchObject({
+          first: { ok: false }, second: { ok: true, value: 2 },
+        });
+        return { done: true };
+      });
+      expect(outcome.status).toBe(errors === "collect" ? "completed" : "failed");
+      expect(secondRan).toBe(errors === "collect");
+      const operation = fixture.database.listOperations()[0]!;
+      expect(fixture.database.readStructuralJoin(operation.operationId)?.lanes.map(lane => lane.outcome))
+        .toEqual(["failure", errors === "collect" ? "success" : "cancelled"]);
+      fixture.database.validateIntegrity();
+    } finally { fixture.close(); }
+  });
+
+  it("commits an empty map without scheduling its callback", async () => {
+    const fixture = await runtimeFixture(SOURCE, "empty-map");
+    const engine = new WorkflowSemanticEngine(fixture.database, []);
+    try {
+      expect(await engine.run(async flow => ({
+        values: await flow.map([], async () => { throw new Error("Unreachable"); },
+          { sourceSite: "map-1", key: () => "empty" }),
+      }))).toMatchObject({ status: "completed", result: { values: [] } });
+      fixture.database.validateIntegrity();
+    } finally { fixture.close(); }
+  });
+
   it("exposes titles on the public map and parallel API", () => {
     expect(() => typecheckWorkflowSource(SOURCE, {
       fileName: path.resolve("structural-title.flow.ts"),
@@ -195,6 +284,7 @@ interface RuntimeFixture {
 async function runtimeFixture(
   source: string,
   name: string,
+  options: Pick<WorkflowExecutableRuntimeOptions, "agent"> = {},
 ): Promise<RuntimeFixture> {
   const root = await fs.promises.realpath(await fs.promises.mkdtemp(
     path.join(os.tmpdir(), "workflow-structural-title-"),
@@ -235,6 +325,9 @@ async function runtimeFixture(
   const resources = workflowStaticEffectResources({
     workflow: parsed,
     definitionHash,
+    agents: Object.fromEntries(parsed.descriptors.filter(d => d.kind === "agent-task").map(d => [
+      d.identity.sourceSite, { selector: d.profile, authority: { capsuleHash: HASH, profileHash: HASH, routeHash: HASH } },
+    ])),
   });
   const runId = `flow_${crypto.randomBytes(16).toString("hex")}`;
   const liveAuthority = {
@@ -301,6 +394,7 @@ async function runtimeFixture(
     snapshot,
     database,
     runtime: new WorkflowExecutableRuntime({
+      ...options,
       workflow: parsed,
       invocation: snapshot,
       database,

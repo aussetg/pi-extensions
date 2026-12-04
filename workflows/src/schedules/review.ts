@@ -74,12 +74,6 @@ export interface WorkflowScheduleReviewedVerificationResource {
   bindingHash: string;
   profileHash: string;
   environmentHash: string;
-  reviewer?: {
-    profileHash: string;
-    routeHash: string;
-    model: string;
-    thinking: string;
-  };
 }
 
 export interface WorkflowScheduleReviewedMeasurementResource {
@@ -286,28 +280,6 @@ function resourceReview(
   const verifications = Object.entries(staticResources.verifications)
     .sort(([left], [right]) => left.localeCompare(right))
     .map(([, resource]) => {
-      const reviewerValue = resource.authority.reviewer;
-      const reviewer = reviewerValue === undefined
-        ? undefined
-        : (() => {
-            const value = plainRecord(reviewerValue, "Scheduled verification reviewer");
-            const route = plainRecord(value.route, "Scheduled verification reviewer route");
-            return {
-              profileHash: requiredHash(
-                value.profileHash,
-                "scheduled verification reviewer profile",
-              ),
-              routeHash: requiredHash(
-                value.routeHash,
-                "scheduled verification reviewer route",
-              ),
-              model: requiredText(route.model, "scheduled verification reviewer model"),
-              thinking: requiredText(
-                route.thinking,
-                "scheduled verification reviewer thinking",
-              ),
-            };
-          })();
       return {
         selector: resource.selector,
         bindingHash: resource.hash,
@@ -319,7 +291,6 @@ function resourceReview(
           resource.authority.environmentHash,
           "scheduled verification environment",
         ),
-        ...(reviewer ? { reviewer } : {}),
       };
     });
   const measurements = Object.entries(staticResources.measurements)

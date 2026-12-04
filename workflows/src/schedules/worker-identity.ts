@@ -20,8 +20,9 @@ export interface WorkflowScheduleWorkerProcessIdentity {
 
 /**
  * A persistent service instance is the physical ownership claim. Timer
- * metadata remains optional and informational, but when systemd supplies it
- * every field must identify this schedule's exact timer.
+ * The identity probe can observe a manually started instance without timer
+ * metadata. Admission separately requires a realtime elapse and pinned
+ * definition; an instance identity alone never grants a new occurrence.
  */
 export function assertWorkflowScheduleWorkerProcessIdentity(
   scheduleId: WorkflowScheduleId,

@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { ResourceMeasurement } from "../runtime/durable-types.js";
 
 export interface PressureValues {
   avg10: number;
@@ -124,21 +123,6 @@ export async function readCgroupMetrics(
     if (error instanceof CgroupMetricsUnavailableError) throw error;
     throw new CgroupMetricsUnavailableError(`Unable to read cgroup metrics for ${controlGroup}`, { cause: error });
   }
-}
-
-export function toResourceMeasurement(metrics: CgroupMetrics): ResourceMeasurement {
-  return {
-    cpuUsec: metrics.cpu.usageUsec,
-    ioReadBytes: metrics.io.readBytes,
-    ioWriteBytes: metrics.io.writeBytes,
-    memoryCurrentBytes: metrics.memory.currentBytes,
-    memoryPeakBytes: metrics.memory.peakBytes,
-    tasksCurrent: metrics.pids.current,
-    tasksPeak: metrics.pids.peak,
-    cpuPressure: metrics.cpu.pressure.some.avg10,
-    ioPressure: metrics.io.pressure.some.avg10,
-    memoryPressure: metrics.memory.pressure.some.avg10,
-  };
 }
 
 function cgroupDirectory(root: string, controlGroup: string): string {

@@ -19,11 +19,13 @@ const MAXIMUM_MANIFEST_BYTES = 4 * 1024 * 1024;
 const MAXIMUM_DEPENDENCY_PACKAGES = 512;
 const MAXIMUM_DEPENDENCY_FILES = 32_768;
 const BUNDLED_RUNTIME_ENTRYPOINTS = [
-  "src/agents/agent-worker-entry.js",
+  "src/agents/host-inference-entry.js",
   "src/agents/image-resize-worker.js",
-  "src/agents/proposal-inventory-parser-entry.js",
+  "src/agents/private-scoped-sdk-entry.js",
   "src/runtime/control-worker.js",
   "src/runtime/coordinator-entry.js",
+  "src/runtime/private-command-entry.js",
+  "src/runtime/private-scoped-control-entry.js",
   "src/runtime/privileged-launcher-entry.js",
 ] as const;
 const BUNDLED_RUNTIME_ASSETS = [
@@ -160,6 +162,9 @@ export async function verifyWorkflowRelease(
     && manifest.releaseHash !== expectedReleaseHash
   ) {
     throw new Error("Workflow release differs from its installed binding");
+  }
+  if (!manifest.files.some(entry => entry.path === "capsule/.mountpoint")) {
+    throw new Error("Workflow release lacks its inventoried capsule mount target");
   }
   const expectedPaths = new Set<string>(["release.json"]);
   for (const entry of manifest.files) {

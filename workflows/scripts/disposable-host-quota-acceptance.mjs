@@ -59,7 +59,7 @@ const apiPath = path.join(
 const api = JSON.parse(await fs.promises.readFile(apiPath, "utf8"));
 if (
   api.format !== "pi-workflow-privileged-physical-api"
-  || api.formatVersion !== 1
+  || api.formatVersion !== 2
   || api.productionAdmission !== false
 ) {
   throw new Error("Quota acceptance release lacks closed physical authority");
@@ -67,13 +67,10 @@ if (
 const quotaApi = api.operations.find(operation =>
   operation.operation === "manage-run-quota");
 const helperApi = api.operations.find(operation =>
-  operation.operation === "replace-workspace");
-const deletionApi = api.operations.find(operation =>
-  operation.operation === "retire-subvolume");
+  operation.operation === "execute-reviewed-btrfs-worker");
 if (
   !quotaApi
   || !helperApi
-  || !deletionApi
   || quotaApi.availability !== "existing-traditional-qgroups-only"
   || quotaApi.maximumExclusiveBytes !== "4294967296"
   || !/^sha256:[a-f0-9]{64}$/u.test(quotaApi.policyHash)
@@ -83,13 +80,11 @@ if (
 const binaries = {
   quota: path.join(releaseRoot, "native", quotaApi.clientFile),
   helper: path.join(releaseRoot, "native", helperApi.clientFile),
-  deletion: path.join(releaseRoot, "native", deletionApi.clientFile),
 };
 for (const [kind, binary] of Object.entries(binaries)) {
   const expected = {
     quota: quotaApi.clientSha256,
     helper: helperApi.clientSha256,
-    deletion: deletionApi.clientSha256,
   }[kind];
   await assertSha256(binary, expected);
 }
@@ -576,7 +571,6 @@ const body = {
     quotaClientSha256: quotaApi.clientSha256,
     helperClientSha256: helperApi.clientSha256,
     helperWorkerSha256: helperApi.workerSha256,
-    deletionClientSha256: deletionApi.clientSha256,
   },
   observations,
   cleanup: {
@@ -703,33 +697,16 @@ async function quotaResult(operation, input) {
   return { kind: "ok", value };
 }
 
+/** Test cleanup on the disposable filesystem: root deletes the exact child
+ * after checking it is still the inspected subvolume. */
 async function retire(parent, name, inspection) {
-  const status = await fs.promises.stat(parent);
-  const result = await nativeJson(
-    binaries.deletion,
-    [
-      "delete-subvolume",
-      name,
-      inspection.filesystemUuid,
-      inspection.metadataUuid,
-      inspection.subvolumeUuid,
-      inspection.parentUuid,
-      inspection.readOnly ? "1" : "0",
-      String(status.dev),
-      String(status.ino),
-      "5000",
-    ],
-    [directoryFd(parent)],
-  );
-  if (
-    result.ok !== true
-    || result.operation !== "delete-subvolume"
-    || result.name !== name
-    || result.subvolumeId !== inspection.subvolumeId
-    || result.synced !== true
-  ) {
-    throw new Error("Native subvolume cleanup changed response");
+  const target = path.join(parent, name);
+  const current = (await command("/usr/bin/btrfs", ["subvolume", "show", target]))
+    .match(/^\s*Subvolume ID:\s*(\d+)\s*$/mu)?.[1];
+  if (current !== inspection.subvolumeId) {
+    throw new Error(`Disposable cleanup target ${target} changed subvolume`);
   }
+  await command("/usr/bin/btrfs", ["subvolume", "delete", "--commit-each", target]);
 }
 
 function assertQuotaObservation(value, qgroupId, relation = false) {

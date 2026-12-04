@@ -113,8 +113,8 @@ export interface AgentResourceCapsuleHandle {
   /** Coordinator-side immutable capsule tree. */
   readonly hostRoot: string;
   /** Stable worker-visible read-only mount. */
-  readonly root: "/runtime/capsule";
-  readonly manifestPath: "/runtime/capsule/manifest.json";
+  readonly root: "/runtime/capsule" | `/runtime/capsule/${string}`;
+  readonly manifestPath: "/runtime/capsule/manifest.json" | `/runtime/capsule/${string}/manifest.json`;
   readonly entrypoints: string[];
   readonly model: AgentResourceCapsuleModel;
 }
@@ -124,8 +124,7 @@ export const MISSING_RECEIPT_REMINDER =
 
 export type AgentLaunchInstruction =
   | { kind: "initial-task"; task: string }
-  | { kind: "resume" }
-  | { kind: "missing-receipt-reminder"; text: typeof MISSING_RECEIPT_REMINDER };
+  | { kind: "resume" };
 
 interface AgentExecutionRequestBase {
   runId: string;
@@ -187,7 +186,7 @@ export type AgentEvent = AgentEventBase &
     | { type: "session-open"; agentSessionId: string; resumed: boolean }
     | { type: "model-start"; model: string; turn: number }
     | { type: "model-end"; turn: number; usage?: UsageMeasurement; stopReason?: string }
-    | { type: "tool-start"; toolCallId: string; toolName: string }
+    | { type: "tool-start"; toolCallId: string; toolName: string; /** One line of its arguments. */ preview?: string }
     | { type: "tool-end"; toolCallId: string; toolName: string; isError: boolean }
     | {
         type: "progress";
@@ -201,11 +200,10 @@ export type AgentEvent = AgentEventBase &
     | { type: "compaction-start" }
     | { type: "compaction-end"; summaryBytes: number }
     | { type: "provider-retry"; delayMs?: number; message?: string }
-    | { type: "infrastructure-retry"; failure: number; delayMs: number; reason: StructuredReason }
     | { type: "finish-requested"; toolCallId: string }
     | { type: "finish-committed"; finish: AgentFinishRecord }
     | { type: "cancel-requested"; reason: AgentCancellationReason }
-    | { type: "termination"; outcome: "finished" | "yielded" | "failed" | "stopped"; reason?: StructuredReason }
+    | { type: "termination"; outcome: "finished" | "failed" | "stopped"; reason?: StructuredReason }
   );
 
 export type AgentExecutionResult = (
@@ -216,24 +214,10 @@ export type AgentExecutionResult = (
       transcriptComplete: boolean;
     }
   | {
-      outcome: "yielded";
-      clean: true;
-      meaningfulProgress: boolean;
-      usage: UsageMeasurement;
-      transcriptComplete: boolean;
-    }
-  | {
       outcome: "failed";
       reason: StructuredReason;
-      /** Activity retained across infrastructure recovery before the next clean yield. */
+      /** Whether useful activity preceded the failure. */
       meaningfulProgress?: boolean;
-      usage: UsageMeasurement;
-      transcriptComplete: boolean;
-    }
-  | {
-      outcome: "paused";
-      reason: StructuredReason;
-      receiptlessStrikes: number;
       usage: UsageMeasurement;
       transcriptComplete: boolean;
     }

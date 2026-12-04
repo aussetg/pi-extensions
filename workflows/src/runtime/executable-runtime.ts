@@ -1,7 +1,7 @@
 import { Ajv } from "ajv";
+import { compileSynchronousSchema } from "../utils/synchronous-schema.js";
 import { canonicalJsonObject } from "../definition/canonical-json.js";
 import type { ParsedWorkflow, WorkflowDescriptor } from "../definition/workflow-types.js";
-import type { WorkflowCausalReplay } from "./causal-replay.js";
 import { WorkflowControlAuthorityRegistry } from "./control-authority.js";
 import {
   evaluateWorkflowControl,
@@ -9,7 +9,7 @@ import {
 } from "./control-worker-host.js";
 import {
   WorkflowSemanticEngine,
-  WorkflowSemanticEngineCrashError,
+  isWorkflowControlBoundary,
   type WorkflowSemanticEffectAdapter,
   type WorkflowSemanticEngineFaultPoint,
   type WorkflowSemanticEngineOptions,
@@ -42,6 +42,7 @@ import type {
 } from "./worklist-contract.js";
 
 export interface WorkflowExecutableRuntimeOptions {
+  /** One owner-issued SDK per process; structured lanes are scheduled serially. */
   workflow: ParsedWorkflow;
   invocation: WorkflowInvocationSnapshot;
   database: WorkflowRunDatabase;
@@ -53,7 +54,6 @@ export interface WorkflowExecutableRuntimeOptions {
   command?: WorkflowCommandEffectExecutor;
   ask?: WorkflowAskExecutor;
   experimentAdapters?: readonly WorkflowSemanticEffectAdapter[];
-  replay?: WorkflowCausalReplay;
   signal?: AbortSignal;
   operationAdmissionLimit?: number;
   segmentTimeoutMs?: number;
@@ -65,13 +65,11 @@ export interface WorkflowExecutableRuntimeOptions {
   workspaceStructure?: NonNullable<
     WorkflowSemanticEngineOptions["workspaceStructure"]
   >;
-  beforeComplete?: NonNullable<
-    WorkflowSemanticEngineOptions["beforeComplete"]
-  >;
 }
 
 /** Connect the reviewed control process to the cursor engine and effect adapters. */
 export class WorkflowExecutableRuntime {
+  private signal?: AbortSignal;
   private readonly worklistOccurrences = new Map<string, number>();
   private activeWorklist?: {
     state: WorkflowWorklistState;
@@ -79,6 +77,7 @@ export class WorkflowExecutableRuntime {
   };
 
   constructor(private readonly options: WorkflowExecutableRuntimeOptions) {
+    if (process.geteuid?.() === 0) throw new Error("Workflow semantics must run unprivileged");
     assertWorkflowStaticEffectResources(options.workflow, options.resources);
     if (options.database.readRun().workflow.sourceHash !== options.workflow.sourceHash
       || options.database.readRun().workflow.definitionHash !== options.resources.definitionHash
@@ -91,26 +90,27 @@ export class WorkflowExecutableRuntime {
       || options.launchAuthority.authority !== options.authority) {
       throw new Error("Workflow executable runtime authority differs from its run");
     }
-    this.requireExecutors();
+    if (!options.database.readCompletionIntent()) this.requireExecutors();
   }
 
   async run(): Promise<WorkflowSemanticRunOutcome> {
+    const completion = this.options.database.readCompletionIntent();
+    if (completion) validateSchema(this.options.workflow.metadata.output, completion.result, "saved workflow output");
     this.worklistOccurrences.clear();
     this.activeWorklist = undefined;
     const adapters = this.adapters();
+    const control = new AbortController();
+    this.signal = this.options.signal
+      ? AbortSignal.any([control.signal, this.options.signal]) : control.signal;
     const engine = new WorkflowSemanticEngine(this.options.database, adapters, {
       structuralValues: new WorkflowStructuralValueCodec(),
-      ...(this.options.replay ? { replay: this.options.replay } : {}),
-      ...(this.options.signal ? { signal: this.options.signal } : {}),
+      signal: this.signal,
       ...(this.options.operationAdmissionLimit !== undefined
         ? { operationAdmissionLimit: this.options.operationAdmissionLimit } : {}),
       ...(this.options.now ? { now: this.options.now } : {}),
       ...(this.options.faultInjector ? { faultInjector: this.options.faultInjector } : {}),
       ...(this.options.workspaceStructure
         ? { workspaceStructure: this.options.workspaceStructure }
-        : {}),
-      ...(this.options.beforeComplete
-        ? { beforeComplete: this.options.beforeComplete }
         : {}),
     });
     const outcome = await engine.run(async semantic => {
@@ -120,7 +120,8 @@ export class WorkflowExecutableRuntime {
         args: this.options.invocation.input,
         snapshot: this.options.launchAuthority.snapshot,
         authority: this.options.authority,
-        signal: this.options.signal ?? new AbortController().signal,
+        signal: this.signal!,
+        onControlFailure: error => control.abort(error),
         rootContext: engine.currentControlContext(),
         currentContext: () => engine.currentControlContext(),
         runInContext: (context, body) => engine.runInControlContext(context, body),
@@ -323,7 +324,7 @@ export class WorkflowExecutableRuntime {
         }));
       return result;
     } catch (error) {
-      if (error instanceof WorkflowSemanticEngineCrashError) throw error;
+      if (isWorkflowControlBoundary(error) || this.signal?.aborted) throw error;
       try {
         context.state = this.worklistMutation(revision =>
           this.options.database.settleWorklist({
@@ -385,7 +386,7 @@ export class WorkflowExecutableRuntime {
         }));
       return result;
     } catch (error) {
-      if (error instanceof WorkflowSemanticEngineCrashError) throw error;
+      if (isWorkflowControlBoundary(error) || this.signal?.aborted) throw error;
       try {
         context.state = this.worklistMutation(revision =>
           this.options.database.settleWorklistItem({
@@ -509,7 +510,7 @@ function structuredOptions(value: unknown): {
 
 function validateSchema(schema: JsonSchema, value: unknown, label: string): void {
   const ajv = new Ajv({ strict: false, allErrors: true, validateFormats: false });
-  const validate = ajv.compile(schema);
+  const validate = compileSynchronousSchema(ajv, schema);
   if (!validate(value)) throw new TypeError(`Invalid workflow ${label}: ${ajv.errorsText(validate.errors)}`);
 }
 

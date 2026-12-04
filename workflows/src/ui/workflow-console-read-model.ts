@@ -11,6 +11,7 @@ import {
 import {
   WorkflowRunDatabaseReader,
 } from "../persistence/run-database.js";
+import { readWorkflowRunProjectRoot } from "../persistence/run-project-root.js";
 import type {
   WorkflowHumanInteractionRecord,
   WorkflowOperationRecord,
@@ -36,6 +37,7 @@ import type {
 import type { JsonObject } from "../types.js";
 import { sanitizeRenderedLine } from "../utils/truncate.js";
 import { mapWithBoundedConcurrency } from "../schedules/bounded-concurrency.js";
+import { workflowUsesPrivilegedWorkspace } from "../proposals/workflow-authority.js";
 import type {
   WorkflowConsoleAttention,
   WorkflowConsoleRunSummary,
@@ -45,11 +47,6 @@ import {
   humanizeWorkflowName,
   workflowDisplayName,
 } from "./workflow-run-presentation.js";
-import {
-  readWorkflowProposalUi,
-  workflowProposalUiDatabasePath,
-  workflowProposalAttention,
-} from "./workflow-proposal-read-model.js";
 
 export const WORKFLOW_CONSOLE_READ_LIMITS = Object.freeze({
   catalogEntries: 256,
@@ -84,6 +81,11 @@ export interface WorkflowConsoleDefinitionSource {
 export interface WorkflowConsoleReadModelOptions {
   registry: WorkflowConsoleDefinitionSource;
   catalog?: WorkflowRunCatalog;
+  /** Production opens run detail through the workflow caller, which adds the
+   * published report of private runs. Statuses come from the catalog. */
+  presentation?: {
+    open(runId: string): Promise<WorkflowRunProjection>;
+  };
   now?: () => Date;
   /** Tests and small hosts may lower, but never raise, the hard limits. */
   limits?: Partial<WorkflowConsoleReadLimits>;
@@ -96,7 +98,7 @@ export interface WorkflowConsoleReadRequest {
 }
 
 export interface WorkflowConsoleReadIssue {
-  source: "definition" | "run" | "proposal";
+  source: "definition" | "run";
   reference: string;
   summary: string;
 }
@@ -179,10 +181,13 @@ interface WorkflowConsoleChangeWatch {
 export class WorkflowConsoleReadModel {
   private readonly registry: WorkflowConsoleDefinitionSource;
   private readonly catalog: WorkflowRunCatalog;
+  private readonly presentation?: WorkflowConsoleReadModelOptions["presentation"];
   private readonly now: () => Date;
   private readonly limits: WorkflowConsoleReadLimits;
   private readonly runDatabases = new Map<string, RunDatabaseTracker>();
   private readonly runPresentations = new Map<string, CachedRunPresentation>();
+  /** Invocation inputs never change, so each run's subject is read once. */
+  private readonly subjects = new Map<string, string | undefined>();
   private readonly changeListeners = new Set<() => void>();
   private readonly changeWatches =
     new Map<string, WorkflowConsoleChangeWatch>();
@@ -191,6 +196,7 @@ export class WorkflowConsoleReadModel {
   constructor(options: WorkflowConsoleReadModelOptions) {
     this.registry = options.registry;
     this.catalog = options.catalog ?? new WorkflowRunCatalog();
+    this.presentation = options.presentation;
     this.now = options.now ?? (() => new Date());
     this.limits = normalizeLimits(options.limits);
   }
@@ -241,12 +247,11 @@ export class WorkflowConsoleReadModel {
           || cached.shortRunId !== shortRunId
           || cached.title !== title
         ) {
-          const summary = projectRunSummary(
-            entry.run,
-            shortRunId,
-            title,
-            databaseVersion,
-          );
+          const subject = await this.subject(entry);
+          const summary = {
+            ...projectRunSummary(entry.run, shortRunId, title, databaseVersion),
+            ...(subject ? { subject } : {}),
+          };
           let attention: readonly WorkflowConsoleAttention[];
           let attentionIssue: string | undefined;
           try {
@@ -353,29 +358,7 @@ export class WorkflowConsoleReadModel {
       }
     }
 
-    let proposalAttention: WorkflowConsoleAttention[] = [];
-    try {
-      const workflowByRunId = new Map(
-        runs.map(run => [run.runId, run.workflowId]),
-      );
-      proposalAttention = readWorkflowProposalUi(canonicalProjectRoot)
-        .map(projection => workflowProposalAttention(
-          projection,
-          projection.runId
-            ? workflowByRunId.get(projection.runId)
-            : undefined,
-        ));
-    } catch (error) {
-      pushIssue(issues, this.limits.issues, {
-        source: "proposal",
-        reference: canonicalProjectRoot,
-        summary: errorText(error),
-      });
-    }
-    const availableAttention = [
-      ...runAttention,
-      ...proposalAttention,
-    ].sort(compareAttention);
+    const availableAttention = [...runAttention].sort(compareAttention);
     const attention: WorkflowConsoleAttention[] = [];
     let attentionBytes = 0;
     for (const item of availableAttention) {
@@ -436,9 +419,7 @@ export class WorkflowConsoleReadModel {
     if (jsonBytes(snapshot) > WORKFLOW_CONSOLE_READ_LIMITS.snapshotBytes) {
       throw new Error("Workflow console snapshot exceeds its hard byte limit");
     }
-    this.reconcileChangeWatches(
-      workflowProposalUiDatabasePath(canonicalProjectRoot),
-    );
+    this.reconcileChangeWatches();
     return snapshot;
   }
 
@@ -455,6 +436,7 @@ export class WorkflowConsoleReadModel {
     if (!scoped.entry || scoped.entry.runId !== runId) {
       throw new Error("Workflow run is no longer available in this project console");
     }
+    if (this.presentation) return await this.presentation.open(runId);
     return await readRunProjection(
       scoped.entry,
       boundedLine(shortRunId, 64),
@@ -490,6 +472,25 @@ export class WorkflowConsoleReadModel {
 
   [Symbol.dispose](): void {
     this.close();
+  }
+
+  /** The run's longest string input, e.g. the question it researched.
+   * A missing or unreadable snapshot just means no subject. */
+  private async subject(entry: ScopedCatalogEntry): Promise<string | undefined> {
+    if (this.subjects.has(entry.runId)) return this.subjects.get(entry.runId);
+    let subject: string | undefined;
+    try {
+      const { input } = await readWorkflowInvocationSnapshot(entry.paths.root);
+      // Inputs are stored with sorted keys; the longest string is the
+      // question or objective far more often than the first one.
+      const longest = Object.values(input)
+        .filter((value): value is string => typeof value === "string" && !!value.trim())
+        .sort((a, b) => b.length - a.length)[0];
+      if (longest) subject = boundedLine(longest.replace(/\s+/gu, " ").trim(), 160);
+    } catch { /* no subject */ }
+    if (this.subjects.size > 4_096) this.subjects.clear();
+    this.subjects.set(entry.runId, subject);
+    return subject;
   }
 
   private observeRunDatabase(entry: ScopedCatalogEntry): number {
@@ -559,7 +560,7 @@ export class WorkflowConsoleReadModel {
     }
   }
 
-  private reconcileChangeWatches(proposalDatabasePath: string): void {
+  private reconcileChangeWatches(): void {
     const desired = new Map<
       string,
       { names?: ReadonlySet<string> }
@@ -568,7 +569,6 @@ export class WorkflowConsoleReadModel {
     for (const tracker of this.runDatabases.values()) {
       addDatabaseWatch(desired, tracker.databasePath);
     }
-    addDatabaseWatch(desired, proposalDatabasePath);
 
     for (const [directory, change] of this.changeWatches) {
       const next = desired.get(directory);
@@ -668,23 +668,12 @@ async function scopeCatalogEntry(
   try {
     const runProject = entry.run.origin.kind === "interactive"
       ? entry.run.origin.projectRoot
-      : await readScheduledRunProjectRoot(entry.paths.database);
+      : await readWorkflowRunProjectRoot(entry.paths.root);
     return path.resolve(runProject) === projectRoot
       ? { entry: { ...entry, run: entry.run }, unavailable: false }
       : { unavailable: false };
   } catch {
     return { unavailable: true };
-  }
-}
-
-async function readScheduledRunProjectRoot(databasePath: string): Promise<string> {
-  const reader = WorkflowRunDatabaseReader.open(databasePath);
-  try {
-    const binding = reader.readProjectBinding();
-    if (!binding) throw new Error("Scheduled run project binding is missing");
-    return binding.canonicalRoot;
-  } finally {
-    reader.close();
   }
 }
 
@@ -708,6 +697,7 @@ function projectRunSummary(
       || run.status === "paused"
       || run.status === "failed"
       || run.reason !== undefined,
+    ...(workflowUsesPrivilegedWorkspace(run.capabilities) ? { privateExecution: true as const } : {}),
     createdAt: run.createdAt,
     ...(run.startedAt ? { startedAt: run.startedAt } : {}),
     updatedAt: run.updatedAt,

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { JsonObject } from "../types.js";
 import { sha256, stableHash } from "../utils/hashes.js";
@@ -10,6 +10,8 @@ const UNSIGNED = /^(?:0|[1-9][0-9]*)$/u;
 const SHA256 = /^sha256:[a-f0-9]{64}$/u;
 const OBJECT_NAME = /^obj_[a-f0-9]{32}$/u;
 const MAX_OUTPUT_BYTES = 512 * 1024;
+const MAX_TREE_LINE_BYTES = 1024 * 1024;
+const MAX_EXCLUSION_BYTES = 16 * 1024 * 1024;
 const MAX_ERROR_BYTES = 8 * 1024;
 const MAX_STATE_FILE_BYTES = 512 * 1024 * 1024;
 const MAX_STATE_XATTRS = 64;
@@ -85,6 +87,8 @@ export interface BtrfsBootstrapConstruction extends JsonObject {
   files: string;
   symlinks: string;
   bytes: string;
+  /** Source entries skipped because the caller excluded their exact path. */
+  excluded: string;
   manifestHash: string;
 }
 
@@ -179,6 +183,14 @@ export type BtrfsImmutablePathState =
   | BtrfsSymlinkPathState
   | BtrfsUnsupportedPathState;
 
+/** Every present path of one immutable tree, minus exact exclusions. */
+export interface BtrfsImmutableTree {
+  root: BtrfsDirectoryPathState;
+  states: Record<string, Exclude<BtrfsImmutablePathState, BtrfsAbsentPathState>>;
+  bytes: string;
+  excluded: string;
+}
+
 export type BtrfsImmutablePathIdentity =
   | {
       format: "pi-workflow-btrfs-path-identity";
@@ -252,7 +264,7 @@ export class BtrfsNativeHelper {
   }
 
   async inspect(
-    subvolumePath: string,
+    subvolumePath: string | fs.promises.FileHandle,
     signal?: AbortSignal,
   ): Promise<BtrfsSubvolumeInspection> {
     const source = await openRealDirectory(subvolumePath, "subvolume");
@@ -268,7 +280,7 @@ export class BtrfsNativeHelper {
   }
 
   async inspectPathIdentity(
-    directoryPath: string,
+    directoryPath: string | fs.promises.FileHandle,
     signal?: AbortSignal,
   ): Promise<BtrfsBootstrapSourceIdentity> {
     const source = await openRealDirectory(directoryPath, "identity path");
@@ -294,74 +306,9 @@ export class BtrfsNativeHelper {
     }
   }
 
-  async ensureWorkflowStore(options: {
-    mountRoot: string;
-    expectedFilesystemUuid: string;
-    expectedMetadataUuid: string;
-    signal?: AbortSignal;
-  }): Promise<BtrfsWorkflowStoreResult> {
-    if (
-      !UUID.test(options.expectedFilesystemUuid)
-      || !UUID.test(options.expectedMetadataUuid)
-    ) {
-      throw new TypeError("Btrfs workflow store filesystem is invalid");
-    }
-    const source = await openRealDirectory(
-      options.mountRoot,
-      "workflow store mount root",
-    );
-    let created: boolean;
-    try {
-      const value = record(
-        await this.run([
-          "store",
-          options.expectedFilesystemUuid,
-          options.expectedMetadataUuid,
-        ], [source.fd], options.signal),
-        "workflow store result",
-      );
-      exactKeys(
-        value,
-        ["created", "ok", "operation"],
-        "workflow store result",
-      );
-      if (
-        value.ok !== true
-        || value.operation !== "store"
-        || typeof value.created !== "boolean"
-      ) {
-        throw new BtrfsNativeHelperError(
-          "store",
-          "Native Btrfs workflow store result is invalid",
-        );
-      }
-      created = value.created;
-    } finally {
-      await source.close();
-    }
-    const root = path.join(
-      path.resolve(options.mountRoot),
-      WORKFLOW_BTRFS_STORE_NAME,
-    );
-    const inspection = await this.inspect(root, options.signal);
-    if (
-      inspection.filesystemUuid !== options.expectedFilesystemUuid
-      || inspection.metadataUuid !== options.expectedMetadataUuid
-      || inspection.parentUuid !== ZERO_BTRFS_UUID
-      || inspection.receivedUuid !== ZERO_BTRFS_UUID
-      || inspection.readOnly
-    ) {
-      throw new BtrfsNativeHelperError(
-        "store",
-        "Btrfs workflow store differs from expected authority",
-      );
-    }
-    return { root, created, inspection };
-  }
-
   async snapshot(options: {
-    sourcePath: string;
-    parentPath: string;
+    sourcePath: string | fs.promises.FileHandle;
+    parentPath: string | fs.promises.FileHandle;
     name: string;
     readOnly: boolean;
     expectedSource: BtrfsSubvolumeInspection;
@@ -378,11 +325,10 @@ export class BtrfsNativeHelper {
         "Received Btrfs subvolumes are not admitted",
       );
     }
-    const [source, parent] = await Promise.all([
-      openRealDirectory(options.sourcePath, "snapshot source"),
-      openRealDirectory(options.parentPath, "snapshot parent"),
-    ]);
+    const source = await openRealDirectory(options.sourcePath, "snapshot source");
+    let parent: Awaited<ReturnType<typeof openRealDirectory>> | undefined;
     try {
+      parent = await openRealDirectory(options.parentPath, "snapshot parent");
       const inheritedRunId = this.runId
         && (
           this.quotaFilesystemUuids === undefined
@@ -419,31 +365,48 @@ export class BtrfsNativeHelper {
       }
       return inspected;
     } finally {
-      await Promise.all([source.close(), parent.close()]);
+      await Promise.all([source.close(), parent?.close()]);
     }
   }
 
   async bootstrap(options: {
-    sourcePath: string;
-    parentPath: string;
+    sourcePath: string | fs.promises.FileHandle;
+    parentPath: string | fs.promises.FileHandle;
     name: string;
+    /** Root-only clean import into private storage, with creation-time quota. */
+    storageRunId?: string;
+    /** Storage-UID clean import without qgroup inheritance on quota-disabled filesystems. */
+    storageQuota?: boolean;
+    /** Exact semantic paths left out of a storage import. */
+    exclude?: readonly string[];
     signal?: AbortSignal;
   }): Promise<BtrfsBootstrapResult> {
     if (!OBJECT_NAME.test(options.name)) {
       throw new TypeError("Btrfs bootstrap object name is invalid");
     }
-    const [source, parent] = await Promise.all([
-      openRealDirectory(options.sourcePath, "bootstrap source"),
-      openRealDirectory(options.parentPath, "bootstrap parent"),
-    ]);
+    if (options.storageRunId !== undefined
+      && (process.geteuid?.() !== 0 || !/^flow_[a-f0-9]{32}$/u.test(options.storageRunId))) {
+      throw new Error("Private bootstrap requires root and a run ID");
+    }
+    if (options.exclude?.length && options.storageRunId === undefined) {
+      throw new TypeError("Btrfs bootstrap exclusions require a storage import");
+    }
+    const exclude = btrfsExclusions(options.exclude ?? []);
+    const source = await openRealDirectory(options.sourcePath, "bootstrap source");
+    let parent: Awaited<ReturnType<typeof openRealDirectory>> | undefined;
     try {
+      parent = await openRealDirectory(options.parentPath, "bootstrap parent");
       return parseBootstrap(await this.run(
-        ["bootstrap", options.name],
+        options.storageRunId
+          ? ["bootstrap-storage", options.name, options.storageRunId, String(exclude.length),
+              ...(options.storageQuota === false ? ["unlimited"] : [])]
+          : ["bootstrap", options.name],
         [source.fd, parent.fd],
         options.signal,
+        exclusionInput(exclude),
       ));
     } finally {
-      await Promise.all([source.close(), parent.close()]);
+      await Promise.all([source.close(), parent?.close()]);
     }
   }
 
@@ -461,7 +424,7 @@ export class BtrfsNativeHelper {
   }
 
   async children(
-    subvolumePath: string,
+    subvolumePath: string | fs.promises.FileHandle,
     signal?: AbortSignal,
   ): Promise<BtrfsChildSubvolumeState> {
     const source = await openRealDirectory(subvolumePath, "subvolume");
@@ -501,7 +464,7 @@ export class BtrfsNativeHelper {
   }
 
   async inspectImmutablePath(options: {
-    rootPath: string;
+    rootPath: string | fs.promises.FileHandle;
     expectedRoot: BtrfsPhysicalAuthority;
     semanticPath: string;
     signal?: AbortSignal;
@@ -523,7 +486,7 @@ export class BtrfsNativeHelper {
   }
 
   async inspectImmutableRoot(options: {
-    rootPath: string;
+    rootPath: string | fs.promises.FileHandle;
     expectedRoot: BtrfsPhysicalAuthority;
     signal?: AbortSignal;
   }): Promise<BtrfsDirectoryPathState> {
@@ -549,60 +512,53 @@ export class BtrfsNativeHelper {
     }
   }
 
-  async inspectImmutablePathIdentity(options: {
-    rootPath: string;
+  /** One helper process walks the whole held tree; each entry equals the
+   * `state` answer for its path. Excluded paths are neither read nor listed. */
+  async inspectImmutableTree(options: {
+    rootPath: string | fs.promises.FileHandle;
     expectedRoot: BtrfsPhysicalAuthority;
-    semanticPath: string;
+    exclude: readonly string[];
     signal?: AbortSignal;
-  }): Promise<BtrfsImmutablePathIdentity> {
+  }): Promise<BtrfsImmutableTree> {
     assertImmutableAuthority(options.expectedRoot);
-    const root = await openRealDirectory(options.rootPath, "immutable identity root");
+    const exclude = btrfsExclusions(options.exclude);
+    const root = await openRealDirectory(options.rootPath, "immutable tree root");
     try {
-      return parsePathIdentityResponse(
-        await this.run([
-          "identity",
-          ...physicalAuthorityArguments(options.expectedRoot),
-          immutableStateSemanticPath(options.semanticPath),
-        ], [root.fd], options.signal),
-        "identity",
-      );
-    } finally {
-      await root.close();
-    }
-  }
-
-  async inspectImmutableRootIdentity(options: {
-    rootPath: string;
-    expectedRoot: BtrfsPhysicalAuthority;
-    signal?: AbortSignal;
-  }): Promise<Exclude<BtrfsImmutablePathIdentity, { kind: "absent" }>> {
-    assertImmutableAuthority(options.expectedRoot);
-    const root = await openRealDirectory(
-      options.rootPath,
-      "immutable identity root",
-    );
-    try {
-      const identity = parsePathIdentityResponse(
-        await this.run([
-          "root-identity",
-          ...physicalAuthorityArguments(options.expectedRoot),
-        ], [root.fd], options.signal),
-        "root-identity",
-      );
-      if (identity.kind !== "directory") {
-        throw new BtrfsNativeHelperError(
-          "root-identity",
-          "Native Btrfs root identity is invalid",
-        );
+      const states: BtrfsImmutableTree["states"] = Object.create(null);
+      let entries = 0;
+      const summary = await this.stream([
+        "tree",
+        ...physicalAuthorityArguments(options.expectedRoot),
+        String(exclude.length),
+      ], [root.fd], exclusionInput(exclude) ?? Buffer.alloc(0), value => {
+        const entry = record(value, "tree entry");
+        exactKeys(entry, ["path", "state"], "tree entry");
+        const name = immutableStateSemanticPath(entry.path as string);
+        const state = parseImmutablePathState(entry.state, "tree");
+        if (state.kind === "absent" || Object.hasOwn(states, name) || ++entries > MAX_BOOTSTRAP_ENTRIES) {
+          throw new BtrfsNativeHelperError("tree", `Native Btrfs tree entry ${name} is invalid or repeated`);
+        }
+        states[name] = state;
+      }, options.signal);
+      exactKeys(summary, ["bytes", "entries", "excluded", "ok", "operation", "root"], "tree result");
+      const rootState = parseImmutablePathState(summary.root, "tree");
+      if (
+        summary.operation !== "tree"
+        || unsigned(summary.entries, "tree entry count") !== String(entries)
+        || BigInt(unsigned(summary.bytes, "tree byte count")) > BigInt(MAX_BOOTSTRAP_AGGREGATE_BYTES)
+        || BigInt(unsigned(summary.excluded, "tree exclusion count")) > BigInt(exclude.length)
+        || rootState.kind !== "directory"
+      ) {
+        throw new BtrfsNativeHelperError("tree", "Native Btrfs tree summary is invalid");
       }
-      return identity;
+      return { root: rootState, states, bytes: summary.bytes as string, excluded: summary.excluded as string };
     } finally {
       await root.close();
     }
   }
 
   async inspectHostPath(options: {
-    rootPath: string;
+    rootPath: string | fs.promises.FileHandle;
     semanticPath: string;
     signal?: AbortSignal;
   }): Promise<BtrfsImmutablePathState> {
@@ -620,63 +576,8 @@ export class BtrfsNativeHelper {
     }
   }
 
-  async renameWithinSubvolume(options: {
-    rootPath: string;
-    expectedRoot: BtrfsPhysicalAuthority;
-    parentRelative: string;
-    fromName: string;
-    toName: string;
-    mode: BtrfsDescriptorRenameMode;
-    signal?: AbortSignal;
-  }): Promise<void> {
-    assertPhysicalAuthority(options.expectedRoot);
-    if (options.expectedRoot.receivedUuid !== ZERO_BTRFS_UUID) {
-      throw new BtrfsNativeHelperError(
-        "rename",
-        "Received Btrfs subvolumes are not admitted",
-      );
-    }
-    const parentRelative = descriptorRelativeDirectory(
-      options.parentRelative,
-    );
-    const fromName = descriptorLeafName(options.fromName);
-    const toName = descriptorLeafName(options.toName);
-    if (fromName === toName) {
-      throw new TypeError("Descriptor-relative rename names must differ");
-    }
-    const root = await openRealDirectory(options.rootPath, "rename root");
-    try {
-      const value = record(await this.run([
-        "rename",
-        options.mode,
-        options.expectedRoot.filesystemUuid,
-        options.expectedRoot.metadataUuid,
-        options.expectedRoot.subvolumeUuid,
-        options.expectedRoot.parentUuid,
-        options.expectedRoot.receivedUuid,
-        options.expectedRoot.readOnly ? "1" : "0",
-        parentRelative,
-        fromName,
-        toName,
-      ], [root.fd], options.signal), "rename result");
-      exactKeys(value, ["mode", "ok", "operation"], "rename result");
-      if (
-        value.ok !== true
-        || value.operation !== "rename"
-        || value.mode !== options.mode
-      ) {
-        throw new BtrfsNativeHelperError(
-          "rename",
-          "Native descriptor-relative rename returned invalid evidence",
-        );
-      }
-    } finally {
-      await root.close();
-    }
-  }
-
   async renameWithinHost(options: {
-    rootPath: string;
+    rootPath: string | fs.promises.FileHandle;
     parentRelative: string;
     fromName: string;
     toName: string;
@@ -716,19 +617,102 @@ export class BtrfsNativeHelper {
     }
   }
 
+  /** Irreversible retirement seal on the exact borrowed object. No pathname
+   * selection, deletion, recursive traversal, or writable reset is admitted. */
+  async sealHeld(source: fs.promises.FileHandle, expected: BtrfsSubvolumeInspection): Promise<BtrfsSubvolumeInspection> {
+    assertInspection(expected);
+    const observed = parseInspection(await this.run(["seal", ...physicalAuthorityArguments(btrfsPhysicalAuthority(expected))],
+      [source.fd]), "seal", false);
+    if (!observed.readOnly || observed.subvolumeId !== expected.subvolumeId
+      || stableHash(btrfsPhysicalAuthority(observed)) !== stableHash({ ...btrfsPhysicalAuthority(expected), readOnly: true })) {
+      throw new Error("Private retirement seal changed physical authority");
+    }
+    return observed;
+  }
+
+  /** Line protocol: entry objects, then one final `ok` object. */
+  private async stream(
+    argv: string[],
+    inherited: number[],
+    input: Buffer,
+    entry: (value: unknown) => void,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    await assertHelper(this.helperPath);
+    signal?.throwIfAborted();
+    const child = spawn(this.helperPath, argv, {
+      cwd: "/",
+      stdio: ["pipe", "pipe", "pipe", ...inherited],
+      env: { PATH: "/usr/bin", LANG: "C.UTF-8", LC_ALL: "C.UTF-8" },
+    });
+    const releaseAbort = abortNativeHelper(child, signal);
+    // A refusal before reading stdin is reported on stdout, not as EPIPE.
+    child.stdin!.on("error", () => {});
+    child.stdin!.end(input);
+    let pending: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+    let stderr: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+    let final: Record<string, unknown> | undefined;
+    let failure: unknown;
+    child.stdout!.on("data", (chunk: Buffer) => {
+      if (failure !== undefined) return;
+      pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+      try {
+        for (let newline = pending.indexOf(10); newline >= 0; newline = pending.indexOf(10)) {
+          const line = pending.subarray(0, newline);
+          pending = pending.subarray(newline + 1);
+          if (final) throw new BtrfsNativeHelperError(argv[0]!, "Native Btrfs helper wrote past its final line");
+          const value = record(JSON.parse(line.toString("utf8")), "native Btrfs line");
+          if (Object.hasOwn(value, "ok")) final = value;
+          else entry(value);
+        }
+        if (pending.length > MAX_TREE_LINE_BYTES) {
+          throw new BtrfsNativeHelperError(argv[0]!, "Native Btrfs helper line exceeded its bound");
+        }
+      } catch (error) {
+        failure = error;
+        child.kill("SIGKILL");
+      }
+    });
+    child.stderr!.on("data", (chunk: Buffer) => {
+      stderr = appendBounded(stderr, chunk, MAX_ERROR_BYTES);
+    });
+    const result = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", (code, childSignal) => resolve({ code, signal: childSignal }));
+    }).finally(releaseAbort);
+    signal?.throwIfAborted();
+    if (failure !== undefined) throw failure;
+    if (!final || pending.length) {
+      throw new BtrfsNativeHelperError(
+        argv[0]!,
+        boundedMessage(stderr.toString("utf8")) || `Native Btrfs helper emitted invalid output (${result.signal ?? result.code ?? "unknown"})`,
+      );
+    }
+    throwNativeFailure(final, argv[0]!);
+    if (result.code !== 0) {
+      throw new BtrfsNativeHelperError(argv[0]!, `Native Btrfs helper exited ${result.signal ?? result.code ?? "unknown"}`);
+    }
+    return final;
+  }
+
   private async run(
     argv: string[],
     inherited: number[],
     signal?: AbortSignal,
+    input?: Buffer,
   ): Promise<unknown> {
     await assertHelper(this.helperPath);
     signal?.throwIfAborted();
     const child = spawn(this.helperPath, argv, {
       cwd: "/",
-      stdio: ["ignore", "pipe", "pipe", ...inherited],
+      stdio: [input ? "pipe" : "ignore", "pipe", "pipe", ...inherited],
       env: { PATH: "/usr/bin", LANG: "C.UTF-8", LC_ALL: "C.UTF-8" },
-      ...(signal ? { signal } : {}),
     });
+    const releaseAbort = abortNativeHelper(child, signal);
+    if (input) {
+      child.stdin!.on("error", () => {});
+      child.stdin!.end(input);
+    }
     let stdout: Buffer<ArrayBufferLike> = Buffer.alloc(0);
     let stderr: Buffer<ArrayBufferLike> = Buffer.alloc(0);
     let overflow = false;
@@ -748,7 +732,8 @@ export class BtrfsNativeHelper {
     }>((resolve, reject) => {
       child.once("error", reject);
       child.once("close", (code, childSignal) => resolve({ code, signal: childSignal }));
-    });
+    }).finally(releaseAbort);
+    signal?.throwIfAborted();
     if (overflow) {
       throw new BtrfsNativeHelperError(argv[0] ?? "unknown", "Native Btrfs helper output exceeded its bound");
     }
@@ -766,18 +751,7 @@ export class BtrfsNativeHelper {
       throw new BtrfsNativeHelperError(argv[0] ?? "unknown", "Native Btrfs helper emitted invalid JSON");
     }
     const response = record(value, "native Btrfs response");
-    if (response.ok === false) {
-      exactKeys(response, ["errno", "ok", "operation"], "native Btrfs error");
-      const operation = typeof response.operation === "string" ? response.operation : argv[0] ?? "unknown";
-      const errno = Number.isSafeInteger(response.errno) && (response.errno as number) > 0
-        ? response.errno as number
-        : undefined;
-      throw new BtrfsNativeHelperError(
-        operation,
-        `Native Btrfs ${operation} failed${errno ? ` with errno ${errno}` : ""}`,
-        errno,
-      );
-    }
+    throwNativeFailure(response, argv[0] ?? "unknown");
     if (result.code !== 0) {
       throw new BtrfsNativeHelperError(
         argv[0] ?? "unknown",
@@ -786,6 +760,24 @@ export class BtrfsNativeHelper {
     }
     return response;
   }
+}
+
+/** An abort requests termination; it does not establish exit. Keep inherited
+ * descriptions and caller custody until close, even if kernel I/O ignores signals. */
+function abortNativeHelper(child: ChildProcess, signal?: AbortSignal): () => void {
+  let kill: ReturnType<typeof setTimeout> | undefined;
+  const abort = () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    child.kill("SIGTERM");
+    kill = setTimeout(() => child.kill("SIGKILL"), 1_000);
+    kill.unref?.();
+  };
+  signal?.addEventListener("abort", abort, { once: true });
+  if (signal?.aborted) abort();
+  return () => {
+    signal?.removeEventListener("abort", abort);
+    if (kill) clearTimeout(kill);
+  };
 }
 
 export function btrfsPhysicalAuthority(
@@ -821,17 +813,17 @@ export function validateBtrfsImmutablePathState(
 
 function parseInspection(
   input: unknown,
-  operation: "inspect" | "snapshot" | "bootstrap",
+  operation: "inspect" | "snapshot" | "bootstrap" | "seal",
   snapshot: false,
 ): BtrfsSubvolumeInspection;
 function parseInspection(
   input: unknown,
-  operation: "inspect" | "snapshot" | "bootstrap",
+  operation: "inspect" | "snapshot" | "bootstrap" | "seal",
   snapshot: true,
 ): BtrfsSnapshotResult;
 function parseInspection(
   input: unknown,
-  operation: "inspect" | "snapshot" | "bootstrap",
+  operation: "inspect" | "snapshot" | "bootstrap" | "seal",
   snapshot: boolean,
 ): BtrfsSubvolumeInspection | BtrfsSnapshotResult {
   const value = record(input, `${operation} result`);
@@ -1032,11 +1024,13 @@ function parseBootstrapConstruction(
     "bytes",
     "directories",
     "entries",
+    "excluded",
     "files",
     "format",
     "manifestHash",
     "symlinks",
   ], "bootstrap construction");
+  unsigned(value.excluded, "bootstrap exclusion count");
   if (
     value.format !== "pi-workflow-btrfs-bootstrap-construction"
     || typeof value.manifestHash !== "string"
@@ -1075,7 +1069,7 @@ function parseBootstrapConstruction(
 
 function parsePathStateResponse(
   input: unknown,
-  operation: "state" | "root-state" | "host-state",
+  operation: "state" | "root-state" | "host-state" | "tree",
 ): BtrfsImmutablePathState {
   const response = record(input, `${operation} result`);
   exactKeys(response, ["ok", "operation", "state"], `${operation} result`);
@@ -1088,70 +1082,9 @@ function parsePathStateResponse(
   return parseImmutablePathState(response.state, operation);
 }
 
-function parsePathIdentityResponse(
-  input: unknown,
-  operation: "identity" | "root-identity",
-): BtrfsImmutablePathIdentity {
-  const response = record(input, `${operation} result`);
-  exactKeys(response, ["identity", "ok", "operation"], `${operation} result`);
-  if (response.ok !== true || response.operation !== operation) {
-    throw new BtrfsNativeHelperError(
-      operation,
-      `Native Btrfs ${operation} result is invalid`,
-    );
-  }
-  return parseImmutablePathIdentity(response.identity);
-}
-
-function parseImmutablePathIdentity(
-  input: unknown,
-): BtrfsImmutablePathIdentity {
-  const value = record(input, "immutable path identity");
-  if (
-    value.format !== "pi-workflow-btrfs-path-identity"
-    || !["absent", "file", "directory", "symlink", "unsupported"].includes(
-      String(value.kind),
-    )
-  ) {
-    throw new BtrfsNativeHelperError(
-      "identity",
-      "Native Btrfs path identity is invalid",
-    );
-  }
-  if (value.kind === "absent") {
-    exactKeys(value, ["format", "kind"], "absent path identity");
-    return {
-      format: "pi-workflow-btrfs-path-identity",
-      kind: "absent",
-    };
-  }
-  exactKeys(value, [
-    "deviceMajor",
-    "deviceMinor",
-    "format",
-    "inode",
-    "kind",
-    "mountId",
-    "subvolumeId",
-  ], "path identity");
-  if (
-    BigInt(unsigned(value.inode, "path inode")) === 0n
-    || BigInt(unsigned(value.subvolumeId, "path subvolume id")) === 0n
-    || BigInt(unsigned(value.mountId, "path mount id")) === 0n
-  ) {
-    throw new BtrfsNativeHelperError(
-      "identity",
-      "Native Btrfs path identity is zero",
-    );
-  }
-  unsigned32(value.deviceMajor, "path device major");
-  unsigned32(value.deviceMinor, "path device minor");
-  return structuredClone(value) as unknown as BtrfsImmutablePathIdentity;
-}
-
 function parseImmutablePathState(
   input: unknown,
-  operation: "state" | "root-state" | "host-state",
+  operation: "state" | "root-state" | "host-state" | "tree",
 ): BtrfsImmutablePathState {
   const value = record(input, `${operation} path state`);
   if (
@@ -1291,7 +1224,7 @@ function parseImmutablePathState(
 
 function parsePathXattrs(
   input: unknown,
-  operation: "state" | "root-state" | "host-state",
+  operation: "state" | "root-state" | "host-state" | "tree",
 ): BtrfsPathXattr[] {
   if (!Array.isArray(input) || input.length > MAX_STATE_XATTRS) {
     throw new BtrfsNativeHelperError(
@@ -1337,7 +1270,7 @@ function parsePathXattrs(
 function canonicalBase64(
   input: unknown,
   label: string,
-  operation: "state" | "root-state" | "host-state" | "bootstrap",
+  operation: "state" | "root-state" | "host-state" | "tree" | "bootstrap",
 ): Buffer {
   if (typeof input !== "string" || input.length % 4 !== 0) {
     throw new BtrfsNativeHelperError(
@@ -1416,7 +1349,14 @@ function physicalAuthorityArguments(
   ];
 }
 
-async function openRealDirectory(input: string, label: string): Promise<fs.promises.FileHandle> {
+/** Borrowed handles stay owned by the caller until the native operation settles. */
+async function openRealDirectory(
+  input: string | fs.promises.FileHandle, label: string,
+): Promise<Pick<fs.promises.FileHandle, "fd" | "close">> {
+  if (typeof input !== "string") {
+    if (!(await input.stat()).isDirectory()) throw new Error(`Unsafe Btrfs ${label} descriptor`);
+    return { fd: input.fd, close: async () => {} };
+  }
   const absolute = path.resolve(input);
   const [status, real] = await Promise.all([
     fs.promises.lstat(absolute),
@@ -1512,6 +1452,44 @@ function unsigned32(value: unknown, label: string): string {
     );
   }
   return parsed;
+}
+
+function throwNativeFailure(response: Record<string, unknown>, fallback: string): void {
+  if (response.ok === true) return;
+  if (response.ok !== false) {
+    throw new BtrfsNativeHelperError(fallback, "Native Btrfs response lacks its outcome");
+  }
+  exactKeys(response, ["errno", "ok", "operation"], "native Btrfs error");
+  const operation = typeof response.operation === "string" ? response.operation : fallback;
+  const errno = Number.isSafeInteger(response.errno) && (response.errno as number) > 0
+    ? response.errno as number
+    : undefined;
+  throw new BtrfsNativeHelperError(
+    operation,
+    `Native Btrfs ${operation} failed${errno ? ` with errno ${errno}` : ""}`,
+    errno,
+  );
+}
+
+/** Exact semantic paths, strictly bytewise-sorted as the helper requires. */
+export function btrfsExclusions(paths: readonly string[]): readonly string[] {
+  if (!Array.isArray(paths) || paths.length > MAX_BOOTSTRAP_ENTRIES) {
+    throw new TypeError("Btrfs exclusions exceed their bound");
+  }
+  let bytes = 0;
+  paths.forEach((value, index) => {
+    immutableStateSemanticPath(value);
+    bytes += Buffer.byteLength(value) + 1;
+    if (index && Buffer.compare(Buffer.from(paths[index - 1]!), Buffer.from(value)) >= 0) {
+      throw new TypeError("Btrfs exclusions are not strictly sorted");
+    }
+  });
+  if (bytes > MAX_EXCLUSION_BYTES) throw new TypeError("Btrfs exclusions exceed their bound");
+  return paths;
+}
+
+function exclusionInput(paths: readonly string[]): Buffer | undefined {
+  return paths.length ? Buffer.from(paths.map(value => `${value}\0`).join(""), "utf8") : undefined;
 }
 
 function boundedMessage(value: string): string {

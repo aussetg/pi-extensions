@@ -30,7 +30,6 @@ const IMMEDIATE_AGENT_EVENTS = new Set<AgentEvent["type"]>([
   "artifact-published",
   "compaction-end",
   "provider-retry",
-  "infrastructure-retry",
   "finish-committed",
   "cancel-requested",
   "termination",
@@ -219,6 +218,7 @@ function reduce(
     case "tool-start":
       assertAgentToolCallId(event.toolCallId);
       progress.currentTool = boundedText(event.toolName, "agent tool name", 256);
+      if (event.preview !== undefined) boundedText(event.preview, "agent tool preview", 160);
       progress.toolCount++;
       phase = "tool";
       break;
@@ -260,13 +260,6 @@ function reduce(
       if (event.message !== undefined) boundedText(event.message, "agent provider retry", 2_000);
       phase = "retrying";
       break;
-    case "infrastructure-retry":
-      progress.retries++;
-      nonnegative(event.failure, "agent infrastructure failure count");
-      nonnegative(event.delayMs, "agent infrastructure retry delay");
-      reason(event.reason);
-      phase = "retrying";
-      break;
     case "finish-requested":
       assertAgentToolCallId(event.toolCallId, "agent finish tool call id");
       break;
@@ -281,7 +274,7 @@ function reduce(
       phase = "stopping";
       break;
     case "termination":
-      if (!["finished", "yielded", "failed", "stopped"].includes(event.outcome)) {
+      if (!["finished", "failed", "stopped"].includes(event.outcome)) {
         throw new TypeError("Invalid agent termination outcome");
       }
       if (event.reason) reason(event.reason);
@@ -323,7 +316,7 @@ function activityPayload(
         ...(event.stopReason ? { stopReason: event.stopReason } : {}),
       };
     case "tool-start":
-      return { toolCallId: event.toolCallId, toolName: event.toolName };
+      return { toolCallId: event.toolCallId, toolName: event.toolName, ...(event.preview ? { preview: event.preview } : {}) };
     case "tool-end":
       return {
         toolCallId: event.toolCallId,
@@ -357,12 +350,6 @@ function activityPayload(
       return {
         ...(event.delayMs !== undefined ? { delayMs: event.delayMs } : {}),
         ...(event.message ? { message: event.message } : {}),
-      };
-    case "infrastructure-retry":
-      return {
-        failure: event.failure,
-        delayMs: event.delayMs,
-        reason: reason(event.reason) as unknown as JsonObject,
       };
     case "finish-requested":
       return { toolCallId: event.toolCallId };

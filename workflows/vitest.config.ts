@@ -8,6 +8,7 @@ fs.mkdirSync(temporaryRoot, { recursive: true });
 
 export default defineConfig({
   test: {
+    include: ["tests/**/*.test.{ts,mjs}"],
     env: { TMPDIR: temporaryRoot },
   },
 });

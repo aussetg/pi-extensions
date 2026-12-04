@@ -119,6 +119,8 @@ class WorkflowControlProcessBridge<TContext> {
   private readonly hostErrors = new Map<string, unknown>();
   private readonly requestIds = new Set<string>();
   private readonly child: ChildProcess;
+  private readonly childExit: Promise<void>;
+  private readonly hostCalls = new Set<Promise<void>>();
   private readonly snapshot?: WorkflowWireValue;
   private timer?: NodeJS.Timeout;
   private stderr = "";
@@ -154,14 +156,30 @@ class WorkflowControlProcessBridge<TContext> {
       );
     }
     this.snapshot = options.snapshot === undefined ? undefined : this.encode(options.snapshot);
-    this.child = fork(fileURLToPath(new URL("./control-worker.js", import.meta.url)), [], {
+    const rootOwned = process.geteuid?.() === 0;
+    this.child = fork(fileURLToPath(new URL("../runtime/control-worker.js", import.meta.url)), [], {
+      // The semantic engine may own a private database as root. The authored
+      // control program must not inherit that identity, cwd or capabilities.
+      // A root-owned user namespace also excludes same-UID outside ptracers.
+      execPath: rootOwned ? "/usr/bin/setpriv" : "/usr/bin/node",
+      ...(rootOwned ? { cwd: "/" } : {}),
       execArgv: [
+        ...(rootOwned ? [
+          "--clear-groups", "/usr/bin/unshare", "--user", "--net", "--ipc",
+          "--map-users=0:0:1", "--map-users=65534:65534:1",
+          "--map-groups=0:0:1", "--map-groups=65534:65534:1",
+          "/usr/bin/setpriv", "--reuid=65534", "--regid=65534", "--keep-groups",
+          "--no-new-privs", "--inh-caps=-all", "--ambient-caps=-all", "--bounding-set=-all",
+          "/usr/bin/node",
+        ] : []),
         `--max-old-space-size=${OLD_GENERATION_MB}`,
         `--max-semi-space-size=${YOUNG_GENERATION_MB}`,
         "--stack-size=4096",
       ],
       stdio: ["ignore", "ignore", "pipe", "ipc"],
-      serialization: "advanced",
+      // The protocol is JSON-only. Bun and Node do not share the same
+      // advanced IPC serialization; the parent's executable may be Pi itself.
+      serialization: "json",
       env: {
         PATH: process.env.PATH ?? "/usr/bin",
         LANG: "C.UTF-8",
@@ -171,6 +189,10 @@ class WorkflowControlProcessBridge<TContext> {
     });
     this.invocationContexts.set("root", options.rootContext);
     this.invocationStates.set("root", "waiting");
+    this.childExit = new Promise(resolve => {
+      this.child.once("exit", () => resolve());
+      this.child.once("error", () => { if (this.child.pid === undefined) resolve(); });
+    });
   }
 
   async run(): Promise<unknown> {
@@ -211,7 +233,7 @@ class WorkflowControlProcessBridge<TContext> {
       return await result;
     } finally {
       this.options.signal.removeEventListener("abort", abort);
-      this.cleanup();
+      await this.cleanup();
     }
   }
 
@@ -264,7 +286,12 @@ class WorkflowControlProcessBridge<TContext> {
       }
       if (message.type === "host-call") {
         this.claimRequestId(message.requestId);
-        void this.handleHostCall(message);
+        const call = this.handleHostCall(message);
+        this.hostCalls.add(call);
+        void call.then(
+          () => { this.hostCalls.delete(call); },
+          error => { this.hostCalls.delete(call); this.fail(error); },
+        );
         return;
       }
       if (message.type === "callback-result") {
@@ -555,9 +582,18 @@ class WorkflowControlProcessBridge<TContext> {
     this.rejectResult(error);
   }
 
-  private cleanup(): void {
+  private async cleanup(): Promise<void> {
+    this.closing = true;
     if (this.timer) clearTimeout(this.timer);
+    for (const waiter of this.callbackWaiters.values()) {
+      waiter.reject(new WorkflowControlExecutionError("Workflow control process is closed"));
+    }
+    this.callbackWaiters.clear();
     if (!this.child.killed) this.child.kill("SIGKILL");
+    // Killing authored control is not an effect fence. Retain its owner until
+    // every issued host call (including structural callbacks) has settled.
+    await Promise.allSettled([...this.hostCalls]);
+    await this.childExit;
   }
 
   private send(message: WorkflowHostProcessMessage): void {

@@ -69,6 +69,7 @@ export function createAgentTerminalTools(
 ): AgentTerminalToolSet {
   const finish = buildFinishWorkContract(outputSchema);
   let committed: AgentFinishRecord | undefined;
+  let committing = false;
 
   const finishWork = defineTool({
     name: "finish_work",
@@ -84,21 +85,25 @@ export function createAgentTerminalTools(
     parameters: finish.parameters as TSchema,
     executionMode: "sequential",
     async execute(toolCallId, params) {
-      const response = await protocol.request("finish_work", toolCallId, json(params));
-      const record = finishFromResponse(response);
-      if (
-        record.toolCallId !== toolCallId
-        || record.schemaHash !== finish.schemaHash
-        || record.outputSchemaHash !== finish.outputSchemaHash
-      ) {
-        throw new Error("Coordinator acknowledged a different finish_work receipt");
-      }
-      committed = record;
-      return {
-        content: [{ type: "text", text: "Final result committed durably." }],
-        details: { finish: record },
-        terminate: true,
-      };
+      if (committed || committing) throw new Error("finish_work is already consumed");
+      committing = true;
+      try {
+        const response = await protocol.request("finish_work", toolCallId, json(params));
+        const record = finishFromResponse(response);
+        if (
+          record.toolCallId !== toolCallId
+          || record.schemaHash !== finish.schemaHash
+          || record.outputSchemaHash !== finish.outputSchemaHash
+        ) {
+          throw new Error("Coordinator acknowledged a different finish_work receipt");
+        }
+        committed = record;
+        return {
+          content: [{ type: "text", text: "Final result committed durably." }],
+          details: { finish: record },
+          terminate: true,
+        };
+      } finally { committing = false; }
     },
   });
 
@@ -121,6 +126,7 @@ export function createAgentTerminalTools(
     }, { additionalProperties: false }),
     executionMode: "sequential",
     async execute(toolCallId, params) {
+      if (committed || committing) throw new Error("Agent tools are closed after finish_work");
       await protocol.request("report_progress", toolCallId, json(params));
       return { content: [{ type: "text", text: "Progress recorded." }], details: {} };
     },
@@ -135,6 +141,7 @@ export function createAgentTerminalTools(
     }, { additionalProperties: false }),
     executionMode: "sequential",
     async execute(toolCallId, params) {
+      if (committed || committing) throw new Error("Agent tools are closed after finish_work");
       await protocol.request("log_result", toolCallId, json(params));
       return { content: [{ type: "text", text: "Intermediate result logged." }], details: {} };
     },
@@ -152,6 +159,7 @@ export function createAgentTerminalTools(
     }, { additionalProperties: false }),
     executionMode: "sequential",
     async execute(toolCallId, params) {
+      if (committed || committing) throw new Error("Agent tools are closed after finish_work");
       const response = await protocol.request("publish_artifact", toolCallId, json(params));
       const artifact = artifactFromResponse(response);
       return {
