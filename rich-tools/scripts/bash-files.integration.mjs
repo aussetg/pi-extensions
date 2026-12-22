@@ -212,6 +212,10 @@ test("installed Pi: fish and nu share Bash's bridge, declared files and timeout"
   assert.match(text(results["fish-read"]), /^package a \/\/ two\n.*a\.go/);
   assert.match(call("nu-read"), /Read go\/a\.go:1/);
   assert.match(text(results["nu-read"]), /package a \/\/ two/);
+  assert.equal(results.empty.isError, true, "the model still sees the exit status");
+  assert.match(report.live, /"absent_zq" in go \(no matches\)/);
+  assert.match(report.live, /"absent_zq" in go \(length; no matches\)/);
+  assert.match(report.live, /"absent_zq" in missing-dir *\n/);
   assert.equal(results["nu-timeout"].isError, true);
   assert.match(text(results["nu-timeout"]), /early[\s\S]*timed out after 1 seconds/);
   assert.doesNotMatch(text(results["nu-timeout"]), /late/);

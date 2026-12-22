@@ -24,6 +24,7 @@ import {
   endBashCoalescingRun,
   rememberBashAnsiOutput,
   rememberBashCdOutcome,
+  rememberEmptySearch,
   rememberToolExecutionEnd,
   rememberToolExecutionStart,
   markBashPatchOperations,
@@ -212,6 +213,7 @@ function registerBashAnsiSanitizer(pi: ExtensionAPI): void {
     const structured = !isRecord(event.structuredContent) ? {}
       : { structuredContent: cleanOutput === undefined ? event.structuredContent : { ...event.structuredContent, output: cleanOutput } };
     const rawText = firstTextContent(event.content);
+    rememberEmptySearch(event.toolCallId, rawText ?? "", event.details);
     rememberBashCdOutcome(event.toolCallId, rawText ?? "", event.details);
     if (rawText === undefined) {
       rememberBashAnsiOutput(event.toolCallId, undefined);

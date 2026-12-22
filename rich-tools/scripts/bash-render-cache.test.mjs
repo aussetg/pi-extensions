@@ -27,6 +27,7 @@ const {
   rememberToolExecutionStart,
   renderBashCall,
   rememberBashCdOutcome,
+  rememberEmptySearch,
   renderBashResult,
   restoreBashCoalescingGroupsFromMessages,
   startBashCoalescingRun,
@@ -1425,6 +1426,67 @@ test("a failed cd splits live parallel calls and redraws the new tail leader", (
   assert.doesNotMatch(last.text(), /first\.txt|middle\.txt/);
   endBashCoalescingRun();
   assert.match(last.text(), /Explored/);
+});
+
+test("a search that finds nothing is not an error; a real one is", () => {
+  const settle = (args, exitCode, printed, restored) => {
+    clearBashCoalescingState();
+    const id = "empty-search";
+    // As Pi reports a failure: no exitCode in the details.
+    const details = { durationMs: 5 };
+    const output = `${printed || "(no output)"}\n\n${exitCode ? `Command exited with code ${exitCode}` : "Command aborted"}`;
+    if (restored) {
+      restoreBashCoalescingGroupsFromMessages([bashMessage([[id, args]]),
+        { role: "toolResult", toolCallId: id, isError: true, content: [{ type: "text", text: output }], details }]);
+    } else {
+      startBashCoalescingRun();
+      rememberToolExecutionStart("bash", id, args);
+      rememberEmptySearch(id, output, details);
+      rememberToolExecutionEnd("bash", id, true);
+      endBashCoalescingRun();
+    }
+    const lines = renderBashCall(args, theme, callContext({ toolCallId: id, isPartial: false, isError: true })).render(120);
+    assert.match(plainAnsi(lines.join("\n")), /Explored/, args.command);
+    return { red: hasBackground(lines, "toolErrorBg"), text: plainAnsi(lines.join("\n")) };
+  };
+  for (const restored of [false, true]) {
+    for (const [command, label, shell, output = ""] of [
+      ["rg zz src", /"zz" in src \(no matches\)/],
+      ["rg --files -g '*.zz'", /List \. \(.*no matches\)/],
+      ["git grep zz", /\(no matches\)/],
+      ["cat a | grep zz", /\(no matches\)/],
+      ["rg a src; rg zz src", /"a" in src *\n.*"zz" in src \(no matches\)/, "bash", "src/x: a\n"],
+      ["rg a src; find . | rg zz", /"a" in src *\n.*List \. \(.*no matches\)/],
+      ["cd src && rg zz", /└─ Search "zz" in src \(no matches\)/],
+      ["rg a src && rg b src", /On successful exit/],
+      ["rg a src || rg b src", /On non-zero exit/],
+      ["cd src; and rg zz", /└─ Search "zz" in src \(no matches\)/, "fish"],
+      ["rg zz src | lines | length", /\(length; no matches\)/, "nu", "0\n"],
+      ["rg zz src; ls", /Search "zz"/, "nu"],
+    ]) {
+      const { red, text } = settle({ command, ...(shell ? { shell } : {}) }, 1, output, restored);
+      assert.equal(red, false, command);
+      assert.match(text, label, command);
+    }
+    for (const [command, exitCode, output = "", shell] of [
+      ["rg zz missing", 2, "rg: missing: No such file or directory"],
+      ["cat missing", 1, "cat: missing: No such file or directory"],
+      ["cat missing | rg zz", 1, "cat: missing: No such file or directory"],
+      ["cat missing 2>/dev/null | rg zz", 1],
+      ["cat missing 2>/dev/null && rg zz", 1],
+      ["rg zz src; cat missing 2>/dev/null", 1],
+      ["rg zz src; false", 1],
+      ["! rg a src", 1],
+      ["rg zz src", undefined],
+      ["open missing", 1, "Error: nu::shell::io::file_not_found", "nu"],
+      ["cd missing; rg zz", 1, "Error: nu::shell::io::directory_not_found", "nu"],
+    ]) {
+      const { red, text } = settle({ command, ...(shell ? { shell } : {}) }, exitCode, output, restored);
+      assert.equal(red, true, command);
+      assert.doesNotMatch(text, /no matches/, command);
+    }
+  }
+  clearBashCoalescingState();
 });
 
 test("a settled exploratory Bash box is an error when every call failed", () => {

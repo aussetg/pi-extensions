@@ -55,6 +55,9 @@ const TURNS = {
     [["nu", "bash", { shell: "nu", command: "ls go | where name =~ a.go | get name | to json -r" }]],
     [["fish-read", "bash", { shell: "fish", command: "set f go/a.go; head -1 $f; and ls go" }],
       ["nu-read", "bash", { shell: "nu", command: "open go/a.go | lines | first 1" }]],
+    [["empty", "bash", { command: "cd go && rg absent_zq ." }]],
+    [["nu-empty", "bash", { shell: "nu", command: "rg absent_zq go | lines | length" }]],
+    [["missing", "bash", { command: "rg absent_zq missing-dir" }]],
     [["nu-timeout", "bash", { shell: "nu", command: "print early; ^sleep 5; print late", timeout: 1 }]],
     [["unknown", "bash", { shell: "zsh", command: "touch should-not-exist" }]],
     [["script", "codemode", { code: "return await tools.bash({ shell: 'nu', command: '[1 2] | math sum' });" }]],
@@ -117,6 +120,11 @@ export default function (pi) {
         id: call.id,
         lines: plain(tools.get("bash").renderCall(call.arguments, ctx.ui.theme, { cwd: root, toolCallId: `${call.id}-view`, isPartial: false }).render(120)),
       }));
+    // The rows as the session left them: explorations are drawn in their group's first row.
+    const live = entries.filter((entry) => entry.type === "message" && entry.message.role === "assistant")
+      .flatMap((entry) => entry.message.content.filter((part) => part.type === "toolCall" && part.name === "bash"))
+      .map((call) => plain(tools.get("bash").renderCall(call.arguments, ctx.ui.theme,
+        { cwd: root, toolCallId: call.id, isPartial: false, executionStarted: true, invalidate() {} }).render(120))).join("\n");
     const fallback = [];
     for (const entry of entries.filter((item) => item.type === "custom" && entryRenderers.has(item.customType))) {
       const component = entryRenderers.get(entry.customType)(entry, { expanded: true }, ctx.ui.theme);
@@ -129,7 +137,7 @@ export default function (pi) {
     const nested = entries.filter((entry) => entry.type === "message" && entry.message.toolName === "codemode")
       .flatMap((entry) => readNestedViews(entry.message.details) ?? [])
       .map((view) => ({ toolName: view.toolName, lines: plain(renderNestedView(view, true, ctx.ui.theme, root).render(120)) }));
-    await fs.writeFile(path.join(root, "report.json"), JSON.stringify({ entries, rendered, calls, fallback, nested }));
+    await fs.writeFile(path.join(root, "report.json"), JSON.stringify({ entries, rendered, calls, live, fallback, nested }));
   });
   pi.registerProvider("bash-files-test", {
     baseUrl: "http://invalid.invalid", apiKey: "test-only", api: "bash-files-test",

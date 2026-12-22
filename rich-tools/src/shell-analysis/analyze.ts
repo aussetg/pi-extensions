@@ -9,7 +9,7 @@ import {
   resolveLiteralCd,
 } from "./expand.ts";
 import { parseFish } from "./fish.ts";
-import { ShellFrontendError } from "./frontend.ts";
+import { literalText, ShellFrontendError } from "./frontend.ts";
 import { parseNu } from "./nu.ts";
 import {
   normalizeShellControlFlow,
@@ -381,10 +381,12 @@ export function analyzeShellCommand(
     interpreted.controlFlow ?? shellActionFlow(interpreted.events),
   );
   const events = shellEventsFromControlFlow(controlFlow);
+  const failure = sequenceFailure(parsed.script.body, options.shell === "nu");
   return {
     events,
     completeness: interpreted.completeness,
     effects: interpreted.effects,
+    ...(failure === "last" || failure === "some" ? { emptySearchStatus: failure } : {}),
     ...(controlFlow.some(controlFlowContainsBranch)
       ? {
         controlFlow,
@@ -425,6 +427,66 @@ function successRunsAll(statement: ShellStatementSyntax): boolean {
       // succeeds exactly when the chain stopped early.
       return isUnconditional(statement);
   }
+}
+
+/**
+ * What exit status 1 of a summarized statement means: a search that found
+ * nothing ("last", "some": see ShellAnalysis), a failure that prints an error
+ * ("reported"), or one that may stay silent.
+ */
+type StatusOne = "last" | "some" | "reported" | "silent";
+
+/** nu stops at the first failure; elsewhere the last statement decides. */
+function sequenceFailure(body: ShellStatementSyntax[], stopsOnFailure: boolean): StatusOne {
+  const failures = (stopsOnFailure ? body : body.slice(-1)).map((statement) => statusOne(statement, stopsOnFailure));
+  return failures.length === 0 ? "silent" : failures.reduce(chainedFailure);
+}
+
+/** `left && right` */
+function chainedFailure(left: StatusOne, right: StatusOne): StatusOne {
+  if (left === "silent" || right === "silent") return "silent";
+  if (left === "reported") return right;
+  return "some";
+}
+
+function statusOne(statement: ShellStatementSyntax, stopsOnFailure: boolean): StatusOne {
+  switch (statement.kind) {
+    case "assignment":
+    case "query":
+      return "reported";
+    case "command":
+      return commandFailure(statement, statement.redirections);
+    case "redirected":
+      return statement.body?.kind === "command" ? commandFailure(statement.body, statement.redirections) : "silent";
+    case "pipeline": {
+      const stages = statement.stages.map((stage) => statusOne(stage, stopsOnFailure));
+      if (stages.includes("silent")) return "silent";
+      return stages.some((stage) => stage !== "reported") ? "last" : "reported";
+    }
+    case "and_or": {
+      const left = statusOne(statement.left, stopsOnFailure);
+      const right = statusOne(statement.right, stopsOnFailure);
+      if (statement.operator === "&&") return chainedFailure(left, right);
+      // Both sides failed: the left one must have found nothing too.
+      return left === "last" || left === "some" ? right : "silent";
+    }
+    case "group":
+    case "subshell":
+      return sequenceFailure(statement.body, stopsOnFailure);
+    case "negated":
+      return "silent";
+  }
+}
+
+function commandFailure(command: ShellCommandSyntax, redirections: ShellRedirectionSyntax[]): StatusOne {
+  const text = (word: ShellWordSyntax | undefined) => word?.decoded ? literalText(word) : word?.source;
+  const name = text(command.name);
+  // These exit with 2 or more when something is wrong, unlike most commands.
+  if (/^(?:rg|[ef]?grep)$/.test(name ?? "")) return "last";
+  if (name === "git" && command.arguments.some((word) => text(word) === "grep")) return "last";
+  const hidesErrors = [...command.redirections, ...redirections]
+    .some(({ fileDescriptor, operator }) => fileDescriptor === 2 || operator.startsWith("&>"));
+  return hidesErrors || name === "false" ? "silent" : "reported";
 }
 
 function isUnconditional(statement: ShellStatementSyntax): boolean {

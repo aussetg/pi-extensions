@@ -61,6 +61,8 @@ interface KnownShellEvent {
    * only when the event can run after a failed `cd`, as in `cd x; cat f`.
    */
   assumes?: string[];
+  /** Set once the command has run, on the search that found nothing. */
+  noMatches?: true;
 }
 
 // `query` on reads, searches and lists: the nu pipeline that reshaped the data
@@ -261,6 +263,12 @@ export interface ShellAnalysis {
    * nothing before it is conditional.
    */
   successRunsAll?: true;
+  /**
+   * Present when exit status 1, without an error message in the output, means
+   * that a search found nothing. "last": it was the last one, and an `&&`
+   * chain ran up to it. "some": it may have been any of them.
+   */
+  emptySearchStatus?: "last" | "some";
 }
 
 /**

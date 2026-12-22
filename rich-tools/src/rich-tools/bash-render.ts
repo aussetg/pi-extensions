@@ -20,6 +20,7 @@ import {
   normalizeExecutedShellEvents,
   normalizeShellEvents,
   shellEventCwd,
+  withEmptySearch,
 } from "../shell-analysis/normalize.ts";
 import {
   canCoalesceShellAnalysis,
@@ -46,6 +47,7 @@ import type {
 import {
   binaryBashLineNotice,
   cleanShellPtyArtifacts,
+  failedBashExitCode,
   isBinaryLikeBashLine,
   stripBashModelExitStatusForDisplay,
   visualizeShellControlChars,
@@ -135,6 +137,8 @@ type BashCallRecord = {
   endedAt?: number;
   durationMs?: number;
   hasPatchOperations?: boolean;
+  /** Its non-zero exit status only means that a search found nothing. */
+  foundNothing?: boolean;
   invalidate?: () => void;
 };
 
@@ -272,6 +276,23 @@ export function rememberBashCdOutcome(
   group.invalidate?.();
   tail?.invalidate?.();
   return { detached: true, tailGroupId: tail?.id };
+}
+
+/** How commands report a failure. A false alarm, such as a file quoting one, only keeps the call red. */
+const REPORTED_ERROR =
+  /\bcd: |^Error: nu::|^\[\w+ error\]|No such file or directory|Permission denied|Is a directory|not found/m;
+
+/** Tells a search that found nothing from a failed call. */
+export function rememberEmptySearch(toolCallId: string, output: string, details: unknown): void {
+  const record = bashCallRecordById.get(toolCallId);
+  if (
+    !record?.summarizable || !record.analysis.emptySearchStatus || record.foundNothing ||
+    failedBashExitCode(output) !== 1 ||
+    hasStructuredBashTruncationNotice(details) || REPORTED_ERROR.test(output)
+  ) return;
+  record.foundNothing = true;
+  record.isError = false;
+  record.analysis = withEmptySearch(record.analysis);
 }
 
 function cdAssumptions(analysis: ShellAnalysis): string[] {
@@ -418,7 +439,8 @@ function restorePreparedBashCoalescingGroupsFromMessages(
       const record = bashCallRecordById.get(message.toolCallId);
       if (record) {
         record.done = true;
-        record.isError ||= message.isError === true;
+        rememberEmptySearch(message.toolCallId, messageText(message.content), message.details);
+        record.isError ||= message.isError === true && !record.foundNothing;
         const cd = rememberBashCdOutcome(message.toolCallId, messageText(message.content), message.details);
         if (cd.detached) groupId = cd.tailGroupId;
         const durationMs = bashDurationMs(message.details);
@@ -510,7 +532,7 @@ export function rememberToolExecutionEnd(toolName: string, toolCallId: string, i
   const record = bashCallRecordById.get(toolCallId);
   if (!record) return;
   record.done = true;
-  record.isError ||= isError;
+  record.isError ||= isError && !record.foundNothing;
   record.endedAt = Date.now();
   if (record.startedAt !== undefined && record.durationMs === undefined) {
     record.durationMs = Math.max(0, record.endedAt - record.startedAt);
@@ -779,7 +801,7 @@ function bashCallRenderState(
   const summary = record ?? summarizeBashArgs(args, context?.toolCallId);
   const timeout = explicitBashTimeoutSeconds(record?.args ?? args);
   const active = context?.isPartial === true;
-  const exploratoryError = record?.isError === true || context?.isError === true;
+  const exploratoryError = record ? record.isError : context?.isError === true;
   const lines = summary.summarizable
     ? renderExploringCallLines(
       exploringTreesForAnalysis(summary.analysis, exploratoryError),
@@ -1397,6 +1419,7 @@ function upsertBashCallRecord(
     endedAt: previous?.endedAt,
     durationMs: previous?.durationMs,
     hasPatchOperations: previous?.hasPatchOperations,
+    foundNothing: previous?.foundNothing,
     invalidate: previous?.invalidate,
   };
   bashCallRecordById.set(toolCallId, record);
@@ -1432,7 +1455,7 @@ function updateBashCallRecordFromRender(args: unknown, context?: ShellContextLik
     if (record.startedAt !== undefined && record.endedAt === undefined) record.endedAt = Date.now();
     record.done = true;
   }
-  if (context.isError === true) record.isError = true;
+  if (context.isError === true && !record.foundNothing) record.isError = true;
 
   if (!hadRecord && summary.coalescible && bashCoalescingActive && record.generation === bashCoalescingGeneration) {
     const group = activeBashGroupForCurrentRun() ?? createBashCallGroup(record.toolCallId, record.generation);
@@ -1841,6 +1864,7 @@ function renderSearchEvent(
     ...searchContextDetails(event),
     ...resultSelectionDetails(event.resultRecords),
     ...queryDetails(event.query),
+    ...(event.noMatches ? ["no matches"] : []),
   ];
   const scopeText = scopes ? `${theme.fg("dim", " in ")}${scopes}` : "";
   return `${verb} ${patterns || event.tool}${scopeText}${displayDetails(details, theme)}`;
@@ -1862,6 +1886,7 @@ function renderListEvent(
     ...listFilterDetails(event.filters),
     ...resultSelectionDetails(event.resultRecords),
     ...queryDetails(event.query),
+    ...(event.noMatches ? ["no matches"] : []),
   ];
   return `${verb} ${scopes}${displayDetails(details, theme)}`;
 }

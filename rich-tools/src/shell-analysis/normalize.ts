@@ -226,6 +226,30 @@ export function normalizeExecutedShellEvents(events: ShellEvent[]): ShellEvent[]
  * Actions from opposite `&&`/`||` branches must never merge merely because
  * they have the same path and conditional execution marker.
  */
+/** The analysis of a call whose exit status 1 only meant that a search found nothing. */
+export function withEmptySearch(analysis: ShellAnalysis): ShellAnalysis {
+  if (analysis.emptySearchStatus !== "last") {
+    const { successRunsAll: _unproven, ...rest } = analysis;
+    return rest;
+  }
+  // `rg --files`, and `find | rg name`, which filters a list, are lists.
+  const index = analysis.events.findLastIndex((event) =>
+    event.kind === "search" || (event.kind === "list" &&
+      (event.tool === "rg" || event.filters?.namePatterns?.some(({ target }) => target === "path"))));
+  const events = analysis.events.map((event, at) => {
+    if (at !== index) return event;
+    const marked = { ...event, noMatches: true } as ShellEvent;
+    const cwd = eventCwd.get(event);
+    if (cwd !== undefined) eventCwd.set(marked, cwd);
+    return marked;
+  });
+  // The chain ran up to its last search, so its conditions say nothing more.
+  if (!analysis.controlFlow) return { ...analysis, events };
+  if (!analysis.successRunsAll) return analysis;
+  const { controlFlow: _flow, successRunsAll: _all, ...rest } = analysis;
+  return { ...rest, events: normalizeExecutedShellEvents(events) };
+}
+
 export function normalizeShellControlFlow(
   nodes: ShellControlFlowNode[],
 ): ShellControlFlowNode[] {
@@ -355,7 +379,7 @@ function normalizeEvent(event: ShellEvent): ShellEvent {
 
 function eventsCanMerge(left: ShellEvent, right: ShellEvent): boolean {
   if (left.kind !== right.kind) return false;
-  if ("query" in left || "query" in right) return false;
+  if ("query" in left || "query" in right || "noMatches" in left || "noMatches" in right) return false;
 
   switch (left.kind) {
     case "read":

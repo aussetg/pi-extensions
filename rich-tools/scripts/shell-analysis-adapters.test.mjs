@@ -269,6 +269,7 @@ test("bare env is an exact environment read and searches retain that domain", ()
       }],
       completeness: "complete",
       effects: "read_only",
+      emptySearchStatus: "last",
     },
   );
 
@@ -449,6 +450,7 @@ test("ripgrep filters newline path streams instead of becoming a content search"
     }],
     completeness: "complete",
     effects: "read_only",
+    emptySearchStatus: "last",
   });
 
   for (const command of [
@@ -522,6 +524,7 @@ test("ripgrep parses clustered flags, attached values, filters, and repeated pat
     }],
     completeness: "complete",
     effects: "read_only",
+    emptySearchStatus: "last",
   });
 });
 

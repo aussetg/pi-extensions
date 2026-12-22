@@ -68,6 +68,12 @@ export function stripBashModelExitStatusForDisplay(text: string): string {
   return text.replace(TRAILING_BASH_EXIT_STATUS_RE, "");
 }
 
+/** Pi reports a non-zero exit status only here, as the last line of the text. */
+export function failedBashExitCode(text: string): number | undefined {
+  const code = TRAILING_BASH_EXIT_STATUS_RE.exec(text)?.[1];
+  return code === undefined ? undefined : Number(code);
+}
+
 function bashExitCode(details: unknown): number | undefined {
   if (!isRecord(details)) return undefined;
   const exitCode = (details as { exitCode?: unknown }).exitCode;

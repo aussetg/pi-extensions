@@ -33,6 +33,7 @@ test("file-listing adapters retain scopes, filters, and result-record limits", (
       }],
       completeness: "complete",
       effects: "read_only",
+      emptySearchStatus: "last",
     },
   );
 
