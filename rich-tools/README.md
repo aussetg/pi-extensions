@@ -175,7 +175,7 @@ One Pi extension for rich model-facing tools and richer built-in tool rendering:
 - `apply_patch`: grammar-constrained patch-envelope edits on capable OpenAI models, with a JSON
   function-tool fallback elsewhere and Pierre diff previews. Historical calls are normalized during
   replay so existing sessions remain resumable.
-- Historical `read` results retain their Pierre line-numbered code view with tree-sitter/TextMate highlighting.
+- Historical `read` results retain their Pierre line-numbered code view with syntax highlighting.
 - `write`: Pierre create/update diff preview.
 - `edit`: owned exact-replacement implementation (`src/edit-tool.ts`). Entries accept
   `replaceAll` (every non-overlapping occurrence) and `expectedCount` (required occurrence
@@ -220,16 +220,14 @@ Performance notes:
   `PI_RICH_TOOLS_PIERRE_ROW_CACHE_MAX_BYTES`.
 - Collapsed `read` previews count rendered terminal lines with a lightweight width scan and only materialize the first 10; collapsed new-file `write` previews only build/highlight the first 10 content lines.
 - Large write diffs are skipped instead of reading or diffing huge files.
-- Syntax highlighting runs entirely in one persistent child process: tree-sitter first, then
-  TextMate/Shiki for unsupported or sparsely captured syntax. The TUI paints plain diff rows
-  immediately and replaces them with highlighted rows when the worker replies; parsing,
-  tokenization, and grammar loading never run in Pi's render process. Set
-  `PI_PIERRE_HIGHLIGHT_WORKER_TIMEOUT_MS` to change the 5-second request timeout or
-  `PI_PIERRE_HIGHLIGHT_NODE` to choose the worker's Node executable.
-  Luau (`.luau`) uses the native `tree-sitter-luau` grammar, including type annotations.
-  HLSL (`.hlsl`, `.hlsli`, `.fx`, `.fxh`, `.usf`, `.ush`) and Slang (`.slang`, `.slangh`) use
-  `tree-sitter-hlsl` and `tree-sitter-slang` with the C and C++ queries plus
-  `src/pierre/queries/{hlsl,slang}.scm`. Slang falls back to Shiki's HLSL grammar.
+- Syntax highlighting (`src/syntax-highlight.ts`) uses `@pierre/highlights`: WebAssembly lexers
+  for about 190 languages, synchronous and in Pi's process. Each side of a diff is tokenized as one
+  document, so multi-line comments and strings colour correctly, and the first frame is already
+  coloured (about 5 ms for a dense 1,100-line diff). Token kinds map onto Pi's nine syntax colours.
+  Slang (`.slang`, `.slangh`) uses the HLSL lexer; HLSL also covers `.hlsli`, `.fxh`, `.usf` and
+  `.ush`. Bash commands in tool calls use the same lexer, plus a few rules of their own for
+  command position, assignments, flags and `$` expansions.
+- Tree-sitter remains only for shell-command analysis, with the Bash grammar.
 - Shell analysis runs in one persistent Node worker. Streaming extension handlers await the
   worker without blocking Pi's event loop, while renderers consume only settled cached analyses
   and retain their last stable frame. The worker batches session restoration, deduplicates

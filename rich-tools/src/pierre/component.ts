@@ -17,13 +17,12 @@ import {
   lineNumberBg,
 } from "./gutter.ts";
 import {
+  buildPiHighlightedDiff,
   cleanDiffLine,
   hasHighlightedLines,
-  loadHighlightedDiff,
 } from "./highlight.ts";
 import {
   cachedPiHighlight,
-  forgetPiHighlight,
   globalPiHighlightGeneration,
   rememberPiHighlight,
 } from "./highlight-cache.ts";
@@ -151,7 +150,6 @@ export class PierreInlineDiffComponent implements Component {
   private expandKey: string;
   private invalidateView: (() => void) | undefined;
   private highlightedByKey = new Map<string, HighlightedDiffSet>();
-  private piHighlightFallbacksByKey = new Set<string>();
   private piHighlightGeneration = globalPiHighlightGeneration();
   private renderedKey: string | undefined;
   private renderedResult: PierreLimitedRenderResult | undefined;
@@ -373,7 +371,6 @@ export class PierreInlineDiffComponent implements Component {
 
     this.piHighlightGeneration = generation;
     this.highlightedByKey.clear();
-    this.piHighlightFallbacksByKey.clear();
     this.clearRenderedCache();
     this.ingestHighlightedPayloads();
   }
@@ -513,14 +510,9 @@ export class PierreInlineDiffComponent implements Component {
       this.config.syntaxHighlight.maxLines,
       this.config.syntaxHighlight.maxLineLength,
     ].join("\u0000");
-    const cached = cachedPiHighlight(piKey);
-    if (cached && hasHighlightedLines(cached)) return cached[this.palette.appearance];
-
-    this.scheduleAsyncHighlightFallback(
-      piKey,
-      contextPrefixPayload(prepared.payload, range, sourceRowCount),
-    );
-    return emptyHighlightedDiffSet()[this.palette.appearance];
+    return this.piHighlight(piKey, contextPrefixPayload(prepared.payload, range, sourceRowCount))[
+      this.palette.appearance
+    ];
   }
 
   private renderRow(
@@ -597,36 +589,16 @@ export class PierreInlineDiffComponent implements Component {
       this.config.syntaxHighlight.maxLines,
       this.config.syntaxHighlight.maxLineLength,
     ].join("\u0000");
-    let piHighlighted = cachedPiHighlight(piKey);
-    if (piHighlighted && !hasHighlightedLines(piHighlighted)) {
-      forgetPiHighlight(piKey);
-      piHighlighted = undefined;
-    }
-
-    if (piHighlighted && hasHighlightedLines(piHighlighted)) {
-      return piHighlighted;
-    }
-
-    this.scheduleAsyncHighlightFallback(piKey, payload);
-
-    return emptyHighlightedDiffSet();
+    return this.piHighlight(piKey, payload);
   }
 
-  private scheduleAsyncHighlightFallback(
-    piKey: string,
-    payload: PierreDiffPayload,
-  ): void {
-    if (this.piHighlightFallbacksByKey.has(piKey)) return;
-    this.piHighlightFallbacksByKey.add(piKey);
-
-    void loadHighlightedDiff(payload.metadata, this.config, this.theme, piKey)
-      .then((highlighted) => {
-        if (!hasHighlightedLines(highlighted)) return;
-        rememberPiHighlight(piKey, highlighted);
-        this.clearRenderedCache();
-        this.invalidateView?.();
-      })
-      .catch(() => undefined);
+  /** Highlighting is synchronous; an empty result is cached too, so plain text is tokenized once. */
+  private piHighlight(piKey: string, payload: PierreDiffPayload): HighlightedDiffSet {
+    const cached = cachedPiHighlight(piKey);
+    if (cached) return cached;
+    const highlighted = buildPiHighlightedDiff(payload.metadata, this.config);
+    rememberPiHighlight(piKey, highlighted);
+    return highlighted;
   }
 
   private ingestHighlightedPayloads(): void {
@@ -709,6 +681,9 @@ function contextPrefixPayload(
       ...metadata,
       additionLines,
       deletionLines,
+      // Pierre requires these to match the line arrays they describe.
+      additionCharacterCount: additionLines.reduce((total, line) => total + line.length, 0),
+      deletionCharacterCount: deletionLines.reduce((total, line) => total + line.length, 0),
       splitLineCount: count,
       unifiedLineCount: count,
       cacheKey: `${metadata.cacheKey ?? payload.path}:context-prefix:${count}`,

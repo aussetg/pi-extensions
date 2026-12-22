@@ -1,5 +1,5 @@
 import type { FileDiffMetadata } from "../../node_modules/@pierre/diffs/dist/types.js";
-import { diffWordsWithSpace } from "diff";
+import { diffWordsWithSpace } from "@pierre/patches";
 import { ByteLruCache, type ByteLruCacheStats } from "../byte-lru.ts";
 import { estimateCacheEntryBytes } from "./cache-size.ts";
 import { cleanDiffLine, flattenHighlightedLine } from "./highlight.ts";

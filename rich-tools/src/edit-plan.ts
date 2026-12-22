@@ -1,4 +1,4 @@
-import { diffLines } from "diff";
+import { diffLines } from "@pierre/patches";
 import { normalizeLineEndings } from "./util.ts";
 
 // Pure exact-replacement planner shared by the edit tool and apply_edit.

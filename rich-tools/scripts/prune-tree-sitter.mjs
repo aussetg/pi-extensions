@@ -66,33 +66,8 @@ function ensureTreeSitterBunPrebuild() {
   copyFileSync(source, target);
 }
 
-const nativePackages = [
-  "tree-sitter",
-  "@tree-sitter-grammars/tree-sitter-toml",
-  "@tree-sitter-grammars/tree-sitter-yaml",
-  "@tree-sitter-grammars/tree-sitter-zig",
-  "tree-sitter-bash",
-  "tree-sitter-c",
-  "tree-sitter-cpp",
-  "tree-sitter-css",
-  "tree-sitter-go",
-  "tree-sitter-haskell",
-  "tree-sitter-hlsl",
-  "tree-sitter-html",
-  "tree-sitter-java",
-  "tree-sitter-javascript",
-  "tree-sitter-json",
-  "tree-sitter-julia",
-  "tree-sitter-luau",
-  "@muniftanjim/tree-sitter-lua",
-  "tree-sitter-php",
-  "tree-sitter-python",
-  "tree-sitter-regex",
-  "tree-sitter-ruby",
-  "tree-sitter-rust",
-  "tree-sitter-slang",
-  "tree-sitter-typescript",
-];
+// Only shell-command analysis still parses with tree-sitter.
+const nativePackages = ["tree-sitter", "tree-sitter-bash"];
 
 ensureTreeSitterBunPrebuild();
 

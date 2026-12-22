@@ -111,11 +111,10 @@ export function buildPierreNumberedDiffPayload({
     const patch = numberedDiffToPatch(path, normalizedDiff);
     if (!patch) return undefined;
 
-    const parsed = parsePatchFiles(
-      patch,
-      numberedDiffCacheKey(path, normalizedDiff),
-      true,
-    );
+    const parsed = parsePatchFiles(patch, {
+      cacheKeyPrefix: numberedDiffCacheKey(path, normalizedDiff),
+      throwOnError: true,
+    });
     const metadata = parsed[0]?.files[0];
     if (!metadata) return undefined;
 
@@ -143,11 +142,10 @@ export function buildPierreUnifiedPatchPayload({
   }
 
   try {
-    const parsed = parsePatchFiles(
-      normalizedDiff,
-      unifiedPatchCacheKey(path, normalizedDiff),
-      true,
-    );
+    const parsed = parsePatchFiles(normalizedDiff, {
+      cacheKeyPrefix: unifiedPatchCacheKey(path, normalizedDiff),
+      throwOnError: true,
+    });
     const metadata = parsed[0]?.files[0];
     if (!metadata) return undefined;
 
@@ -190,7 +188,8 @@ function buildPierrePayload({
     const metadata = parseDiffFromFile(
       { name: oldPath, contents: oldNormalized, cacheKey: `${cacheKey}:old` },
       { name: newPath, contents: newNormalized, cacheKey: `${cacheKey}:new` },
-      { context: contextLines },
+      // Pierre's WebAssembly differ: same hunks as jsdiff, several times faster.
+      { context: contextLines, preferredDiffLib: "@pierre/patches" },
       true,
     );
     if (!metadata) return undefined;

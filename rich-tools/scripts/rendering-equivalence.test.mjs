@@ -1,7 +1,4 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { openAnsi, renderAnsiSegments } from "../src/pierre/ansi.ts";
@@ -12,15 +9,7 @@ import {
   cleanDiffLine,
   flattenHighlightedLine,
   hasHighlightedLines,
-  loadHighlightedDiff,
-  needsHighlightedDiffSupplement,
 } from "../src/pierre/highlight.ts";
-import {
-  querySharedSyntaxCaptures,
-  resetSharedSyntaxServiceForTests,
-  sharedSyntaxServiceStats,
-  treeSitterLanguageKey,
-} from "../src/pierre/syntax-service.ts";
 import { DEFAULT_PIERRE_RENDERER_CONFIG } from "../src/pierre/config.ts";
 import { resetPierreRendererState } from "../src/pierre/reset.ts";
 import { buildCachedDiffRows, buildDiffRows } from "../src/pierre/rows.ts";
@@ -29,16 +18,7 @@ import {
   buildPierreCreatePayload,
   buildPierreUpdatePayload,
 } from "../src/pierre/metadata.ts";
-import {
-  baselineHighlightedDiff,
-  changedFileMetadata,
-  makeMetadata,
-} from "./rendering-baseline.mjs";
-
-const require = createRequire(import.meta.url);
-const workerPath = fileURLToPath(
-  new URL("../src/pierre/tree-sitter-worker.cjs", import.meta.url),
-);
+import { changedFileMetadata, makeMetadata } from "./diff-metadata.mjs";
 
 const config = {
   ...DEFAULT_PIERRE_RENDERER_CONFIG,
@@ -231,271 +211,107 @@ const cases = [
   }),
 ];
 
-for (const [index, metadata] of cases.entries()) {
-  test(`tree-sitter highlighting matches baseline fixture ${index + 1}`, () => {
-    assert.deepEqual(
-      buildPiHighlightedDiff(metadata, config),
-      baselineHighlightedDiff(metadata, config),
-    );
-  });
-}
+test("every fixture is highlighted, and its spans spell the cleaned line exactly", () => {
+  for (const metadata of cases) {
+    const highlighted = buildPiHighlightedDiff(metadata, config);
+    assert.equal(hasHighlightedLines(highlighted), true, metadata.name);
+    assert.strictEqual(highlighted.dark, highlighted.light);
+    for (const side of ["deletion", "addition"]) {
+      for (const [index, node] of highlighted.dark[`${side}Lines`].entries()) {
+        if (node) assert.equal(textOf(node), cleanDiffLine(metadata[`${side}Lines`][index]), metadata.name);
+      }
+    }
+  }
+});
 
-test("tree-sitter highlighting keeps Unicode columns aligned", () => {
+test("highlighting keeps Unicode columns aligned", () => {
   const lines = [
     '        return "hybrid→MIGraphX query"',
     '    print(f"• repos:     {len(repos)}", flush=True)',
   ];
-  const metadata = makeMetadata({
-    name: "unicode-columns.py",
-    lang: "python",
-    deletionLines: lines,
-    additionLines: lines,
-    hunkContent: [
-      {
-        type: "context",
-        lines: lines.length,
-        deletionLineIndex: 0,
-        additionLineIndex: 0,
-      },
-    ],
-  });
-  const highlighted = buildPiHighlightedDiff(metadata, config).dark;
-
-  assert.equal(
-    hasSyntaxSpan(highlighted.additionLines[0], "string", '"hybrid→MIGraphX query"'),
-    true,
-  );
-  assert.equal(
-    hasSyntaxSpan(highlighted.additionLines[1], "string", 'f"• repos:     {len(repos)}"'),
-    true,
-  );
+  const highlighted = contextHighlight("python", lines);
+  assert.ok(hasSyntaxSpan(highlighted[0], "string", '"hybrid→MIGraphX query"'));
+  assert.ok(hasSyntaxSpan(highlighted[1], "function", "print"));
+  assert.ok(hasSyntaxSpan(highlighted[1], "variable", "flush"));
 });
 
-test("line limits keep the same empty-highlight behavior", () => {
+test("lines over the length limit stay unhighlighted; shorter ones keep their colours", () => {
   const metadata = cases[0];
-  const limited = {
-    ...config,
-    syntaxHighlight: { ...config.syntaxHighlight, maxLineLength: 8 },
+  const limit = 8;
+  const limited = { ...config, syntaxHighlight: { ...config.syntaxHighlight, maxLineLength: limit } };
+  const highlighted = buildPiHighlightedDiff(metadata, limited).dark;
+  for (const [index, line] of metadata.additionLines.entries()) {
+    if (cleanDiffLine(line).length > limit) assert.equal(highlighted.additionLines[index], undefined, line);
+  }
+  assert.equal(hasSyntaxSpan(highlighted.additionLines[3], "punctuation", "}"), true);
+});
+
+test("plain text and unknown languages stay unhighlighted", () => {
+  for (const lang of ["text", "plaintext", "no-such-language"]) {
+    const metadata = changedFileMetadata({ name: "notes", lang, before: ["if x then y"], after: ["if x then z"] });
+    assert.equal(hasHighlightedLines(buildPiHighlightedDiff(metadata, config)), false, String(lang));
+  }
+});
+
+test("common coding languages are highlighted", () => {
+  const samples = {
+    python: ["def f(x):", "    return x + 1"],
+    rust: ["fn main() {", "    let x = 1;", "}"],
+    c: ["int main(void) {", "  return 1;", "}"],
+    cpp: ["int main() {", "  auto x = 1;", "}"],
+    zig: ["pub fn main() void {", "    const x = 1;", "}"],
+    json: ['{"x": 1}'],
+    yaml: ["x: 1"],
+    toml: ["x = 1"],
+    julia: ["function f(x)", "  x + 1", "end"],
+    haskell: ["main = print 1"],
+    luau: ["local answer: number = 1", "return answer"],
+    bash: ["echo 1"],
+    go: ["package main", "func main() { println(1) }"],
+    java: ["class A { int x = 1; }"],
+    ruby: ["def f", "  1", "end"],
+    php: ["<?php echo 1;"],
+    css: ["body { color: red; }"],
+    html: ["<p>one</p>"],
+    regex: ["a+"],
+    hlsl: ["float x = 1;"],
+    slang: ["let x = 1;"],
+    markdown: ["# Title", "Some `code` here"],
+    nix: ["{ pkgs }: pkgs.hello"],
+    sql: ["SELECT 1;"],
   };
-  assert.deepEqual(
-    buildPiHighlightedDiff(metadata, limited),
-    baselineHighlightedDiff(metadata, limited),
-  );
-});
-
-test("unsupported languages keep the same empty-highlight behavior", () => {
-  const metadata = changedFileMetadata({
-    name: "README.md",
-    lang: "markdown",
-    before: ["# before"],
-    after: ["# after"],
-  });
-  assert.deepEqual(
-    buildPiHighlightedDiff(metadata, config),
-    baselineHighlightedDiff(metadata, config),
-  );
-});
-
-test("async TextMate fallback highlights languages outside the tree-sitter bundle", async () => {
-  const samples = [
-    [
-      "md",
-      "README.md",
-      ["# Before", "", "- `old` value"],
-      ["# After", "", "- `new` value"],
-    ],
-    [
-      "dockerfile",
-      "Dockerfile",
-      ["FROM alpine:3.20", "RUN echo \"old\""],
-      ["FROM alpine:3.20", "RUN echo \"new\""],
-    ],
-    [
-      "nix",
-      "flake.nix",
-      ["{ pkgs }: pkgs.writeText \"name\" \"old\""],
-      ["{ pkgs }: pkgs.writeText \"name\" \"new\""],
-    ],
-  ];
-
-  for (const [lang, name, before, after] of samples) {
-    const metadata = changedFileMetadata({ name, lang, before, after });
-    assert.equal(hasHighlightedLines(buildPiHighlightedDiff(metadata, config)), false, lang);
-    assert.equal(hasHighlightedLines(await loadHighlightedDiff(metadata, config)), true, lang);
+  for (const [lang, lines] of Object.entries(samples)) {
+    assert.equal(contextHighlight(lang, lines).some(Boolean), true, lang);
   }
 });
 
-test("async TextMate fallback supplements sparse tree-sitter Rust snippets", async () => {
-  const lines = [
-    "        assert_eq!(",
-    "            is_execution_provider_compiled(ExecutionProvider::MIGraphX),",
-    "            cfg!(feature = \"migraphx\")",
-    "        );",
-    "    }",
-    "",
-    "    #[test]",
-    "    fn test_compiled_gpu_execution_provider_order() {",
-    "        let expected = GPU_PROVIDER_ORDER",
-    "            .iter()",
-  ];
-  const metadata = makeMetadata({
-    name: "fragment.rs",
-    lang: "rust",
-    deletionLines: lines,
-    additionLines: lines,
-    hunkContent: [
-      {
-        type: "context",
-        lines: lines.length,
-        deletionLineIndex: 0,
-        additionLineIndex: 0,
-      },
-    ],
-  });
-
-  const direct = buildPiHighlightedDiff(metadata, config);
-  const directLine = direct.dark.additionLines[7];
-  const supplementedLine = (await loadHighlightedDiff(metadata, config)).dark.additionLines[7];
-
-  assert.equal(needsHighlightedDiffSupplement(metadata, direct, config), true);
-  assert.equal(hasSyntaxSpan(directLine, "function", "test_compiled_gpu_execution_provider_order"), false);
-  assert.equal(hasSyntaxSpan(supplementedLine, "function", "test_compiled_gpu_execution_provider_order"), true);
+test("constructs that span lines keep their colour on every line", () => {
+  const typescript = contextHighlight("typescript", ["/* one", "   two */", "const x = `a", "b`;"]);
+  assert.ok(hasSyntaxSpan(typescript[1], "comment", "two */"));
+  assert.ok(hasSyntaxSpan(typescript[3], "string", "b`"));
 });
 
-test("tree-sitter highlighting supports common coding languages", () => {
-  const samples = [
-    ["python", "sample.py", ["def f(x):", "    return x + 1"], ["def f(x):", "    return x + 2"]],
-    ["rust", "sample.rs", ["fn main() {", "    let x = 1;", "}"], ["fn main() {", "    let x = 2;", "}"]],
-    ["c", "sample.c", ["int main(void) {", "  return 1;", "}"], ["int main(void) {", "  return 2;", "}"]],
-    ["cpp", "sample.cpp", ["int main() {", "  auto x = 1;", "}"], ["int main() {", "  auto x = 2;", "}"]],
-    ["zig", "sample.zig", ["pub fn main() void {", "    const x = 1;", "}"], ["pub fn main() void {", "    const x = 2;", "}"]],
-    ["json", "sample.json", ["{\"x\": 1}"], ["{\"x\": 2}"]],
-    ["yaml", "sample.yaml", ["x: 1"], ["x: 2"]],
-    ["toml", "sample.toml", ["x = 1"], ["x = 2"]],
-    ["julia", "sample.jl", ["function f(x)", "  x + 1", "end"], ["function f(x)", "  x + 2", "end"]],
-    ["haskell", "sample.hs", ["main = print 1"], ["main = print 2"]],
-    ["luau", "sample.luau", ["local answer: number = 1", "return answer"], ["local answer: number = 2", "return answer"]],
-    ["bash", "sample.sh", ["echo 1"], ["echo 2"]],
-    ["go", "sample.go", ["package main", "func main() { println(1) }"], ["package main", "func main() { println(2) }"]],
-    ["java", "sample.java", ["class A { int x = 1; }"], ["class A { int x = 2; }"]],
-    ["ruby", "sample.rb", ["def f", "  1", "end"], ["def f", "  2", "end"]],
-    ["php", "sample.php", ["<?php echo 1;"], ["<?php echo 2;"]],
-    ["css", "sample.css", ["body { color: red; }"], ["body { color: blue; }"]],
-    ["html", "sample.html", ["<p>one</p>"], ["<p>two</p>"]],
-    ["regex", "sample.regex", ["a+"], ["b+"]],
-    ["hlsl", "sample.hlsl", ["float x = 1;"], ["float x = 2;"]],
-    ["slang", "sample.slang", ["let x = 1;"], ["let x = 2;"]],
-  ];
-
-  for (const [lang, name, before, after] of samples) {
-    const highlighted = buildPiHighlightedDiff(
-      changedFileMetadata({ name, lang, before, after }),
-      config,
-    );
-    assert.equal(hasHighlightedLines(highlighted), true, lang);
-  }
+test("tabs are expanded before tokenizing, so spans stay on their columns", () => {
+  const highlighted = contextHighlight("typescript", ["\treturn x;"]);
+  assert.equal(textOf(highlighted[0]), "    return x;");
+  assert.ok(hasSyntaxSpan(highlighted[0], "keyword", "return"));
 });
 
-test("Luau types, interpolation, and compound assignment work in both syntax services", () => {
-  const lines = [
-    "--!strict",
-    "export type Point = { x: number, y: number }",
-    "local function label(point: Point): string",
-    "  return `😀 x = {point.x}`",
-    "end",
-    "local count: number = 1",
-    "count += 2",
-    "return label({ x = count, y = 0 })",
-  ];
-  assert.equal(treeSitterLanguageKey("Luau"), "luau");
-  const Parser = require("tree-sitter");
-  const parser = new Parser();
-  parser.setLanguage(require("tree-sitter-luau"));
-  assert.equal(parser.parse(lines.join("\n")).rootNode.hasError, false);
-
-  const captures = querySharedSyntaxCaptures({ languageKey: "luau", text: lines.join("\n") });
-  assert.ok(captures?.some(({ name, node }) => name === "type.builtin" && node.text === "number"));
-  assert.ok(captures.some(({ name, node }) => name === "function" && node.text === "label"));
-  assert.ok(captures.some(({ name, node }) => name === "operator" && node.text === "+="));
-  assert.ok(captures.some(({ name, node }) => name === "string" && node.text.includes("😀")));
-
-  const expected = captures.map(({ name, node }) => ({
-    name,
-    startRow: node.startPosition.row,
-    startColumn: node.startPosition.column,
-    endRow: node.endPosition.row,
-    endColumn: node.endPosition.column,
-  }));
-  const actual = workerCaptures("luau", lines, lines.map((_, index) => index));
-  assert.deepEqual(sortedCaptureKeys(actual), sortedCaptureKeys(expected));
-});
-
-test("Luau file previews infer the language and receive highlighted worker output", async () => {
+test("Luau file previews infer the language and are highlighted", () => {
   const preview = buildPierreCreatePayload({
     path: "sample.luau",
-    newContent: "local answer: number = 42\nreturn answer\n",
+    newContent: "local answer: number = 42\ncount += 2\nreturn `😀 x = {point.x}`\n",
   });
   assert.equal(preview?.metadata.lang, "luau");
-  const highlighted = await loadHighlightedDiff(preview.metadata, config);
-  assert.equal(hasHighlightedLines(highlighted), true);
-  assert.ok(hasSyntaxSpan(highlighted.dark.additionLines[0], "keyword", "local"));
-  assert.ok(hasSyntaxSpan(highlighted.dark.additionLines[0], "type", "number"));
-  assert.ok(hasSyntaxSpan(highlighted.dark.additionLines[0], "number", "42"));
+  const highlighted = buildPiHighlightedDiff(preview.metadata, config).dark.additionLines;
+  assert.ok(hasSyntaxSpan(highlighted[0], "keyword", "local"));
+  assert.ok(hasSyntaxSpan(highlighted[0], "type", "number"));
+  assert.ok(hasSyntaxSpan(highlighted[0], "number", "42"));
+  assert.ok(hasSyntaxSpan(highlighted[1], "operator", "+="));
+  assert.ok(hasSyntaxSpan(highlighted[2], "variable", "point"));
 });
 
-const SHADER_SAMPLES = {
-  hlsl: [
-    "// lighting",
-    "Texture2D<float4> tex;",
-    "[numthreads(64, 1, 1)]",
-    "void cs(uint3 id : SV_DispatchThreadID, inout float y) {",
-    "  groupshared float s;",
-    "  y = 1.5f;",
-    "}",
-  ],
-  slang: [
-    "// shapes",
-    "interface IShape { float area(); }",
-    "struct Circle : IShape { float r; float area() { return 3.14 * r * r; } }",
-    "void main(uint3 tid : SV_DispatchThreadID, uniform RWTexture2D<float4> img) {",
-    "  let c = Circle(2.0);",
-    "  var x : float = c.area();",
-    "}",
-  ],
-};
-
-for (const [languageKey, lines] of Object.entries(SHADER_SAMPLES)) {
-  test(`${languageKey} shaders highlight the same in both syntax services`, () => {
-    assert.equal(treeSitterLanguageKey(languageKey.toUpperCase()), languageKey);
-    const captures = querySharedSyntaxCaptures({ languageKey, text: lines.join("\n") });
-    const has = (name, text) =>
-      captures?.some((capture) => capture.name === name && capture.node.text === text);
-    assert.ok(has("comment", lines[0]));
-    assert.ok(has("constant.builtin", "SV_DispatchThreadID"));
-    assert.ok(captures.some(({ name, node }) => name === "number" && /^[\d.]+f?$/.test(node.text)));
-    if (languageKey === "hlsl") {
-      assert.ok(has("keyword", "inout"));
-      assert.ok(has("keyword", "groupshared"));
-    } else {
-      assert.ok(has("keyword", "interface"));
-      assert.ok(has("keyword", "let"));
-      assert.ok(has("keyword", "var"));
-      assert.ok(has("keyword", "uniform"));
-    }
-
-    const expected = captures.map(({ name, node }) => ({
-      name,
-      startRow: node.startPosition.row,
-      startColumn: node.startPosition.column,
-      endRow: node.endPosition.row,
-      endColumn: node.endPosition.column,
-    }));
-    const actual = workerCaptures(languageKey, lines, lines.map((_, index) => index));
-    assert.deepEqual(sortedCaptureKeys(actual), sortedCaptureKeys(expected));
-  });
-}
-
-test("shader file previews infer HLSL and Slang from the file name", async () => {
+test("shader file previews infer HLSL and Slang from the file name", () => {
   for (const [path, lang] of [
     ["shader.hlsl", "hlsl"],
     ["common.hlsli", "hlsl"],
@@ -508,85 +324,11 @@ test("shader file previews infer HLSL and Slang from the file name", async () =>
       newContent: "// note\nfloat4 main() : SV_Target { return 1; }\n",
     });
     assert.equal(preview?.metadata.lang, lang, path);
-    const highlighted = await loadHighlightedDiff(preview.metadata, config);
-    assert.ok(hasSyntaxSpan(highlighted.dark.additionLines[0], "comment", "// note"), path);
-    assert.ok(hasSyntaxSpan(highlighted.dark.additionLines[1], "keyword", "return"), path);
+    const highlighted = buildPiHighlightedDiff(preview.metadata, config).dark;
+    assert.ok(hasSyntaxSpan(highlighted.additionLines[0], "comment", "// note"), path);
+    assert.ok(hasSyntaxSpan(highlighted.additionLines[1], "keyword", "return"), path);
+    assert.ok(hasSyntaxSpan(highlighted.additionLines[1], "type", "float4"), path);
   }
-});
-
-test("C++ highlighting includes the base C query", () => {
-  const captures = querySharedSyntaxCaptures({
-    languageKey: "cpp",
-    text: 'auto s = "hi"; // note\nreturn 42;',
-  });
-  for (const name of ["comment", "string", "number", "keyword"]) {
-    assert.ok(captures?.some((capture) => capture.name === name), name);
-  }
-});
-
-test("tree-sitter highlighting reuses shared incremental syntax snapshots", () => {
-  resetSharedSyntaxServiceForTests();
-  const revisions = [
-    makeIncrementalTypeScriptFile(1),
-    makeIncrementalTypeScriptFile(2),
-    makeIncrementalTypeScriptFile(3),
-  ];
-
-  const first = changedFileMetadata({
-    name: "shared-syntax.ts",
-    lang: "typescript",
-    before: revisions[0],
-    after: revisions[1],
-  });
-  const second = changedFileMetadata({
-    name: "shared-syntax.ts",
-    lang: "typescript",
-    before: revisions[1],
-    after: revisions[2],
-  });
-
-  assert.deepEqual(buildPiHighlightedDiff(first, config), baselineHighlightedDiff(first, config));
-  const firstStats = sharedSyntaxServiceStats();
-  assert.equal(firstStats.fullParses, 2);
-  assert.equal(firstStats.incrementalParses, 0);
-
-  assert.deepEqual(buildPiHighlightedDiff(second, config), baselineHighlightedDiff(second, config));
-  const secondStats = sharedSyntaxServiceStats();
-  assert.equal(secondStats.fullParses, 2);
-  assert.equal(secondStats.incrementalParses, 2);
-});
-
-test("shared incremental syntax snapshots use UTF-16 tree-sitter edit positions", () => {
-  resetSharedSyntaxServiceForTests();
-  const revisions = [
-    ['const café = "one";', 'const emoji = "😀";', 'const value = 1;'],
-    ['const café = "two";', 'const emoji = "😀";', 'const value = 2;'],
-    ['const café = "three";', 'const emoji = "😀";', 'const value = 3;'],
-  ];
-
-  const first = changedFileMetadata({
-    name: "unicode-incremental.ts",
-    lang: "typescript",
-    before: revisions[0],
-    after: revisions[1],
-  });
-  const second = changedFileMetadata({
-    name: "unicode-incremental.ts",
-    lang: "typescript",
-    before: revisions[1],
-    after: revisions[2],
-  });
-
-  buildPiHighlightedDiff(first, config);
-  const incremental = buildPiHighlightedDiff(second, config);
-  const incrementalStats = sharedSyntaxServiceStats();
-
-  resetSharedSyntaxServiceForTests();
-  const full = buildPiHighlightedDiff(second, config);
-
-  assert.equal(incrementalStats.fullParses, 2);
-  assert.equal(incrementalStats.incrementalParses, 2);
-  assert.deepEqual(incremental, full);
 });
 
 test("best-effort preview builders do not throw for unpreviewable diffs", () => {
@@ -605,134 +347,6 @@ test("best-effort preview builders do not throw for unpreviewable diffs", () => 
   );
 });
 
-test("tree-sitter worker range queries match full-query captures", () => {
-  const lines = [
-    "const before = 1;",
-    "/*",
-    " * old value",
-    " */",
-    "const text = `",
-    "  hello",
-    "  old ${name}",
-    "  goodbye",
-    "`;",
-    "const after = 2;",
-  ];
-  const indexes = [2, 6];
-  assert.deepEqual(
-    sortedCaptureKeys(workerCaptures("typescript", lines, indexes)),
-    sortedCaptureKeys(fullQueryCaptures("typescript", lines, indexes)),
-  );
-});
-
-test("tree-sitter worker batch output matches single-job output", () => {
-  const deletionLines = [
-    "const before = 1;",
-    "/*",
-    " * old value",
-    " */",
-    "const after = 2;",
-  ];
-  const additionLines = [
-    "const before = 1;",
-    "/*",
-    " * new value",
-    " */",
-    "const after = 2;",
-  ];
-  const deletionIndexes = [2];
-  const additionIndexes = [2];
-
-  const batch = batchWorkerCaptures("typescript", [
-    { lines: deletionLines, indexes: deletionIndexes },
-    { lines: additionLines, indexes: additionIndexes },
-  ]);
-
-  assert.deepEqual(
-    sortedCaptureKeys(batch[0]),
-    sortedCaptureKeys(workerCaptures("typescript", deletionLines, deletionIndexes)),
-  );
-  assert.deepEqual(
-    sortedCaptureKeys(batch[1]),
-    sortedCaptureKeys(workerCaptures("typescript", additionLines, additionIndexes)),
-  );
-});
-
-test("async highlighter worker matches direct highlighting", async () => {
-  const metadata = cases[7];
-  assert.deepEqual(
-    await loadHighlightedDiff(metadata, config),
-    buildPiHighlightedDiff(metadata, config),
-  );
-});
-
-test("async highlighter defaults to Node when Pi is a standalone binary", async () => {
-  resetPierreRendererState();
-  const previousExecPath = process.execPath;
-  const previousHighlightNode = process.env.PI_PIERRE_HIGHLIGHT_NODE;
-  const previousTreeSitterNode = process.env.PI_TREE_SITTER_NODE;
-  delete process.env.PI_PIERRE_HIGHLIGHT_NODE;
-  delete process.env.PI_TREE_SITTER_NODE;
-  process.execPath = "/bin/false";
-
-  try {
-    assert.equal(
-      hasHighlightedLines(
-        await loadHighlightedDiff(cases[0], config, undefined, "standalone-pi-worker"),
-      ),
-      true,
-    );
-  } finally {
-    process.execPath = previousExecPath;
-    if (previousHighlightNode === undefined) delete process.env.PI_PIERRE_HIGHLIGHT_NODE;
-    else process.env.PI_PIERRE_HIGHLIGHT_NODE = previousHighlightNode;
-    if (previousTreeSitterNode === undefined) delete process.env.PI_TREE_SITTER_NODE;
-    else process.env.PI_TREE_SITTER_NODE = previousTreeSitterNode;
-    resetPierreRendererState();
-  }
-});
-
-test("async highlighting never initializes tree-sitter in the renderer process", async () => {
-  resetPierreRendererState();
-  const metadata = changedFileMetadata({
-    name: "off-thread.ts",
-    lang: "typescript",
-    before: makeIncrementalTypeScriptFile(10),
-    after: makeIncrementalTypeScriptFile(11),
-    cacheKey: "off-thread-highlighting",
-  });
-
-  const pending = loadHighlightedDiff(metadata, config);
-  assert.deepEqual(sharedSyntaxServiceStats(), {
-    documents: 0,
-    fullParses: 0,
-    incrementalParses: 0,
-    reusedParses: 0,
-    evictions: 0,
-  });
-
-  assert.equal(hasHighlightedLines(await pending), true);
-  assert.deepEqual(sharedSyntaxServiceStats(), {
-    documents: 0,
-    fullParses: 0,
-    incrementalParses: 0,
-    reusedParses: 0,
-    evictions: 0,
-  });
-});
-
-test("async highlighting coalesces duplicate work and cancels deferred requests on reset", async () => {
-  resetPierreRendererState();
-  const metadata = cases[0];
-  const first = loadHighlightedDiff(metadata, config, undefined, "coalesced-highlight");
-  const second = loadHighlightedDiff(metadata, config, undefined, "coalesced-highlight");
-  assert.strictEqual(second, first);
-  assert.equal(hasHighlightedLines(await first), true);
-
-  const cancelled = loadHighlightedDiff(metadata, config, undefined, "cancelled-highlight");
-  resetPierreRendererState();
-  assert.equal(hasHighlightedLines(await cancelled), false);
-});
 
 test("cached diff rows match uncached rows and reuse exact row arrays", () => {
   const metadata = cases[0];
@@ -889,46 +503,19 @@ test("Pierre component snapshots caller-owned payload arrays", () => {
   assert.doesNotMatch(rendered, /new first/);
 });
 
-test("Pierre paints plain rows before off-thread syntax highlighting completes", async () => {
+test("Pierre colours the first frame: highlighting is synchronous", () => {
   resetPierreRendererState();
-  const metadata = changedFileMetadata({
-    name: "component-off-thread.ts",
-    lang: "typescript",
-    before: ["export const answer: number = 41;"],
-    after: ["export const answer: number = 42;"],
-    cacheKey: "component-off-thread-highlighting",
-  });
-  let resolveInvalidation;
-  const invalidated = new Promise((resolve) => {
-    resolveInvalidation = resolve;
-  });
-  const component = new PierreInlineDiffComponent(
-    { path: metadata.name, metadata },
-    { name: "dark" },
-    { onInvalidate: resolveInvalidation },
-  );
-
-  const plainRows = component.render(120);
-  assert.equal(sharedSyntaxServiceStats().fullParses, 0);
-
-  let invalidationTimeout;
-  try {
-    await Promise.race([
-      invalidated,
-      new Promise((_, reject) => {
-        invalidationTimeout = setTimeout(
-          () => reject(new Error("highlight worker did not invalidate the component")),
-          5_000,
-        );
-      }),
-    ]);
-  } finally {
-    clearTimeout(invalidationTimeout);
-  }
-
-  const highlightedRows = component.render(120);
-  assert.notDeepEqual(highlightedRows, plainRows);
-  assert.equal(sharedSyntaxServiceStats().fullParses, 0);
+  const render = (lang) => {
+    const metadata = changedFileMetadata({
+      name: `first-frame.${lang}`,
+      lang,
+      before: ["export const answer: number = 41;"],
+      after: ["export const answer: number = 42;"],
+      cacheKey: `first-frame-${lang}`,
+    });
+    return new PierreInlineDiffComponent({ path: metadata.name, metadata }, { name: "dark" }).render(120);
+  };
+  assert.notDeepEqual(render("typescript"), render("text"));
   resetPierreRendererState();
 });
 
@@ -1050,7 +637,7 @@ test("cached diff rows keep palette, word-diff config, and expansion separate", 
   assert.notStrictEqual(expandedRows, darkRows);
 });
 
-test("Pierre renderer reset clears syntax and row caches", () => {
+test("Pierre renderer reset clears the row cache", () => {
   resetPierreRendererState();
 
   const metadata = cases[0];
@@ -1076,17 +663,9 @@ test("Pierre renderer reset clears syntax and row caches", () => {
     cacheKey,
   );
   assert.strictEqual(cachedRows, firstRows);
-  assert.equal(sharedSyntaxServiceStats().documents > 0, true);
 
   resetPierreRendererState();
 
-  assert.deepEqual(sharedSyntaxServiceStats(), {
-    documents: 0,
-    fullParses: 0,
-    incrementalParses: 0,
-    reusedParses: 0,
-    evictions: 0,
-  });
   const rowsAfterReset = buildCachedDiffRows(
     metadata,
     highlighted,
@@ -1200,108 +779,6 @@ function hasSyntaxSpan(node, category, text) {
   return found;
 }
 
-function makeIncrementalTypeScriptFile(revision) {
-  const lines = [
-    "type Item = { id: number; label: string; enabled: boolean };",
-    "export class Registry {",
-    "  private items = new Map<number, Item>();",
-  ];
-  for (let i = 0; i < 80; i++) {
-    const value = i === 37 ? revision : i;
-    lines.push(`  item${i}(): Item {`);
-    lines.push(
-      `    const item: Item = { id: ${value}, label: "item-${i}", enabled: true };`,
-    );
-    lines.push("    this.items.set(item.id, item);");
-    lines.push("    return item;");
-    lines.push("  }");
-  }
-  lines.push("}");
-  lines.push("export const registry = new Registry();");
-  return lines;
-}
-
-function workerCaptures(languageKey, lines, indexes) {
-  const result = spawnSync(process.execPath, [workerPath], {
-    input: JSON.stringify({ languageKey, lines, indexes }),
-    encoding: "utf8",
-  });
-  assert.equal(result.status, 0, result.stderr);
-  return JSON.parse(result.stdout).captures;
-}
-
-function batchWorkerCaptures(languageKey, jobs) {
-  const result = spawnSync(process.execPath, [workerPath], {
-    input: JSON.stringify({ languageKey, jobs }),
-    encoding: "utf8",
-  });
-  assert.equal(result.status, 0, result.stderr);
-  const parsed = JSON.parse(result.stdout);
-  assert.equal(parsed.jobs.length, jobs.length);
-  return parsed.jobs.map((job) => job.captures);
-}
-
-function fullQueryCaptures(languageKey, lines, indexes) {
-  const visible = new Set(indexes);
-  const { Parser, language, querySource } = loadLanguage(languageKey);
-  const parser = new Parser();
-  parser.setLanguage(language);
-  const tree = parser.parse(lines.join("\n"));
-  const query = new Parser.Query(language, querySource);
-  return query
-    .captures(tree.rootNode)
-    .filter((capture) => overlapsIndexes(capture.node, visible))
-    .map((capture) => ({
-      name: capture.name,
-      startRow: capture.node.startPosition.row,
-      startColumn: capture.node.startPosition.column,
-      endRow: capture.node.endPosition.row,
-      endColumn: capture.node.endPosition.column,
-    }));
-}
-
-function loadLanguage(languageKey) {
-  const Parser = require("tree-sitter");
-  const JavaScript = require("tree-sitter-javascript");
-  const TypeScript = require("tree-sitter-typescript");
-  const jsQuery = readFileSync(
-    require.resolve("tree-sitter-javascript/queries/highlights.scm"),
-    "utf8",
-  );
-
-  if (languageKey === "javascript") {
-    return { Parser, language: JavaScript, querySource: jsQuery };
-  }
-
-  const tsQuery = readFileSync(
-    require.resolve("tree-sitter-typescript/queries/highlights.scm"),
-    "utf8",
-  );
-  const language = languageKey === "tsx" ? TypeScript.tsx : TypeScript.typescript;
-  return { Parser, language, querySource: `${jsQuery}\n${tsQuery}` };
-}
-
-function overlapsIndexes(node, visible) {
-  for (let row = node.startPosition.row; row <= node.endPosition.row; row++) {
-    if (visible.has(row)) return true;
-  }
-  return false;
-}
-
-function sortedCaptureKeys(captures) {
-  return captures
-    .map((capture) =>
-      [
-        capture.name,
-        capture.startRow,
-        capture.startColumn,
-        capture.endRow,
-        capture.endColumn,
-      ].join(":"),
-    )
-    .sort();
-}
-
 function lineTexts(rows) {
   return rows
     .filter((row) => row.kind === "line")
@@ -1394,4 +871,20 @@ function baselineToRgb(hex) {
     g: Number.parseInt(normalized.slice(3, 5), 16),
     b: Number.parseInt(normalized.slice(5, 7), 16),
   };
+}
+
+function contextHighlight(lang, lines) {
+  const metadata = makeMetadata({
+    name: `sample.${lang}`,
+    lang,
+    deletionLines: lines,
+    additionLines: lines,
+    hunkContent: [{ type: "context", lines: lines.length, deletionLineIndex: 0, additionLineIndex: 0 }],
+  });
+  return buildPiHighlightedDiff(metadata, config).dark.additionLines;
+}
+
+function textOf(node) {
+  if (!node) return "";
+  return node.type === "text" ? node.value : (node.children ?? []).map(textOf).join("");
 }

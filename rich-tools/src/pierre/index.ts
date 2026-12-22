@@ -6,25 +6,11 @@ export {
 } from "./component.ts";
 export { resetPierreHighlightCache } from "./highlight-cache.ts";
 export {
+  buildPiHighlightedDiff,
   hasHighlightedLines,
-  loadHighlightedDiff,
   normalizeHighlightedDiffSet,
-  resetPierreHighlighter,
 } from "./highlight.ts";
 export { resetPierreRendererState } from "./reset.ts";
-export {
-  querySharedSyntaxCaptures,
-  resetSharedSyntaxService,
-  resetSharedSyntaxServiceForTests,
-  sharedSyntaxServiceStats,
-  treeSitterLanguageKey,
-  type SharedSyntaxCaptureRequest,
-  type SharedSyntaxServiceStats,
-  type TreeSitterCapture,
-  type TreeSitterNode,
-  type TreeSitterPoint,
-  type TreeSitterRange,
-} from "./syntax-service.ts";
 export {
   MAX_DIFF_INPUT_BYTES,
   buildPierreCreatePayload,

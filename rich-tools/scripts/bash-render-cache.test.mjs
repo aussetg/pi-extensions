@@ -32,10 +32,6 @@ const {
   syncBashCoalescingAssistantMessage,
   withRecordedBashDuration,
 } = await import("../src/rich-tools/bash-render.ts");
-import {
-  resetSharedSyntaxServiceForTests,
-  sharedSyntaxServiceStats,
-} from "../src/pierre/syntax-service.ts";
 
 const backgroundCodes = {
   toolPendingBg: 45,
@@ -1041,24 +1037,21 @@ test("Bash duration is added to persisted result details", () => {
   assert.ok(details.durationMs >= 0);
 });
 
-test("streamed Bash calls reuse one incremental syntax document", () => {
+test("streamed Bash calls are re-coloured as the command grows", () => {
   clearBashCoalescingState();
-  resetSharedSyntaxServiceForTests();
 
   const context = callContext({ toolCallId: "bash-streamed-syntax" });
-  const call = renderBashCall({ command: "prin" }, theme, context);
+  const call = renderBashCall({ command: "prin" }, syntaxTheme, context);
   call.render(80);
 
   const updated = renderBashCall(
     { command: "printf '%s' hello" },
-    theme,
+    syntaxTheme,
     { ...context, lastComponent: call },
   );
-  updated.render(80);
-
-  const stats = sharedSyntaxServiceStats();
-  assert.equal(stats.fullParses, 1);
-  assert.equal(stats.incrementalParses, 1);
+  const text = updated.render(80).join("\n");
+  assert.match(text, /\x1b\[31mprintf\x1b\[39m/);
+  assert.match(text, /\x1b\[32m'%s'\x1b\[39m/);
 });
 
 test("streamed exploratory calls keep their last stable frame while syntax is incomplete", () => {
@@ -1093,7 +1086,7 @@ test("streamed exploratory calls keep their last stable frame while syntax is in
   clearBashCoalescingState();
 });
 
-test("Bash syntax highlighting treats tree-sitter columns as UTF-16 string indexes", () => {
+test("Bash syntax highlighting keeps UTF-16 offsets aligned past non-ASCII text", () => {
   assert.deepEqual(renderedSyntaxSpans("printf '😀'; printf hi"), [
     ["syntaxFunction", "printf"],
     ["toolOutput", " "],
@@ -1104,8 +1097,10 @@ test("Bash syntax highlighting treats tree-sitter columns as UTF-16 string index
     ["toolOutput", " hi"],
   ]);
 
+  // Bash rejects `é` as a variable name; the lexer still splits the word.
   assert.deepEqual(renderedSyntaxSpans("é=1; if true; then echo ok; fi"), [
-    ["syntaxFunction", "é=1"],
+    ["syntaxFunction", "é"],
+    ["syntaxOperator", "="],
     ["syntaxOperator", ";"],
     ["toolOutput", " "],
     ["syntaxKeyword", "if"],

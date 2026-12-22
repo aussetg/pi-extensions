@@ -93,44 +93,19 @@ test("limited context rendering does not build or retain every diff row", () => 
   resetPierreRowCache();
 });
 
-test("limited context rendering highlights only the visible source prefix", async () => {
+test("limited context rendering highlights the visible prefix of a file over the line limit", () => {
   resetPierreRendererState();
-  const payload = contextPayload(
-    Array.from(
-      { length: DEFAULT_PIERRE_RENDERER_CONFIG.syntaxHighlight.maxLines + 100 },
-      (_, index) => `export const value${index}: number = ${index};`,
-    ),
-    "read-preview.ts",
-    "typescript",
+  const lines = Array.from(
+    { length: DEFAULT_PIERRE_RENDERER_CONFIG.syntaxHighlight.maxLines + 100 },
+    (_, index) => `export const value${index}: number = ${index};`,
   );
-  let resolveInvalidation;
-  const invalidated = new Promise((resolve) => {
-    resolveInvalidation = resolve;
-  });
-  const component = new PierreInlineDiffComponent(payload, theme, {
+  const render = (lang) => new PierreInlineDiffComponent(contextPayload(lines, "read-preview.ts", lang), theme, {
     showFileHeaders: false,
     suppressLeadingSpacing: true,
-    onInvalidate: resolveInvalidation,
-  });
-  const plain = component.renderLimited(120, 10).lines;
+  }).renderLimited(120, 10).lines;
 
-  let invalidationTimeout;
-  try {
-    await Promise.race([
-      invalidated,
-      new Promise((_, reject) => {
-        invalidationTimeout = setTimeout(
-          () => reject(new Error("prefix highlighter did not invalidate")),
-          5_000,
-        );
-      }),
-    ]);
-  } finally {
-    clearTimeout(invalidationTimeout);
-  }
-
-  const highlighted = component.renderLimited(120, 10).lines;
-  assert.notDeepEqual(highlighted, plain);
+  // Synchronous: the first limited frame is already coloured.
+  assert.notDeepEqual(render("typescript"), render("text"));
   resetPierreRendererState();
 });
 

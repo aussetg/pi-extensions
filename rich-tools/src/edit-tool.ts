@@ -1,4 +1,4 @@
-import { createTwoFilesPatch } from "diff";
+import { createTwoFilesPatch } from "@pierre/patches";
 import { Type, type Static } from "typebox";
 import type { EditEntry } from "./edit-plan.ts";
 import { executeEditOperation, type EditOperationResult } from "./edit-operation.ts";

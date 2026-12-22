@@ -14,7 +14,7 @@ import {
   resetPierreRowCache,
 } from "../src/pierre/rows.ts";
 import { getPierrePalette } from "../src/pierre/theme.ts";
-import { makeMetadata } from "./rendering-baseline.mjs";
+import { makeMetadata } from "./diff-metadata.mjs";
 
 test("byte LRU evicts by retained bytes and touches cache hits", () => {
   const cache = new ByteLruCache({ maxEntries: 10, maxBytes: 10 });

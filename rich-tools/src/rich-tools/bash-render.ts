@@ -10,11 +10,7 @@ import {
   wrapTextWithAnsi,
   type Component,
 } from "@earendil-works/pi-tui";
-import {
-  querySharedSyntaxCaptures,
-  treeSitterColumnToStringIndex,
-  type TreeSitterCapture,
-} from "../pierre/syntax-service.ts";
+import { syntaxTokens } from "../syntax-highlight.ts";
 import { conservativeShellAnalysis } from "../shell-analysis/analyze.ts";
 import {
   cachedShellAnalysis,
@@ -79,7 +75,6 @@ type PlainCommandCallLine = {
   type: "plain_command";
   command: string;
   active: boolean;
-  documentId?: string;
   timeout?: number;
   timing?: BashTiming;
 };
@@ -806,7 +801,6 @@ function bashCallRenderState(
         active,
         timeout,
         timeout === undefined ? undefined : bashTimingForContext(context),
-        context?.toolCallId,
       ),
       ...[declaredFilesLine(record?.args ?? args, theme)].filter((line): line is string => line !== undefined),
     ];
@@ -1000,7 +994,7 @@ function wrapPlainCommandCallLine(
   const status = line.active ? "Running" : "Ran";
   const prefix = `${theme.fg("muted", "•")} ${theme.fg("toolTitle", theme.bold(status))} `;
   const preview = shellInputPreview(line.command, context?.expanded === true);
-  const highlightedLines = highlightBashCommand(preview.text, theme, line.documentId).split("\n");
+  const highlightedLines = highlightBashCommand(preview.text, theme).split("\n");
   const statusText = bashStatusText(line.timing, line.timeout, theme);
   const visualLines = highlightedLines.flatMap((commandLine, index) =>
     index === 0
@@ -1589,9 +1583,8 @@ function renderPlainCommandCallLines(
   active: boolean,
   timeout?: number,
   timing?: BashTiming,
-  documentId?: string,
 ): BashCallLine[] {
-  return [{ type: "plain_command", command, active, timeout, timing, documentId }];
+  return [{ type: "plain_command", command, active, timeout, timing }];
 }
 
 function bulletLine(label: string, theme: ThemeLike): string {
@@ -2194,55 +2187,29 @@ function bashCommandArg(args: unknown): string {
   return typeof command === "string" ? command : "";
 }
 
-function highlightBashCommand(command: string, theme: ThemeLike, documentId?: string): string {
+function highlightBashCommand(command: string, theme: ThemeLike): string {
   if (!command) return theme.fg("toolOutput", "...");
 
   const lines = command.split("\n");
   const styles = lines.map((line) => new Array<SyntaxCategory | undefined>(line.length));
-  const captures = querySharedSyntaxCaptures({
-    documentId: documentId ? `bash-call:${documentId}` : undefined,
-    languageKey: "bash",
-    text: command,
-  });
-  for (const capture of sortedSyntaxCaptures(captures ?? [])) {
-    const category = syntaxCategoryForCapture(capture.name);
-    if (!category) continue;
-    paintSyntaxCapture(lines, styles, capture, category, true);
+  for (const [row, tokens] of (syntaxTokens("bash", command) ?? []).entries()) {
+    const line = lines[row] ?? "";
+    const lineStyles = styles[row];
+    if (!lineStyles) continue;
+    for (const token of tokens) {
+      // Highlights calls every bare word a variable. Here only `$` expansions
+      // are; the fallback below colours assignments, flags and numbers.
+      if (token.category === "variable" && line[token.start] !== "$") continue;
+      const category = token.category;
+      for (let offset = token.start; offset < token.end && offset < lineStyles.length; offset += 1) {
+        lineStyles[offset] = category;
+      }
+    }
   }
 
   paintBashTokenFallbackStyles(lines, styles);
 
   return lines.map((line, index) => styleSyntaxLine(line, styles[index] ?? [], theme)).join("\n");
-}
-
-function sortedSyntaxCaptures(captures: TreeSitterCapture[]): TreeSitterCapture[] {
-  return [...captures].sort((left, right) => {
-    const leftCategory = syntaxCategoryForCapture(left.name);
-    const rightCategory = syntaxCategoryForCapture(right.name);
-    return syntaxCategoryPriority(leftCategory) - syntaxCategoryPriority(rightCategory);
-  });
-}
-
-function paintSyntaxCapture(
-  lines: string[],
-  styles: Array<Array<SyntaxCategory | undefined>>,
-  capture: TreeSitterCapture,
-  category: SyntaxCategory,
-  overwrite: boolean,
-): void {
-  const startRow = capture.node.startPosition.row;
-  const endRow = capture.node.endPosition.row;
-  for (let row = startRow; row <= endRow; row += 1) {
-    const line = lines[row];
-    const lineStyles = styles[row];
-    if (line === undefined || !lineStyles) continue;
-
-    const start = row === startRow ? treeSitterColumnToStringIndex(line, capture.node.startPosition.column) : 0;
-    const end = row === endRow ? treeSitterColumnToStringIndex(line, capture.node.endPosition.column) : line.length;
-    for (let offset = start; offset < end && offset < lineStyles.length; offset += 1) {
-      if (overwrite || lineStyles[offset] === undefined) lineStyles[offset] = category;
-    }
-  }
 }
 
 function paintBashTokenFallbackStyles(
@@ -2389,60 +2356,6 @@ function styleSyntaxLine(line: string, styles: Array<SyntaxCategory | undefined>
     offset = end;
   }
   return out;
-}
-
-function syntaxCategoryForCapture(name: string): SyntaxCategory | undefined {
-  const dot = name.indexOf(".");
-  const head = dot < 0 ? name : name.slice(0, dot);
-  switch (head) {
-    case "comment":
-    case "keyword":
-    case "function":
-    case "string":
-    case "number":
-    case "type":
-    case "operator":
-    case "punctuation":
-      return head;
-    case "constructor":
-      return "type";
-    case "constant":
-      return "constant";
-    case "embedded":
-      return "operator";
-    case "property":
-    case "variable":
-      return "variable";
-    default:
-      return undefined;
-  }
-}
-
-function syntaxCategoryPriority(category: SyntaxCategory | undefined): number {
-  switch (category) {
-    case "constant":
-      return 25;
-    case "punctuation":
-      return 10;
-    case "operator":
-      return 20;
-    case "variable":
-      return 30;
-    case "type":
-      return 40;
-    case "function":
-      return 50;
-    case "number":
-      return 60;
-    case "keyword":
-      return 70;
-    case "string":
-      return 80;
-    case "comment":
-      return 90;
-    default:
-      return 0;
-  }
 }
 
 function syntaxThemeColor(category: SyntaxCategory): string {

@@ -265,6 +265,7 @@ function buildContextOnlyPayload(options: {
     noEOFCRAdditions: false,
   };
 
+  const characters = lines.reduce((total, line) => total + line.length, 0);
   const metadata: FileDiffMetadata = {
     name: options.path,
     type: "change",
@@ -274,6 +275,8 @@ function buildContextOnlyPayload(options: {
     isPartial: true,
     deletionLines: lines,
     additionLines: lines,
+    deletionCharacterCount: characters,
+    additionCharacterCount: characters,
     cacheKey: options.cacheKey,
   };
 

@@ -1,5 +1,4 @@
 import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
 import { adaptShellCommand } from "./adapters.ts";
 import {
   applyShellAssignment,
@@ -31,6 +30,9 @@ import type {
 } from "./types.ts";
 
 const nodeRequire = createRequire(import.meta.url);
+const { loadGrammar } = nodeRequire("../tree-sitter-grammar.cjs") as {
+  loadGrammar(packageName: string, exportName?: string): unknown;
+};
 const SHELL_PARSE_CACHE_MAX_ENTRIES = 512;
 const shellParseCache = new Map<string, ShellParseResult>();
 
@@ -1010,21 +1012,7 @@ function getBashParser(): TreeSitterParser | undefined {
 }
 
 function loadBashLanguage(): unknown {
-  try {
-    return nodeRequire("tree-sitter-bash") as unknown;
-  } catch {
-    // Pi's standalone Bun resolver does not follow tree-sitter-bash's
-    // extensionless `main: bindings/node`, although the native addon itself is
-    // compatible. Keep the synchronous frontend usable without ever spawning.
-    return nodeRequire(
-      fileURLToPath(
-        new URL(
-          "../../node_modules/tree-sitter-bash/bindings/node/index.js",
-          import.meta.url,
-        ),
-      ),
-    ) as unknown;
-  }
+  return loadGrammar("tree-sitter-bash");
 }
 
 function parseStatement(
