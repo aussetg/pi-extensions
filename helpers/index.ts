@@ -1,8 +1,6 @@
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import registerProfiler from "./profiler.ts";
-import registerTuiHotfix from "./tui-hotfix.ts";
 
-export default function helpersExtension(pi: any): void {
-	// Install instrumentation first so it can see registrations made below.
+export default function helpersExtension(pi: ExtensionAPI): void {
 	registerProfiler(pi);
-	registerTuiHotfix();
 }

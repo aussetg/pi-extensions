@@ -17,7 +17,7 @@ Every top-level extension is a directory with an `index.ts` entry point:
 | --- | --- |
 | `codex` | OpenAI Codex model routing and quota reporting |
 | `code-feedback` | LSP diagnostics and automatic formatter feedback |
-| `helpers` | Runtime profiling and small TUI fixes |
+| `helpers` | Runtime profiling |
 | `herdr` | herdr-core (`hc`) integration: `<hc>` messages and notes shown as `[hc]` blocks with a per-agent color bar |
 | `latex-fonts` | Font styling (`\mathbf`, `\mathcal`, …) layered on the built-in LaTeX renderer |
 | `pi-guidance` | Provider-specific prompts, Claude subscription compatibility, and Pi documentation guidance |
