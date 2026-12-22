@@ -74,7 +74,7 @@ type QuotaSummary = {
 };
 
 /** Whether the ChatGPT plan can still serve Codex requests, and when that changes. */
-export type QuotaAssessment = {
+type QuotaAssessment = {
 	out: boolean;
 	reason?: string;
 	/** Epoch seconds of the earliest exhausted-window reset, when known. */
@@ -196,7 +196,7 @@ function summarize(payload: BackendPayload, provider: string, model: string, url
  * Out of quota when the backend says so outright (`rate_limit_reached_type`,
  * `limit_reached`, `allowed: false`) or when any metered window is full.
  */
-export function assessQuota(quota: QuotaSummary): QuotaAssessment {
+function assessQuota(quota: QuotaSummary): QuotaAssessment {
 	const reasons: string[] = [];
 	let resetAt: number | undefined;
 
@@ -286,7 +286,7 @@ function resetText(window: WindowSummary): string {
 }
 
 /** Human-readable reset hint for an epoch-seconds timestamp. */
-export function describeReset(resetAt?: number): string {
+function describeReset(resetAt?: number): string {
 	if (resetAt === undefined) return "";
 	const seconds = Math.round(resetAt - Date.now() / 1000);
 	return `resets ${durationSeconds(seconds)} (${new Date(resetAt * 1000).toLocaleString()})`;
@@ -326,7 +326,7 @@ export default function (pi: ExtensionAPI) {
 		description: "Show OpenAI Codex quota (ChatGPT plan usage and reset)",
 		handler: async (_args: string, ctx: any) => {
 			// Auth resolves through a codex model; any registered one works, so /quota
-			// also answers "has it reset yet?" while the session runs on the fallback.
+			// also answers "has it reset yet?" while the session runs on another provider.
 			const codexModels = ctx.modelRegistry.getAvailable() as Array<{ provider: string; id?: string; baseUrl?: string }>;
 			const model = isCodexModel(ctx.model) ? ctx.model : codexModels.find((m) => isCodexModel(m));
 			if (!model) return;

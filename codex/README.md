@@ -1,30 +1,12 @@
 # Codex
 
-OpenAI Codex model routing, quota reporting, and quota fallback.
-
-## Quota fallback
-
-When the ChatGPT plan is out of quota, the session runs on `zai/glm-5.3` instead:
-
-- **Conversation start** — `session_start` probes `chatgpt.com/backend-api/wham/usage` before
-  the first prompt is built, so the initial system prompt and tool profile match the model that
-  will actually run. Out of quota → switch to glm-5.3 before the first request.
-- **Manual selection** — selecting a codex model while out of quota redirects to glm-5.3.
-- **Mid-conversation** — a terminal usage-limit error on a codex request drops the dead assistant
-  message from context, appends a visible note, switches to glm-5.3, and retries the turn once.
-  Transient throttles keep using codex and Pi's retry machinery.
-
-Detection combines the usage endpoint (`rate_limit_reached_type`, `limit_reached`, `allowed`, full
-windows) and the surfaced error signature (`usage limit`, `insufficient_quota`, …). The probe is
-cached for 5 minutes and fails open: if the backend cannot be reached, codex stays selected.
-
-Override the fallback with `PI_CODEX_FALLBACK_MODEL=provider/model` (default `zai/glm-5.3`).
+OpenAI Codex model routing and quota reporting.
 
 ## /quota
 
 Shows ChatGPT plan usage, window state, and reset times. Works from any active model: auth
 resolves through any registered codex model, so it can answer "has it reset yet?" while the
-session runs on the fallback.
+session runs on another provider.
 
 ## Autoswitch
 
