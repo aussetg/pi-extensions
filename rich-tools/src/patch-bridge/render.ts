@@ -260,9 +260,12 @@ export function renderPatchChildren(
   return patchView(patchReceipts(details), [], running, expanded, theme, context);
 }
 
-export function renderPatchRecords(records: PatchOperationRecord[], expanded: boolean, theme: ThemeLike): Component {
+export function renderPatchRecords(
+  records: PatchOperationRecord[], expanded: boolean, theme: ThemeLike,
+  keys?: Pick<ShellContextLike, "keyHint" | "keyText">,
+): Component {
   return patchView(records.flatMap((record) => record.phase === "settled" ? [record.receipt] : []),
-    records.filter((record) => record.phase === "started"), [], expanded, theme);
+    records.filter((record) => record.phase === "started"), [], expanded, theme, keys);
 }
 
 /** Independent fallback when the originating Bash result is unavailable. */

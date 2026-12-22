@@ -2,8 +2,6 @@ import {
   DEFAULT_MAX_BYTES,
   DEFAULT_MAX_LINES,
   formatSize,
-  keyHint,
-  keyText,
 } from "@earendil-works/pi-coding-agent";
 import {
   getCapabilities,
@@ -34,6 +32,8 @@ import {
 import {
   compactReadClassification,
   countLines,
+  expandHint,
+  expandKeyText,
   firstLine,
   isRecord,
   isToolError,
@@ -55,7 +55,7 @@ const suppressedDefaultReadImageArrays = new WeakMap<unknown[], unknown[]>();
 export function renderReadCall(args: unknown, theme: ThemeLike, context?: ShellContextLike): Component {
   const classification = !context?.expanded ? compactReadClassification(args, context?.cwd) : undefined;
   if (classification) {
-    return new Text(formatCompactReadCall(classification, args, theme), 1, 1, toolBackground(theme, context));
+    return new Text(formatCompactReadCall(classification, args, theme, context), 1, 1, toolBackground(theme, context));
   }
 
   return new Text(formatReadCall(args, theme), 1, 1, toolBackground(theme, context));
@@ -110,7 +110,7 @@ export function renderReadResult(
   if (plainOutput) {
     const display = collapseTextForDisplay(text, options.expanded, false);
     const footer = footerParts([
-      display.collapsed ? collapseNotice(display.collapsed, theme, false) : undefined,
+      display.collapsed ? collapseNotice(display.collapsed, theme, false, expandHint(context)) : undefined,
       readFooter(result.details, theme),
     ]);
     const parts = footerParts([
@@ -134,7 +134,7 @@ export function renderReadResult(
     const display = collapseTextForDisplay(text, options.expanded, false);
     return renderTextParts(footerParts([
       theme.fg("toolOutput", display.text),
-      display.collapsed ? collapseNotice(display.collapsed, theme, false) : undefined,
+      display.collapsed ? collapseNotice(display.collapsed, theme, false, expandHint(context)) : undefined,
       ...footer,
     ]), theme, context);
   }
@@ -168,7 +168,7 @@ export function renderWriteResult(
     maxDisplayLines: options.expanded ? undefined : COLLAPSED_MAX_LINES,
   });
   const footers = footerParts([
-    preview.collapsed ? collapseNotice(preview.collapsed, theme, true) : undefined,
+    preview.collapsed ? collapseNotice(preview.collapsed, theme, true, expandHint(context)) : undefined,
     feedback,
   ]);
 
@@ -198,7 +198,7 @@ export function renderEditResult(
     const display = collapseTextForDisplay(output || "Edit failed", options.expanded, false);
     return renderTextParts(footerParts([
       theme.fg("error", display.text),
-      display.collapsed ? collapseNotice(display.collapsed, theme, false) : undefined,
+      display.collapsed ? collapseNotice(display.collapsed, theme, false, expandHint(context)) : undefined,
     ]), theme, context);
   }
 
@@ -371,6 +371,7 @@ class RichReadPierreResultComponent implements Component {
   private footerBg: ((text: string) => string) | undefined;
   private expanded = false;
   private theme: ThemeLike;
+  private expandHint = expandHint();
 
   constructor(
     payloads: PierreDiffPayload[],
@@ -385,6 +386,7 @@ class RichReadPierreResultComponent implements Component {
   update(payloads: PierreDiffPayload[], theme: ThemeLike, options: PierreRenderOptions): void {
     this.theme = theme;
     this.expanded = options.expanded;
+    this.expandHint = options.expandHint;
     this.diff.update(payloads, theme, pierreOptions(options));
     this.footerParts = options.footerParts;
     this.footerBg = toolBackground(theme, { isPartial: false, isError: options.canvas === "error" });
@@ -396,7 +398,7 @@ class RichReadPierreResultComponent implements Component {
       : this.diff.renderLimited(width, COLLAPSED_MAX_LINES);
     const footerPartsValue = footerParts([
       rendered.omittedLines > 0
-        ? collapseNotice({ remaining: rendered.omittedLines }, this.theme, false)
+        ? collapseNotice({ remaining: rendered.omittedLines }, this.theme, false, this.expandHint)
         : undefined,
       ...this.footerParts,
     ]);
@@ -417,6 +419,8 @@ class RichReadPierreResultComponent implements Component {
 interface PierreRenderOptions {
   expanded: boolean;
   footerParts: FooterPart[];
+  expandKey: string;
+  expandHint: string;
   invalidate?: () => void;
   showFileHeaders?: boolean;
   canvas?: PierreCanvas;
@@ -434,6 +438,8 @@ function renderPierre(
     expanded,
     footerParts: footerPartsValue,
     invalidate: context?.invalidate,
+    expandKey: expandKeyText(context),
+    expandHint: expandHint(context),
     showFileHeaders: options.showFileHeaders ?? payloads.length > 1,
     // A failed call's diff sits on the error colour, like the rest of its box.
     canvas: context?.isError ? "error" : "success",
@@ -458,6 +464,8 @@ function renderReadPierre(
     expanded,
     footerParts: footerPartsValue,
     invalidate: context?.invalidate,
+    expandKey: expandKeyText(context),
+    expandHint: expandHint(context),
     showFileHeaders: options.showFileHeaders ?? payloads.length > 1,
   };
   const component =
@@ -475,6 +483,7 @@ function pierreOptions(options: PierreRenderOptions) {
     suppressLeadingSpacing: true,
     canvas: options.canvas,
     onInvalidate: options.invalidate,
+    expandKey: options.expandKey,
   };
 }
 
@@ -587,14 +596,12 @@ function collapseNotice(
   collapsed: { remaining: number; totalLines?: number },
   theme: ThemeLike,
   includeTotal: boolean,
+  hint: string,
 ): string {
   const total = includeTotal && collapsed.totalLines !== undefined
     ? ` ${collapsed.totalLines} total,`
     : "";
-  return `${theme.fg("muted", `... (${collapsed.remaining} more lines,${total}`)} ${keyHint(
-    "app.tools.expand",
-    "to expand",
-  )})`;
+  return `${theme.fg("muted", `... (${collapsed.remaining} more lines,${total}`)} ${hint})`;
 }
 
 function trimTrailingEmptyLines(lines: string[]): string[] {
@@ -672,14 +679,15 @@ function formatCompactReadCall(
   classification: { kind: "docs" | "resource" | "skill"; label: string },
   args: unknown,
   theme: ThemeLike,
+  context?: ShellContextLike,
 ): string {
-  const expandHint = theme.fg("dim", ` (${keyText("app.tools.expand")} to expand)`);
+  const hint = theme.fg("dim", ` (${expandKeyText(context)} to expand)`);
   if (classification.kind === "skill") {
     return (
       theme.fg("customMessageLabel", `\x1b[1m[skill]\x1b[22m `) +
       theme.fg("customMessageText", classification.label) +
       formatReadLineRange(args, theme) +
-      expandHint
+      hint
     );
   }
 
@@ -688,7 +696,7 @@ function formatCompactReadCall(
     " " +
     theme.fg("accent", classification.label) +
     formatReadLineRange(args, theme) +
-    expandHint
+    hint
   );
 }
 

@@ -10,6 +10,7 @@ import type {
   ApplyPatchResultEntry,
 } from "./types.ts";
 import { prepareApplyPatchArguments } from "./patch-envelope.ts";
+import { expandKeyText } from "./rich-tools/util.ts";
 import { firstChangedLineFromDiff } from "./diff-lines.ts";
 import { PierreInlineDiffComponent } from "./pierre/component.ts";
 import { getPierreRendererConfig, type PierreCanvas } from "./pierre/config.ts";
@@ -347,6 +348,7 @@ class ApplyPatchPierreResultComponent implements Component {
   private footerParts: ResultPart[] = [];
   private footerBg: ((text: string) => string) | undefined;
   private canvas: PierreCanvas;
+  private expandKey: string;
   private renderedWidth: number | undefined;
   private renderedLines: string[] | undefined;
 
@@ -358,10 +360,12 @@ class ApplyPatchPierreResultComponent implements Component {
       expanded: boolean;
       showFileHeaders: boolean;
       canvas: PierreCanvas;
+      expandKey: string;
       invalidate?: () => void;
     },
   ) {
     this.canvas = options.canvas;
+    this.expandKey = options.expandKey;
     this.payloads = payloads;
     this.theme = theme;
     this.expanded = options.expanded;
@@ -384,6 +388,7 @@ class ApplyPatchPierreResultComponent implements Component {
       expanded: boolean;
       showFileHeaders: boolean;
       canvas: PierreCanvas;
+      expandKey: string;
       invalidate?: () => void;
     },
   ): void {
@@ -394,7 +399,8 @@ class ApplyPatchPierreResultComponent implements Component {
       payloadsSame &&
       themeSame &&
       this.expanded === options.expanded &&
-      this.showFileHeaders === options.showFileHeaders;
+      this.showFileHeaders === options.showFileHeaders &&
+      this.expandKey === options.expandKey;
 
     this.invalidateView = options.invalidate;
 
@@ -404,6 +410,7 @@ class ApplyPatchPierreResultComponent implements Component {
     this.canvas = options.canvas;
     this.expanded = options.expanded;
     this.showFileHeaders = options.showFileHeaders;
+    this.expandKey = options.expandKey;
 
     if (!diffSame) {
       this.payloads = payloads;
@@ -457,6 +464,7 @@ class ApplyPatchPierreResultComponent implements Component {
       expandCollapsedHunks: this.expanded,
       suppressLeadingSpacing: true,
       canvas: this.canvas,
+      expandKey: this.expandKey,
       onInvalidate: () => {
         this.clearRenderedCache();
         this.invalidateView?.();
@@ -481,6 +489,7 @@ function renderPierrePayloads(
     showFileHeaders,
     // A failed call's diff sits on the error colour, like the rest of its box.
     canvas: (context?.isError ? "error" : "success") as PierreCanvas,
+    expandKey: expandKeyText(context),
     invalidate: context?.invalidate,
   };
   const component =

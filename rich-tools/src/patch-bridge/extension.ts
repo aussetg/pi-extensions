@@ -56,7 +56,7 @@ export function registerPatchBridge(pi: ExtensionAPI) {
   pi.on("session_tree", (_event, ctx) => restore(ctx));
   pi.on("session_compact", (_event, ctx) => restore(ctx));
   pi.on("agent_end", (_event, ctx) => restore(ctx));
-  pi.registerEntryRenderer?.(PATCH_RECORD_TYPE, (entry, { expanded }, theme) => {
+  pi.registerEntryRenderer?.(PATCH_RECORD_TYPE, (entry, { expanded, keyHint, keyText }, theme) => {
     const record = readPatchRecord(entry.data);
     // Pi adds a transcript spacer for every returned component, even one whose
     // render() returns no lines. Suppress hidden entries at the factory boundary.
@@ -68,7 +68,7 @@ export function registerPatchBridge(pi: ExtensionAPI) {
         const group = history.fallbackGroup(record);
         if (!group) return [];
         if (!component || group.length !== previous.length || group.some((item, i) => item !== previous[i])) {
-          component = renderPatchRecords(group, expanded, theme);
+          component = renderPatchRecords(group, expanded, theme, { keyHint, keyText });
           previous = group;
         }
         return component.render(width);

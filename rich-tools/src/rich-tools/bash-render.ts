@@ -1,7 +1,7 @@
 import path from "node:path";
 import { hasPatchChildren } from "../patch-bridge/records.ts";
 import { renderPatchChildren } from "../patch-bridge/render.ts";
-import { DEFAULT_MAX_BYTES, formatSize, keyHint } from "@earendil-works/pi-coding-agent";
+import { DEFAULT_MAX_BYTES, formatSize } from "@earendil-works/pi-coding-agent";
 import {
   sliceByColumn,
   Text,
@@ -56,6 +56,7 @@ import {
 import { ansiEscapePattern, stripAnsiEscapes } from "./shell-ansi.ts";
 import { explicitBashTimeoutSeconds } from "./bash-timeout.ts";
 import {
+  expandHint,
   isRecord,
   isToolError,
   normalizeLineEndings,
@@ -835,7 +836,7 @@ function bashOutputPreviewLines(
   const preview = collapsedBashOutputPreviewLines(output, width, color, bgColor, theme);
   if (!preview.collapsed) return preview.lines;
 
-  const hint = bashOutputCollapseHint(preview.skipped, width, theme);
+  const hint = bashOutputCollapseHint(preview.skipped, width, theme, context);
   return [hint, ...preview.lines];
 }
 
@@ -932,11 +933,13 @@ function skippedSourceLinesBefore(text: string, endExclusive: number): number | 
   return count;
 }
 
-function bashOutputCollapseHint(skipped: BashSkippedOutput | undefined, width: number, theme: ThemeLike): string {
+function bashOutputCollapseHint(
+  skipped: BashSkippedOutput | undefined, width: number, theme: ThemeLike, context?: ShellContextLike,
+): string {
   const summary = skipped === undefined
     ? "earlier output"
     : `${skipped.exact ? "" : "at least "}${skipped.lines} earlier ${skipped.lines === 1 ? "line" : "lines"}`;
-  const hint = theme.fg("muted", `... (${summary},`) + ` ${keyHint("app.tools.expand", "to expand")})`;
+  const hint = theme.fg("muted", `... (${summary},`) + ` ${expandHint(context)})`;
   return truncateToWidth(hint, width, "...");
 }
 
@@ -1017,7 +1020,7 @@ function wrapPlainCommandCallLine(
     if (preview.collapsed || skippedVisualLines > 0) {
       visibleLines = [
         ...visibleLines,
-        truncateToWidth(inputCollapseHint(preview, skippedVisualLines, theme), width, "..."),
+        truncateToWidth(inputCollapseHint(preview, skippedVisualLines, theme, context), width, "..."),
       ];
     }
   }
@@ -1078,6 +1081,7 @@ function inputCollapseHint(
   preview: { collapsed: boolean; omittedLines: number; omittedChars: number },
   skippedVisualLines: number,
   theme: ThemeLike,
+  context?: ShellContextLike,
 ): string {
   const details: string[] = [];
   if (preview.omittedLines > 0) details.push(`${preview.omittedLines} more input ${preview.omittedLines === 1 ? "line" : "lines"}`);
@@ -1085,7 +1089,7 @@ function inputCollapseHint(
   if (preview.omittedChars > 0 && preview.omittedLines === 0) details.push(`${formatSize(preview.omittedChars)} more input`);
 
   const summary = details.length > 0 ? details.join(", ") : "input collapsed";
-  return theme.fg("muted", `... (${summary},`) + ` ${keyHint("app.tools.expand", "to expand")})`;
+  return theme.fg("muted", `... (${summary},`) + ` ${expandHint(context)})`;
 }
 
 function wrapTreeCallLine(line: TreeCallLine, width: number, theme: ThemeLike): WrappedBashCallLine[] {

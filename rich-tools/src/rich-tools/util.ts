@@ -30,7 +30,20 @@ export type ShellContextLike = {
   toolCallId?: string;
   /** Managed shell mutations must remain separate from exploratory summaries. */
   hasPatchOperations?: boolean;
+  /** Pi's formatters for the user's configured keybindings. */
+  keyHint?(keybinding: string, description: string): string;
+  keyText?(keybinding: string): string;
 };
+
+/** The configured expand key. Pi always injects keyText; ctrl+o is its default. */
+export function expandKeyText(context?: ShellContextLike): string {
+  return context?.keyText?.("app.tools.expand") || "ctrl+o";
+}
+
+/** "<key> to expand", styled by Pi when it renders the row. */
+export function expandHint(context?: ShellContextLike): string {
+  return context?.keyHint?.("app.tools.expand", "to expand") ?? `${expandKeyText(context)} to expand`;
+}
 
 export type ImageContentLike = {
   type: "image";

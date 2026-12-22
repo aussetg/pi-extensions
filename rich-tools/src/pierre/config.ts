@@ -130,7 +130,7 @@ export const DEFAULT_PIERRE_RENDERER_CONFIG: PierreRendererConfig = {
     hunkBar: " ",
   },
   hunk: {
-    collapsedLabel: "... ({count} more {line|lines}, ctrl+o to expand)",
+    collapsedLabel: "... ({count} more {line|lines}, {key} to expand)",
   },
   wordDiff: {
     enabled: true,

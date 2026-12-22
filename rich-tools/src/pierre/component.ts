@@ -82,6 +82,8 @@ export interface PierreInlineDiffOptions {
   /** The status of the call the diff belongs to; default success. */
   canvas?: PierreCanvas;
   onInvalidate?: () => void;
+  /** Pi's configured key for app.tools.expand; default ctrl+o. */
+  expandKey?: string;
 }
 
 export interface PierreLimitedRenderResult {
@@ -146,6 +148,7 @@ export class PierreInlineDiffComponent implements Component {
   private expandCollapsedHunks: boolean;
   private suppressLeadingSpacing: boolean;
   private canvas: PierreCanvas;
+  private expandKey: string;
   private invalidateView: (() => void) | undefined;
   private highlightedByKey = new Map<string, HighlightedDiffSet>();
   private piHighlightFallbacksByKey = new Set<string>();
@@ -166,6 +169,7 @@ export class PierreInlineDiffComponent implements Component {
     this.expandCollapsedHunks = Boolean(options.expandCollapsedHunks);
     this.suppressLeadingSpacing = Boolean(options.suppressLeadingSpacing);
     this.canvas = options.canvas ?? "success";
+    this.expandKey = options.expandKey || "ctrl+o";
     this.invalidateView = options.onInvalidate;
     this.config = getPierreRendererConfig();
     this.palette = getPierrePalette(theme, this.config, this.canvas);
@@ -189,6 +193,7 @@ export class PierreInlineDiffComponent implements Component {
     const nextExpanded = Boolean(options.expandCollapsedHunks);
     const nextSuppressSpacing = Boolean(options.suppressLeadingSpacing);
     const nextCanvas = options.canvas ?? "success";
+    const nextExpandKey = options.expandKey || "ctrl+o";
     const payloadsSame = samePayloadRefs(this.payloads, nextPayloads);
     const renderInputsSame =
       payloadsSame &&
@@ -198,7 +203,8 @@ export class PierreInlineDiffComponent implements Component {
       this.explicitShowFileHeaders === options.showFileHeaders &&
       this.expandCollapsedHunks === nextExpanded &&
       this.suppressLeadingSpacing === nextSuppressSpacing &&
-      this.canvas === nextCanvas;
+      this.canvas === nextCanvas &&
+      this.expandKey === nextExpandKey;
 
     this.invalidateView = options.onInvalidate;
 
@@ -212,6 +218,7 @@ export class PierreInlineDiffComponent implements Component {
     this.expandCollapsedHunks = nextExpanded;
     this.suppressLeadingSpacing = nextSuppressSpacing;
     this.canvas = nextCanvas;
+    this.expandKey = nextExpandKey;
     this.config = nextConfig;
     this.palette = getPierrePalette(theme, this.config, this.canvas);
     this.showFileHeaders = resolveShowFileHeaders(
@@ -530,7 +537,8 @@ export class PierreInlineDiffComponent implements Component {
     if (row.kind === "collapsed") {
       return [
         renderHunkNoticeLine(
-          formatCountLabel(this.config.hunk.collapsedLabel, row.count),
+          formatCountLabel(this.config.hunk.collapsedLabel, row.count, this.expandKey),
+          this.expandKey,
           this.palette,
           this.config,
           width,
@@ -813,6 +821,7 @@ function renderMetadataLine(
 
 function renderHunkNoticeLine(
   text: string,
+  key: string,
   palette: PierreTerminalPalette,
   config: PierreRendererConfig,
   width: number,
@@ -820,7 +829,7 @@ function renderHunkNoticeLine(
   return renderFullWidthLine(
     [
       { text: " ".repeat(config.layout.leftPadding), fg: palette.hunkFg, bg: palette.hunkBg },
-      ...hunkLabelSegments(text, palette),
+      ...hunkLabelSegments(text, key, palette),
     ],
     width,
     { fg: palette.hunkFg, bg: palette.hunkBg },
@@ -829,10 +838,10 @@ function renderHunkNoticeLine(
 
 function hunkLabelSegments(
   text: string,
+  key: string,
   palette: PierreTerminalPalette,
 ): RenderSegment[] {
-  const key = "ctrl+o";
-  const index = text.toLowerCase().indexOf(key);
+  const index = key ? text.indexOf(key) : -1;
   if (index < 0) return [{ text, fg: palette.hunkFg, bg: palette.hunkBg }];
 
   return [
@@ -904,9 +913,10 @@ function linePrefixText(
     : pad + bar + config.gutter.barGap + number + config.gutter.separator;
 }
 
-function formatCountLabel(template: string, count: number): string {
+function formatCountLabel(template: string, count: number, key: string): string {
   const noun = count === 1 ? "line" : "lines";
   return template
+    .replaceAll("{key}", key)
     .replaceAll("{count}", String(count))
     .replaceAll("{line|lines}", noun)
     .replaceAll("{s}", count === 1 ? "" : "s");
