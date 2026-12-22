@@ -291,6 +291,7 @@ function displayMethod(args: Record<string, unknown>): string {
 
 function displayTarget(args: Record<string, unknown>): string | undefined {
   const parts: string[] = [];
+  if (typeof args.mode === "string") parts.push(args.mode);
   if (typeof args.server === "string") parts.push(`[${args.server}]`);
   if (typeof args.path === "string") parts.push(args.path);
   if (typeof args.newPath === "string") parts.push(`→ ${args.newPath}`);

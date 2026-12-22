@@ -7,7 +7,7 @@ import { DEFAULT_LSP_SOURCE_FILE_MAX_BYTES, formatBytes, readDescriptorUpTo, rea
 import { resolveWorkspaceRootForPath } from "../language-environments.ts";
 import { isInsideOrEqual } from "../paths.ts";
 import { contentHash } from "../runtime.ts";
-import { isRecord, LSP_RESULT_CODE_ACTION_CAN_RESOLVE_KEY, LSP_RESULT_SERVER_ID_KEY, LSP_RESULT_SERVER_SESSION_ID_KEY, type DiagnosticRefreshResult, type DiagnosticSnapshot, type LspDiagnostic, type LspServiceStatus, type LspUnavailableServer, type WorkspaceDiagnosticFileResult, type WorkspaceDiagnosticScanResult } from "../types.ts";
+import { isRecord, LSP_RESULT_CODE_ACTION_CAN_RESOLVE_KEY, LSP_RESULT_SERVER_ID_KEY, LSP_RESULT_SERVER_SESSION_ID_KEY, type DiagnosticRefreshResult, type DiagnosticSnapshot, type LspDiagnostic, type LspServiceStatus, type LspUnavailableServer, type RustMode, type WorkspaceDiagnosticFileResult, type WorkspaceDiagnosticScanResult } from "../types.ts";
 import { abortError, DIAGNOSTIC_TIMEOUT_ABORT_REASON, isCancellation, throwIfAborted } from "./cancellation.ts";
 import {
   LspClient,
@@ -26,8 +26,8 @@ import {
   type OpenDocumentReconciliationResult,
 } from "./file-mutations.ts";
 import { externalPositionToLsp, filePathToUri, oneLineLspRange, resolveExternalPositionTarget, type ExternalPositionTarget, type LspPosition } from "./positions.ts";
-import type { LanguageServerConfiguration } from "./server-config.ts";
-import { configuredLanguageServerIds, languageServerExtensions, languageServerRootMarkers, resolveLanguageServers, type LanguageServerDefinition, type LanguageServerRootCache, type ResolvedLanguageServer } from "./servers.ts";
+import type { ConfiguredLanguageServers, LanguageServerConfiguration } from "./server-config.ts";
+import { configuredLanguageServerIds, languageServerExtensions, languageServerRootMarkers, NATIVE_RUST_SERVER, resolveLanguageServers, type LanguageServerDefinition, type LanguageServerRootCache, type ResolvedLanguageServer } from "./servers.ts";
 import {
   discoverWorkspaceDiagnosticFiles,
   MAX_WORKSPACE_DIAGNOSTIC_ENTRIES,
@@ -149,6 +149,7 @@ type ClientEvictionReason = "idle" | "capacity";
 
 export class LspService {
   private projectRoot: string;
+  private rustMode: RustMode = "full";
   private readonly serverOverrides: Record<string, unknown>;
   private serverConfiguration?: LanguageServerConfiguration;
   private trustedEnvironmentRoots: string[];
@@ -265,6 +266,7 @@ export class LspService {
     const limit = normalizeWorkspaceDiagnosticFileLimit(options.limit);
     if (options.server !== undefined) {
       this.assertKnownServerSelector(options.server);
+      if (options.server === "rust" && this.rustMode === "off") throw new Error("Rust LSP is off for this session.");
       if (this.serverConfiguration?.servers[options.server]?.disabled) {
         throw new Error(`Language server ${JSON.stringify(options.server)} is disabled by config.`);
       }
@@ -273,7 +275,7 @@ export class LspService {
     const discovery = await discoverWorkspaceDiagnosticFiles({
       projectRoot,
       targetPath,
-      extensions: languageServerExtensions(this.serverConfiguration?.servers, options.server),
+      extensions: languageServerExtensions(this.routes, options.server),
       limit,
       maxEntries: MAX_WORKSPACE_DIAGNOSTIC_ENTRIES,
       deadlineAt,
@@ -1047,6 +1049,7 @@ export class LspService {
       .filter((client) => server === undefined || client.id === server)
       .map((client) => client.getStatus());
     return {
+      rustMode: this.rustMode,
       activeClients: clients.filter((client) => client.state === "ready" || client.state === "starting").length,
       clients,
       unavailableServers: [...this.unavailableServers.values()].filter((unavailable) => server === undefined || unavailable.id === server),
@@ -1072,6 +1075,39 @@ export class LspService {
         queued: this.queuedDiagnosticRefreshes.size,
       },
     };
+  }
+
+  private get routes(): ConfiguredLanguageServers | undefined {
+    const configured = this.serverConfiguration?.servers;
+    if (this.rustMode === "off") return { ...configured, rust: { disabled: true } };
+    if (this.rustMode === "native" && !configured?.rust) return { ...configured, rust: NATIVE_RUST_SERVER };
+    return configured;
+  }
+
+  async setRustMode(mode: RustMode): Promise<void> {
+    if (this.rustMode === mode) return;
+    if (mode === "native" && this.serverConfiguration?.servers.rust) {
+      throw new Error("Native mode requires the built-in rust route. Remove the rust override and /reload first.");
+    }
+    this.rustMode = mode;
+    const retired = new Set([...this.evictingClients].filter((client) => client.id === "rust"));
+    for (const [key, client] of this.clients) {
+      if (client.id !== "rust") continue;
+      this.clients.delete(key);
+      retired.add(client);
+    }
+    for (const [key, entry] of this.unavailableServers) {
+      if (entry.id === "rust") this.unavailableServers.delete(key);
+    }
+    for (const job of [...this.queuedDiagnosticRefreshes.values(), ...this.runningDiagnosticRefreshes.values()]) {
+      if (!job.clients.some((client) => retired.has(client))) continue;
+      if (this.queuedDiagnosticRefreshes.get(job.key) === job) this.queuedDiagnosticRefreshes.delete(job.key);
+      job.controller.abort();
+      for (const waiter of [...job.waiters]) this.resolveDiagnosticWaiter(job, waiter, undefined);
+    }
+    await Promise.all([...retired].map((client) => client.shutdown()));
+    this.armIdleTimer();
+    this.scheduleResourcePump();
   }
 
   async restart(signal?: AbortSignal): Promise<void> {
@@ -1535,7 +1571,7 @@ export class LspService {
     const root = this.workspaceBoundaryForFile(filePath);
     const resolved = resolveLanguageServers(filePath, {
       serverOverrides: this.serverOverrides,
-      serverConfiguration: this.serverConfiguration?.servers,
+      serverConfiguration: this.routes,
       projectRoot: root,
       trustedEnvironmentRoots: this.trustedEnvironmentRoots,
       server,
@@ -1585,6 +1621,7 @@ export class LspService {
   }
 
   private markClientInstanceError(filePath: string, client: LspClient, error: unknown): void {
+    if (this.clients.get(clientKey(client.root, client.definition)) !== client) return;
     const status = client.getStatus();
     this.unavailableServers.set(unavailableServerKey(status.id, client.root), {
       id: status.id,
@@ -1646,6 +1683,10 @@ export class LspService {
   private acquireClientStartPermit(client: LspClient, signal?: AbortSignal): Promise<() => void> {
     throwIfAborted(signal);
     if (this.startsPaused) return Promise.reject(transientResourceError("LSP service is stopping"));
+    // A scan may still hold a client removed during a mode change.
+    if (this.clients.get(clientKey(client.root, client.definition)) !== client) {
+      return Promise.reject(transientResourceError("LSP client has been retired"));
+    }
 
     return new Promise((resolve, reject) => {
       const waiter: ClientStartWaiter = { client, resolve, reject, signal, settled: false };
@@ -1852,6 +1893,7 @@ function mergeDiagnosticSnapshotScope(left: DiagnosticSnapshotScope | undefined,
 }
 
 function canShareRunningDiagnosticJob(job: DiagnosticRefreshJob, options: DiagnosticsForFileOptions): boolean {
+  if (job.controller.signal.aborted) return false;
   if (options.snapshotScope === "workspace" && job.options.snapshotScope !== "workspace") return false;
   if (options.forceFresh === true && job.options.forceFresh !== true) return false;
   return options.timeoutMs <= job.options.timeoutMs && options.settleMs <= job.options.settleMs;

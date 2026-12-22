@@ -1,5 +1,8 @@
 export const LSP_METHODS = [
   "server/status",
+  "server/disable",
+  "server/enable",
+  "server/rustMode",
   "server/capabilities",
   "server/reload",
   "textDocument/diagnostic",
@@ -18,6 +21,9 @@ export const LSP_METHODS = [
 ] as const;
 
 export type LspMethod = (typeof LSP_METHODS)[number];
+
+export const RUST_MODES = ["full", "native", "off"] as const;
+export type RustMode = (typeof RUST_MODES)[number];
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -240,6 +246,7 @@ export interface LspServerConfigurationStatus {
 }
 
 export interface LspServiceStatus {
+  rustMode: RustMode;
   activeClients: number;
   clients: LspClientStatus[];
   unavailableServers: LspUnavailableServer[];

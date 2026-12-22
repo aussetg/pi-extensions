@@ -31,6 +31,7 @@ export function renderStatus(runtime: CodeFeedbackRuntime, lspStatus?: LspServic
     "code-feedback / LSP status",
     `  extension: ${config.enabled ? "enabled" : "disabled"}`,
     `  lsp feedback: ${config.lsp.enabled ? "enabled" : "disabled"}`,
+    `  Rust mode: ${lspStatus?.rustMode ?? "full"}`,
     `  lsp client budget: ${formatClientResourceSummary(lspStatus, config.lsp.maxActiveClients, config.lsp.initializationConcurrency)}`,
     `  diagnostic refresh concurrency: ${config.lsp.diagnosticRefreshConcurrency}${formatDiagnosticRefreshSummary(lspStatus)}`,
     `  inline diagnostics: ${config.diagnostics.inline}`,

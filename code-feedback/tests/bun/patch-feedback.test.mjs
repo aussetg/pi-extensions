@@ -450,6 +450,32 @@ test("cold patch feedback includes diagnostics from the first server launch", as
   }
 });
 
+test("Rust off keeps patch formatting without prewarming or queueing diagnostics", async (t) => {
+  const { root, runtime, formatted, run } = await setup(t);
+  const service = createLspService({
+    projectRoot: root, idleTimeoutMs: 0,
+    serverOverrides: { rust: { command: "/usr/bin/false" } },
+  });
+  t.after(() => service.shutdownAll());
+  runtime.config.lsp.enabled = true;
+  await service.setRustMode("off");
+  await writeFile(path.join(root, "lib.rs"), "old\n");
+  const result = await run(patch(update("lib.rs", "old", "new")), {
+    feedback: createPatchFeedbackParticipant(runtime, service, {
+      async formatFile(file, content) {
+        formatted.push(file);
+        return { changed: false, finalContent: content, errors: [], formatterName: "test" };
+      },
+    }),
+  });
+  assert.equal(result.mutation.outcome, "applied");
+  assert.equal(formatted.length, 1);
+  assert.equal(service.getStatus().clientResources.starts, 0);
+  assert.equal(service.getStatus().clients.length, 0);
+  assert.equal(result.feedback.diagnostics.status, "skipped");
+  assert.equal(runtime.delayedDiagnosticRequests.size, 0);
+});
+
 for (const declared of [false, true]) {
   test(`pending Rust diagnostics never show pre-edit compiler errors (${declared ? "Bash bridge plus declared files" : "native patch"})`, async (t) => {
     const { root, runtime } = await setup(t);

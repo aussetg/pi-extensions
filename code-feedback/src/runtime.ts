@@ -4,7 +4,7 @@ import type { FormatService } from "./format/service.ts";
 import { readUtf8IfSmall } from "./fs.ts";
 import type { LanguageServerConfiguration } from "./lsp/server-config.ts";
 import type { LspService } from "./lsp/service.ts";
-import type { CompletedEdit, DelayedDiagnosticFeedback, FeedbackConfig, PendingEdit, TrackedToolName } from "./types.ts";
+import { RUST_MODES, type CompletedEdit, type DelayedDiagnosticFeedback, type FeedbackConfig, type PendingEdit, type RustMode, type TrackedToolName } from "./types.ts";
 
 export interface FileMutationToken {
   filePath: string;
@@ -278,9 +278,39 @@ export function cancelDelayedDiagnostics(runtime: CodeFeedbackRuntime): void {
   runtime.delayedFeedback = [];
 }
 
-export function setLspEnabled(runtime: CodeFeedbackRuntime, enabled: boolean): void {
+export async function switchLsp(runtime: CodeFeedbackRuntime, service: LspService, enabled: boolean): Promise<string> {
+  if (enabled && !runtime.config.enabled) throw new Error("code-feedback is disabled for this session; LSP feedback cannot be enabled.");
   runtime.config.lsp.enabled = enabled;
-  if (!enabled) cancelDelayedDiagnostics(runtime);
+  if (!enabled) {
+    cancelDelayedDiagnostics(runtime);
+    await service.shutdownAll();
+  }
+  return `LSP feedback ${enabled ? "enabled" : "disabled"} for this session. Formatting is unchanged.`;
+}
+
+export async function switchRustMode(runtime: CodeFeedbackRuntime, service: LspService, requested?: unknown): Promise<string> {
+  const current = service.getStatus().rustMode;
+  const mode = requested === undefined ? current : RUST_MODES.find((candidate) => candidate === requested);
+  if (!mode) throw new Error("Rust mode must be full, native or off.");
+  if (mode !== current) {
+    await service.setRustMode(mode);
+    // Invalidate only Rust mutation tokens. Queued rechecks also verify these
+    // tokens before starting, even if the mode is switched back immediately.
+    for (const file of runtime.fileMutationGenerations.keys()) {
+      if (path.extname(file).toLowerCase() !== ".rs") continue;
+      runtime.fileMutationGenerations.delete(file);
+      runtime.delayedDiagnosticRequests.get(file)?.controller.abort();
+      runtime.delayedDiagnosticRequests.delete(file);
+    }
+    runtime.delayedFeedback = runtime.delayedFeedback.filter((item) => path.extname(item.filePath).toLowerCase() !== ".rs");
+  }
+  const descriptions: Record<RustMode, string> = {
+    full: "Configured Rust route (built-in: build scripts, proc macros and Clippy).",
+    native: "Native diagnostics and navigation. Cargo metadata and indexing may still run.",
+    off: "The rust route will not start.",
+  };
+  const previous = mode === current ? "" : ` (was ${current})`;
+  return `Rust LSP: ${mode}${previous}. ${descriptions[mode]}${runtime.config.lsp.enabled ? "" : " LSP is disabled for this session."}`;
 }
 
 export function restartLsp(runtime: CodeFeedbackRuntime, reason: string): void {

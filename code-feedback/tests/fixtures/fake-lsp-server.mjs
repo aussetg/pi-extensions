@@ -86,6 +86,9 @@ function handleMessage(message) {
   }
 
   if (message.id !== undefined && message.method === "initialize") {
+    if (message.params?.capabilities?.experimental?.serverStatusNotification && mode !== "pull-loading") {
+      setImmediate(() => send({ jsonrpc: "2.0", method: "experimental/serverStatus", params: { quiescent: true } }));
+    }
     if (mode === "initialize-error") {
       send({
         jsonrpc: "2.0",

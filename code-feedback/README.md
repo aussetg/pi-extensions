@@ -119,6 +119,9 @@ not supported.
 | Method | Required arguments | Behavior |
 | --- | --- | --- |
 | `server/status` | — | Show configuration, clients, resource use, formatter availability, and recent failures. |
+| `server/disable` | — | Stop all LSP clients and cancel delayed diagnostics. Formatting is unchanged. |
+| `server/enable` | — | Resume LSP on demand, retaining the selected Rust mode. |
+| `server/rustMode` | — | Inspect the session's Rust mode. Pass `mode` (`full`, `native`, `off`) to change it. |
 | `server/capabilities` | — | Show known clients; add `path` to start matching clients and inspect their advertised capabilities. |
 | `server/reload` | — | Restart clients and clear startup cooldowns. It does not reread JSON configuration; use Pi's `/reload` for that. |
 | `textDocument/diagnostic` | `path` | Refresh one file; report authoritative pull or eventually consistent push state. |
@@ -135,7 +138,8 @@ not supported.
 | `workspace/renameFile` | `path`, `newPath` | Preview import/reference edits from `workspace/willRenameFiles`; never moves during preview. |
 | `workspaceEdit/apply` | `id` | Apply one previously previewed edit or file-rename transaction. |
 
-Every method also accepts an optional `server` id. Automatic diagnostics and code actions use both
+Except for the three session controls (`server/disable`, `server/enable`, `server/rustMode`),
+methods also accept an optional `server` id. Automatic diagnostics and code actions use both
 `language` and `linter` routes. Semantic methods use only `language` routes unless `server` is
 explicitly supplied. Methods that need one authoritative client, such as rename, require `server`
 when multiple language routes match.
@@ -198,12 +202,13 @@ TypeScript 7 has no tsserver to host: it ships its own LSP server, with standard
 When the nearest installed `typescript` is 7 or later, the `typescript` route runs that package's
 `tsc --lsp --stdio` instead. Projects on TypeScript 5 or 6 keep `typescript-language-server`.
 
-Rust-analyzer republishes cached Cargo/Clippy findings with the current document version while a
+With check-on-save enabled, rust-analyzer republishes cached Cargo/Clippy findings with the current document version while a
 replacement check runs. Rust refreshes therefore observe check progress for the current input
 generation and wait for the final publication stream to settle. An early publication cannot
 complete automatic edit feedback. A slow check leaves inline feedback pending; the delayed pass
-observes that same check instead of saving again and restarting it. If check progress is unavailable
-(for example, check-on-save is disabled), the retained state is eventually consistent.
+observes that same check instead of saving again and restarting it. If check progress is unavailable,
+the retained state is eventually consistent. With `initializationOptions.checkOnSave: false`,
+code-feedback requests native diagnostics instead of waiting for compiler progress.
 
 Push diagnostic state is persistent until the server replaces it. Code-feedback therefore keeps a
 valid previous publication instead of invalidating it before a refresh. A push-batched file is
@@ -268,6 +273,7 @@ are rejected.
 | `/lsp diagnostics [path\|all]` | Deliberately inspect cached session diagnostics and recent touched ranges; this command does not promise freshness. |
 | `/lsp enable` | Enable LSP feedback for the session when the extension itself is enabled. |
 | `/lsp disable` | Disable LSP feedback and shut down all clients. Formatting remains controlled separately. |
+| `/lsp rust [full\|native\|off]` | Show or change Rust feedback for this session without restarting other languages. |
 | `/lsp restart` | Restart clients on demand. |
 | `/lsp context [status\|on\|off\|toggle]` | Control delayed model-context injection without disabling diagnostics or formatting. |
 | `/lsp trust [status\|add <path>\|remove <path>\|clear]` | Manage session-persisted external environment/workspace roots. `/lsp trust <path>` is shorthand for `add`. |
@@ -320,6 +326,35 @@ clients for multiple packages in a monorepo.
 The built-in Rust route selects `cargo clippy` as rust-analyzer's check-on-save command instead of
 `cargo check`. Clippy must be installed for the project's Rust toolchain. Code-feedback uses
 rust-analyzer's push diagnostics because its document pulls omit Cargo/Clippy findings.
+
+### Rust builds and benchmark workers
+
+Opening a Rust file can start `cargo check --workspace` to load build scripts and procedural
+macros, even before the first save. The separate `target/rust-analyzer` directory avoids
+contention for build artifacts. It does not isolate CPU or I/O, or honor a shell's `flock`.
+The diagnostic timeout limits how long Pi waits, not how long Cargo runs.
+
+Set the mode **before the first edit or LSP query** in each worker. Wait for the switch to
+finish before editing. `/lsp rust` and `lsp method="server/rustMode"` show the current mode.
+
+| Human | Agent | Effect |
+| --- | --- | --- |
+| `/lsp rust full` | `method="server/rustMode" mode="full"` | Default. Use the configured Rust route, including any project override. |
+| `/lsp rust native` | `method="server/rustMode" mode="native"` | Keep built-in rust-analyzer navigation and native diagnostics. Disable Clippy, build scripts, procedural macros and cache priming. |
+| `/lsp rust off` | `method="server/rustMode" mode="off"` | Stop the `rust` route and prevent it from starting. Other routes keep running. |
+| `/lsp disable` | `method="server/disable"` | Stop all LSP clients. Use `/lsp enable` or `method="server/enable"` to resume. |
+
+Use `off` for timing. `native` still indexes code, runs toolchain queries and `cargo metadata`,
+and may create or update `Cargo.lock`. It can miss or misreport errors in generated code and
+macro expansions. Run compiler checks explicitly under the same lock as the benchmarks.
+`native` requires the built-in `rust` route; it does not replace a custom or disabled route.
+
+These settings are session-local and leave formatting (including `rustfmt`) unchanged. A mode
+change stops existing Rust clients and discards pending Rust feedback. New clients start on
+demand. Pi signals remaining processes in the Rust server's private process group on exit;
+check for independent processes before timing. `/reload` resets the mode to `full`.
+
+### Other routes
 
 The built-in Haskell workspace configuration enables HLint diagnostics and code actions through
 HLS.

@@ -8,7 +8,7 @@ import { LspClient } from "../src/lsp/client.ts";
 
 const fakeServer = fileURLToPath(new URL("./fixtures/fake-lsp-server.mjs", import.meta.url));
 
-async function setup(t, mode, rust = false) {
+async function setup(t, mode, rust = false, initializationOptions) {
   const root = await mkdtemp(path.join(os.tmpdir(), "pi-diagnostic-freshness-"));
   let command = process.execPath;
   if (rust) {
@@ -16,7 +16,7 @@ async function setup(t, mode, rust = false) {
     await symlink(process.execPath, command);
   }
   const client = new LspClient({
-    id: rust ? "rust" : "python", role: "language", command,
+    id: rust ? "rust" : "python", role: "language", command, initializationOptions,
     args: [fakeServer, rust ? "rustc" : "fake", "E0061", "1", "", mode],
     extensions: [rust ? ".rs" : ".py"], rootMarkers: [], languageId: () => rust ? "rust" : "python",
   }, root);
@@ -51,6 +51,23 @@ test("late diagnostics for an older document version cannot overwrite current st
     message: "old error", severity: 1,
   }]);
   assert.equal(client.diagnosticsForUri(uri).length, 0);
+});
+
+test("Rust with check-on-save disabled pulls native diagnostics without waiting for Cargo", async (t) => {
+  const { client, file } = await setup(t, "pull-loading", true, { checkOnSave: false });
+  const cold = await client.touchDocumentDetailed(file, "old\n", { timeoutMs: 40, settleMs: 0 });
+  assert.equal(cold.fresh, false);
+  assert.equal(cold.timedOut, true);
+  client.handleMessage({ method: "experimental/serverStatus", params: { quiescent: true } });
+  const result = await client.touchDocumentDetailed(file, "old\n", { timeoutMs: 1000, settleMs: 0 });
+  assert.equal(result.fresh, true);
+  assert.equal(diagnostics(result).length, 1);
+  const batch = await client.refreshWorkspaceDocuments([{ filePath: file, content: "old\n" }], {
+    deadlineAt: Date.now() + 1000, settleMs: 0, concurrency: 1,
+  });
+  const report = batch.files.get(pathToFileURL(file).href);
+  assert.equal(report.protocol, "document-pull");
+  assert.equal(report.outcome, "fresh");
 });
 
 test("Rust refresh waits past a current-version publication containing cached compiler errors", async (t) => {

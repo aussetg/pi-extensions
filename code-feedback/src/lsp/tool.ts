@@ -4,8 +4,8 @@ import { renderCapabilities, renderDiagnosticsStatus, renderStatus, type Explici
 import type { FormatService } from "../format/service.ts";
 import { EXPLICIT_LSP_DIAGNOSTIC_TIMEOUT_MS, type LspService } from "./service.ts";
 import { displayPathFromRoot, projectRelativeText, readToolPath } from "../paths.ts";
-import { configureFeedbackServices, restartLsp, setProjectRoot, type CodeFeedbackRuntime } from "../runtime.ts";
-import { isRecord, LSP_METHODS, LSP_RESULT_SERVER_ID_KEY, LSP_RESULT_SERVER_SESSION_ID_KEY, type DiagnosticRefreshResult, type DiagnosticSnapshot, type LspMethod, type WorkspaceDiagnosticScanResult } from "../types.ts";
+import { configureFeedbackServices, restartLsp, switchLsp, switchRustMode, setProjectRoot, type CodeFeedbackRuntime } from "../runtime.ts";
+import { isRecord, LSP_METHODS, LSP_RESULT_SERVER_ID_KEY, LSP_RESULT_SERVER_SESSION_ID_KEY, RUST_MODES, type DiagnosticRefreshResult, type DiagnosticSnapshot, type LspMethod, type WorkspaceDiagnosticScanResult } from "../types.ts";
 import type { ExtensionAPI, AgentToolResult } from "@earendil-works/pi-coding-agent";
 import { renderLspMethodResult } from "./render.ts";
 import { MAX_POSITION_SYMBOL_LENGTH, type ExternalPositionTarget } from "./positions.ts";
@@ -146,6 +146,7 @@ export function registerLspTool(
       "Use lsp method=\"textDocument/diagnostic\" for one file or \"workspace/diagnostic\" for a bounded scan; respect the reported freshness and availability.",
       "LSP code actions and renames are previews. Apply a returned id with lsp method=\"workspaceEdit/apply\"; file-rename previews do not move files.",
       "Use lsp method=\"server/status\" to investigate missing or stale server feedback. Select server explicitly when matching servers are ambiguous.",
+      "For locked builds or benchmarks, set lsp method=\"server/rustMode\" mode=\"off\" before Rust edits or queries, then restore the previous mode. \"native\" keeps analysis without builds but still runs Cargo metadata. server/disable and server/enable control all LSP clients, not formatting.",
       "Do not use lsp for formatting; use the edit pipeline or shell tools.",
     ],
     parameters: LspToolParameters,
@@ -173,7 +174,7 @@ export function registerLspTool(
       }
 
       if (!runtime.config.lsp.enabled && methodRequiresEnabledLsp(method, params)) {
-        return textResult("code-feedback LSP clients are disabled for this session. Use /lsp enable to turn them back on.", true, statusDetails(runtime, lspService, formatService));
+        return textResult("code-feedback LSP clients are disabled for this session. Use /lsp enable or server/enable to turn them back on.", true, statusDetails(runtime, lspService, formatService));
       }
 
       if (!runtime.projectTrusted && methodRequiresProjectTrust(method)) {
@@ -182,7 +183,22 @@ export function registerLspTool(
 
       try {
         const server = readServer(params);
+        if (params.mode !== undefined && method !== "server/rustMode") throw new Error("mode is only valid for server/rustMode.");
         switch (method) {
+        case "server/enable":
+        case "server/disable":
+        case "server/rustMode": {
+          if (server !== undefined) throw new Error(`${method} does not accept a server selector.`);
+          const previousRustMode = lspService.getStatus().rustMode;
+          const previousLspEnabled = runtime.config.lsp.enabled;
+          const message = method === "server/rustMode"
+            ? await switchRustMode(runtime, lspService, params.mode)
+            : await switchLsp(runtime, lspService, method === "server/enable");
+          return textResult(message, false, {
+            method, previousRustMode, previousLspEnabled,
+            rustMode: lspService.getStatus().rustMode, lspEnabled: runtime.config.lsp.enabled,
+          });
+        }
         case "server/status":
           return textResult(renderStatus(runtime, lspService.getStatus(server), runtime.projectTrusted ? formatService.getStatus() : undefined), false, statusDetails(runtime, lspService, formatService, server));
 
@@ -259,6 +275,7 @@ const LspToolParameters = {
     path: { type: "string", description: "File path for file-scoped LSP actions, or a project file/directory target for workspace/diagnostic. Required for explicit diagnostic methods." },
     newPath: { type: "string", description: "Destination file path for workspace/renameFile." },
     server: { type: "string", minLength: 1, description: "Configured language-server id. Omit to use all matching servers where the method supports fan-out." },
+    mode: { type: "string", enum: RUST_MODES, description: "server/rustMode only. Omit to inspect. full: configured Rust checks (default); native: no builds; off: no Rust server." },
     limit: { type: "number", minimum: 1, maximum: MAX_WORKSPACE_DIAGNOSTIC_FILE_LIMIT, multipleOf: 1, description: `Maximum files for an active workspace/diagnostic scan (default ${DEFAULT_WORKSPACE_DIAGNOSTIC_FILE_LIMIT}, hard maximum ${MAX_WORKSPACE_DIAGNOSTIC_FILE_LIMIT}).` },
     line: { type: "number", minimum: 1, multipleOf: 1, description: "1-based line for position-scoped LSP actions." },
     column: { type: "number", minimum: 1, multipleOf: 1, description: "1-based UTF-16 code-unit column for position-scoped LSP actions. Mutually exclusive with symbol." },
@@ -521,6 +538,7 @@ function statusDetails(runtime: CodeFeedbackRuntime, lspService: LspService, for
   return {
     enabled: runtime.config.enabled,
     lspEnabled: runtime.config.lsp.enabled,
+    rustMode: serviceStatus.rustMode,
     diagnosticRefreshConcurrency: runtime.config.lsp.diagnosticRefreshConcurrency,
     diagnosticRefreshes: serviceStatus.diagnosticRefreshes,
     clientResources: serviceStatus.clientResources,
@@ -570,6 +588,9 @@ function readWorkspaceDiagnosticLimit(params: Record<string, unknown>): number {
 function methodRequiresEnabledLsp(method: LspMethod, params: Record<string, unknown>): boolean {
   switch (method) {
     case "server/status":
+    case "server/enable":
+    case "server/disable":
+    case "server/rustMode":
     case "server/reload":
       return false;
     case "textDocument/diagnostic":
@@ -583,7 +604,7 @@ function methodRequiresEnabledLsp(method: LspMethod, params: Record<string, unkn
 }
 
 function methodRequiresProjectTrust(method: LspMethod): boolean {
-  return method !== "server/status";
+  return method !== "server/status" && method !== "server/disable";
 }
 
 function requirePath(params: Record<string, unknown>): string {

@@ -291,6 +291,8 @@ export class LspClient {
   private progressHandlers = new Map<string | number, (value: unknown) => void>();
   private nextProgressToken = 1;
   private workspaceStateGeneration = 0;
+  private readonly rustDiagnostics?: "native" | "flycheck";
+  private rustWorkspaceReady = false;
   private rustInputGeneration = 0;
   private rustCheckRuns = new Map<string, number>();
   private rustCheckedGeneration = -1;
@@ -326,6 +328,10 @@ export class LspClient {
 
   constructor(definition: LanguageServerDefinition, root: string, options: LspClientOptions = {}) {
     this.definition = definition;
+    if (path.basename(definition.command) === "rust-analyzer") {
+      const init = definition.initializationOptions;
+      this.rustDiagnostics = isRecord(init) && init.checkOnSave === false ? "native" : "flycheck";
+    }
     this.id = definition.id;
     this.root = path.resolve(root);
     this.initializeTimeoutMs = Math.max(1, options.initializeTimeoutMs ?? DEFAULT_INITIALIZE_TIMEOUT_MS);
@@ -356,13 +362,13 @@ export class LspClient {
       const document = this.syncDocument(filePath, content, options.forceFresh === true && !pullProvider);
       const documentVersion = document.version;
 
-      const rustAnalyzer = this.isRustAnalyzer();
+      const rustFlycheck = this.rustDiagnostics === "flycheck";
       const generation = this.rustInputGeneration;
       // A delayed refresh observes the same check; saving again would cancel
       // and restart it, potentially forever on a slow workspace.
-      if (!rustAnalyzer || this.rustSavedGeneration !== generation) {
+      if (!rustFlycheck || this.rustSavedGeneration !== generation) {
         this.notify("textDocument/didSave", textDocumentDidSaveParams(document.uri, content, this.capabilities));
-        if (rustAnalyzer) this.rustSavedGeneration = generation;
+        if (rustFlycheck) this.rustSavedGeneration = generation;
       }
 
       let outcome: LspDiagnosticOutcome;
@@ -372,7 +378,7 @@ export class LspClient {
           outcome = "fresh";
         } else if (pullOutcome === "timed-out") {
           outcome = "timeout";
-        } else if (rustAnalyzer) {
+        } else if (rustFlycheck) {
           // rust-analyzer republishes cached rustc/Clippy findings with the
           // CURRENT document version while its replacement check is running.
           // Neither that version nor the publication time proves freshness.
@@ -726,8 +732,9 @@ export class LspClient {
       const document = synchronized[index];
       this.notify("textDocument/didSave", textDocumentDidSaveParams(document.uri, documentInput.content, this.capabilities));
     }
-    if (this.isRustAnalyzer()) this.rustSavedGeneration = this.rustInputGeneration;
-    const rustCheck = this.isRustAnalyzer() && synchronized.length > 0 ? this.waitForRustCheck(
+    const rustFlycheck = this.rustDiagnostics === "flycheck";
+    if (rustFlycheck) this.rustSavedGeneration = this.rustInputGeneration;
+    const rustCheck = rustFlycheck && synchronized.length > 0 ? this.waitForRustCheck(
       synchronized[0].uri,
       Date.now(),
       { timeoutMs: remainingUntil(options.deadlineAt), settleMs: options.settleMs, signal: deadline.signal },
@@ -1165,6 +1172,7 @@ export class LspClient {
         cwd: this.root,
         env: mergeProcessEnv(this.definition.env),
         stdio: "pipe",
+        detached: this.id === "rust",
       });
     } catch (error) {
       const failure = asError(error);
@@ -1204,6 +1212,15 @@ export class LspClient {
       this.failActiveLaunch(child, error);
     });
     child.on("exit", (code, signal) => {
+      // Cargo and build scripts can outlive rust-analyzer. Its private
+      // process group belongs to this launch, even after client detachment.
+      if (this.id === "rust" && child.pid) {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") this.lastError = errorMessage(error);
+        }
+      }
       if (!this.isActiveLaunch(child, generation)) return;
       const message = code !== 0 || signal
         ? `process exited code=${code ?? "null"} signal=${signal ?? "null"}`
@@ -1295,6 +1312,7 @@ export class LspClient {
 
   private clearServerState(): void {
     this.diagnosticRequestCompleted = false;
+    this.rustWorkspaceReady = false;
     this.rustCheckRuns.clear();
     this.rustCheckedGeneration = -1;
     this.rustCheckCompletedAt = 0;
@@ -1310,13 +1328,9 @@ export class LspClient {
   }
 
   private usePullDiagnostics(): boolean {
-    // rust-analyzer pulls omit Cargo/Clippy findings. Its push stream includes both
-    // native and compiler diagnostics. It advertises pulls even if we decline them.
-    return !this.isRustAnalyzer();
-  }
-
-  private isRustAnalyzer(): boolean {
-    return path.basename(this.definition.command) === "rust-analyzer";
+    // rust-analyzer pulls omit Cargo/Clippy findings. Only routes running
+    // those checks need the combined push stream and its progress barrier.
+    return this.rustDiagnostics !== "flycheck";
   }
 
   private hasAuthoritativeDocumentDiagnostics(): boolean {
@@ -1362,7 +1376,8 @@ export class LspClient {
             didDelete: false,
           },
         },
-        window: { workDoneProgress: this.isRustAnalyzer() },
+        window: { workDoneProgress: this.rustDiagnostics !== undefined },
+        ...(this.rustDiagnostics === "native" ? { experimental: { serverStatusNotification: true } } : {}),
       },
       initializationOptions: this.definition.initializationOptions ?? {},
     };
@@ -1689,6 +1704,8 @@ export class LspClient {
         this.handlePublishDiagnostics(message.params);
       } else if (message.method === "$/progress") {
         this.handleProgress(message.params);
+      } else if (message.method === "experimental/serverStatus" && isRecord(message.params)) {
+        this.rustWorkspaceReady = message.params.quiescent === true;
       }
     }
   }
@@ -1697,7 +1714,7 @@ export class LspClient {
     if (!isRecord(params)) return;
     const token = params.token;
     if (typeof token !== "string" && typeof token !== "number") return;
-    if (this.isRustAnalyzer() && typeof token === "string" &&
+    if (this.rustDiagnostics === "flycheck" && typeof token === "string" &&
       token.startsWith("rust-analyzer/flycheck/") && isRecord(params.value)) {
       if (params.value.kind === "begin") {
         this.rustCheckRuns.set(token, this.rustInputGeneration);
@@ -1820,6 +1837,14 @@ export class LspClient {
     options: TouchDocumentOptions,
   ): Promise<PullDiagnosticOutcome> {
     if (!this.usePullDiagnostics()) return "unavailable";
+    // rust-analyzer answers pulls with an empty report before it has loaded
+    // the workspace, even for a file with syntax errors.
+    while (this.rustDiagnostics === "native" && !this.rustWorkspaceReady) {
+      const remaining = remainingDiagnosticTimeout(options.timeoutMs, touchedAt);
+      if (remaining <= 0) return "timed-out";
+      if (this.state !== "ready" || this.shuttingDown) return "unavailable";
+      await waitWithSignal(sleep(Math.min(25, remaining)), options.signal);
+    }
     const provider = documentDiagnosticProvider(this.capabilities);
     if (!provider) {
       return typescriptTsserverDiagnosticProvider(this.capabilities)

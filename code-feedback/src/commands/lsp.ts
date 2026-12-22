@@ -1,18 +1,20 @@
 import { renderCapabilities, renderDiagnosticsStatus, renderStatus, updateFooterStatus } from "../render.ts";
 import type { FormatService } from "../format/service.ts";
 import type { LspService } from "../lsp/service.ts";
-import { configureFeedbackServices, restartLsp, setLspEnabled, setProjectRoot, setProjectTrust, type CodeFeedbackRuntime } from "../runtime.ts";
+import { configureFeedbackServices, restartLsp, switchLsp, switchRustMode, setProjectRoot, setProjectTrust, type CodeFeedbackRuntime } from "../runtime.ts";
+import { RUST_MODES } from "../types.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { CONTEXT_INJECTION_SUBCOMMANDS, handleContextInjectionCommand } from "./context-injection.ts";
 import { handleTrustCommand, TRUST_SUBCOMMANDS } from "./trust.ts";
 
-const SUBCOMMANDS = ["status", "enable", "disable", "restart", "diagnostics", "capabilities", "context", "trust", "help"] as const;
+const SUBCOMMANDS = ["status", "enable", "disable", "rust", "restart", "diagnostics", "capabilities", "context", "trust", "help"] as const;
 
 export function registerLspCommand(pi: ExtensionAPI, runtime: CodeFeedbackRuntime, lspService: LspService, formatService: FormatService): void {
   pi.registerCommand("lsp", {
-    description: "Manage code-feedback LSP feedback. Usage: /lsp status | enable | disable | restart | diagnostics | capabilities | context | trust",
+    description: "Manage language servers. /lsp status | enable | disable | rust | restart | diagnostics | capabilities | context | trust",
     getArgumentCompletions: (prefix) => {
       const trimmed = prefix.trimStart();
+      if (trimmed.toLowerCase().startsWith("rust ")) return completeSubcommands(RUST_MODES, trimmed.slice("rust ".length));
       if (trimmed.toLowerCase().startsWith("context ")) return completeSubcommands(CONTEXT_INJECTION_SUBCOMMANDS, trimmed.slice("context ".length));
       if (trimmed.toLowerCase().startsWith("trust ")) return completeSubcommands(TRUST_SUBCOMMANDS, trimmed.slice("trust ".length));
       return completeSubcommands(SUBCOMMANDS, trimmed);
@@ -29,20 +31,18 @@ export function registerLspCommand(pi: ExtensionAPI, runtime: CodeFeedbackRuntim
           return;
 
         case "enable":
-          if (!runtime.config.enabled) {
-            ctx.ui.notify("code-feedback is disabled for this session; LSP feedback cannot be enabled.", "warning");
-            return;
-          }
-          setLspEnabled(runtime, true);
-          updateFooterStatus(ctx, runtime, lspService.getStatus());
-          ctx.ui.notify("code-feedback LSP feedback enabled for this session. Use /lsp status to inspect it.", "info");
-          return;
-
         case "disable":
-          setLspEnabled(runtime, false);
-          await lspService.shutdownAll();
-          updateFooterStatus(ctx, runtime, lspService.getStatus());
-          ctx.ui.notify("code-feedback LSP feedback disabled for this session. Use /lsp enable to turn it back on.", "warning");
+        case "rust":
+          try {
+            const action = subcommand.toLowerCase();
+            const message = action === "rust"
+              ? await switchRustMode(runtime, lspService, rest.length ? rest.join(" ").toLowerCase() : undefined)
+              : await switchLsp(runtime, lspService, action === "enable");
+            updateFooterStatus(ctx, runtime, lspService.getStatus());
+            ctx.ui.notify(message, "info");
+          } catch (error) {
+            ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
+          }
           return;
 
         case "restart":
@@ -111,6 +111,7 @@ function renderHelp(command: string): string {
     "  /lsp status",
     "  /lsp enable",
     "  /lsp disable",
+    "  /lsp rust [full|native|off]  Show or set Rust feedback: configured checks, native analysis, or no Rust server.",
     "  /lsp restart",
     "  /lsp diagnostics [path|all]",
     "  /lsp capabilities [path]",

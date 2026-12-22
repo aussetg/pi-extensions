@@ -57,6 +57,25 @@ const CLANGD_ROOT_MARKERS = [".clangd", "compile_commands.json", "compile_flags.
 const LANGUAGE_SERVER_ROOT_CACHE_TTL_MS = 5_000;
 const MAX_LANGUAGE_SERVER_ROOT_CACHE_ENTRIES = 1_000;
 
+const RUST_SERVER = {
+  command: ["rust-analyzer"],
+  extensions: [".rs"],
+  rootMarkers: ["Cargo.toml"],
+  languageId: "rust",
+};
+
+export const NATIVE_RUST_SERVER: EnabledLanguageServerConfig = {
+  ...RUST_SERVER,
+  // Startup runs Cargo independently of check-on-save. Proc macros
+  // implicitly turn build scripts back on, so disable both.
+  initializationOptions: {
+    checkOnSave: false,
+    cargo: { buildScripts: { enable: false }, targetDir: true },
+    procMacro: { enable: false },
+    cachePriming: { enable: false },
+  },
+};
+
 const DEFAULT_SERVERS: LanguageServerDefinition[] = [
   {
     id: "typescript",
@@ -85,14 +104,8 @@ const DEFAULT_SERVERS: LanguageServerDefinition[] = [
     rootMarkers: PYTHON_ROOT_MARKERS,
     languageId: () => "python",
   },
-  {
-    id: "rust",
-    role: "language",
-    command: "rust-analyzer",
-    args: [],
-    extensions: [".rs"],
-    rootMarkers: ["Cargo.toml"],
-    languageId: () => "rust",
+  definitionFromConfig("rust", {
+    ...RUST_SERVER,
     initializationOptions: {
       check: {
         command: "clippy",
@@ -103,7 +116,7 @@ const DEFAULT_SERVERS: LanguageServerDefinition[] = [
         targetDir: true,
       },
     },
-  },
+  }),
   {
     id: "go",
     role: "language",
