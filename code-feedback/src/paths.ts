@@ -19,16 +19,10 @@ export function resolveInputPath(input: unknown, cwd: string): string | undefine
   return path.resolve(cwd, raw);
 }
 
-export function normalizeToolPath(raw: string): string {
-  return raw.startsWith("@") ? raw.slice(1) : raw;
-}
-
 export function readToolPath(input: unknown): string | undefined {
   if (!isRecord(input)) return undefined;
   const raw = input.path;
-  if (typeof raw !== "string" || raw.length === 0) return undefined;
-  const normalized = normalizeToolPath(raw);
-  return normalized.length > 0 ? normalized : undefined;
+  return typeof raw === "string" && raw.length > 0 ? raw : undefined;
 }
 
 export function displayPathFromRoot(filePath: string, projectRoot: string): string {

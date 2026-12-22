@@ -93,7 +93,7 @@ export function byteLength(text: string): number {
 }
 
 export function toFsPath(cwd: string | undefined, rawPath: string): string {
-  let expanded = normalizeToolPath(rawPath);
+  let expanded = rawPath;
   if (expanded === "~") expanded = os.homedir();
   else if (expanded.startsWith("~/")) {
     expanded = path.join(os.homedir(), expanded.slice(2));
@@ -104,11 +104,6 @@ export function toFsPath(cwd: string | undefined, rawPath: string): string {
   }
 
   return path.resolve(cwd || process.cwd(), expanded);
-}
-
-export function normalizeToolPath(rawPath: string): string {
-  const withoutAt = rawPath.startsWith("@") ? rawPath.slice(1) : rawPath;
-  return withoutAt.replace(UNICODE_SPACES, " ");
 }
 
 export type CompactReadClassification = {
@@ -143,23 +138,22 @@ export function compactReadClassification(
   return undefined;
 }
 
+/** The file Pi's `read` opens: the path as written, else the first existing spelling a model commonly gets wrong. */
 export function resolveReadPath(cwd: string | undefined, rawPath: string): string {
-  const resolved = toFsPath(cwd, rawPath);
-  if (existsSync(resolved)) return resolved;
+  const spellings = [rawPath, rawPath.replace(UNICODE_SPACES, " ")].flatMap(readSpellings);
+  const found = spellings.map((spelling) => toFsPath(cwd, spelling)).find((file) => existsSync(file));
+  return found ?? toFsPath(cwd, rawPath);
+}
 
-  const amPmVariant = tryMacOSScreenshotPath(resolved);
-  if (amPmVariant !== resolved && existsSync(amPmVariant)) return amPmVariant;
-
-  const nfdVariant = resolved.normalize("NFD");
-  if (nfdVariant !== resolved && existsSync(nfdVariant)) return nfdVariant;
-
-  const curlyVariant = tryCurlyQuoteVariant(resolved);
-  if (curlyVariant !== resolved && existsSync(curlyVariant)) return curlyVariant;
-
-  const nfdCurlyVariant = tryCurlyQuoteVariant(nfdVariant);
-  if (nfdCurlyVariant !== resolved && existsSync(nfdCurlyVariant)) return nfdCurlyVariant;
-
-  return resolved;
+function readSpellings(rawPath: string): string[] {
+  const decomposed = rawPath.normalize("NFD");
+  return [
+    rawPath,
+    rawPath.replace(/ (AM|PM)\./gi, `${NARROW_NO_BREAK_SPACE}$1.`),
+    decomposed,
+    rawPath.replace(/'/g, "\u2019"),
+    decomposed.replace(/'/g, "\u2019"),
+  ];
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -205,12 +199,4 @@ function realPiBinaryDir(): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-function tryMacOSScreenshotPath(filePath: string): string {
-  return filePath.replace(/ (AM|PM)\./gi, `${NARROW_NO_BREAK_SPACE}$1.`);
-}
-
-function tryCurlyQuoteVariant(filePath: string): string {
-  return filePath.replace(/'/g, "’");
 }

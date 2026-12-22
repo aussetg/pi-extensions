@@ -552,8 +552,7 @@ export function registerImageVision(pi: ExtensionAPI): void {
       }
 
       // Resolve path
-      const imagePath = params.path.startsWith("@") ? params.path.slice(1) : params.path;
-      const absolutePath = imagePath.startsWith("/") ? imagePath : path.join(ctx.cwd, imagePath);
+      const absolutePath = path.resolve(ctx.cwd, params.path);
 
       // Check file exists
       if (!fs.existsSync(absolutePath)) {

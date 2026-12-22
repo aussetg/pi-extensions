@@ -1,7 +1,6 @@
 import { renderCapabilities, renderDiagnosticsStatus, renderStatus, updateFooterStatus } from "../render.ts";
 import type { FormatService } from "../format/service.ts";
 import type { LspService } from "../lsp/service.ts";
-import { normalizeToolPath } from "../paths.ts";
 import { configureFeedbackServices, restartLsp, setLspEnabled, setProjectRoot, setProjectTrust, type CodeFeedbackRuntime } from "../runtime.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { CONTEXT_INJECTION_SUBCOMMANDS, handleContextInjectionCommand } from "./context-injection.ts";
@@ -72,11 +71,11 @@ export function registerLspCommand(pi: ExtensionAPI, runtime: CodeFeedbackRuntim
             ctx.ui.notify("Project is not trusted; LSP capabilities are unavailable until project trust is approved.", "warning");
             return;
           }
-          ctx.ui.notify(renderCapabilities(runtime, lspService.getStatus(), await lspService.capabilities(normalizeOptionalPath(rest[0]))), "info");
+          ctx.ui.notify(renderCapabilities(runtime, lspService.getStatus(), await lspService.capabilities(rest[0] || undefined)), "info");
           return;
 
         case "diagnostics":
-          ctx.ui.notify(renderDiagnosticsStatus(runtime, normalizeOptionalPath(rest[0]), lspService.cachedDiagnostics(normalizeOptionalPath(rest[0]))), "info");
+          ctx.ui.notify(renderDiagnosticsStatus(runtime, rest[0] || undefined, lspService.cachedDiagnostics(rest[0] || undefined)), "info");
           return;
 
         case "context":
@@ -94,12 +93,6 @@ export function registerLspCommand(pi: ExtensionAPI, runtime: CodeFeedbackRuntim
       }
     },
   });
-}
-
-function normalizeOptionalPath(value: string | undefined): string | undefined {
-  if (value === undefined) return undefined;
-  const normalized = normalizeToolPath(value);
-  return normalized.length > 0 ? normalized : undefined;
 }
 
 function completeSubcommands(commands: readonly string[], prefix: string): Array<{ value: string; label: string }> {

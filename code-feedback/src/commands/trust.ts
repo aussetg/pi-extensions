@@ -2,7 +2,7 @@ import * as path from "node:path";
 import type { FormatService } from "../format/service.ts";
 import { statIfExists } from "../fs.ts";
 import type { LspService } from "../lsp/service.ts";
-import { displayPathFromRoot, normalizeToolPath } from "../paths.ts";
+import { displayPathFromRoot } from "../paths.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { updateFooterStatus } from "../render.ts";
 import { addTrustedEnvironmentRoot, clearTrustedEnvironmentRoots, configureFeedbackServices, removeTrustedEnvironmentRoot, restartLsp, setProjectRoot, type CodeFeedbackRuntime } from "../runtime.ts";
@@ -116,10 +116,10 @@ function isTrustEntry(value: unknown): value is { data?: { roots?: unknown } } {
 
 function resolveTrustRoot(rawPath: string | undefined, cwd: string, options: { mustExist?: boolean } = {}): { ok: true; path: string } | { ok: false; error: string } {
   const mustExist = options.mustExist ?? true;
-  const normalized = rawPath ? normalizeToolPath(rawPath.trim()) : "";
-  if (!normalized) return { ok: false, error: "Usage: /lsp trust add <path>" };
+  const requested = rawPath?.trim();
+  if (!requested) return { ok: false, error: "Usage: /lsp trust add <path>" };
 
-  const resolved = path.resolve(cwd, normalized);
+  const resolved = path.resolve(cwd, requested);
   const stat = statIfExists(resolved);
   if (!stat) {
     return mustExist ? { ok: false, error: `Cannot trust missing path: ${resolved}` } : { ok: true, path: resolved };

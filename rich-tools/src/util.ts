@@ -36,11 +36,8 @@ export function stripBom(content: string): { bom: string; text: string } {
 }
 
 // Normalize patch paths to POSIX-style and trim whitespace.
-// Some models prepend '@' to paths (mirroring shell-ish argument style), so strip one leading '@'.
 export function normalizePatchPath(p: string): string {
-  let s = p.replace(/\\/g, "/").trim();
-  if (s.startsWith("@")) s = s.slice(1);
-  return s;
+  return p.replace(/\\/g, "/").trim();
 }
 
 // Validate and normalize a patch path.

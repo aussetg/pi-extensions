@@ -3,7 +3,7 @@ import { errorMessage } from "../errors.ts";
 import { renderCapabilities, renderDiagnosticsStatus, renderStatus, type ExplicitDiagnosticRefreshStatus } from "../render.ts";
 import type { FormatService } from "../format/service.ts";
 import { EXPLICIT_LSP_DIAGNOSTIC_TIMEOUT_MS, type LspService } from "./service.ts";
-import { displayPathFromRoot, normalizeToolPath, projectRelativeText, readToolPath } from "../paths.ts";
+import { displayPathFromRoot, projectRelativeText, readToolPath } from "../paths.ts";
 import { configureFeedbackServices, restartLsp, setProjectRoot, type CodeFeedbackRuntime } from "../runtime.ts";
 import { isRecord, LSP_METHODS, LSP_RESULT_SERVER_ID_KEY, LSP_RESULT_SERVER_SESSION_ID_KEY, type DiagnosticRefreshResult, type DiagnosticSnapshot, type LspMethod, type WorkspaceDiagnosticScanResult } from "../types.ts";
 import type { ExtensionAPI, AgentToolResult } from "@earendil-works/pi-coding-agent";
@@ -596,9 +596,7 @@ function requireNewPath(params: Record<string, unknown>): string {
   if (typeof params.newPath !== "string" || params.newPath.length === 0) {
     throw new Error("workspace/renameFile requires newPath");
   }
-  const normalized = normalizeToolPath(params.newPath);
-  if (normalized.length === 0) throw new Error("workspace/renameFile requires newPath");
-  return normalized;
+  return params.newPath;
 }
 
 function rawOrPretty(method: LspMethod, params: Record<string, unknown>, result: unknown, projectRoot: string): AgentToolResult<unknown> {
