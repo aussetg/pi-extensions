@@ -26,6 +26,7 @@ import { stableJson } from "../utils/stable-json.js";
 import { stableHash } from "../utils/hashes.js";
 // Keep SDK-dependent preparation in the static graph for Pi's virtual loader.
 import { prepareWorkflowLaunchTemplate, type WorkflowLaunchTemplate } from "./workflow-launch-template.js";
+import { workflowUsageRecords } from "./workflow-session-usage.js";
 import { sanitizeRenderedLine } from "../utils/truncate.js";
 import {
   WorkflowCoordinatorAlreadyRunningError,
@@ -164,6 +165,7 @@ export class WorkflowNamedService implements WorkflowNamedClient {
     const settled = await this.awaitSettled(launched, ctx.signal, options.onUpdate);
     const result = { ...launched, run: settled };
     if (!TERMINAL.has(settled.status)) this.watch(result, launched.binding);
+    else await this.recordAwaitedUsage(launched.entry);
     return await this.result(result);
   }
 
@@ -196,6 +198,7 @@ export class WorkflowNamedService implements WorkflowNamedClient {
     const settled = await this.awaitSettled(launched, ctx.signal);
     const result = { ...launched, run: settled };
     if (!TERMINAL.has(settled.status)) this.watch(result, launched.binding);
+    else await this.recordAwaitedUsage(launched.entry);
     return await this.result(result);
   }
 
@@ -653,6 +656,22 @@ export class WorkflowNamedService implements WorkflowNamedClient {
     if (!sessionId(ctx)) throw new Error("Workflow launch requires an identified primary session");
     if (this.context && sessionId(this.context) !== sessionId(ctx)) throw new Error("Workflow launch is available only in the primary bound session");
     this.bindContext(ctx);
+  }
+
+  /**
+   * An awaited run spent its tokens for this session: add its agents' usage to
+   * Pi's footer and /session. Best effort; accounting never fails the result.
+   */
+  private async recordAwaitedUsage(entry: WorkflowRunCatalogEntry): Promise<void> {
+    try {
+      const reader = WorkflowRunDatabaseReader.open(entry.paths.database);
+      let original: WorkflowRunRecord;
+      try { original = reader.readRun(); } finally { reader.close(); }
+      if (!workflowUsesPrivilegedWorkspace(original.capabilities)) return;
+      const report = await this.catalog.privateRuns.report(original);
+      if (!report) return;
+      for (const record of workflowUsageRecords(original.workflow.id, report)) this.pi.appendUsage(record);
+    } catch { /* the run result stands without its usage */ }
   }
 
   private async readPresentedRun(runDirectory: string): Promise<WorkflowRunRecord> {
