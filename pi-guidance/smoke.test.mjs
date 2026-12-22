@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 const entry = fileURLToPath(new URL("./index.ts", import.meta.url));
 const runtime = fileURLToPath(new URL("./runtime.md", import.meta.url));
 
-for (const mode of ["default", "no-addendum", "custom", "mismatch"]) {
+for (const mode of ["default", "no-addendum", "custom"]) {
   test(`installed Pi prompt hook: ${mode}`, () => {
     const dir = mkdtempSync(join(tmpdir(), "pi-guidance-smoke-"));
     try {
@@ -29,12 +29,8 @@ export default function (pi) {
     }],
   });
   pi.on("before_agent_start", (event) => {
-    let prompt = event.systemPrompt;
-    if (${JSON.stringify(mode)} === "mismatch") {
-      prompt = prompt.replace("- Main documentation:", "- Renamed documentation:");
-    }
-    globalThis.guidanceBefore = "Earlier extension\\n\\n" + prompt + "\\n\\nEarlier extension suffix";
-    return { systemPrompt: globalThis.guidanceBefore };
+    event.systemPromptOptions.sections.earlier = "Earlier extension";
+    globalThis.guidanceBefore = event.systemPrompt;
   });
   pi.on("before_provider_request", () => { process.exit(2); });
 }`);
@@ -42,33 +38,33 @@ export default function (pi) {
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 export default function (pi) {
-  pi.on("before_agent_start", (event) => ({
-    systemPrompt: event.systemPrompt + "\\n\\nLater extension",
-  }));
+  pi.on("before_agent_start", (event) => {
+    event.systemPromptOptions.sections.later = "Later extension";
+  });
   pi.on("before_agent_start", (event, ctx) => {
     try {
-      assert.equal(event.systemPrompt, ctx.getSystemPrompt());
-      if (${JSON.stringify(mode)} === "default" || ${JSON.stringify(mode)} === "no-addendum") {
-        assert.ok(event.systemPrompt.startsWith("Earlier extension\\n\\n"));
-        assert.ok(event.systemPrompt.endsWith("\\n\\nLater extension"));
-        assert.ok(event.systemPrompt.includes("Pi documentation and runtime"));
-        assert.ok(event.systemPrompt.includes(${JSON.stringify(runtime)}));
-        assert.ok(event.systemPrompt.includes("Read the sections and examples needed for the current task."));
-        assert.ok(event.systemPrompt.includes("- bash:"));
-        if (${JSON.stringify(mode)} !== "no-addendum") {
-          assert.ok(event.systemPrompt.includes("User append sentinel"));
-        }
-        assert.ok(event.systemPrompt.includes("<cwd>\\n" + ctx.cwd + "\\n</cwd>"));
-        // Pi's preamble can change; only the documentation may differ.
-        const withoutDocs = (prompt) => prompt.replace(/<docs>\\n[\\s\\S]*?\\n<\\/docs>/, "");
-        assert.equal(
-          withoutDocs(event.systemPrompt),
-          withoutDocs(globalThis.guidanceBefore + "\\n\\nLater extension"),
-        );
-        assert.ok(event.systemPrompt.includes("<docs>\\nPi documentation and runtime"));
-        assert.ok(!event.systemPrompt.includes("Always read pi .md files completely"));
+      const prompt = event.systemPrompt;
+      assert.equal(prompt, ctx.getSystemPrompt());
+      assert.equal(event.systemPromptOptions.forceSystemPrompt, undefined);
+      for (const section of [
+        "<earlier>\\nEarlier extension\\n</earlier>",
+        "<later>\\nLater extension\\n</later>",
+        "<cwd>\\n" + ctx.cwd + "\\n</cwd>",
+        "<model>\\nYou are powered by the model smoke (provider: pi-guidance-smoke).\\n</model>",
+      ]) assert.ok(prompt.includes(section), section);
+      const docs = /<docs>\\n([\\s\\S]*?)\\n<\\/docs>/;
+      const rest = (text) => text.replace(docs, "").replace(/\\n\\n<later>[\\s\\S]*?<\\/later>/, "");
+      assert.equal(rest(prompt), rest(globalThis.guidanceBefore));
+      if (${JSON.stringify(mode)} === "custom") {
+        assert.ok(prompt.startsWith("User custom system prompt"));
+        assert.doesNotMatch(prompt, docs);
       } else {
-        assert.equal(event.systemPrompt, globalThis.guidanceBefore + "\\n\\nLater extension");
+        const documentation = docs.exec(prompt)[1];
+        assert.ok(documentation.startsWith("Pi documentation and runtime"));
+        assert.ok(documentation.includes(${JSON.stringify(runtime)}));
+        // Pi names its own section "docs": nothing of the built-in text may remain.
+        assert.ok(docs.exec(globalThis.guidanceBefore)[1].startsWith("Pi documentation (read only"));
+        assert.ok(!prompt.includes("Pi documentation (read only"));
       }
       writeFileSync(1, "PI_GUIDANCE_SMOKE_OK\\n");
       process.exit(0);
@@ -98,11 +94,7 @@ export default function (pi) {
       assert.ifError(result.error);
       assert.equal(result.status, 0, result.stderr);
       assert.match(result.stdout, /PI_GUIDANCE_SMOKE_OK/);
-      if (mode === "mismatch") {
-        assert.equal((result.stderr.match(/override skipped/g) ?? []).length, 1, result.stderr);
-      } else {
-        assert.doesNotMatch(result.stderr, /pi-guidance:|Failed to load extension/);
-      }
+      assert.doesNotMatch(result.stderr, /Failed to load extension/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

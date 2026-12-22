@@ -10,19 +10,16 @@ sessions; other Claude providers are unaffected. Login and token refresh remain
 Pi's responsibility. Use `/login anthropic` and choose Claude Pro/Max to sign in.
 Anthropic controls subscription acceptance; the shim cannot guarantee it.
 
-For other providers, it replaces Pi's built-in documentation block with
-relevant documentation sections and examples, including local runtime and
-source details in [runtime.md](runtime.md).
+For other providers, it replaces Pi's `docs` prompt section with relevant
+documentation sections and examples, including local runtime and source details
+in [runtime.md](runtime.md). The other sections stay under Pi's control: `model`
+follows model switches, and later extensions can still add their own.
 
-It preserves the surrounding prompt, including tool guidance, appended user
-instructions, loaded context, and changes from earlier extensions. Custom
-system prompts are left alone. If the built-in block is no longer recognized,
-it skips the edit and reports one warning per extension instance.
+Custom system prompts are left alone.
 
-The documentation matcher follows Pi's generated bullets, and the Anthropic
-shim follows Pi 1.1's tagged prompt sections. Check them after Pi updates that
-change the prompt. This uses the supported prompt hook; it does not modify Pi's
-executable or installed documentation.
+The Anthropic shim has to return the whole prompt as text, which freezes every
+section for the run. It matches Pi's identity sentence and tagged `docs` section;
+check it after Pi updates that change the prompt.
 
 The extension is discovered automatically. Use `/reload` to load changes to
 the extension and `APPEND_SYSTEM.md`.

@@ -7,11 +7,11 @@ interface DocumentationPaths {
 
 interface PromptOptions {
   customPrompt?: string;
-  appendSystemPrompt?: string;
 }
 
+// Pi 1.5+ identity sentence; the rewrite is a no-op if Pi changes it again.
 const PI_IDENTITY =
-  "You are an expert coding assistant operating inside pi, a coding agent harness.";
+  "You are a coding assistant running inside pi, a coding agent harness.";
 const CLAUDE_AGENT_IDENTITY =
   "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
 
@@ -36,11 +36,6 @@ export function rewriteAnthropicSystemPrompt(
   return prompt + systemPrompt.slice(end);
 }
 
-// Match stable path fields and contiguous bullets, not the heading's topic list.
-// Replacing only the text also preserves Pi's <docs> wrapper.
-const BUILTIN_DOCUMENTATION =
-  /^Pi documentation \(read only when [^\n]+\):\n- Main documentation: [^\n]+\n- Additional docs: [^\n]+\n- Examples: [^\n]+(?:\n- [^\n]+)*/m;
-
 export function buildDocumentation(paths: DocumentationPaths): string {
   return [
     "Pi documentation and runtime (for tasks about Pi or its extensions):",
@@ -50,36 +45,4 @@ export function buildDocumentation(paths: DocumentationPaths): string {
     "- Use docs/extensions.md for extension APIs, docs/tui.md for TUI components, docs/sdk.md for SDK integrations, and the documentation index for other topics.",
     `- For Pi internals or extension development, consult ${paths.runtime} for this host's standalone Bun runtime and matching-version source instructions.`,
   ].join("\n");
-}
-
-export function replaceDocumentation(
-  systemPrompt: string,
-  options: PromptOptions,
-  documentation: string,
-): string | undefined {
-  if (options.customPrompt) return systemPrompt;
-
-  // Restrict the edit to the generated portion, before appended user content.
-  const boundaries = [
-    "\n\n<addendum>",
-    "\n\n<project_context>",
-    "\n\n<skills>",
-    "\n\n<cwd>",
-    "\n\nThe following skills provide specialized instructions for specific tasks.",
-    "\nCurrent working directory:",
-  ];
-  if (options.appendSystemPrompt) boundaries.push(`\n\n${options.appendSystemPrompt}`);
-  const end = Math.min(
-    systemPrompt.length,
-    ...boundaries.map((boundary) => systemPrompt.indexOf(boundary)).filter((index) => index >= 0),
-  );
-  const generated = systemPrompt.slice(0, end);
-  const match = BUILTIN_DOCUMENTATION.exec(generated);
-  if (!match) return generated.includes(documentation) ? systemPrompt : undefined;
-
-  return (
-    systemPrompt.slice(0, match.index) +
-    documentation +
-    systemPrompt.slice(match.index + match[0].length)
-  );
 }

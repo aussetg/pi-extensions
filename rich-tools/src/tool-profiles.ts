@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getCurrentTools } from "@earendil-works/pi-ai";
 import { createToolProfilePolicy, usesOpenAIToolProfile } from "./policy.ts";
+import { addPromptSection } from "./prompt-section.ts";
 import { registerApplyPatchTool } from "./tool.ts";
 import { registerViewImageTool } from "./view-image-tool.ts";
 
@@ -62,7 +63,6 @@ export function registerToolProfileTools(pi: ExtensionAPI): void {
 
     const activeTools = new Set(pi.getActiveTools());
     const lines = [
-      "\n\n# Tool profile",
       usesOpenAIToolProfile(ctx)
         ? "- The file convenience tools read/edit/write/grep/find/ls are intentionally hidden for this model family."
         : "- The read tool is intentionally hidden. Use bash to read text files.",
@@ -90,8 +90,6 @@ export function registerToolProfileTools(pi: ExtensionAPI): void {
       );
     }
 
-    return {
-      systemPrompt: `${event.systemPrompt}${lines.join("\n")}\n`,
-    };
+    addPromptSection(event, "tool_profile", lines.join("\n"));
   });
 }

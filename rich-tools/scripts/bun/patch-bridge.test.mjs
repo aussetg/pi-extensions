@@ -253,9 +253,13 @@ test("bridge defaults on, honors explicit opt-out, and still requires the native
     getFlag(name) { return flags.get(name); },
     getActiveTools() { return active; },
   });
-  const prompt = () => hooks.get("before_agent_start")(
-    { systemPrompt: "base" }, { isProjectTrusted: () => trusted },
-  )?.systemPrompt;
+  const prompt = (options = { sections: {} }) => {
+    hooks.get("before_agent_start")({ systemPromptOptions: options }, { isProjectTrusted: () => trusted });
+    return options.sections.patch_bridge;
+  };
+  const forced = { sections: {}, forceSystemPrompt: "base" };
+  prompt(forced);
+  assert.equal(forced.forceSystemPrompt, `base\n\n<patch_bridge>\n${forced.sections.patch_bridge}\n</patch_bridge>`);
   assert.match(prompt(), /programmatically generated patches/);
   assert.match(prompt(), /formatting settles/);
   assert.match(prompt(), /separate outcomes/);

@@ -48,10 +48,11 @@ test("OpenAI guidance distinguishes native edits from the optional generated-pat
     });
     const ctx = { model: { id: "gpt-6" }, sessionManager: { getBranch: () => [] } };
     for (const handler of hooks.get("session_start") ?? []) await handler({ reason: "startup" }, ctx);
-    const result = await hooks.get("before_agent_start").at(-1)({ systemPrompt: "base" }, ctx);
-    assert.match(result.systemPrompt, /Prefer the native apply_patch tool for directly authored file edits/);
-    assert.match(result.systemPrompt, /only when bash advertises the managed bridge/);
-    assert.match(result.systemPrompt, /both routes share the same edit pipeline/);
+    const sections = {};
+    await hooks.get("before_agent_start").at(-1)({ systemPromptOptions: { sections } }, ctx);
+    assert.match(sections.tool_profile, /Prefer the native apply_patch tool for directly authored file edits/);
+    assert.match(sections.tool_profile, /only when bash advertises the managed bridge/);
+    assert.match(sections.tool_profile, /both routes share the same edit pipeline/);
   } finally {
     if (previous === undefined) delete globalThis[key];
     else globalThis[key] = previous;
@@ -320,11 +321,12 @@ test("tool guidance describes text reading and delegated image analysis for non-
     });
     const ctx = { model: { id: "glm-5", input: ["text"] }, sessionManager: { getBranch: () => [] } };
     for (const handler of hooks.get("session_start") ?? []) await handler({ reason: "startup" }, ctx);
-    const result = await hooks.get("before_agent_start").at(-1)({ systemPrompt: "base" }, ctx);
+    const sections = {};
+    await hooks.get("before_agent_start").at(-1)({ systemPromptOptions: { sections } }, ctx);
     assert.deepEqual(active, ["edit", "bash", "analyze_image"]);
-    assert.match(result.systemPrompt, /Use bash to read text files/);
-    assert.match(result.systemPrompt, /Use analyze_image with a path and a specific prompt/);
-    assert.doesNotMatch(result.systemPrompt, /Use view_image|OpenAI|native apply_patch/);
+    assert.match(sections.tool_profile, /Use bash to read text files/);
+    assert.match(sections.tool_profile, /Use analyze_image with a path and a specific prompt/);
+    assert.doesNotMatch(sections.tool_profile, /Use view_image|OpenAI|native apply_patch/);
   } finally {
     if (previous === undefined) delete globalThis[key];
     else globalThis[key] = previous;

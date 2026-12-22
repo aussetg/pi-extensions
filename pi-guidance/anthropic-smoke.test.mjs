@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 const entry = fileURLToPath(new URL("./index.ts", import.meta.url));
 const promptHelpers = fileURLToPath(new URL("./prompt.ts", import.meta.url));
 const identity =
-  "You are an expert coding assistant operating inside pi, a coding agent harness.";
+  "You are a coding assistant running inside pi, a coding agent harness.";
 const claudeIdentity =
   "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
 

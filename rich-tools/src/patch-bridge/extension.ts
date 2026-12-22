@@ -4,6 +4,7 @@ import path from "node:path";
 import type { AgentToolResult, AgentToolUpdateCallback, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { PatchBridgeServer, type BridgeInvocation } from "./server.ts";
 import { discoverPatchFeedback } from "../patch-feedback.ts";
+import { addPromptSection } from "../prompt-section.ts";
 import { BIN_ENV, BRIDGE_TOOLS, CAPABILITY_ENV, SOCKET_ENV, TOOL_GATES, boundedText } from "./protocol.ts";
 import { effectiveBashTimeoutSeconds } from "../rich-tools/bash-timeout.ts";
 import {
@@ -97,19 +98,17 @@ export function registerPatchBridge(pi: ExtensionAPI) {
   pi.on("before_agent_start", (event, ctx) => {
     if (!enabled() || !toolActive() || !ctx.isProjectTrusted()) return;
     const tools = BRIDGE_TOOLS.filter((tool) => toolActive(tool));
-    return {
-      systemPrompt: `${event.systemPrompt}\n\n` +
-        tools.map((tool) => PROMPTS[tool]).join("") +
-        `${tools.join(" and ")} ${tools.length > 1 ? "return" : "returns"} after formatting settles; only fully applied changes return zero. ` +
-        "Formatting, diagnostics, and the shell exit status are separate outcomes; inspect their feedback. " +
-        "It is a trusted local invocation capability, not a sandbox-preserving service. " +
-        "Do not forward its PI_PATCH_BRIDGE_* environment to workers, remote processes, or sandboxes. " +
-        "Authority ends with the originating Bash call; abort, timeout, parent exit, and reload revoke admission and drain accepted work. " +
-        "Bridge operations do not dispatch arbitrary extensions' native tool_call/tool_result hooks. " +
-        "A lost reply may follow a committed edit: inspect receipts and files before considering another patch. " +
-        "No standalone fallback or automatic retry. " +
-        `Prefer the native ${tools.map((tool) => TOOL_GATES[tool]).join(" and ")} ${tools.length > 1 ? "tools" : "tool"} for directly authored changes.`,
-    };
+    addPromptSection(event, "patch_bridge",
+      tools.map((tool) => PROMPTS[tool]).join("") +
+      `${tools.join(" and ")} ${tools.length > 1 ? "return" : "returns"} after formatting settles; only fully applied changes return zero. ` +
+      "Formatting, diagnostics, and the shell exit status are separate outcomes; inspect their feedback. " +
+      "It is a trusted local invocation capability, not a sandbox-preserving service. " +
+      "Do not forward its PI_PATCH_BRIDGE_* environment to workers, remote processes, or sandboxes. " +
+      "Authority ends with the originating Bash call; abort, timeout, parent exit, and reload revoke admission and drain accepted work. " +
+      "Bridge operations do not dispatch arbitrary extensions' native tool_call/tool_result hooks. " +
+      "A lost reply may follow a committed edit: inspect receipts and files before considering another patch. " +
+      "No standalone fallback or automatic retry. " +
+      `Prefer the native ${tools.map((tool) => TOOL_GATES[tool]).join(" and ")} ${tools.length > 1 ? "tools" : "tool"} for directly authored changes.`);
   });
   pi.on("tool_result", (event) => {
     if (event.toolName !== "bash") return;
