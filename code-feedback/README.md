@@ -194,6 +194,10 @@ tsserver diagnostic commands. Code-feedback uses those commands as authoritative
 This avoids a server behavior that suppresses repeated clean `publishDiagnostics` notifications,
 which otherwise makes an unchanged error-free file look as though diagnostics never completed.
 
+TypeScript 7 has no tsserver to host: it ships its own LSP server, with standard pull diagnostics.
+When the nearest installed `typescript` is 7 or later, the `typescript` route runs that package's
+`tsc --lsp --stdio` instead. Projects on TypeScript 5 or 6 keep `typescript-language-server`.
+
 Rust-analyzer republishes cached Cargo/Clippy findings with the current document version while a
 replacement check runs. Rust refreshes therefore observe check progress for the current input
 generation and wait for the final publication stream to settle. An early publication cannot
@@ -294,7 +298,7 @@ selected.
 
 | Id | Role | Extensions | Command | Root markers |
 | --- | --- | --- | --- | --- |
-| `typescript` | language | `.ts`, `.tsx`, `.js`, `.jsx`, `.mts`, `.cts`, `.mjs`, `.cjs` | `typescript-language-server --stdio` | `tsconfig.json`, `jsconfig.json`, `package.json` |
+| `typescript` | language | `.ts`, `.tsx`, `.js`, `.jsx`, `.mts`, `.cts`, `.mjs`, `.cjs` | `typescript-language-server --stdio`; `tsc --lsp --stdio` from TypeScript 7+ | `tsconfig.json`, `jsconfig.json`, `package.json` |
 | `python` | language | `.py`, `.pyi` | `ty server` | `pyproject.toml`, uv/Poetry/Pipenv/setup/requirements markers |
 | `python-ruff` | linter | `.py`, `.pyi` | `ruff server` | same Python markers |
 | `rust` | language | `.rs` | `rust-analyzer` | `Cargo.toml` |

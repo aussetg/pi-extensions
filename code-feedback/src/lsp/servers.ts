@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { resolveCommand } from "../command-path.ts";
+import { resolveCommand, walkUpInsideProject } from "../command-path.ts";
 import { resolvePythonEnvironment, type LanguageEnvironment } from "../language-environments.ts";
 import { isInsideOrEqual } from "../paths.ts";
 import { isRecord } from "../types.ts";
@@ -376,6 +376,9 @@ function resolveOneLanguageServer(
     };
   }
 
+  const native = nativeTypeScriptServer(definition, filePath, projectRoot);
+  if (native) return { definition: native, root, available: true };
+
   const environment = languageEnvironmentForServer(definition, filePath, projectRoot, trustedEnvironmentRoots);
   const command = relativeCommandFromProject(definition.command, projectRoot);
   const resolvedCommand = resolveCommand(command, path.dirname(filePath), projectRoot, { extraBinDirs: environment?.binDirs });
@@ -389,6 +392,31 @@ function resolveOneLanguageServer(
     available,
     unavailableReason: available ? undefined : `command not found on PATH or node_modules/.bin: ${definition.command}`,
   };
+}
+
+/**
+ * TypeScript 7 has no tsserver for typescript-language-server to host; it
+ * ships its own LSP server instead. The nearest installed TypeScript decides,
+ * so a project on 5 or 6 keeps typescript-language-server and its tsserver.
+ */
+function nativeTypeScriptServer(
+  definition: LanguageServerDefinition,
+  filePath: string,
+  projectRoot: string,
+): LanguageServerDefinition | undefined {
+  if (definition.id !== "typescript" || definition.command !== "typescript-language-server") return undefined;
+  for (const dir of walkUpInsideProject(path.dirname(filePath), projectRoot)) {
+    let version: unknown;
+    try {
+      version = JSON.parse(fs.readFileSync(path.join(dir, "node_modules", "typescript", "package.json"), "utf8")).version;
+    } catch {
+      continue;
+    }
+    if (typeof version !== "string" || Number.parseInt(version, 10) < 7) return undefined;
+    const tsc = path.join(dir, "node_modules", ".bin", "tsc");
+    return fs.existsSync(tsc) ? { ...definition, command: tsc, args: ["--lsp", "--stdio"] } : undefined;
+  }
+  return undefined;
 }
 
 function directoryContainsMarker(directory: string, markers: ReadonlySet<string>): boolean {

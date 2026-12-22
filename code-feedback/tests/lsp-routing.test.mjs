@@ -335,3 +335,46 @@ async function waitForJsonLog(logPath, predicate, timeoutMs = 3000) {
   const entries = await readJsonLines(logPath);
   assert.fail(`timed out waiting for fake LSP log (${entries.length} entries)`);
 }
+
+test("a TypeScript 7 project gets TypeScript's own LSP server; earlier ones keep typescript-language-server", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pi-code-feedback-ts-native-"));
+  const install = async (dir, version) => {
+    await mkdir(path.join(dir, "node_modules", "typescript"), { recursive: true });
+    await mkdir(path.join(dir, "node_modules", ".bin"), { recursive: true });
+    await writeFile(path.join(dir, "node_modules", "typescript", "package.json"), JSON.stringify({ version }), "utf8");
+    await writeFile(path.join(dir, "node_modules", ".bin", "tsc"), "", "utf8");
+  };
+  const source = async (dir) => {
+    const file = path.join(dir, "src", "main.ts");
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(path.join(dir, "package.json"), "{}\n", "utf8");
+    await writeFile(file, "export {};\n", "utf8");
+    return file;
+  };
+  const server = (file, projectRoot, options = {}) =>
+    resolveLanguageServers(file, { projectRoot, server: "typescript", ...options })[0].definition;
+
+  try {
+    const native = path.join(root, "native");
+    await install(native, "7.0.2");
+    const nativeServer = server(await source(native), native);
+    assert.equal(nativeServer.command, path.join(native, "node_modules", ".bin", "tsc"));
+    assert.deepEqual(nativeServer.args, ["--lsp", "--stdio"]);
+
+    // The nearest TypeScript decides: a TypeScript 6 package inside a 7 tree keeps its tsserver.
+    const legacy = path.join(native, "packages", "legacy");
+    await install(legacy, "6.0.3");
+    assert.notEqual(path.basename(server(await source(legacy), native).command), "tsc");
+
+    const bare = path.join(root, "bare");
+    assert.notEqual(path.basename(server(await source(bare), bare).command), "tsc");
+
+    // A configured command always wins.
+    const overridden = server(path.join(native, "src", "main.ts"), native, {
+      serverOverrides: { typescript: { command: process.execPath, args: [fakeServer] } },
+    });
+    assert.equal(overridden.command, process.execPath);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
