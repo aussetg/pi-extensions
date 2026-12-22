@@ -137,7 +137,7 @@ it("keeps the last complete runtime after SIGKILL between generation retention a
   }
 }, 15_000);
 
-it("activates the actual extension bootstrap from one resolved generation across a rebuild", async () => {
+it("activates the actual extension bootstrap from one resolved, sealed generation across a rebuild", async () => {
   const root = await fixture();
   const index = ts.transpileModule(await fs.promises.readFile(path.resolve("index.ts"), "utf8"), {
     compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext },
@@ -150,6 +150,7 @@ it("activates the actual extension bootstrap from one resolved generation across
     await fs.promises.mkdir(path.join(complete, "src"), { recursive: true });
     await fs.promises.writeFile(path.join(complete, "package.json"), '{"type":"module"}');
     await fs.promises.writeFile(path.join(complete, "runtime.json"), JSON.stringify({ version: (name === "old" ? "a" : "b").repeat(32) }));
+    await fs.promises.writeFile(path.join(complete, "release.json"), JSON.stringify({ releaseHash: name === "old" ? A : B }));
     await fs.promises.writeFile(path.join(complete, "src/extension.js"),
       `export async function createWorkflowExtension(pi) {
         pi.activated = ${JSON.stringify(name)};
@@ -167,15 +168,23 @@ it("activates the actual extension bootstrap from one resolved generation across
   const names: string[] = [];
   const pi: any = { registerTool: (tool: { name: string }) => names.push(tool.name),
     on: (_event: string, handler: typeof start) => { start = handler; } };
-  await extension.default(pi);
+  const releases = path.join(root, "releases");
+  const seal = (hash: string) => fs.promises.mkdir(path.join(releases, hash.slice(7)), { recursive: true });
+  await seal(A);
+  await extension.default(pi, releases);
   expect(pi.renderers).toBe("old");
   expect(names).toEqual(["workflow_draft", "workflow"]);
   await start!({}, {});
   expect(pi.activated).toBe("old");
   await generation("new");
   expect(await pi.lazy()).toBe("old");
+  // The rebuild is not sealed yet: only history still renders.
+  const unsealed: any = { on: () => expect.unreachable(), registerTool: () => expect.unreachable() };
+  await extension.default(unsealed, releases);
+  expect(unsealed.renderers).toBe("new");
+  await seal(B);
   const next: any = { on: pi.on, registerTool: pi.registerTool };
-  await extension.default(next); await start!({}, {});
+  await extension.default(next, releases); await start!({}, {});
   expect(next.renderers).toBe("new");
   expect(next.activated).toBe("new");
   expect(await next.lazy()).toBe("new");

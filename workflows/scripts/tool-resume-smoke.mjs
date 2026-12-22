@@ -1,13 +1,19 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 
 const dir = mkdtempSync(join(tmpdir(), "workflow-tool-resume-"));
 try {
   const names = ["workflow", "workflow_draft"];
+  // Treat this build as sealed, whatever is installed on the host.
+  const { releaseHash } = JSON.parse(readFileSync(new URL("../dist/release.json", import.meta.url), "utf8"));
+  const releases = join(dir, "releases");
+  mkdirSync(join(releases, releaseHash.slice("sha256:".length)), { recursive: true });
+  const workflows = join(dir, "workflows.ts");
+  writeFileSync(workflows, `import bootstrap from ${JSON.stringify(new URL("../index.ts", import.meta.url).href)};
+    export default pi => bootstrap(pi, ${JSON.stringify(releases)});`);
   const probe = join(dir, "probe.ts");
   writeFileSync(probe, `import { writeFileSync } from "node:fs";
     export default function(pi) {
@@ -35,7 +41,7 @@ try {
     ].map(e => JSON.stringify(e)).join("\n") + "\n");
     const result = spawnSync(process.env.PI_WORKFLOW_SMOKE_PI ?? "/usr/bin/pi", [
       "--offline", "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files", "--no-approve",
-      "-e", fileURLToPath(new URL("../index.ts", import.meta.url)), "-e", probe,
+      "-e", workflows, "-e", probe,
       "--session", saved, "--model", "anthropic/claude-opus-5-5", "--api-key", "unused", "-p", "probe",
     ], { cwd: dir, env: { HOME: dir, PATH: "/usr/bin", PI_CODING_AGENT_DIR: join(dir, "agent") },
       encoding: "utf8", timeout: 30000 });

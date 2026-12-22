@@ -6,6 +6,12 @@ describes the system as it is.
 
 ## Unreleased
 
+### Inactive until sealed
+
+- The bootstrap checks that the current build is an installed release. If not, it
+  registers only the history renderers: no tools, prompt lines, commands or inbox
+  polling.
+
 ### Dependencies
 
 - Runtime: `acorn` 8.19.0, `amaro` 1.3.0 (type stripping now from SWC 1.16),

@@ -306,6 +306,12 @@ pi install /absolute/path/to/workflows
 
 Local package installation records the path; it does not copy the checkout.
 After editing source, run `npm run build` and then `/reload`.
+The extension is active only when the current build is sealed, that is, when
+`/usr/lib/pi-workflows/releases/` contains its release hash. Otherwise it only
+renders past workflow entries: it registers no tools, prompt lines or commands
+(`/flow`, `/schedule`, `/goal`, `/execute-plan`) and does not poll the schedule
+inbox. A rebuild that changes the release therefore turns the extension off until
+that release is installed.
 Builds consume a private copy of source, build tools and dependencies. Publication
 atomically switches `dist` to a complete retained generation. Existing sessions
 keep their resolved generation; failed builds leave the current pointer intact.

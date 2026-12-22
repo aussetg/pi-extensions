@@ -30,6 +30,10 @@ export default workflow({ description: "Inert launch preparation smoke test",
   const { version } = JSON.parse(await fs.readFile(path.join(runtime, "runtime.json"), "utf8"));
   const serviceUrl = `${pathToFileURL(path.join(runtime, "src/runtime/named-workflow-service.js")).href}?v=${version}`;
   const bootstrapUrl = new URL("../index.ts", import.meta.url).href;
+  // Treat this build as sealed, whatever is installed on the host.
+  const { releaseHash } = JSON.parse(await fs.readFile(path.join(runtime, "release.json"), "utf8"));
+  const releases = path.join(root, "releases");
+  await fs.mkdir(path.join(releases, releaseHash.slice("sha256:".length)), { recursive: true });
   const reportFile = path.join(root, "report.json");
   const extension = path.join(root, "smoke.ts");
   await fs.writeFile(extension, `
@@ -38,7 +42,7 @@ import fs from "node:fs/promises";
 import bootstrap from ${JSON.stringify(bootstrapUrl)};
 export default async function (pi) {
   const tools = new Map();
-  await bootstrap({ ...pi, registerTool(tool) { tools.set(tool.name, tool); pi.registerTool(tool); } });
+  await bootstrap({ ...pi, registerTool(tool) { tools.set(tool.name, tool); pi.registerTool(tool); } }, ${JSON.stringify(releases)});
   pi.on("session_start", async (_event, ctx) => {
     try {
       assert(tools.has("workflow"));
