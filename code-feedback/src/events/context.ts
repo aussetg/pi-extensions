@@ -2,7 +2,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { renderCodeFeedbackFromDetails } from "../../../rich-tools/src/code-feedback.ts";
 import { renderDelayedContextMessage } from "../render.ts";
 import { consumeDelayedFeedback, type CodeFeedbackRuntime } from "../runtime.ts";
-import type { PiApi } from "../pi.ts";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { CODE_FEEDBACK_DETAILS_KEY } from "../types.ts";
 
 const messageType = "code-feedback:delayed-diagnostics";
@@ -25,7 +25,7 @@ export function takeDelayedMessage(runtime: CodeFeedbackRuntime) {
   };
 }
 
-export function registerDelayedFeedback(pi: PiApi, runtime: CodeFeedbackRuntime) {
+export function registerDelayedFeedback(pi: ExtensionAPI, runtime: CodeFeedbackRuntime) {
   pi.registerMessageRenderer(messageType, (message, { expanded }, theme) =>
     renderCodeFeedbackFromDetails(message.details, theme, {
       expanded, cwd: runtime.projectRoot, title: "delayed code feedback", leadingBlank: true,
@@ -35,9 +35,8 @@ export function registerDelayedFeedback(pi: PiApi, runtime: CodeFeedbackRuntime)
     if (message) return { message };
   });
   pi.on("turn_end", (event) => {
-    const { entries, outcome } = event as { entries: unknown[]; outcome: string };
-    if (outcome !== "completed") return;
+    if (event.outcome !== "completed") return;
     const message = takeDelayedMessage(runtime);
-    if (message) return { entries: [...entries, { type: "custom_message", ...message }] };
+    if (message) return { entries: [...event.entries, { type: "custom_message" as const, ...message }] };
   });
 }

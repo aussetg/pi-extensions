@@ -3,13 +3,13 @@ import type { FormatService } from "../format/service.ts";
 import type { LspService } from "../lsp/service.ts";
 import { normalizeToolPath } from "../paths.ts";
 import { configureFeedbackServices, restartLsp, setLspEnabled, setProjectRoot, setProjectTrust, type CodeFeedbackRuntime } from "../runtime.ts";
-import type { PiApi } from "../pi.ts";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { CONTEXT_INJECTION_SUBCOMMANDS, handleContextInjectionCommand } from "./context-injection.ts";
 import { handleTrustCommand, TRUST_SUBCOMMANDS } from "./trust.ts";
 
 const SUBCOMMANDS = ["status", "enable", "disable", "restart", "diagnostics", "capabilities", "context", "trust", "help"] as const;
 
-export function registerLspCommand(pi: PiApi, runtime: CodeFeedbackRuntime, lspService: LspService, formatService: FormatService): void {
+export function registerLspCommand(pi: ExtensionAPI, runtime: CodeFeedbackRuntime, lspService: LspService, formatService: FormatService): void {
   pi.registerCommand("lsp", {
     description: "Manage code-feedback LSP feedback. Usage: /lsp status | enable | disable | restart | diagnostics | capabilities | context | trust",
     getArgumentCompletions: (prefix) => {

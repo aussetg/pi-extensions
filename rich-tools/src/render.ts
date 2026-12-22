@@ -552,7 +552,7 @@ function renderResultPart(
   part: ResultPart,
   width: number,
   background: ((text: string) => string) | undefined,
-): string[] {
+): readonly string[] {
   if (typeof part === "string") return new Text(part, 1, 0, background).render(width);
   return part.render(width, background);
 }

@@ -250,7 +250,7 @@ export function createPatchFeedbackParticipant(
           ...feedback,
           ...(pending.length ? { content: pending } : {}),
           ...(rendered ? {
-            content: [...rendered.content, ...pending],
+            content: [...(rendered.content ?? []).filter((part) => part.type === "text"), ...pending],
             details: rendered.details as Record<string, unknown> | undefined,
             strictError: rendered.isError === true,
           } : {}),

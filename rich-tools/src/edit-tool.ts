@@ -1,5 +1,5 @@
 import { createTwoFilesPatch } from "diff";
-import { Type } from "typebox";
+import { Type, type Static } from "typebox";
 import type { EditEntry } from "./edit-plan.ts";
 import { executeEditOperation, type EditOperationResult } from "./edit-operation.ts";
 import { discoverPatchFeedback } from "./patch-feedback.ts";
@@ -69,8 +69,9 @@ export function createEditToolDefinition(cwd: string, pi?: Parameters<typeof dis
       "To change every occurrence of the same text, use one entry with replaceAll: true and expectedCount set to the count you expect, instead of sed or scripts.",
     ],
     parameters: editSchema,
-    constrainedSampling: { type: "json_schema", strict: "prefer" },
-    prepareArguments: prepareEditArguments,
+    constrainedSampling: { type: "json_schema", strict: "prefer" } as const,
+    // Normalizes legacy shapes; anything else passes through to schema validation.
+    prepareArguments: (input: unknown) => prepareEditArguments(input) as Static<typeof editSchema>,
     async execute(toolCallId: string, input: unknown, signal?: AbortSignal, _onUpdate?: unknown, ctx?: EditToolContext) {
       const { path, edits } = validateEditInput(input);
       const operation = await executeEditOperation({

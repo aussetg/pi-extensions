@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -13,7 +14,11 @@ import { LSP_RESULT_CODE_ACTION_CAN_RESOLVE_KEY, LSP_RESULT_SERVER_ID_KEY, LSP_R
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fakeServer = path.join(here, "fixtures", "fake-lsp-server.mjs");
-const realTypeScriptLanguageServer = path.join(here, "..", "node_modules", ".bin", "typescript-language-server");
+// typescript-language-server for TypeScript 6 projects, TypeScript 7's own server for the rest.
+const realTypeScriptServers = [
+  ["typescript-language-server", spawnSync("sh", ["-c", "command -v typescript-language-server"], { encoding: "utf8" }).stdout.trim(), ["--stdio"]],
+  ["TypeScript 7 native LSP", path.join(here, "..", "..", "node_modules", ".bin", "tsc"), ["--lsp", "--stdio"]],
+];
 
 test("diagnostic refresh concurrency is configurable and clamped", () => {
   const root = os.tmpdir();
@@ -973,7 +978,7 @@ test("authoritative tsserver diagnostic responses are normalized as LSP diagnost
   }
 });
 
-test("real typescript-language-server returns repeated clean diagnostics without waiting for a suppressed push", async () => {
+for (const [name, command, args] of realTypeScriptServers) test(`real ${name} returns repeated clean diagnostics without waiting for a suppressed push`, { skip: !command && "not installed" }, async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "pi-code-feedback-typescript-real-clean-"));
   const filePath = path.join(root, "probe.ts");
   const content = "export const value: number = 1;\n";
@@ -985,8 +990,8 @@ test("real typescript-language-server returns repeated clean diagnostics without
     idleTimeoutMs: 0,
     serverOverrides: {
       typescript: {
-        command: realTypeScriptLanguageServer,
-        args: ["--stdio"],
+        command,
+        args,
       },
     },
   });

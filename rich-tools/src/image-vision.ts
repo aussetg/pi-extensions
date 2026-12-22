@@ -72,15 +72,6 @@ interface PreparedImage {
   note?: string;
 }
 
-interface ToolResultEvent {
-  toolName: string;
-  toolCallId: string;
-  input: Record<string, unknown>;
-  content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
-  details: Record<string, unknown>;
-  isError?: boolean;
-}
-
 interface AnalyzeImageDetails {
   ok?: boolean;
   error?: string;
@@ -703,9 +694,5 @@ export function registerImageVision(pi: ExtensionAPI): void {
       const via = details ? ` ${theme.fg("muted", `(${details.visionProvider}/${details.visionModel})`)}` : "";
       return new Text(theme.fg("success", "✓") + via + "\n" + theme.fg("toolOutput", preview), 0, 0);
     },
-  });
-
-  pi.on("tool_result", async (event: ToolResultEvent) => {
-    if (event.toolName === TOOL_NAME && isAnalyzeImageErrorDetails(event.details)) return { isError: true };
   });
 }

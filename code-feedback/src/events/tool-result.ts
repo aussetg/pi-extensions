@@ -11,7 +11,7 @@ import { uriToFilePath } from "../lsp/positions.ts";
 import type { LspService } from "../lsp/service.ts";
 import { displayPathFromRoot, resolveInputPath, shouldTrackFile } from "../paths.ts";
 import { addTimingPhase, createTimingRecorder, type TimingRecorder } from "../perf.ts";
-import type { PiToolResult } from "../pi.ts";
+import type { AgentToolResult, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
 import {
   renderDelayedDiagnosticFeedback, renderInlineDiagnosticFeedback,
 } from "../render.ts";
@@ -54,7 +54,7 @@ export interface ToolResultEvent {
   toolCallId: string;
   input?: unknown;
   details?: unknown;
-  content?: PiToolResult["content"];
+  content?: AgentToolResult<unknown>["content"];
   isError?: boolean;
 }
 
@@ -76,13 +76,13 @@ export interface AppliedLspFileMutation {
 }
 
 export async function processAppliedLspFileMutations(
-  result: PiToolResult,
+  result: AgentToolResult<unknown>,
   mutations: readonly AppliedLspFileMutation[],
   runtime: CodeFeedbackRuntime,
   lspService: LspService,
   formatService: FormatService,
   signal?: AbortSignal,
-): Promise<PiToolResult> {
+): Promise<AgentToolResult<unknown>> {
   const completedEdits: CompletedEdit[] = [];
   const timingsByEditId = new Map<string, TimingRecorder>();
   const mutationTokens = mutations.map((mutation) => {
@@ -229,7 +229,8 @@ export async function processAppliedLspFileMutations(
     timingsByEditId.set(completed.id, timing);
   }
 
-  return appendInlineFeedbackForEdits(result, completedEdits, runtime, timingsByEditId) ?? result;
+  const patch = appendInlineFeedbackForEdits(result, completedEdits, runtime, timingsByEditId);
+  return patch ? { ...result, ...patch } : result;
 }
 
 function appliedMutationSkippedReason(mutation: AppliedLspFileMutation): string | undefined {
@@ -251,7 +252,7 @@ export async function handleToolResult(
   runtime: CodeFeedbackRuntime,
   lspService: LspService,
   formatService: FormatService,
-): Promise<PiToolResult | void> {
+): Promise<ToolResultEventResult | void> {
   if (!runtime.config.enabled) return;
   if (!runtime.projectTrusted) return;
   if (event.toolName === "bash") {
@@ -382,7 +383,7 @@ async function handleApplyPatchToolResult(
   runtime: CodeFeedbackRuntime,
   lspService: LspService,
   formatService: FormatService,
-): Promise<PiToolResult | void> {
+): Promise<ToolResultEventResult | void> {
   if (event.isError) {
     discardApplyPatchPendingBatch(event, runtime);
     return;
@@ -919,14 +920,14 @@ function compareDiagnostics(left: LspDiagnostic, right: LspDiagnostic): number {
   );
 }
 
-function appendInlineFeedback(event: FeedbackResultSource, completed: CompletedEdit, runtime: CodeFeedbackRuntime, timing?: TimingRecorder): PiToolResult | void {
+function appendInlineFeedback(event: FeedbackResultSource, completed: CompletedEdit, runtime: CodeFeedbackRuntime, timing?: TimingRecorder): ToolResultEventResult | void {
   const feedback = timing
     ? timing.measure("tool_result.render", () => renderInlineDiagnosticFeedback(runtime, completed))
     : renderInlineDiagnosticFeedback(runtime, completed);
   if (timing) completed.timing = timing.snapshot();
   if (!feedback) return;
   const isStrictError = runtime.config.strict && completed.diagnosticFilter?.linked.some((linked) => linked.diagnostic.severity === "error");
-  const result: PiToolResult = {
+  const result: ToolResultEventResult = {
     content: [...(event.content ?? []), { type: "text", text: feedback }],
   };
   if (isStrictError) result.isError = true;
@@ -940,7 +941,7 @@ export function appendInlineFeedbackForEdits(
   completedEdits: CompletedEdit[],
   runtime: CodeFeedbackRuntime,
   timingsByEditId?: Map<string, TimingRecorder>,
-): PiToolResult | void {
+): ToolResultEventResult | void {
   const renderedFeedback = completedEdits
     .map((edit) => {
       const timing = timingsByEditId?.get(edit.id);
@@ -957,7 +958,7 @@ export function appendInlineFeedbackForEdits(
   const feedbackEdits = renderedFeedback.map((entry) => entry.edit);
 
   const isStrictError = runtime.config.strict && completedEdits.some((edit) => edit.diagnosticFilter?.linked.some((linked) => linked.diagnostic.severity === "error"));
-  const result: PiToolResult = {
+  const result: ToolResultEventResult = {
     content: [...(event.content ?? []), { type: "text", text: feedback }],
   };
   if (isStrictError) result.isError = true;

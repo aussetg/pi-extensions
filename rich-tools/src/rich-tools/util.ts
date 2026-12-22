@@ -8,11 +8,12 @@ export { normalizeLineEndings, relativePathFromCwd, shortenPathForDisplay } from
 
 export type ThemeLike = {
   name?: string;
-  fg: (color: string, text: string) => string;
-  bg?: (color: string, text: string) => string;
-  getFgAnsi?: (color: string) => string;
-  getBgAnsi?: (color: string) => string;
-  bold: (text: string) => string;
+  // Methods, not function properties: Pi's Theme narrows `color` to ThemeColor.
+  fg(color: string, text: string): string;
+  bg?(color: string, text: string): string;
+  getFgAnsi?(color: string): string;
+  getBgAnsi?(color: string): string;
+  bold(text: string): string;
 };
 
 export type ShellContextLike = {

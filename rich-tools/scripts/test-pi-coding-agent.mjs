@@ -28,7 +28,7 @@ function builtInToolDefinition(name, options = {}) {
   };
 }
 
-export function createBashTool(cwd, options = {}) {
+export function createBashToolDefinition(cwd, options = {}) {
   return {
     ...builtInToolDefinition("bash", options),
     description: "Execute a bash command. Optionally provide a timeout in seconds.",

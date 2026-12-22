@@ -1,0 +1,21 @@
+{
+  "name": "pi-extensions",
+  "private": true,
+  "type": "module",
+  "description": "Type and test dependencies shared by every extension except workflows, which pins its own Pi for its sealed runtime.",
+  "scripts": {
+    "typecheck": "tsc -p . && tsc -p code-feedback && tsc -p perplexity && tsc -p pi-guidance && tsc -p rich-tools && npm --prefix workflows run -s typecheck"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-agent-core": "1.11.0",
+    "@earendil-works/pi-ai": "1.11.0",
+    "@earendil-works/pi-coding-agent": "1.11.0",
+    "@earendil-works/pi-tui": "1.11.0",
+    "@types/node": "22.20.7",
+    "typebox": "1.3.27",
+    "typescript": "7.0.2"
+  },
+  "allowScripts": {
+    "protobufjs": false
+  }
+}

@@ -196,7 +196,7 @@ class FramedResult implements Component {
  * Parts stacked in one frame. Each keeps its own padding rows, but where one
  * part's blank row meets another's of the same colour, only one is kept.
  */
-export function joinRows(parts: string[][]): string[] {
+export function joinRows(parts: readonly (readonly string[])[]): string[] {
   const rows: string[] = [];
   for (const part of parts) {
     let start = 0;

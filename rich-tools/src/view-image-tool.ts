@@ -2,7 +2,7 @@ import {
   createReadToolDefinition,
   type AgentToolUpdateCallback,
   type ExtensionAPI,
-  type ExtensionContext,
+  type ExtensionToolContext,
 } from "@earendil-works/pi-coding-agent";
 import path from "node:path";
 import { Type } from "typebox";
@@ -49,7 +49,7 @@ export function registerViewImageTool(pi: ExtensionAPI): void {
       params: { path: string },
       signal: AbortSignal | undefined,
       onUpdate: AgentToolUpdateCallback<unknown> | undefined,
-      ctx: ExtensionContext,
+      ctx: ExtensionToolContext,
     ) {
       if (!ctx.model?.input?.includes("image")) {
         throw new Error("This model cannot view images directly. Use analyze_image with a path and a prompt instead.");

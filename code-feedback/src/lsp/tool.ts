@@ -6,7 +6,7 @@ import { EXPLICIT_LSP_DIAGNOSTIC_TIMEOUT_MS, type LspService } from "./service.t
 import { displayPathFromRoot, normalizeToolPath, projectRelativeText, readToolPath } from "../paths.ts";
 import { configureFeedbackServices, restartLsp, setProjectRoot, type CodeFeedbackRuntime } from "../runtime.ts";
 import { isRecord, LSP_METHODS, LSP_RESULT_SERVER_ID_KEY, LSP_RESULT_SERVER_SESSION_ID_KEY, type DiagnosticRefreshResult, type DiagnosticSnapshot, type LspMethod, type WorkspaceDiagnosticScanResult } from "../types.ts";
-import type { PiApi, PiToolResult } from "../pi.ts";
+import type { ExtensionAPI, AgentToolResult } from "@earendil-works/pi-coding-agent";
 import { renderLspMethodResult } from "./render.ts";
 import { MAX_POSITION_SYMBOL_LENGTH, type ExternalPositionTarget } from "./positions.ts";
 import {
@@ -119,7 +119,7 @@ interface DiagnosticsToolSnapshot {
 }
 
 export function registerLspTool(
-  pi: PiApi,
+  pi: ExtensionAPI,
   runtime: CodeFeedbackRuntime,
   lspService: LspService,
   formatService: FormatService,
@@ -285,7 +285,7 @@ function parseToolMethod(params: Record<string, unknown>): ParsedLspMethod {
   return { error: "lsp requires method. Example: method=\"server/status\" or method=\"textDocument/hover\"." };
 }
 
-function textResult(text: string, isError = false, details?: unknown): PiToolResult {
+function textResult(text: string, isError = false, details?: unknown): AgentToolResult<unknown> {
   const limited = limitLspToolText(text);
   return {
     content: [{ type: "text", text: limited.text }],
@@ -304,7 +304,7 @@ function isLspErrorDetails(details: unknown): boolean {
   return isRecord(details) && details.ok === false;
 }
 
-function errorResult(method: LspMethod | undefined, error: string, details?: unknown, hint?: string): PiToolResult {
+function errorResult(method: LspMethod | undefined, error: string, details?: unknown, hint?: string): AgentToolResult<unknown> {
   const payload = {
     ok: false,
     ...(method ? { method } : {}),
@@ -319,7 +319,7 @@ function errorResult(method: LspMethod | undefined, error: string, details?: unk
   };
 }
 
-function structuredResult(payload: Record<string, unknown>, details?: unknown, isError = false): PiToolResult {
+function structuredResult(payload: Record<string, unknown>, details?: unknown, isError = false): AgentToolResult<unknown> {
   const rendered = formatLspToolJson(payload);
   const limited = limitLspToolText(rendered.text);
   const resultDetails = withVisibleJsonTruncation(details === undefined ? payload : details, rendered.truncation);
@@ -363,7 +363,7 @@ async function handleDiagnostics(
   runtime: CodeFeedbackRuntime,
   lspService: LspService,
   signal?: AbortSignal,
-): Promise<PiToolResult> {
+): Promise<AgentToolResult<unknown>> {
   const diagnostics = await diagnosticsSnapshot(method, params, runtime, lspService, signal);
   const server = readServer(params);
   const workspaceScan = diagnostics.workspaceScan;
@@ -436,7 +436,7 @@ function workspaceDiagnosticHint(diagnostics: DiagnosticsToolSnapshot): string {
   return "All displayed diagnostics are fresh for this completed scan.";
 }
 
-function explicitDiagnosticFailure(method: LspMethod, diagnostics: DiagnosticsToolSnapshot, server: string | undefined): PiToolResult {
+function explicitDiagnosticFailure(method: LspMethod, diagnostics: DiagnosticsToolSnapshot, server: string | undefined): AgentToolResult<unknown> {
   const refresh = diagnostics.refresh ?? { outcome: "unavailable" };
   const duration = refresh.durationMs === undefined ? "" : ` after ${Math.max(0, Math.round(refresh.durationMs))}ms`;
   const state = refresh.outcome === "timed-out" ? `timed out${duration}` : "was unavailable";
@@ -601,7 +601,7 @@ function requireNewPath(params: Record<string, unknown>): string {
   return normalized;
 }
 
-function rawOrPretty(method: LspMethod, params: Record<string, unknown>, result: unknown, projectRoot: string): PiToolResult {
+function rawOrPretty(method: LspMethod, params: Record<string, unknown>, result: unknown, projectRoot: string): AgentToolResult<unknown> {
   const raw = params.raw === true;
   const rendered = raw
     ? formatLspToolJson(result)
@@ -627,7 +627,7 @@ async function handleCodeActions(
   lspService: LspService,
   state: LspToolState,
   signal?: AbortSignal,
-): Promise<PiToolResult> {
+): Promise<AgentToolResult<unknown>> {
   throwIfAborted(signal);
   const filePath = requirePath(params);
   const requestFileStateBefore = readWorkspaceEditFileState(path.resolve(runtime.projectRoot, filePath));
@@ -677,7 +677,7 @@ async function handleWorkspaceEditApply(
   state: LspToolState,
   mutationQueue: FileMutationQueue,
   signal?: AbortSignal,
-): Promise<PiToolResult> {
+): Promise<AgentToolResult<unknown>> {
   throwIfAborted(signal);
   const pendingGuard = rejectApplyDuringPendingEdits(runtime, "WorkspaceEdit");
   if (pendingGuard) return pendingGuard;
@@ -798,7 +798,7 @@ async function handleRename(
   lspService: LspService,
   state: LspToolState,
   signal?: AbortSignal,
-): Promise<PiToolResult> {
+): Promise<AgentToolResult<unknown>> {
   throwIfAborted(signal);
   const requestPath = requirePath(params);
   const requestFileBefore = readWorkspaceEditFileState(path.resolve(runtime.projectRoot, requestPath));
@@ -842,7 +842,7 @@ async function handleFileRename(
   lspService: LspService,
   state: LspToolState,
   signal?: AbortSignal,
-): Promise<PiToolResult> {
+): Promise<AgentToolResult<unknown>> {
   throwIfAborted(signal);
   const requestPath = requirePath(params);
   const requestedNewPath = requireNewPath(params);
@@ -1263,7 +1263,7 @@ function displayFileState(projectRoot: string, state: CachedFileState): Record<s
   };
 }
 
-function rejectApplyDuringPendingEdits(runtime: CodeFeedbackRuntime, label: string): PiToolResult | undefined {
+function rejectApplyDuringPendingEdits(runtime: CodeFeedbackRuntime, label: string): AgentToolResult<unknown> | undefined {
   if (runtime.pendingEdits.size === 0) return undefined;
   return textResult(
     `Refusing to apply ${label} while ${runtime.pendingEdits.size} other file edit${runtime.pendingEdits.size === 1 ? " is" : "s are"} still pending in this tool batch. Retry after the edit tools finish.`,

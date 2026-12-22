@@ -650,7 +650,7 @@ class BashResultComponent implements Component {
     this.children?.invalidate();
   }
 
-  private rememberRender(width: number, lines: string[]): string[] {
+  private rememberRender(width: number, lines: readonly string[]): string[] {
     this.cachedWidth = width;
     this.cachedLines = lines.map((line) => truncateToWidth(line, width, ""));
     return this.cachedLines;
@@ -704,10 +704,10 @@ class BashCallComponent implements Component {
     this.clearRenderCache();
   }
 
-  private rememberRender(width: number, lines: string[]): string[] {
+  private rememberRender(width: number, lines: readonly string[]): string[] {
     this.cachedWidth = width;
-    this.cachedLines = lines;
-    return lines;
+    this.cachedLines = [...lines];
+    return this.cachedLines;
   }
 
   private clearRenderCache(): void {

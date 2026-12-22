@@ -549,7 +549,7 @@ function renderFooterPart(
   part: FooterPart,
   width: number,
   background: ((text: string) => string) | undefined,
-): string[] {
+): readonly string[] {
   if (typeof part === "string") return new Text(part, 1, 0, background).render(width);
   return part.render(width, background);
 }
@@ -745,7 +745,7 @@ function shouldRenderReadAsPlainOutput(
   return (
     path !== null &&
     looksLikeSupportedImagePath(path) &&
-    /^Read image file \[image\/[\w.+-]+\]/i.test(firstLine(text, ""))
+    /^Read image file (?:.* )?\[image\/[\w.+-]+\]/i.test(firstLine(text, ""))
   );
 }
 

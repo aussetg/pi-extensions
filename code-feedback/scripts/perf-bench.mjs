@@ -21,7 +21,9 @@ const repoRoot = path.dirname(here);
 const fakeLspServer = path.join(repoRoot, "tests", "fixtures", "fake-lsp-server.mjs");
 const fakeFormatter = path.join(repoRoot, "scripts", "fixtures", "fake-formatter.mjs");
 const lspStdioProxy = path.join(repoRoot, "scripts", "fixtures", "lsp-stdio-proxy.mjs");
-const tsLanguageServer = path.join(repoRoot, "node_modules", ".bin", "typescript-language-server");
+// The server code-feedback itself resolves for a TypeScript 6 project: the one on PATH.
+const tsLanguageServer = spawnSync("sh", ["-c", "command -v typescript-language-server"], { encoding: "utf8" }).stdout.trim()
+  || "typescript-language-server";
 
 const args = parseArgs(process.argv.slice(2));
 if (args.help) {
@@ -481,7 +483,7 @@ async function runTypeScriptLiveScenario(iterations) {
       name: "lsp/typescript-live",
       iterations: 0,
       skipped: true,
-      notes: `missing ${path.relative(repoRoot, tsLanguageServer)}`,
+      notes: "typescript-language-server is not on PATH",
       metrics: [],
     };
   }
@@ -535,7 +537,7 @@ async function runTypeScriptIncrementalScenario(iterations) {
       name: "lsp/typescript-incremental",
       iterations: 0,
       skipped: true,
-      notes: `missing ${path.relative(repoRoot, tsLanguageServer)}`,
+      notes: "typescript-language-server is not on PATH",
       metrics: [],
     };
   }
@@ -598,7 +600,7 @@ async function runTypeScriptHoverScenario(iterations) {
       name: "lsp/typescript-hover",
       iterations: 0,
       skipped: true,
-      notes: `missing ${path.relative(repoRoot, tsLanguageServer)}`,
+      notes: "typescript-language-server is not on PATH",
       metrics: [],
     };
   }
@@ -651,7 +653,7 @@ async function runTypeScriptCancelScenario(iterations) {
       name: "lsp/typescript-cancel",
       iterations: 0,
       skipped: true,
-      notes: `missing ${path.relative(repoRoot, tsLanguageServer)}`,
+      notes: "typescript-language-server is not on PATH",
       metrics: [],
     };
   }
@@ -721,7 +723,7 @@ async function runTypeScriptDiagnosticsQueueScenario(iterations) {
       name: "lsp/typescript-diagnostics-queue",
       iterations: 0,
       skipped: true,
-      notes: `missing ${path.relative(repoRoot, tsLanguageServer)}`,
+      notes: "typescript-language-server is not on PATH",
       metrics: [],
     };
   }

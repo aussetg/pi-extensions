@@ -46,12 +46,6 @@
     "tree-sitter-ruby": "^0.23.1",
     "tree-sitter-rust": "^0.24.0",
     "tree-sitter-slang": "^0.3.1",
-    "tree-sitter-typescript": "^0.23.2",
-    "typebox": "1.1.38"
-  },
-  "devDependencies": {
-    "@earendil-works/pi-tui": "0.82.0",
-    "@types/node": "^22.15.21",
-    "typescript": "^5.9.3"
+    "tree-sitter-typescript": "^0.23.2"
   }
 }

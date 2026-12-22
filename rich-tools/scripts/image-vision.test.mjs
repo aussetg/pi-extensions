@@ -62,7 +62,8 @@ test("analyze_image requires a prompt and leaves activation to the tool policy",
   assert.deepEqual(tool.parameters.required, ["path", "prompt"]);
   assert.equal(tool.parameters.properties.prompt.minLength, 1);
   assert.match(tool.description, /cannot see the image directly/);
-  assert.deepEqual([...hooks.keys()], ["tool_result"]);
+  // Errors are reported through the result's isError; no tool_result hook.
+  assert.deepEqual([...hooks.keys()], []);
 });
 
 test("image analysis defaults to zai/glm-5.3-flash through the session registry", async (t) => {
@@ -100,14 +101,11 @@ test("explicit provider/model and image hints are honored", async (t) => {
 });
 
 test("an unavailable configured model fails without selecting another provider", async (t) => {
-  const { tool, ctx, calls, hooks } = await fixture(t, { provider: "missing", model: "vision" });
+  const { tool, ctx, calls } = await fixture(t, { provider: "missing", model: "vision" });
   const result = await tool.execute("test", params, undefined, undefined, ctx);
   assert.equal(calls.length, 1);
   assert.equal(result.isError, true);
   assert.match(result.content[0].text, /missing\/vision not found/);
-  assert.deepEqual(await hooks.get("tool_result")({
-    toolName: "analyze_image", details: result.details,
-  }), { isError: true });
 });
 
 test("a text-only delegate is rejected before inference", async (t) => {

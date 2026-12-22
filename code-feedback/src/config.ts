@@ -1,5 +1,5 @@
 import type { FeedbackConfig } from "./types.ts";
-import type { PiApi } from "./pi.ts";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   DEFAULT_LSP_INITIALIZATION_CONCURRENCY,
   DEFAULT_DIAGNOSTIC_REFRESH_CONCURRENCY,
@@ -37,7 +37,7 @@ export function createDefaultConfig(): FeedbackConfig {
   };
 }
 
-export function registerFlags(pi: PiApi): void {
+export function registerFlags(pi: ExtensionAPI): void {
   pi.registerFlag("no-code-feedback", {
     description: "Disable code-feedback for this session.",
     type: "boolean",
@@ -93,7 +93,7 @@ export function registerFlags(pi: PiApi): void {
   });
 }
 
-export function resolveConfig(pi: PiApi): FeedbackConfig {
+export function resolveConfig(pi: ExtensionAPI): FeedbackConfig {
   const config = createDefaultConfig();
 
   if (pi.getFlag("no-code-feedback")) {

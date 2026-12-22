@@ -1,17 +1,13 @@
 {
   "compilerOptions": {
-    "target": "ES2022",
+    "target": "ES2023",
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "allowImportingTsExtensions": true,
     "noEmit": true,
     "strict": true,
     "skipLibCheck": true,
-    "types": [],
-    "paths": {
-      "@earendil-works/*": ["../workflows/node_modules/@earendil-works/*"]
-    }
+    "types": ["node"]
   },
-  "include": ["*.ts"],
-  "exclude": ["*.test.ts"]
+  "include": ["codex/*.ts", "helpers/*.ts", "latex-fonts/*.ts", "herdr/*.ts"]
 }

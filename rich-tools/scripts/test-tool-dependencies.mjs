@@ -30,4 +30,7 @@ export const Type = {
   String(options = {}) {
     return { ...options, type: "string" };
   },
+  Unsafe(schema) {
+    return schema;
+  },
 };

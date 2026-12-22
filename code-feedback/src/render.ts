@@ -4,7 +4,7 @@ import { countDiagnosticSnapshotDiagnostics, flattenDiagnosticSnapshot } from ".
 import { formatBytes } from "./fs.ts";
 import { uriToFilePath } from "./lsp/positions.ts";
 import { displayPathFromRoot, projectRelativeText } from "./paths.ts";
-import type { PiCommandContext } from "./pi.ts";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { CodeFeedbackRuntime } from "./runtime.ts";
 import { LSP_METHODS, type CompletedEdit, type DelayedDiagnosticFeedback, type DiagnosticFilterResult, type DiagnosticSeverity, type DiagnosticSnapshot, type FormatServiceStatus, type FormatterSummary, type LinkedDiagnostic, type LspDiagnostic, type LspServiceStatus, type TouchedRangeComputation, type WorkspaceDiagnosticDelta, type WorkspaceDiagnosticScanResult } from "./types.ts";
 
@@ -14,7 +14,7 @@ export interface ExplicitDiagnosticRefreshStatus {
 }
 
 export function updateFooterStatus(
-  ctx: PiCommandContext,
+  ctx: ExtensionContext,
   runtime: CodeFeedbackRuntime,
   lspStatus: LspServiceStatus,
 ): void {

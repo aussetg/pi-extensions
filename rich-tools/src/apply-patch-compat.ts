@@ -173,7 +173,8 @@ export function normalizeApplyPatchReplayMessages<T>(messages: readonly T[]): T[
 export function registerApplyPatchCompatibility(pi: ExtensionAPI): void {
   pi.on("context", (event, ctx) => {
     if (
-      ctx.model.compat?.supportsOpenAIGrammarTools !== true ||
+      !ctx.model?.compat || !("supportsOpenAIGrammarTools" in ctx.model.compat) ||
+      ctx.model.compat.supportsOpenAIGrammarTools !== true ||
       !pi.getActiveTools().includes("apply_patch")
     ) {
       return undefined;

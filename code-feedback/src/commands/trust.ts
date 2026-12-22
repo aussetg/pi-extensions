@@ -3,7 +3,7 @@ import type { FormatService } from "../format/service.ts";
 import { statIfExists } from "../fs.ts";
 import type { LspService } from "../lsp/service.ts";
 import { displayPathFromRoot, normalizeToolPath } from "../paths.ts";
-import type { PiApi, PiCommandContext } from "../pi.ts";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { updateFooterStatus } from "../render.ts";
 import { addTrustedEnvironmentRoot, clearTrustedEnvironmentRoots, configureFeedbackServices, removeTrustedEnvironmentRoot, restartLsp, setProjectRoot, type CodeFeedbackRuntime } from "../runtime.ts";
 import { isRecord } from "../types.ts";
@@ -13,12 +13,12 @@ const TRUST_ENTRY_TYPE = "code-feedback-trust";
 const TRUST_ENTRY_VERSION = 1;
 
 export async function handleTrustCommand(
-  pi: PiApi,
+  pi: ExtensionAPI,
   runtime: CodeFeedbackRuntime,
   lspService: LspService,
   formatService: FormatService,
   args: readonly string[],
-  ctx: PiCommandContext,
+  ctx: ExtensionContext,
 ): Promise<void> {
   setProjectRoot(runtime, ctx.cwd);
   const parsed = parseTrustArgs(args);
@@ -75,7 +75,7 @@ export async function handleTrustCommand(
   }
 }
 
-export function restoreTrustedEnvironmentRoots(runtime: CodeFeedbackRuntime, ctx: PiCommandContext): boolean {
+export function restoreTrustedEnvironmentRoots(runtime: CodeFeedbackRuntime, ctx: ExtensionContext): boolean {
   const previous = [...runtime.trustedEnvironmentRoots];
   let roots: string[] = [];
   for (const entry of ctx.sessionManager.getBranch()) {
@@ -89,7 +89,7 @@ export function restoreTrustedEnvironmentRoots(runtime: CodeFeedbackRuntime, ctx
     previous.some((root, index) => root !== runtime.trustedEnvironmentRoots[index]);
 }
 
-export function persistTrustedEnvironmentRoots(pi: PiApi, runtime: CodeFeedbackRuntime): void {
+export function persistTrustedEnvironmentRoots(pi: ExtensionAPI, runtime: CodeFeedbackRuntime): void {
   pi.appendEntry(TRUST_ENTRY_TYPE, {
     version: TRUST_ENTRY_VERSION,
     roots: [...runtime.trustedEnvironmentRoots],

@@ -2,11 +2,13 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { Type } from "typebox";
+import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import {
-  createBashTool,
+  createBashToolDefinition,
   createReadToolDefinition,
   createWriteToolDefinition,
   type ExtensionAPI,
+  type ToolResultEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { conservativeShellAnalysis } from "../shell-analysis/analyze.ts";
 import { canUseColorPty } from "../shell-analysis/policy.ts";
@@ -78,7 +80,7 @@ function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
   // Preserve Pi's preparation/execution metadata. The optional local patch
   // bridge wraps this existing shell backend, including PTY and timeout policy.
 
-  const bash = createBashTool(cwd, {
+  const bash = createBashToolDefinition(cwd, {
     spawnHook(context: BashSpawnContextLike): BashSpawnContextLike {
       const useColorPty = shouldUseColorPty(context);
       return {
@@ -87,8 +89,7 @@ function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
         env: patchBridge.environment(useColorPty ? colorShellEnv(context.env) : plainShellEnv(context.env)),
       };
     },
-  }) as DelegatingToolDefinition;
-  const executeBash = bash.execute;
+  });
   pi.registerTool({
     ...bash,
     promptSnippet: "Run shell commands; declare `files` when a command edits files.",
@@ -102,19 +103,13 @@ function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
       "wait until the command ends; there is no rollback.",
     parameters: bashParameters(bash.parameters),
     outputSchema: bashOutputSchema(bash.outputSchema),
-    async execute(toolCallId: unknown, params: unknown, ...rest: unknown[]) {
-      const prepared = await prepareBashExecution(
-        params,
-        contextCwd(rest[2]) ?? cwd,
-        asAbortSignal(rest[0]),
-      );
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
+      const prepared = await prepareBashExecution(params, contextCwd(ctx) ?? cwd, asAbortSignal(signal));
       // The bridge reads files/format; Pi's own Bash only sees its parameters.
       return patchBridge.run(
-        toolCallId as string, withDefaultBashTimeout(params), asAbortSignal(rest[0]),
-        rest[1] as Parameters<typeof patchBridge.run>[3],
-        rest[2] as Parameters<typeof patchBridge.run>[4],
+        toolCallId, withDefaultBashTimeout(params), asAbortSignal(signal), onUpdate, ctx,
         async (signal, update) => preparedBashExecution.run(prepared, () =>
-          executeBash.call(bash, toolCallId, withDefaultBashTimeout(shellParams(params)), signal, update, ...rest.slice(2)),
+          bash.execute(toolCallId, withDefaultBashTimeout(shellParams(params)), signal, update, ctx),
         ),
       );
     },
@@ -127,7 +122,7 @@ function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
     },
   });
 
-  const read = createReadToolDefinition(cwd) as DelegatingToolDefinition;
+  const read = createReadToolDefinition(cwd);
   pi.registerTool({
     ...read,
     renderShell: "self",
@@ -139,7 +134,7 @@ function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
     },
   });
 
-  const write = createWriteToolDefinition(cwd) as DelegatingToolDefinition;
+  const write = createWriteToolDefinition(cwd);
   pi.registerTool({
     ...write,
     renderShell: "self",
@@ -180,8 +175,8 @@ function registerWriteSnapshotCapture(pi: ExtensionAPI): void {
 }
 
 function registerBashAnsiSanitizer(pi: ExtensionAPI): void {
-  pi.on?.("tool_result", async (event: unknown) => {
-    if (!isToolResultEvent(event, "bash")) return;
+  pi.on?.("tool_result", async (event): Promise<ToolResultEventResult | undefined> => {
+    if (event.toolName !== "bash") return;
 
     const details = withRecordedBashDuration(
       event.toolCallId,
@@ -189,9 +184,10 @@ function registerBashAnsiSanitizer(pi: ExtensionAPI): void {
     );
     // Replacing content drops structuredContent (what codemode scripts get)
     // unless it is passed on; its output is cleaned like the model text.
-    const structured = isRecord(event.structuredContent) && typeof event.structuredContent.output === "string"
-      ? { structuredContent: { ...event.structuredContent, output: plainShellText(event.structuredContent.output) } }
-      : isRecord(event.structuredContent) ? { structuredContent: event.structuredContent } : {};
+    const output = isRecord(event.structuredContent) ? event.structuredContent.output : undefined;
+    const cleanOutput = typeof output === "string" ? plainShellText(output) : undefined;
+    const structured = !isRecord(event.structuredContent) ? {}
+      : { structuredContent: cleanOutput === undefined ? event.structuredContent : { ...event.structuredContent, output: cleanOutput } };
     const rawText = firstTextContent(event.content);
     rememberBashCdOutcome(event.toolCallId, rawText ?? "", event.details);
     if (rawText === undefined) {
@@ -214,8 +210,7 @@ function registerBashAnsiSanitizer(pi: ExtensionAPI): void {
     await cleanShellFullOutputFile(details);
 
     const cleanedText = bashModelContextText(contextShellText(rawText), details);
-    if (cleanedText === rawText && details === event.details &&
-      (structured.structuredContent?.output ?? "") === (event.structuredContent?.output ?? "")) return;
+    if (cleanedText === rawText && details === event.details && cleanOutput === output) return;
 
     return {
       content: replaceFirstTextContent(event.content, cleanedText),
@@ -233,7 +228,9 @@ function registerBashCoalescing(pi: ExtensionAPI): void {
       contextCwd(ctx),
     );
   };
-  for (const event of ["session_start", "session_tree", "session_compact"] as const) pi.on?.(event, restore);
+  pi.on?.("session_start", restore);
+  pi.on?.("session_tree", restore);
+  pi.on?.("session_compact", restore);
 
   pi.on?.("agent_start", () => {
     startBashCoalescingRun();
@@ -321,18 +318,6 @@ type ToolRendererRegistration = {
   ) => unknown;
 };
 
-type DelegatingToolDefinition = {
-  name: string;
-  label: string;
-  description: string;
-  parameters: unknown;
-  execute: (...args: unknown[]) => unknown;
-  renderShell?: "default" | "self";
-  renderCall?: ToolRendererRegistration["renderCall"];
-  renderResult?: ToolRendererRegistration["renderResult"];
-  [key: string]: unknown;
-};
-
 type BashSpawnContextLike = {
   command: string;
   cwd: string;
@@ -346,16 +331,16 @@ type PreparedBashExecution = {
   analysis: ShellAnalysis;
 };
 
-function withDefaultBashTimeout(params: unknown): unknown {
+function withDefaultBashTimeout<T>(params: T): T {
   if (!isRecord(params) || params.timeout !== undefined) return params;
   return { ...params, timeout: DEFAULT_BASH_TIMEOUT_SECONDS };
 }
 
 /** Drop the declared-files parameters before delegating to Pi's Bash. */
-function shellParams(params: unknown): unknown {
+function shellParams<T>(params: T): T {
   if (!isRecord(params) || (!("files" in params) && !("format" in params))) return params;
   const { files: _files, format: _format, ...rest } = params;
-  return rest;
+  return rest as T;
 }
 
 const DECLARED_FILES_PARAMETERS = {
@@ -384,13 +369,16 @@ const DECLARED_FILES_OUTPUT = Type.Object({
 }, { description: "Only with files: what happened to the declared files" });
 
 /** Pi's Bash output, plus what happened to the declared files. */
-function bashOutputSchema(schema: unknown): unknown {
+function bashOutputSchema<T>(schema: T): T {
   if (!isRecord(schema) || !isRecord(schema.properties)) return schema;
   return { ...schema, properties: { ...schema.properties, declared_files: DECLARED_FILES_OUTPUT } };
 }
 
-/** Pi's Bash parameters, with our default timeout and the declared-files mode. */
-function bashParameters(parameters: unknown): unknown {
+/**
+ * Pi's Bash parameters, with our default timeout and the declared-files mode.
+ * The static type stays Pi's: files/format are read from the raw params only.
+ */
+function bashParameters<T>(parameters: T): T {
   if (!isRecord(parameters) || !isRecord(parameters.properties)) return parameters;
   const timeout = parameters.properties.timeout;
   if (!isRecord(timeout)) return parameters;
@@ -563,11 +551,10 @@ function firstTextContent(content: unknown): string | undefined {
   return undefined;
 }
 
-function replaceFirstTextContent(content: unknown, text: string): unknown {
-  if (!Array.isArray(content)) return [{ type: "text", text }];
+function replaceFirstTextContent(content: readonly (TextContent | ImageContent)[], text: string): (TextContent | ImageContent)[] {
   let replaced = false;
   const next = content.map((item) => {
-    if (!replaced && isRecord(item) && item.type === "text" && typeof item.text === "string") {
+    if (!replaced && item.type === "text") {
       replaced = true;
       return { ...item, text };
     }
@@ -589,21 +576,6 @@ function isToolCallEvent(
     value.toolName === toolName &&
     typeof value.toolCallId === "string" &&
     "input" in value
-  );
-}
-
-function isToolResultEvent(
-  value: unknown,
-  toolName: string,
-): value is {
-  toolName: string; toolCallId: string; content: unknown; details?: unknown; isError?: boolean;
-  structuredContent?: Record<string, unknown> & { output?: unknown };
-} {
-  return (
-    isRecord(value) &&
-    value.toolName === toolName &&
-    typeof value.toolCallId === "string" &&
-    "content" in value
   );
 }
 

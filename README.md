@@ -11,7 +11,11 @@ Not only that but those extensions are designed purely to fit **my** needs, whic
 
 If you want well thought-out extensions that are actually sanely designed and maintained I recommend [`oh-my-pi`](https://github.com/can1357/oh-my-pi).
 
-Every top-level extension is a directory with an `index.ts` entry point:
+Every top-level extension is a directory with an `index.ts` entry point.
+The root `package.json` pins the Pi version every extension is checked against;
+`npm install` there provides Pi's types and test dependencies, and
+`npm run typecheck` checks everything. `workflows` pins its own Pi because it
+bundles it into its sealed runtime.
 
 | Extension | Purpose |
 | --- | --- |

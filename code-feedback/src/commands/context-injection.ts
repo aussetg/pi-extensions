@@ -1,4 +1,4 @@
-import type { PiCommandContext } from "../pi.ts";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { CodeFeedbackRuntime } from "../runtime.ts";
 
 export const CONTEXT_INJECTION_SUBCOMMANDS = ["status", "on", "off", "toggle"] as const;
@@ -6,7 +6,7 @@ export const CONTEXT_INJECTION_SUBCOMMANDS = ["status", "on", "off", "toggle"] a
 export function handleContextInjectionCommand(
   runtime: CodeFeedbackRuntime,
   args: readonly string[],
-  ctx: PiCommandContext,
+  ctx: ExtensionContext,
 ): void {
   const subcommand = (args[0] ?? "status").toLowerCase();
 

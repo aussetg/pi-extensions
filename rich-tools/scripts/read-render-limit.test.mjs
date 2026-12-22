@@ -1,23 +1,10 @@
 import assert from "node:assert/strict";
-import { createRequire, registerHooks } from "node:module";
 import test from "node:test";
-import { pathToFileURL } from "node:url";
-
-const workflowRequire = createRequire(new URL("../../workflows/package.json", import.meta.url));
-const actualTui = pathToFileURL(workflowRequire.resolve("@earendil-works/pi-tui")).href;
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "@earendil-works/pi-tui") {
-      return { shortCircuit: true, url: actualTui };
-    }
-    return nextResolve(specifier, context);
-  },
-});
+import { visibleWidth } from "@earendil-works/pi-tui";
 
 const { DEFAULT_PIERRE_RENDERER_CONFIG } = await import("../src/pierre/config.ts");
 const { PierreInlineDiffComponent } = await import("../src/pierre/component.ts");
 const { resetPierreRendererState } = await import("../src/pierre/reset.ts");
-const { visibleWidth } = await import(actualTui);
 const {
   pierreRowCacheStats,
   resetPierreRowCache,

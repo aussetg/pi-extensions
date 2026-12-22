@@ -9,7 +9,7 @@ import { createFormatService } from "./src/format/service.ts";
 import { createLspService } from "./src/lsp/service.ts";
 import { loadLanguageServerConfiguration } from "./src/lsp/server-config.ts";
 import { registerLspTool } from "./src/lsp/tool.ts";
-import type { PiApi } from "./src/pi.ts";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { updateFooterStatus } from "./src/render.ts";
 import {
   beginTurn, cancelDelayedDiagnostics, configureFeedbackServices, createRuntime, discardPendingEditsForToolCall,
@@ -18,7 +18,7 @@ import {
 import { PATCH_FEEDBACK_EVENT, type PatchFeedbackDiscovery } from "../rich-tools/src/patch-feedback.ts";
 import { createPatchFeedbackParticipant } from "./src/patch-feedback.ts";
 
-export default function (pi: PiApi) {
+export default function (pi: ExtensionAPI) {
   registerFlags(pi);
 
   const runtime = createRuntime(createDefaultConfig());
@@ -38,7 +38,7 @@ export default function (pi: PiApi) {
   // Native tool calls (rich-tools edit, apply_patch) that format and diagnose
   // inside their own mutation window. Their hooks must not do it a second time.
   const managedToolCalls = new Set<string>();
-  const unsubscribePatchFeedback = pi.events?.on(PATCH_FEEDBACK_EVENT, (data) => {
+  const unsubscribePatchFeedback = pi.events.on(PATCH_FEEDBACK_EVENT, (data) => {
     const request = data as PatchFeedbackDiscovery;
     setProjectTrust(runtime, request);
     if (request.toolCallId) managedToolCalls.add(request.toolCallId);
@@ -83,8 +83,7 @@ export default function (pi: PiApi) {
   pi.on("tool_call", async (event, ctx) => {
     setProjectTrust(runtime, ctx);
     // The shared operation captures before state only after queue admission.
-    // Keep hook-only behavior for embedders without the discovery bus.
-    if (unsubscribePatchFeedback && (event as { toolName?: string }).toolName === "apply_patch") return;
+    if (event.toolName === "apply_patch") return;
     await handleToolCall(event as Parameters<typeof handleToolCall>[0], ctx, runtime, lspService);
   });
 
@@ -95,7 +94,7 @@ export default function (pi: PiApi) {
     // (Pi's built-in edit does not): drop its before-snapshot here instead.
     const managed = managedToolCalls.delete(toolCallId);
     if (managed && toolName === "edit") discardPendingEditsForToolCall(runtime, toolCallId, "edit");
-    const result = managed || (unsubscribePatchFeedback && toolName === "apply_patch")
+    const result = managed || toolName === "apply_patch"
       ? undefined
       : await handleToolResult(event as Parameters<typeof handleToolResult>[0], ctx, runtime, lspService, formatService);
     updateFooterStatus(ctx, runtime, lspService.getStatus());
@@ -105,7 +104,7 @@ export default function (pi: PiApi) {
   registerDelayedFeedback(pi, runtime);
 
   pi.on("session_shutdown", async () => {
-    unsubscribePatchFeedback?.();
+    unsubscribePatchFeedback();
     managedToolCalls.clear();
     cancelDelayedDiagnostics(runtime);
     await lspService.shutdownAll();

@@ -1,6 +1,5 @@
 /** Kagi-backed web_search tool registration. */
 
-import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   DEFAULT_MAX_BYTES,
@@ -24,6 +23,12 @@ import {
   type WebSearchDetails,
 } from "./kagi/types.ts";
 
+// `{ type: "string", enum }` rather than a union of literals: some providers
+// reject anyOf in tool schemas.
+function stringEnum<T extends readonly string[]>(values: T, options: { description?: string } = {}) {
+  return Type.Unsafe<T[number]>({ type: "string", enum: [...values], ...options });
+}
+
 const WebSearchParams = Type.Object({
   query: Type.String({
     description: "Search query to run. Prefer concise, keyword-focused queries with enough context to stand alone.",
@@ -33,7 +38,7 @@ const WebSearchParams = Type.Object({
     minimum: 1,
     maximum: 100,
   })),
-  workflow: Type.Optional(StringEnum(SEARCH_WORKFLOWS, {
+  workflow: Type.Optional(stringEnum(SEARCH_WORKFLOWS, {
     description: "Result type: general web search, news, videos, podcasts, or images (default: search).",
   })),
   extractCount: Type.Optional(Type.Integer({
@@ -53,7 +58,7 @@ const WebSearchParams = Type.Object({
   excludeKeywords: Type.Optional(Type.Array(Type.String(), {
     description: "Kagi inline lens: exclude results containing these keywords.",
   })),
-  timeRelative: Type.Optional(StringEnum(TIME_RELATIVE, {
+  timeRelative: Type.Optional(stringEnum(TIME_RELATIVE, {
     description: "Restrict to results published or updated within the last day, week, or month. Mutually exclusive with after/before.",
   })),
   after: Type.Optional(Type.String({
@@ -76,7 +81,7 @@ const WebSearchParams = Type.Object({
   })),
   domainPersonalizations: Type.Optional(Type.Array(Type.Object({
     domain: Type.String({ description: "Domain pattern to personalize, e.g. example.com or .co.uk." }),
-    kind: StringEnum(PERSONALIZATION_KINDS, {
+    kind: stringEnum(PERSONALIZATION_KINDS, {
       description: "How Kagi should rank this request.",
     }),
   }), {

@@ -35,7 +35,8 @@ export function registerApplyPatchTool(pi: ExtensionAPI): void {
       type: "grammar",
       variants: { openai_lark: APPLY_PATCH_LARK_GRAMMAR },
     },
-    prepareArguments: prepareApplyPatchToolArguments,
+    // Normalizes legacy shapes; anything else passes through to schema validation.
+    prepareArguments: (input) => prepareApplyPatchToolArguments(input) as { patch: string },
     renderShell: "self",
 
     renderCall(args, theme, context) {

@@ -1,6 +1,4 @@
-type ExtensionAPI = any;
-
-declare const process: { env: Record<string, string | undefined> };
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const CODEX_PROVIDER = "openai-codex";
 const DEFAULT_BACKEND_BASE_URL = "https://chatgpt.com/backend-api";
@@ -324,7 +322,7 @@ function formatQuota(quota: QuotaSummary): string {
 export default function (pi: ExtensionAPI) {
 	pi.registerCommand("quota", {
 		description: "Show OpenAI Codex quota (ChatGPT plan usage and reset)",
-		handler: async (_args: string, ctx: any) => {
+		handler: async (_args, ctx) => {
 			// Auth resolves through a codex model; any registered one works, so /quota
 			// also answers "has it reset yet?" while the session runs on another provider.
 			const codexModels = ctx.modelRegistry.getAvailable() as Array<{ provider: string; id?: string; baseUrl?: string }>;

@@ -8,7 +8,7 @@ import { createEditToolDefinition, planEdits, prepareEditArguments } from "../..
 import { PATCH_FEEDBACK_EVENT } from "../../src/patch-feedback.ts";
 import { rangesFromToolDiff } from "../../../code-feedback/src/diagnostics/ranges.ts";
 
-const builtIn = await import("../../../workflows/node_modules/@earendil-works/pi-coding-agent/dist/index.js");
+const builtIn = await import("@earendil-works/pi-coding-agent");
 
 const plan = (content, edits) => planEdits(content, edits, "f.txt");
 const failure = (content, edits) => {

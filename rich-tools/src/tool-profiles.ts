@@ -21,7 +21,8 @@ export function registerToolProfileTools(pi: ExtensionAPI): void {
 
   function restore(ctx: ExtensionContext, reason: Parameters<typeof policy.captureBaseline>[0]) {
     const entry = ctx.sessionManager.getBranch().findLast(e => e.type === "custom" && e.customType === entryType);
-    savedEditors = Array.isArray(entry?.data) ? entry.data.filter(name => name === "edit" || name === "write") : [];
+    const data = entry?.type === "custom" ? entry.data : undefined;
+    savedEditors = Array.isArray(data) ? data.filter(name => name === "edit" || name === "write") : [];
     policy.captureBaseline(reason, savedEditors);
     apply(ctx);
   }

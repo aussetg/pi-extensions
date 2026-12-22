@@ -7,11 +7,5 @@
     "typecheck": "tsc --noEmit",
     "check": "npm run typecheck && npm test",
     "smoke": "node scripts/smoke.mjs"
-  },
-  "devDependencies": {
-    "@earendil-works/pi-ai": "1.2.0",
-    "@earendil-works/pi-coding-agent": "1.2.0",
-    "@types/node": "22.19.19",
-    "typescript": "5.9.3"
   }
 }

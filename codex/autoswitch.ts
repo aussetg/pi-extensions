@@ -1,3 +1,4 @@
+import type { Api, Model as PiModel } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import fs from "node:fs";
 import os from "node:os";
@@ -8,13 +9,7 @@ const FALLBACK_RULES: Record<string, string[]> = {
 	opencode: ["zai", "openai-codex"],
 };
 
-type Model = {
-	id: string;
-	provider: string;
-	name?: string;
-	api?: string;
-	baseUrl?: string;
-};
+type Model = PiModel<Api>;
 
 const PROVIDER_API_KEY_ENV: Record<string, string> = {
 	openai: "OPENAI_API_KEY",
@@ -68,7 +63,7 @@ function shadowRedirectedModels(pi: ExtensionAPI, models: Model[], provider: str
 	const firstModel = providerModels[0];
 	pi.registerProvider(provider, {
 		baseUrl: firstModel.baseUrl,
-		api: firstModel.api as never,
+		api: firstModel.api,
 		apiKey: providerApiKey(provider),
 		models: visibleProviderModels.map(({ provider: _provider, ...model }) => model),
 	});
@@ -76,7 +71,7 @@ function shadowRedirectedModels(pi: ExtensionAPI, models: Model[], provider: str
 
 export default function (pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
-		const models = ctx.modelRegistry.getAvailable() as Model[];
+		const models = ctx.modelRegistry.getAvailable();
 		for (const provider of Object.keys(FALLBACK_RULES)) {
 			shadowRedirectedModels(pi, models, provider);
 		}
@@ -84,12 +79,12 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("model_select", async (event, ctx) => {
 		const selected = event.model;
-		const allModels = ctx.modelRegistry.getAvailable() as Model[];
+		const allModels = ctx.modelRegistry.getAvailable();
 
 		const targetModel = findRedirectTarget(allModels, selected);
 		if (!targetModel) return;
 
-		const switched = await pi.setModel(targetModel as never);
+		const switched = await pi.setModel(targetModel);
 		if (!ctx.hasUI) return;
 
 		if (switched) {

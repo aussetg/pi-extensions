@@ -6,9 +6,9 @@ import {
 import { relativePathFromCwd, shortenPathForDisplay } from "./util.ts";
 
 type ThemeLike = {
-  fg: (color: string, text: string) => string;
-  bg?: (color: string, text: string) => string;
-  bold: (text: string) => string;
+  fg(color: string, text: string): string;
+  bg?(color: string, text: string): string;
+  bold(text: string): string;
 };
 
 const CODE_FEEDBACK_DETAILS_KEY = "piCodeFeedback";

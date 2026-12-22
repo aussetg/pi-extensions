@@ -1,22 +1,14 @@
 import assert from "node:assert/strict";
-import { createRequire, registerHooks } from "node:module";
+import { registerHooks } from "node:module";
 import test from "node:test";
-import { pathToFileURL } from "node:url";
 
 const codingAgentStub = new URL("./test-pi-coding-agent.mjs", import.meta.url).href;
 const toolDependencyStub = new URL("./test-tool-dependencies.mjs", import.meta.url).href;
-const workflowRequire = createRequire(new URL("../../workflows/package.json", import.meta.url));
-const actualTui = pathToFileURL(workflowRequire.resolve("@earendil-works/pi-tui")).href;
 registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (specifier === "@earendil-works/pi-ai") {
-      return nextResolve(specifier, { ...context, parentURL: new URL("../../workflows/package.json", import.meta.url).href });
-    }
-    if (specifier === "@earendil-works/pi-coding-agent") {
+    // Everything gets the stub except this file, which imports the real package below.
+    if (specifier === "@earendil-works/pi-coding-agent" && context.parentURL !== import.meta.url) {
       return { shortCircuit: true, url: codingAgentStub };
-    }
-    if (specifier === "@earendil-works/pi-tui") {
-      return { shortCircuit: true, url: actualTui };
     }
     if (specifier === "typebox" && context.parentURL?.includes("/rich-tools/src/")) {
       return { shortCircuit: true, url: toolDependencyStub };
@@ -34,10 +26,8 @@ const { registerRichToolRenderers } = await import("../src/rich-tools/extension.
 const { clearBashCoalescingState } = await import("../src/rich-tools/bash-render.ts");
 const { registerViewImageTool } = await import("../src/view-image-tool.ts");
 const { registerToolProfileTools } = await import("../src/tool-profiles.ts");
-const tui = await import(actualTui);
-const actualCodingAgent = await import(
-  "../../workflows/node_modules/@earendil-works/pi-coding-agent/dist/index.js"
-);
+const tui = await import("@earendil-works/pi-tui");
+const actualCodingAgent = await import("@earendil-works/pi-coding-agent");
 
 const ONE_PIXEL_PNG =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -286,7 +276,7 @@ test("view_image renders its image inside the self-painted tool shell", (t) => {
   row.setArgsComplete();
   row.updateResult({
     content: [
-      { type: "text", text: "Read image file [image/png]" },
+      { type: "text", text: `Read image file ${imagePath} [image/png]` },
       { type: "image", data: ONE_PIXEL_PNG, mimeType: "image/png" },
     ],
     details: undefined,
@@ -300,7 +290,7 @@ test("view_image renders its image inside the self-painted tool shell", (t) => {
   const rendered = row.render(100).join("\n");
   assert.match(rendered, /view_image/);
   assert.match(rendered, /view-image-tool-shell\.png/);
-  assert.match(rendered, /Read image file \[image\/png\]/);
+  assert.match(rendered, /Read image file \/tmp\/view-image-tool-shell\.png \[image\/png\]/);
   assert.match(rendered, /\x1b_G/);
 });
 

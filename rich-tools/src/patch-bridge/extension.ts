@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import path from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AgentToolResult, AgentToolUpdateCallback, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { PatchBridgeServer, type BridgeInvocation } from "./server.ts";
 import { discoverPatchFeedback } from "../patch-feedback.ts";
 import { BIN_ENV, BRIDGE_TOOLS, CAPABILITY_ENV, SOCKET_ENV, TOOL_GATES, boundedText } from "./protocol.ts";
@@ -16,11 +16,8 @@ import type {
 import { declaredFiles, observeDeclaredFiles, type DeclaredFiles } from "../declared-files.ts";
 import type { Component } from "@earendil-works/pi-tui";
 
-interface Update {
-  content: Array<{ type: "text"; text: string }>;
-  details?: unknown;
-}
-type OnUpdate = (update: Update) => void;
+type Update = AgentToolResult<unknown>;
+type OnUpdate = AgentToolUpdateCallback<unknown>;
 
 /** Never propagate a nested Pi session's inherited parent capability. */
 export function cleanBridgeEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -159,11 +156,11 @@ export function registerPatchBridge(pi: ExtensionAPI) {
       const bridge = server.environment(inv);
       return { ...clean, ...bridge, PATH: `${bridge[BIN_ENV]}:${clean.PATH ?? "/usr/bin:/bin"}` };
     },
-    async run(
+    async run<T>(
       id: string, params: unknown, signal: AbortSignal | undefined, update: OnUpdate | undefined,
       ctx: ExtensionContext,
-      execute: (signal: AbortSignal | undefined, update: OnUpdate | undefined) => Promise<unknown>,
-    ): Promise<unknown> {
+      execute: (signal: AbortSignal | undefined, update: OnUpdate | undefined) => Promise<T>,
+    ): Promise<T> {
       if (shuttingDown) throw new Error("Patch bridge session is shutting down.");
       // Invalid files/format: a tool error before anything runs.
       const declared = declaredFiles(params);
@@ -174,7 +171,7 @@ export function registerPatchBridge(pi: ExtensionAPI) {
         throw new Error("Invalid Bash timeout for patch bridge invocation.");
       }
       if (signal?.aborted) throw new Error("Command aborted");
-      let shell: Update = { content: [] };
+      let shell: Update = { content: [], details: undefined };
       const running = new Map<string, { operationId: string; cwd: string; progress: string; tool: ChildTool }>();
       let hasOperations = false;
       let updateFailed = false;
