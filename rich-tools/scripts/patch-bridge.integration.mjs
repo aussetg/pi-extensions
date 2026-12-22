@@ -108,7 +108,9 @@ while not pathlib.Path("ready").exists(): time.sleep(0.01)
       assert.equal(applied.tool, "apply_edit");
       assert.equal(applied.mutation.outcome, "applied");
       assert.equal(applied.formatting.status, "completed");
-      assert.match(JSON.stringify(byId["edit-rejected"].content), /exit=1/);
+      assert.equal(byId["edit-rejected"].isError, true);
+      assert.match(JSON.stringify(byId["edit-rejected"].content), /Stopped: apply_edit or an inline script failed \(exit 1\)/);
+      assert.doesNotMatch(JSON.stringify(byId["edit-rejected"].content), /exit=1/, "later commands do not run");
       assert.match(JSON.stringify(byId["edit-rejected"].content), /Edit was not applied/);
       assert.equal(byId["edit-rejected"].details.piPatchBridge.receipts[0].mutation.outcome, "rejected");
       assert.match(JSON.stringify(byId["edit-no-patch"].content), /apply_patch needs the apply_patch tool[^]*exit=2/);

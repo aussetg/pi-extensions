@@ -48,6 +48,7 @@ import {
   withInferredSuccessfulBashExitCode,
 } from "./bash-model-output.ts";
 import { hasAnsiEscapes } from "./shell-ansi.ts";
+import { bashCommandEnv, bashRunnerCommand, DEFAULT_BASH, FAILED_EDIT_GUIDANCE } from "./bash-command.ts";
 import { DEFAULT_BASH_TIMEOUT_SECONDS, explainBashTimeout } from "./bash-timeout.ts";
 import {
   cleanShellFullOutputFile,
@@ -62,7 +63,6 @@ import { MAX_DECLARED_FILES } from "../declared-files.ts";
 import { registerNestedViews } from "../nested-tools.ts";
 
 type RenderOptions = { expanded: boolean; isPartial: boolean };
-const DEFAULT_BASH = "/bin/bash";
 const preparedBashExecution = new AsyncLocalStorage<PreparedBashExecution>();
 
 export function registerRichToolRenderers(pi: ExtensionAPI): void {
@@ -85,8 +85,11 @@ function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
       const useColorPty = shouldUseColorPty(context);
       return {
         ...context,
-        command: useColorPty ? colorPtyCommand(context.command) : bashShellCommand(context.command),
-        env: patchBridge.environment(useColorPty ? colorShellEnv(context.env) : plainShellEnv(context.env)),
+        command: useColorPty ? colorPtyCommand() : bashRunnerCommand(),
+        env: {
+          ...patchBridge.environment(useColorPty ? colorShellEnv(context.env) : plainShellEnv(context.env)),
+          ...bashCommandEnv(context.command),
+        },
       };
     },
   });
@@ -97,6 +100,7 @@ function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
       `${bash.description} Commands time out after ${DEFAULT_BASH_TIMEOUT_SECONDS} seconds when timeout is omitted. ` +
       "Start servers and other jobs that must outlive the call with `setsid -f COMMAND > LOG 2>&1`: a timeout kills " +
       "other background jobs, and a job without a redirect loses its output pipe when the call returns. " +
+      FAILED_EDIT_GUIDANCE +
       "`files` is for changes the user should review: when a command edits project files (ast-grep -U, comby -i, sed -i, " +
       "scripts, generators, cargo fmt), declare them. Leave out throwaway files, logs, caches and build output, and omit " +
       "`files` when nothing else changes. Files in /tmp are usually throwaway; declare them when their diff is worth " +
@@ -403,11 +407,9 @@ function bashParameters<T>(parameters: T): T {
   };
 }
 
-function colorPtyCommand(command: string): string {
-  const forcedBashCommand = bashShellCommand(command);
-  if (process.env.PI_RICH_TOOLS_DISABLE_COLOR_PTY === "1") return forcedBashCommand;
-  if (!existsSync("/usr/bin/script")) return forcedBashCommand;
-  return `/usr/bin/script -qefc ${shellSingleQuote(forcedBashCommand)} /dev/null`;
+/** Only called when shouldUseColorPty found script(1). */
+function colorPtyCommand(): string {
+  return `/usr/bin/script -qefc ${shellSingleQuote(bashRunnerCommand())} /dev/null`;
 }
 
 function shouldUseColorPty(context: BashSpawnContextLike): boolean {
@@ -539,10 +541,6 @@ function plainShellEnv(env: Record<string, string | undefined>): Record<string, 
     npm_config_color: "false",
     PY_COLORS: "0",
   };
-}
-
-function bashShellCommand(command: string): string {
-  return `${DEFAULT_BASH} -c ${shellSingleQuote(command)}`;
 }
 
 function shellSingleQuote(value: string): string {

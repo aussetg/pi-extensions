@@ -198,7 +198,8 @@ One Pi extension for rich model-facing tools and richer built-in tool rendering:
 - `bash`: squashes binary-looking output lines and visualizes terminal control characters instead of letting them leak into the TUI/model context.
 - `bash`: appends the structured `exitCode` to model-visible output, while keeping the TUI view compact.
 - `bash`: passes Pi's structured result (`{output, truncated, exit_code, …}`) through its output hooks, with colour-PTY artifacts and ANSI escapes removed from `output`, so codemode scripts get data, also for non-zero exits.
-- `bash`: runs tool commands through `/bin/bash -c`, regardless of the user's login shell.
+- `bash`: runs tool commands through `/bin/bash`, regardless of the user's login shell. The command text travels in an environment variable, removed before it runs, so its own `pgrep -f` and `pkill -f` do not match the shell that runs it.
+- `bash`: when an inline Python script (`python3 - <<EOF`) or `apply_edit` fails, the rest of the command does not run, and the output says so. Failures handled by `||`, `&&`, `if` or `!` continue as usual, and other failing commands never stop the call. Scripts inside a subshell or piped into another command (`| tail`) are not covered.
 - `bash`: keeps only the last visible frame of a line redrawn with `\r` (progress bars), in the model's text, the saved full output and the TUI.
 - `bash`: a timeout kills the command's process group, background jobs included; the error says so and points to `setsid -f`.
 - `bash`: defaults commands to a 300-second timeout while preserving explicit timeouts; when a timeout is explicitly passed, normal Bash command rows show a right-aligned live `runtime / timeout` status only after 30 seconds, and retain `Took …` only for calls that ran at least that long.
