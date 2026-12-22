@@ -170,7 +170,7 @@ One Pi extension for rich model-facing tools and richer built-in tool rendering:
 
 - model-aware tool profiles: all models use `bash` instead of `read` for text files. OpenAI-family models, including open-ended numbered GPT releases such as `gpt-6`, also use `apply_patch` instead of `edit` / `write` and shell commands instead of `grep` / `find` / `ls`. Other families keep those native tools.
 - `web_search`: searches the web through Kagi Search, with result workflows, lenses, filters, personalizations, pagination, and optional inline extraction.
-- `view_image`: exposes image files directly, only when the active model supports vision.
+- `view_image`: exposes image files directly, only when the active model supports vision. It is a sequential tool, so Pi runs a batch that contains it in order: a command that renders the image, sent in the same response, finishes first. `analyze_image` works the same way.
 - `analyze_image`: replaces `view_image` for text-only models. Requires `path` and `prompt`, and returns text analysis from `zai/glm-5.3-flash`. Uses the session's model registry for provider routing and authentication. Override the model/provider and image preparation settings in `~/.pi/agent/vision-config.json`; an unavailable model produces an error rather than silently switching providers.
 - `apply_patch`: grammar-constrained patch-envelope edits on capable OpenAI models, with a JSON
   function-tool fallback elsewhere and Pierre diff previews. Historical calls are normalized during
@@ -196,6 +196,8 @@ One Pi extension for rich model-facing tools and richer built-in tool rendering:
 - `bash`: appends the structured `exitCode` to model-visible output, while keeping the TUI view compact.
 - `bash`: passes Pi's structured result (`{output, truncated, exit_code, …}`) through its output hooks, with colour-PTY artifacts and ANSI escapes removed from `output`, so codemode scripts get data, also for non-zero exits.
 - `bash`: runs tool commands through `/bin/bash -c`, regardless of the user's login shell.
+- `bash`: keeps only the last visible frame of a line redrawn with `\r` (progress bars), in the model's text, the saved full output and the TUI.
+- `bash`: a timeout kills the command's process group, background jobs included; the error says so and points to `setsid -f`.
 - `bash`: defaults commands to a 300-second timeout while preserving explicit timeouts; when a timeout is explicitly passed, normal Bash command rows show a right-aligned live `runtime / timeout` status only after 30 seconds, and retain `Took …` only for calls that ran at least that long.
 - `bash`: uses PTY/color capture only for complete, exact, read-only shell analyses; uncertain or side-effecting commands run in plain non-interactive mode to avoid unbounded TTY spinner/control output.
 

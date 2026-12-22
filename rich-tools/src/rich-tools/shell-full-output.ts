@@ -11,7 +11,7 @@ import {
   cleanShellPtyArtifacts,
   safeBashModelText,
 } from "./bash-model-output.ts";
-import { stripAnsiEscapes } from "./shell-ansi.ts";
+import { collapseCarriageReturns, isVisibleFrame, stripAnsiEscapes } from "./shell-ansi.ts";
 import { isRecord } from "./util.ts";
 
 const SHELL_CLEANING_CARRY_BYTES = 16 * 1024;
@@ -23,9 +23,11 @@ export type ShellFullOutputCleanupResult =
   | "rewrite"
   | "failed";
 
-type CleanedChunk = {
+type SourceChunk = {
   rawBytes: Buffer;
   rawText: string;
+  /** Frames of an unfinished line that a later `\r` frame has overwritten. */
+  overwritten?: boolean;
 };
 
 export async function cleanShellFullOutputFile(details: unknown): Promise<void> {
@@ -65,11 +67,9 @@ export function contextShellText(rawText: string): string {
   return safeBashModelText(plainShellText(rawText));
 }
 
-/** Output without colour-PTY artifacts or ANSI escapes: the data scripts receive. */
+/** Output without colour-PTY artifacts, ANSI escapes or overwritten progress frames: the data scripts receive. */
 export function plainShellText(rawText: string): string {
-  return stripAnsiEscapes(cleanShellPtyArtifacts(rawText))
-    .replace(/\r\n/g, "\n")
-    .replace(/\r/g, "\n");
+  return collapseCarriageReturns(stripAnsiEscapes(cleanShellPtyArtifacts(rawText)));
 }
 
 async function cleanWithReflink(
@@ -83,7 +83,7 @@ async function cleanWithReflink(
 
   try {
     for await (const chunk of cleanedSourceChunks(outputPath)) {
-      const cleaned = cleanChunk(chunk.rawText, firstChunk);
+      const cleaned = cleanChunk(chunk, firstChunk);
       firstChunk = false;
 
       if (!target && cleaned === chunk.rawText) {
@@ -139,7 +139,7 @@ async function rewriteCleanedFile(
   try {
     target = await open(tempPath, "wx");
     for await (const chunk of cleanedSourceChunks(outputPath)) {
-      const cleaned = cleanChunk(chunk.rawText, firstChunk);
+      const cleaned = cleanChunk(chunk, firstChunk);
       firstChunk = false;
       targetOffset += await writeText(target, cleaned, targetOffset);
     }
@@ -154,7 +154,7 @@ async function rewriteCleanedFile(
   }
 }
 
-async function* cleanedSourceChunks(outputPath: string): AsyncGenerator<CleanedChunk> {
+async function* cleanedSourceChunks(outputPath: string): AsyncGenerator<SourceChunk> {
   const source = createReadStream(outputPath);
   let carry = Buffer.alloc(0);
 
@@ -162,18 +162,15 @@ async function* cleanedSourceChunks(outputPath: string): AsyncGenerator<CleanedC
     for await (const value of source) {
       const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value);
       const text = carry.length === 0 ? chunk : Buffer.concat([carry, chunk]);
-      let emitLength = Math.max(0, text.length - SHELL_CLEANING_CARRY_BYTES);
-      emitLength = utf8BoundaryAtOrBefore(text, emitLength);
-      if (emitLength > 0 && text[emitLength - 1] === 0x0d) emitLength -= 1;
-
-      if (emitLength === 0) {
+      const { length, overwritten } = nextCut(text);
+      if (length === 0) {
         carry = text;
         continue;
       }
 
-      const rawBytes = text.subarray(0, emitLength);
-      carry = Buffer.from(text.subarray(emitLength));
-      yield { rawBytes, rawText: rawBytes.toString("utf8") };
+      const rawBytes = text.subarray(0, length);
+      carry = Buffer.from(text.subarray(length));
+      yield { rawBytes, rawText: rawBytes.toString("utf8"), overwritten };
     }
 
     if (carry.length > 0) {
@@ -184,7 +181,39 @@ async function* cleanedSourceChunks(outputPath: string): AsyncGenerator<CleanedC
   }
 }
 
-function cleanChunk(rawText: string, firstChunk: boolean): string {
+/**
+ * How much of the buffer to clean now. A line with `\r` frames is never split,
+ * since only its last frame survives; while it is unfinished, the frames
+ * already overwritten are dropped, so a long progress bar stays bounded.
+ */
+function nextCut(text: Buffer): { length: number; overwritten?: boolean } {
+  const end = utf8BoundaryAtOrBefore(text, Math.max(0, text.length - SHELL_CLEANING_CARRY_BYTES));
+  if (end === 0) return { length: 0 };
+
+  const lineStart = text.lastIndexOf(0x0a, end - 1) + 1;
+  const newline = text.indexOf(0x0a, lineStart);
+  const line = text.subarray(lineStart, newline === -1 ? text.length : newline);
+  if (!line.includes(0x0d)) return { length: end };
+  if (lineStart > 0) return { length: lineStart };
+  if (newline !== -1) return { length: newline + 1 };
+
+  // The last frame may be incomplete, even an escape cut in half: keep the
+  // visible frame before it too, unless it is too long to be only an escape.
+  let frameEnd = line.length;
+  while (frameEnd > 0) {
+    const frameStart = line.lastIndexOf(0x0d, frameEnd - 1) + 1;
+    const frame = line.subarray(frameStart, frameEnd);
+    const visible = frameEnd === line.length
+      ? frame.length > SHELL_CLEANING_CARRY_BYTES
+      : isVisibleFrame(frame.toString("utf8"));
+    if (visible) return { length: frameStart, overwritten: true };
+    frameEnd = frameStart - 1;
+  }
+  return { length: 0 };
+}
+
+function cleanChunk({ rawText, overwritten }: SourceChunk, firstChunk: boolean): string {
+  if (overwritten) return "";
   if (
     !POSSIBLY_DIRTY_SHELL_TEXT.test(rawText) &&
     !(firstChunk && rawText.startsWith("^@"))

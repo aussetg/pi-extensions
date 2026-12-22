@@ -59,6 +59,45 @@ test("clean full output atomically rewrites dirty output without reflink support
   }
 });
 
+test("overwritten progress frames are dropped, line endings are kept", () => {
+  const bar = Array.from({ length: 200 }, (_, i) => `\rdownloading ${i + 1}%`).join("");
+  for (const [input, expected] of [
+    [`${bar}\nfinished\n`, "downloading 200%\nfinished\n"],
+    ["one\r\ntwo\r\n", "one\ntwo\n"],
+    ["50%\r100%\r\ndone", "100%\ndone"],
+    ["50%\r\x1b[K100%\r\x1b[K", "100%"],
+    ["\r\r\n", "\n"],
+    ["plain\n", "plain\n"],
+  ]) {
+    assert.equal(contextShellText(input), expected);
+  }
+});
+
+test("clean full output drops progress frames across read chunks", async () => {
+  const dir = await mkdtemp(path.join("/tmp", "pi-rich-tools-clean-"));
+  const outputPath = path.join(dir, "output.log");
+  // Deterministic mix of plain lines, CRLF lines, long lines and progress bars around the 64 KiB reads.
+  let seed = 7;
+  const random = (n) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+  const bar = (frames) => Array.from({ length: frames }, (_, i) => `\r\x1b[K🚀 ${"=".repeat(random(60))}> ${i}`).join("");
+  try {
+    for (let round = 0; round < 40; round += 1) {
+      const parts = Array.from({ length: 1 + random(12) }, () => [
+        () => `${"plain é\n".repeat(random(4000))}`,
+        () => `${"crlf line\r\n".repeat(random(4000))}`,
+        () => `${"x".repeat(random(90_000))}\n`,
+        () => `${bar(random(9000))}${random(2) ? "\r\n" : "\n"}`,
+      ][random(4)]());
+      const content = parts.join("") + (random(2) ? bar(3000) : "end");
+      await writeFile(outputPath, content);
+      await cleanShellFullOutputFilePath(outputPath);
+      assert.ok(await readFile(outputPath, "utf8") === contextShellText(content), `round ${round}`);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("clean full output uses a Btrfs reflink for dirty output", async (t) => {
   const fs = await statfs(process.cwd());
   if (fs.type !== BTRFS_SUPER_MAGIC) {

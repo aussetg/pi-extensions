@@ -29,6 +29,9 @@ export function registerViewImageTool(pi: ExtensionAPI): void {
     promptSnippet: "Inspect a local image.",
     parameters: VIEW_IMAGE_PARAMS,
     constrainedSampling: { type: "json_schema", strict: "prefer" },
+    // Models often send this along with the command that renders the image.
+    // One sequential tool makes Pi run the whole batch in order.
+    executionMode: "sequential",
     renderShell: "self",
 
     renderCall(args: unknown, theme: ThemeLike, context?: ShellContextLike) {

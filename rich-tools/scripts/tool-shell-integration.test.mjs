@@ -23,6 +23,7 @@ const {
 useSynchronousShellAnalysisForTests();
 
 const { registerRichToolRenderers } = await import("../src/rich-tools/extension.ts");
+const { explainBashTimeout } = await import("../src/rich-tools/bash-timeout.ts");
 const { clearBashCoalescingState } = await import("../src/rich-tools/bash-render.ts");
 const { registerViewImageTool } = await import("../src/view-image-tool.ts");
 const { registerToolProfileTools } = await import("../src/tool-profiles.ts");
@@ -134,6 +135,21 @@ test("Bash defaults to a 300-second timeout without overriding explicit timeouts
     "bash-explicit-timeout",
     { command: "sleep 1", timeout: 45 },
   ]);
+});
+
+test("a Bash timeout says what it killed; other failures are untouched", () => {
+  for (const message of [
+    "partial\n\nCommand timed out after 5 seconds",
+    "Command aborted\nCommand timed out after 2.5 seconds",
+    "Command timed out after 5 seconds. The shell exited with code 0 after 1 seconds, but background processes kept writing.",
+  ]) {
+    const explained = explainBashTimeout(new Error(message));
+    assert.ok(explained.message.startsWith(`${message}\n`));
+    assert.match(explained.message, /background jobs were killed.*setsid -f/);
+  }
+  for (const error of [new Error("Command aborted"), new Error("Command timed out after 5 seconds\n\nCommand exited with code 1"), "text"]) {
+    assert.equal(explainBashTimeout(error), error);
+  }
 });
 
 test("uncertain and side-effecting commands never receive a color PTY", () => {
@@ -258,6 +274,7 @@ test("view_image renders its image inside the self-painted tool shell", (t) => {
 
   assert.ok(viewImage, "view_image was not registered");
   assert.equal(viewImage.renderShell, "self");
+  assert.equal(viewImage.executionMode, "sequential");
   assert.deepEqual(viewImage.constrainedSampling, {
     type: "json_schema",
     strict: "prefer",

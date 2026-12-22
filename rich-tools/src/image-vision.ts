@@ -532,6 +532,8 @@ export function registerImageVision(pi: ExtensionAPI): void {
       { additionalProperties: false },
     ),
     constrainedSampling: { type: "json_schema", strict: "prefer" },
+    // Like view_image: run after the command that renders the image.
+    executionMode: "sequential",
 
     async execute(
       _toolCallId: string,

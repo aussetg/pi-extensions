@@ -48,7 +48,7 @@ import {
   withInferredSuccessfulBashExitCode,
 } from "./bash-model-output.ts";
 import { hasAnsiEscapes } from "./shell-ansi.ts";
-import { DEFAULT_BASH_TIMEOUT_SECONDS } from "./bash-timeout.ts";
+import { DEFAULT_BASH_TIMEOUT_SECONDS, explainBashTimeout } from "./bash-timeout.ts";
 import {
   cleanShellFullOutputFile,
   contextShellText,
@@ -95,6 +95,8 @@ function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
     promptSnippet: "Run shell commands; declare `files` when a command edits files.",
     description:
       `${bash.description} Commands time out after ${DEFAULT_BASH_TIMEOUT_SECONDS} seconds when timeout is omitted. ` +
+      "Start servers and other jobs that must outlive the call with `setsid -f COMMAND > LOG 2>&1`: a timeout kills " +
+      "other background jobs, and a job without a redirect loses its output pipe when the call returns. " +
       "When a command edits files (ast-grep -U, comby -i, sed -i, scripts, generators, cargo fmt), declare them in `files`: " +
       "Pi snapshots them, then shows the user the net diff, formats the changed files unless `format` is false, " +
       "and reports their diagnostics, even if the command fails, times out or is aborted. Limits: writes to undeclared " +
@@ -111,7 +113,7 @@ function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
         async (signal, update) => preparedBashExecution.run(prepared, () =>
           bash.execute(toolCallId, withDefaultBashTimeout(shellParams(params)), signal, update, ctx),
         ),
-      );
+      ).catch((error: unknown) => { throw explainBashTimeout(error); });
     },
     renderShell: "self",
     renderCall(args: unknown, theme: ThemeLike, context?: ShellContextLike) {

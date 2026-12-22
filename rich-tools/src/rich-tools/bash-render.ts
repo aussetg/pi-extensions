@@ -49,13 +49,12 @@ import {
   stripBashModelExitStatusForDisplay,
   visualizeShellControlChars,
 } from "./bash-model-output.ts";
-import { ansiEscapePattern, stripAnsiEscapes } from "./shell-ansi.ts";
+import { ansiEscapePattern, collapseCarriageReturns, stripAnsiEscapes } from "./shell-ansi.ts";
 import { explicitBashTimeoutSeconds } from "./bash-timeout.ts";
 import {
   expandHint,
   isRecord,
   isToolError,
-  normalizeLineEndings,
   textContent,
   type ShellContextLike,
   type ThemeLike,
@@ -614,7 +613,7 @@ class BashResultComponent implements Component {
     if (this.cachedLines && this.cachedWidth === safeWidth) return this.cachedLines;
 
     const rawOutput = stripBashModelExitStatusForDisplay(
-      normalizeLineEndings(rememberedBashAnsiOutput(this.context) ?? textContent(this.result) ?? ""),
+      collapseCarriageReturns(rememberedBashAnsiOutput(this.context) ?? textContent(this.result) ?? ""),
     );
     const output = stripPiBashTruncationFooterForDisplay(rawOutput, this.result.details).trim();
     const warning = bashTruncationNotice(this.result.details, this.theme);
