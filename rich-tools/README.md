@@ -193,13 +193,15 @@ One Pi extension for rich model-facing tools and richer built-in tool rendering:
   Non-UTF-8 files are refused instead of having their bytes rewritten.
 - `write` / `edit` / `apply_patch`: renders `code-feedback` directly on the settled edit surface beneath the preview.
 - `bash`: uses provenance-aware shell analysis to render exact supported file and environment reads, lists, path-stream filters, searches, source ranges, result limits, literal printed section headings, narrow directory-qualified `wc` and `ls` wildcard operands, and nested `&&` / `||` exit-status branches as `Exploring` / `Explored`; `cd` and `pwd` only provide path context and do not add tree rows.
+- `bash`: nu's `open`, `ls`, `lines`, `first`, `skip`, `where $it =~ …` and the like are drawn as the reads, lists and searches they are (`open a.rs | lines | skip 9 | first 5` is `Read a.rs:10–14`). Other operations that only reshape the data keep their own text: `Read package.json (get version)`. A read whose value nu discards (`open a; open b` prints only `b`) is not summarized. nu gets no color PTY, as it draws no tables on a terminal without a size.
 - `bash`: visually coalesces adjacent exploratory bash calls into one UI block, including resumed session history, without changing stored tool history or model context.
 - `bash`: captures TTY colors for the live UI through a PTY, then strips ANSI/PTY artifacts from tool results and full-output logs before they can reach model context.
 - `bash`: squashes binary-looking output lines and visualizes terminal control characters instead of letting them leak into the TUI/model context.
 - `bash`: appends the structured `exitCode` to model-visible output, while keeping the TUI view compact.
 - `bash`: passes Pi's structured result (`{output, truncated, exit_code, …}`) through its output hooks, with colour-PTY artifacts and ANSI escapes removed from `output`, so codemode scripts get data, also for non-zero exits.
-- `bash`: runs tool commands through `/bin/bash`, regardless of the user's login shell. The command text travels in an environment variable, removed before it runs, so its own `pgrep -f` and `pkill -f` do not match the shell that runs it.
-- `bash`: when an inline Python script (`python3 - <<EOF`) or `apply_edit` fails, the rest of the command does not run, and the output says so. Failures handled by `||`, `&&`, `if` or `!` continue as usual, and other failing commands never stop the call. Scripts inside a subshell or piped into another command (`| tail`) are not covered.
+- `bash`: runs tool commands through `/bin/bash`, regardless of the user's login shell, unless the call asks for `shell: "fish"` or `"nu"`. The parameter offers the shells found in `/usr/bin` when the extension loads, and is absent when there is only Bash. fish and nu start without the user's configuration, like `bash -c`. Their calls show `Ran in fish …`, or `Explored` when they only read. `$SHELL` stays `/bin/bash` for programs that start a shell themselves.
+- `bash`: the command text travels in an environment variable, removed before it runs, so its own `pgrep -f` and `pkill -f` do not match the shell that runs it.
+- `bash`: in Bash, when an inline Python script (`python3 - <<EOF`) or `apply_edit` fails, the rest of the command does not run, and the output says so. Failures handled by `||`, `&&`, `if` or `!` continue as usual, and other failing commands never stop the call. Scripts inside a subshell or piped into another command (`| tail`) are not covered. fish has no such stop; nu itself stops at the first external command that fails.
 - `bash`: keeps only the last visible frame of a line redrawn with `\r` (progress bars), in the model's text, the saved full output and the TUI.
 - `bash`: a timeout kills the command's process group, background jobs included; the error says so and points to `setsid -f`.
 - `bash`: defaults commands to a 300-second timeout while preserving explicit timeouts; when a timeout is explicitly passed, normal Bash command rows show a right-aligned live `runtime / timeout` status only after 30 seconds, and retain `Took …` only for calls that ran at least that long.
@@ -233,7 +235,10 @@ Performance notes:
   Slang (`.slang`, `.slangh`) uses the HLSL lexer; HLSL also covers `.hlsli`, `.fxh`, `.usf` and
   `.ush`. Bash commands in tool calls use the same lexer, plus a few rules of their own for
   command position, assignments, flags and `$` expansions.
-- Tree-sitter remains only for shell-command analysis, with the Bash grammar.
+- Tree-sitter remains only for shell-command analysis, with the Bash grammar. fish and nu have small
+  parsers of their own (`src/shell-analysis/fish.ts`, `nu.ts`) that produce the same syntax tree, and
+  refuse what they do not fully understand: blocks, closures, substitutions, lists. The tests compare
+  their reading of words, builtins and selections with the installed shells.
 - Shell analysis runs in one persistent Node worker. Streaming extension handlers await the
   worker without blocking Pi's event loop, while renderers consume only settled cached analyses
   and retain their last stable frame. The worker batches session restoration, deduplicates

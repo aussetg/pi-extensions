@@ -1055,6 +1055,64 @@ test("streamed Bash calls are re-coloured as the command grows", () => {
   assert.match(text, /\x1b\[32m'%s'\x1b\[39m/);
 });
 
+test("fish and nu calls that only explore are drawn like Bash ones", () => {
+  for (const [shell, command, line] of [
+    ["fish", "set f package.json; head -5 $f", /Read package\.json:1–5/],
+    ["fish", "rg foo src; and ls", /Search "foo" in src[\s\S]*List \./],
+    ["nu", "open package.json | get version", /Read package\.json \(get version\)/],
+    ["nu", "open README.md --raw | lines | skip 2 | first 3", /Read README\.md:3–5/],
+    ["nu", "ls src | where size > 1kb", /List src \(where size > 1kb\)/],
+  ]) {
+    clearBashCoalescingState();
+    const args = { shell, command };
+    const context = callContext({ toolCallId: `shell-${shell}`, args, isPartial: false });
+    const call = plainAnsi(renderBashCall(args, theme, context).render(100).join("\n"));
+    assert.match(call, /Explored/, command);
+    assert.match(call, line);
+    const result = renderBashResult({ content: [{ type: "text", text: "hidden" }], details: { exitCode: 0 } },
+      { expanded: false, isPartial: false }, theme, context);
+    assert.doesNotMatch(result.render(100).join("\n"), /hidden/);
+  }
+});
+
+test("other fish and nu calls name their shell and keep their output", () => {
+  for (const [shell, command] of [["fish", "for f in *.ts; wc -l $f; end"], ["nu", "ls | each {|f| $f.name }"]]) {
+    clearBashCoalescingState();
+    const args = { shell, command };
+    const context = callContext({ toolCallId: `shell-${shell}`, args, isPartial: false });
+    const call = plainAnsi(renderBashCall(args, theme, context).render(100).join("\n"));
+    assert.ok(call.includes(`Ran in ${shell} ${command}`), call);
+    const result = renderBashResult({ content: [{ type: "text", text: "visible" }], details: { exitCode: 0 } },
+      { expanded: false, isPartial: false }, theme, context);
+    assert.match(result.render(100).join("\n"), /visible/);
+  }
+});
+
+test("calls of different shells share an exploration block", () => {
+  clearBashCoalescingState();
+  restoreBashCoalescingGroupsFromMessages([bashMessage([
+    ["mixed-bash", { command: "cat package.json" }],
+    ["mixed-nu", { shell: "nu", command: "open tsconfig.json" }],
+  ])]);
+  const text = plainAnsi(renderBashCall({ command: "cat package.json" }, theme,
+    callContext({ toolCallId: "mixed-bash", isPartial: false })).render(100).join("\n"));
+  assert.match(text, /Read package\.json[\s\S]*Read tsconfig\.json/);
+});
+
+test("a shell that arrives after the command, or in pieces, settles the call's analysis", () => {
+  clearBashCoalescingState();
+  // Nothing in Bash, a listing in nu.
+  const command = "ls *.md | where size > 1kb";
+  const row = liveBashRow("shell-streamed", { command });
+  assert.match(row.text(), /Running ls/);
+  row.update({ command, shell: "nu" });
+  assert.match(row.text(), /Exploring[\s\S]*List \./);
+  row.update({ command, shell: "ba" });
+  assert.match(row.text(), /Running ls/);
+  row.update({ command, shell: "bash" });
+  assert.match(row.text(), /Running ls/);
+});
+
 test("a row drawn before the analysis worker answers is not stuck with that frame", async (t) => {
   resetShellAnalysisServiceForTests();
   t.after(() => {
@@ -1064,11 +1122,12 @@ test("a row drawn before the analysis worker answers is not stuck with that fram
   });
   for (const args of [
     { command: "f=package.json; cat $f" },
+    { shell: "nu", command: "let f = 'package.json'\nopen $f | get nope" },
   ]) {
     clearBashCoalescingState();
     startBashCoalescingRun();
     beginBashCoalescingAssistantMessage();
-    const id = "early-bash";
+    const id = `early-${args.shell ?? "bash"}`;
     const synced = syncBashCoalescingAssistantMessage(bashMessage([[id, args]]), true, process.cwd());
     const row = liveBashRow(id, args, { executionStarted: false });
     assert.match(row.text(), /Running/);

@@ -6,6 +6,9 @@
  * guessed from token-shaped strings.
  */
 
+/** The shells that commands can be written for. */
+export type Shell = "bash" | "fish" | "nu";
+
 export type ShellCompleteness = "complete" | "partial" | "unknown";
 export type ShellEffects = "read_only" | "side_effecting" | "unknown";
 export type ShellExecution = "always" | "conditional";
@@ -60,6 +63,9 @@ interface KnownShellEvent {
   assumes?: string[];
 }
 
+// `query` on reads, searches and lists: the nu pipeline that reshaped the data
+// before it was shown, such as `get version`.
+
 export interface ReadEvent extends KnownShellEvent {
   kind: "read";
   path: ShellPath;
@@ -67,6 +73,7 @@ export interface ReadEvent extends KnownShellEvent {
   coverage: ReadCoverage;
   outputMapping: OutputLineMapping;
   role?: ReadRole;
+  query?: string;
 }
 
 export type SearchPatternSyntax = "regex" | "fixed";
@@ -130,6 +137,7 @@ export interface SearchDescription {
 export interface SearchEvent extends KnownShellEvent, SearchDescription {
   kind: "search";
   resultRecords?: ResultRecordSelection;
+  query?: string;
 }
 
 export interface ListFilters {
@@ -176,6 +184,7 @@ export interface ListEvent extends KnownShellEvent {
   scope: SearchScope[];
   filters?: ListFilters;
   resultRecords?: ResultRecordSelection;
+  query?: string;
 }
 
 /**
@@ -271,6 +280,7 @@ export interface FileLineSource {
   lines: StreamLineSelection;
   outputMapping: OutputLineMapping;
   role?: ReadRole;
+  query?: string;
 }
 
 export interface FileLinesStream {
@@ -282,6 +292,7 @@ export interface SearchResultsStream {
   type: "search_results";
   search: SearchDescription;
   resultRecords?: ResultRecordSelection;
+  query?: string;
 }
 
 export interface FilePathsStream {
@@ -290,6 +301,7 @@ export interface FilePathsStream {
   scope: SearchScope[];
   filters?: ListFilters;
   resultRecords?: ResultRecordSelection;
+  query?: string;
   /**
    * True only when each newline-delimited output record is exactly one path.
    * Formatted and NUL-delimited listings must not be treated as path filters.
@@ -336,6 +348,8 @@ export interface ShellState {
   variables: Record<string, ShellValue>;
   /** Earlier `cd` commands that `cwd` assumes succeeded. */
   cdAssumptions?: CdAssumption[];
+  /** nu: a failed command ends the script, so what follows a `cd` assumes nothing. */
+  stopsOnFailure?: true;
 }
 
 export interface CdAssumption {
@@ -372,6 +386,14 @@ export interface ShellExpansionSuccess<T> {
 export type ShellExpansionResult<T> =
   | ShellExpansionSuccess<T>
   | ShellExpansionFailure;
+
+/**
+ * A word whose quotes and escapes the fish or nu frontend has already read. Its
+ * variables are single values: neither shell splits or globs them.
+ */
+export type DecodedWord =
+  | { pieces: Array<string | { variable: string }> }
+  | { dynamic: DynamicValueReason };
 
 export interface ShellWordExpansion {
   values: ShellValue[];
@@ -450,6 +472,8 @@ export interface ShellAnalysisLimits {
 }
 
 export interface ShellAnalysisOptions {
+  /** Default bash. */
+  shell?: Shell;
   cwd?: string;
   env?: Readonly<Record<string, string | undefined>>;
   limits?: Partial<ShellAnalysisLimits>;

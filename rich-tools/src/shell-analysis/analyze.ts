@@ -8,6 +8,9 @@ import {
   expandShellRedirections,
   resolveLiteralCd,
 } from "./expand.ts";
+import { parseFish } from "./fish.ts";
+import { ShellFrontendError } from "./frontend.ts";
+import { parseNu } from "./nu.ts";
 import {
   normalizeShellControlFlow,
   shellEventsFromControlFlow,
@@ -15,6 +18,7 @@ import {
 } from "./normalize.ts";
 import type {
   AbstractShellStream,
+  DecodedWord,
   RedirectionKind,
   ShellAnalysis,
   ShellCompleteness,
@@ -68,6 +72,8 @@ export interface ShellWordSyntax extends ShellSourceSyntax {
   kind: "word";
   form: string;
   parts: ShellWordPartSyntax[];
+  /** fish and nu words: `form` and `parts` describe Bash syntax only. */
+  decoded?: DecodedWord;
 }
 
 export interface ShellAssignmentSyntax extends ShellSourceSyntax {
@@ -128,6 +134,11 @@ export interface ShellNegatedSyntax extends ShellSourceSyntax {
   body: ShellStatementSyntax;
 }
 
+/** The last stages of a nu pipeline: they reshape the data, and read nothing else. */
+export interface ShellQuerySyntax extends ShellSourceSyntax {
+  kind: "query";
+}
+
 export type ShellStatementSyntax =
   | ShellAssignmentSyntax
   | ShellCommandSyntax
@@ -136,7 +147,8 @@ export type ShellStatementSyntax =
   | ShellSubshellSyntax
   | ShellGroupSyntax
   | ShellRedirectedStatementSyntax
-  | ShellNegatedSyntax;
+  | ShellNegatedSyntax
+  | ShellQuerySyntax;
 
 export interface ShellScriptSyntax extends ShellSourceSyntax {
   kind: "script";
@@ -205,21 +217,6 @@ type FrontendContext = {
   limits: ShellAnalysisLimits;
 };
 
-class ShellFrontendError extends Error {
-  readonly reason: ShellParseFailure["reason"];
-  readonly node?: TreeSitterNode;
-
-  constructor(
-    reason: ShellParseFailure["reason"],
-    message: string,
-    node?: TreeSitterNode,
-  ) {
-    super(message);
-    this.reason = reason;
-    this.node = node;
-  }
-}
-
 let bashParser: TreeSitterParser | null | undefined;
 
 const WORD_NODE_TYPES = new Set([
@@ -275,6 +272,17 @@ export function parseShellScript(
       "analysis_limit",
       `command has ${command.length} characters; limit is ${limits.maxCommandChars}`,
     );
+  }
+
+  if (options.shell === "fish" || options.shell === "nu") {
+    try {
+      const { body, tokens } = (options.shell === "fish" ? parseFish : parseNu)(command, limits);
+      const span = { start: 0, end: command.length };
+      return { ok: true, script: { kind: "script", source: command, span, body, astNodes: tokens } };
+    } catch (error) {
+      if (!(error instanceof ShellFrontendError)) throw error;
+      return failure(command, error.reason, error.message, error.node);
+    }
   }
 
   const parser = getBashParser();
@@ -355,7 +363,10 @@ export function analyzeShellCommand(
   }
 
   const budget = createShellExpansionBudget(limits.maxExpandedWords);
-  const initial = createInitialShellState(options);
+  const initial: ShellState = {
+    ...createInitialShellState(options),
+    ...(options.shell === "nu" ? { stopsOnFailure: true } : {}),
+  };
   const interpreted = interpretSequence(
     parsed.script.body,
     initial,
@@ -420,6 +431,7 @@ function isUnconditional(statement: ShellStatementSyntax): boolean {
   switch (statement.kind) {
     case "assignment":
     case "command":
+    case "query":
       return true;
     case "and_or":
       return false;
@@ -441,6 +453,7 @@ function cachedShellScript(
 ): ShellParseResult {
   const limits = resolveShellAnalysisLimits(options.limits);
   const key = [
+    options.shell ?? "bash",
     limits.maxCommandChars,
     limits.maxAstNodes,
     limits.maxPipelineStages,
@@ -582,6 +595,9 @@ function interpretStatement(
         ...interpretStatement(statement.body, state, execution, budget),
         confirms: undefined,
       };
+    case "query":
+      // Only parsed as a stage, after its source.
+      return unknownInterpretation(statement.source, state, execution, "unsupported_syntax");
   }
 }
 
@@ -678,6 +694,16 @@ function interpretCommand(
     }
     // `cd` can fail. Later relative paths assume it did not until an `&&`
     // makes their execution depend on its success.
+    if (state.stopsOnFailure) {
+      return {
+        state: resolved.state,
+        stdout: { type: "empty" },
+        streamExecution: execution,
+        events: [],
+        completeness: "complete",
+        effects: "read_only",
+      };
+    }
     const assumption = { id: nextCdAssumptionId++, command: command.source };
     return {
       state: {
@@ -780,6 +806,13 @@ function interpretPipelineStage(
       true,
     );
   }
+  if (stage.kind === "query") {
+    const stdout = queriedStream(stdin, stage.source);
+    if (!stdout) return unknownInterpretation(stage.source, state, execution, "ambiguous_semantics");
+    return {
+      state, stdout, streamExecution: execution, events: [], completeness: "complete", effects: "read_only",
+    };
+  }
   if (stage.kind === "negated") {
     return interpretPipelineStage(
       stage.body,
@@ -795,6 +828,20 @@ function interpretPipelineStage(
     execution,
     "unsupported_syntax",
   );
+}
+
+function queriedStream(stream: AbstractShellStream, source: string): AbstractShellStream | undefined {
+  const query = source.trim().replace(/\s+/g, " ");
+  switch (stream.type) {
+    case "file_lines":
+    case "derived":
+      return { ...stream, sources: stream.sources.map((file) => ({ ...file, query })) };
+    case "search_results":
+    case "file_paths":
+      return { ...stream, query };
+    default:
+      return undefined;
+  }
 }
 
 function interpretAndOr(
@@ -1567,7 +1614,7 @@ function sourceNode(node: TreeSitterNode): ShellSourceSyntax {
   };
 }
 
-function spanOf(node: TreeSitterNode): ShellSourceSpan {
+function spanOf(node: Pick<TreeSitterNode, "startIndex" | "endIndex">): ShellSourceSpan {
   return { start: node.startIndex, end: node.endIndex };
 }
 
@@ -1583,7 +1630,7 @@ function failure(
   command: string,
   reason: ShellParseFailure["reason"],
   detail: string,
-  node?: TreeSitterNode,
+  node?: ShellFrontendError["node"],
 ): ShellParseFailure {
   return {
     ok: false,

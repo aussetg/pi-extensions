@@ -37,6 +37,7 @@ export function shellEventsFromStream(
   origin?: ShellEventOrigin,
 ): ShellEvent[] {
   let events: ShellEvent[];
+  const query = "query" in stream && stream.query ? { query: stream.query } : {};
   switch (stream.type) {
     case "file_lines":
       events = stream.sources.map((source) =>
@@ -58,6 +59,7 @@ export function shellEventsFromStream(
         ...(stream.resultRecords
           ? { resultRecords: stream.resultRecords }
           : {}),
+        ...query,
         execution,
         certainty: searchCertainty(stream.search),
       }];
@@ -71,6 +73,7 @@ export function shellEventsFromStream(
         ...(stream.resultRecords
           ? { resultRecords: stream.resultRecords }
           : {}),
+        ...query,
         execution,
         // Exact symbolic scope, not a claim about which files matched.
         certainty: stream.scope.every((scope) =>
@@ -352,6 +355,7 @@ function normalizeEvent(event: ShellEvent): ShellEvent {
 
 function eventsCanMerge(left: ShellEvent, right: ShellEvent): boolean {
   if (left.kind !== right.kind) return false;
+  if ("query" in left || "query" in right) return false;
 
   switch (left.kind) {
     case "read":
@@ -532,6 +536,7 @@ function readEventFromSource(
     coverage,
     outputMapping: source.outputMapping,
     ...(source.role ? { role: source.role } : {}),
+    ...(source.query ? { query: source.query } : {}),
     execution,
     certainty: (typeof source.path === "string" || isSimplePathGlob(source.path)) &&
         source.lines.kind !== "dynamic"

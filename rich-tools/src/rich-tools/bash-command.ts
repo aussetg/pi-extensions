@@ -1,9 +1,12 @@
-// How Bash receives the model's command.
+// The shells the bash tool can run, and how they receive the model's command.
 //
 // `bash -c COMMAND` puts the text in the process arguments, where the command's
 // own `pgrep -f` and `pkill -f` find it: wait loops never end, and pkill kills
 // the shell it runs in. The environment is invisible to both, and the runner
 // removes the variable before the command starts.
+
+import { existsSync } from "node:fs";
+import type { Shell } from "../shell-analysis/types.ts";
 
 export const DEFAULT_BASH = "/bin/bash";
 const COMMAND_VARIABLE = "PI_BASH_COMMAND";
@@ -11,6 +14,37 @@ const COMMAND_VARIABLE = "PI_BASH_COMMAND";
 // The `unset` shares the command's first line, so $LINENO and error line numbers
 // match `bash -c`.
 const RUNNER = `eval -- "unset ${COMMAND_VARIABLE}; $${COMMAND_VARIABLE}"`;
+
+/** Without the user's configuration, like `bash -c`. nu looks up `use` and `source` paths beside the script. */
+const OTHER_SHELLS: Record<Exclude<Shell, "bash">, { path: string; options: string; note: string }> = {
+  fish: {
+    path: "/usr/bin/fish",
+    options: "--no-config",
+    note: "fish continues after a failed inline script or apply_edit: chain what depends on it with `&&`.",
+  },
+  nu: {
+    path: "/usr/bin/nu",
+    options: `--no-config-file -I "$PWD"`,
+    note: "nu stops at the first external command that fails, and fits its tables into 80 columns: " +
+      "end with `to json` or `to tsv` to see everything.",
+  },
+};
+
+export const INSTALLED_SHELLS: readonly Shell[] = [
+  "bash",
+  ...(["fish", "nu"] as const).filter((shell) => existsSync(OTHER_SHELLS[shell].path)),
+];
+
+export const SHELL_GUIDANCE = [
+  "Shell that runs the command (default bash). The others start without the user's configuration.",
+  ...INSTALLED_SHELLS.flatMap((shell) => shell === "bash" ? [] : [OTHER_SHELLS[shell].note]),
+].join(" ");
+
+/** The shell a call asks for, or undefined for an unknown name (or one still being streamed). */
+export function shellArg(args: unknown): Shell | undefined {
+  const shell = (args as { shell?: unknown } | null | undefined)?.shell ?? "bash";
+  return shell === "bash" || shell === "fish" || shell === "nu" ? shell : undefined;
+}
 
 // Models write edits as `python3 - <<EOF`, then build or commit on the next line.
 // When the edit fails, the rest would run on unchanged files and hide the failure
@@ -28,14 +62,19 @@ const STOP_AFTER_FAILED_EDIT = `trap '__pi_status=$? __pi_pattern="${EDIT_SCRIPT
   `exit "$__pi_status"; fi' ERR; `;
 
 export const FAILED_EDIT_GUIDANCE =
-  "When an inline Python script (`python3 - <<EOF`) or apply_edit fails, the rest of the command does not run; " +
+  "In bash, when an inline Python script (`python3 - <<EOF`) or apply_edit fails, the rest of the command does not run; " +
   "handle the failure with `||` or `if` to continue. ";
 
 /** Runs the command that `bashCommandEnv` puts in the environment. */
-export function bashRunnerCommand(): string {
-  return `${DEFAULT_BASH} -c '${RUNNER}'`;
+export function bashRunnerCommand(shell: Shell = "bash"): string {
+  if (shell === "bash") return `${DEFAULT_BASH} -c '${RUNNER}'`;
+  // nu has no eval. As a script on a descriptor, the text stays out of the
+  // arguments and errors name the right line.
+  const { path, options } = OTHER_SHELLS[shell];
+  return `${DEFAULT_BASH} -c 'script=$${COMMAND_VARIABLE}; unset ${COMMAND_VARIABLE}; ` +
+    `exec ${path} ${options} /dev/fd/3 3<<<"$script"'`;
 }
 
-export function bashCommandEnv(command: string): Record<string, string> {
-  return { [COMMAND_VARIABLE]: STOP_AFTER_FAILED_EDIT + command };
+export function bashCommandEnv(command: string, shell: Shell = "bash"): Record<string, string> {
+  return { [COMMAND_VARIABLE]: shell === "bash" ? STOP_AFTER_FAILED_EDIT + command : command };
 }

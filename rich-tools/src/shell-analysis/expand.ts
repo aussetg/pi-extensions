@@ -1,5 +1,6 @@
 import path from "node:path";
 import type {
+  DecodedWord,
   ExpandedShellCommand,
   DynamicShellValue,
   ShellAnalysisOptions,
@@ -61,6 +62,11 @@ export function expandShellWord(
   budget: ShellExpansionBudget,
   context: ShellWordExpansionContext = "argument",
 ): ShellExpansionResult<ShellWordExpansion> {
+  if (word.decoded) {
+    const failure = consumeExpandedWords(budget, 1);
+    return failure ?? { ok: true, value: { values: [expandDecodedWord(word.source, word.decoded, state)] } };
+  }
+
   const fragment = expandWordSyntax(word, state, false);
   let value = fragment.value;
 
@@ -103,6 +109,18 @@ export function expandShellWord(
   const budgetFailure = consumeExpandedWords(budget, values.length);
   if (budgetFailure) return budgetFailure;
   return { ok: true, value: { values } };
+}
+
+function expandDecodedWord(source: string, decoded: DecodedWord, state: ShellState): ShellValue {
+  if ("dynamic" in decoded) return dynamicValue(source, decoded.dynamic);
+  let value = "";
+  for (const piece of decoded.pieces) {
+    const part = typeof piece === "string" ? piece
+      : Object.hasOwn(state.variables, piece.variable) ? state.variables[piece.variable]! : undefined;
+    if (typeof part !== "string") return dynamicValue(source, part?.reason ?? "parameter_expansion");
+    value += part;
+  }
+  return value;
 }
 
 export function expandShellWords(

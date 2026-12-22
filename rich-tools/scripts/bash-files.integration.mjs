@@ -4,6 +4,7 @@
 // The workspace lives under ~/.cache so snapshots are btrfs reflinks.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -188,6 +189,35 @@ test("installed Pi: a native edit to a declared file waits for the Bash call; no
   const nativeFinished = Number(await read("native-finished"));
   assert(nativeFinished >= holder.settledAt, "the native edit committed after the Bash call settled");
   assert(holderFinished > 0);
+});
+
+test("installed Pi: fish and nu share Bash's bridge, declared files and timeout", {
+  timeout: 60_000, skip: ["fish", "nu"].some((shell) => !existsSync(`/usr/bin/${shell}`)) && "needs fish and nu",
+}, async (t) => {
+  const { root, write, read } = await workspace(t);
+  await write("go/a.go", "package a // one\n");
+  await write("go/b.go", "package a // one\n");
+  const { results, report } = await runPi(root, "shells", path.join(root, "session.jsonl"), ["--tools", "+codemode"], { builtins: true });
+
+  assert.equal(results.fish.isError, false, text(results.fish));
+  assert.equal(await read("go/a.go"), "package a // two\n// formatted\n");
+  assert.equal(await read("go/b.go"), "package a // TWO\n// formatted\n");
+  assert.match(text(results.fish), /Declared files: 2 changed of 2 compared/);
+  assert.match(report.calls.find(({ id }) => id === "fish").lines, /Ran in fish set files/);
+
+  assert.match(text(results.nu), /^\["go\/a\.go"\]/);
+  // Read by the analysis worker; fish then ran on the color PTY.
+  const call = (id) => report.calls.find((entry) => entry.id === id).lines;
+  assert.match(call("fish-read"), /Explored[\s\S]*Read go\/a\.go:1[\s\S]*List go/);
+  assert.match(text(results["fish-read"]), /^package a \/\/ two\n.*a\.go/);
+  assert.match(call("nu-read"), /Read go\/a\.go:1/);
+  assert.match(text(results["nu-read"]), /package a \/\/ two/);
+  assert.equal(results["nu-timeout"].isError, true);
+  assert.match(text(results["nu-timeout"]), /early[\s\S]*timed out after 1 seconds/);
+  assert.doesNotMatch(text(results["nu-timeout"]), /late/);
+  assert.equal(results.unknown.isError, true);
+  assert.equal(existsSync(path.join(root, "should-not-exist")), false);
+  assert.match(text(results.script), /"output": ?"3\\n"/);
 });
 
 test("installed Pi: codemode scripts get structured Bash results; their edits are saved in the codemode result", { timeout: 60_000 }, async (t) => {

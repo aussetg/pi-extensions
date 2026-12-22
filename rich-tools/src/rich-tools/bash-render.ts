@@ -37,6 +37,7 @@ import type {
   SearchFilters,
   SearchPattern,
   SearchScope,
+  Shell,
   ShellAnalysis,
   ShellControlFlowNode,
   ShellEvent,
@@ -50,6 +51,7 @@ import {
   visualizeShellControlChars,
 } from "./bash-model-output.ts";
 import { ansiEscapePattern, collapseCarriageReturns, stripAnsiEscapes } from "./shell-ansi.ts";
+import { shellArg } from "./bash-command.ts";
 import { explicitBashTimeoutSeconds } from "./bash-timeout.ts";
 import {
   expandHint,
@@ -73,6 +75,7 @@ type TreeCallLine = {
 type PlainCommandCallLine = {
   type: "plain_command";
   command: string;
+  shell: Shell | undefined;
   active: boolean;
   timeout?: number;
   timing?: BashTiming;
@@ -440,10 +443,7 @@ export function rememberToolExecutionStart(
     return;
   }
 
-  const pending = prepareBashAnalyses([{
-    command: bashCommandArg(args),
-    cwd,
-  }]);
+  const pending = prepareBashAnalyses([{ args, cwd }]);
   if (pending) {
     return pending.then(() => {
       rememberPreparedToolExecutionStart(toolCallId, args, cwd);
@@ -797,6 +797,7 @@ function bashCallRenderState(
     : [
       ...renderPlainCommandCallLines(
         summary.command,
+        shellArg(record?.args ?? args),
         active,
         timeout,
         timeout === undefined ? undefined : bashTimingForContext(context),
@@ -991,9 +992,10 @@ function wrapPlainCommandCallLine(
   context?: ShellContextLike,
 ): WrappedBashCallLine[] {
   const status = line.active ? "Running" : "Ran";
-  const prefix = `${theme.fg("muted", "•")} ${theme.fg("toolTitle", theme.bold(status))} `;
+  const shell = line.shell && line.shell !== "bash" ? theme.fg("muted", `in ${line.shell} `) : "";
+  const prefix = `${theme.fg("muted", "•")} ${theme.fg("toolTitle", theme.bold(status))} ${shell}`;
   const preview = shellInputPreview(line.command, context?.expanded === true);
-  const highlightedLines = highlightBashCommand(preview.text, theme).split("\n");
+  const highlightedLines = highlightShellCommand(preview.text, line.shell, theme).split("\n");
   const statusText = bashStatusText(line.timing, line.timeout, theme);
   const visualLines = highlightedLines.flatMap((commandLine, index) =>
     index === 0
@@ -1204,7 +1206,7 @@ function prepareMessageBashAnalyses(
   messages: unknown[],
   cwd: string | undefined,
 ): Promise<void> | undefined {
-  const requests: Array<{ command: string; cwd?: string }> = [];
+  const requests: BashAnalysisRequest[] = [];
   for (const message of messages) {
     if (isAssistantMessage(message)) {
       collectAssistantBashAnalysisRequests(message.content, cwd, requests);
@@ -1217,7 +1219,7 @@ function prepareAssistantBashAnalyses(
   content: unknown[],
   cwd: string | undefined,
 ): Promise<void> | undefined {
-  const requests: Array<{ command: string; cwd?: string }> = [];
+  const requests: BashAnalysisRequest[] = [];
   collectAssistantBashAnalysisRequests(content, cwd, requests);
   return prepareBashAnalyses(requests);
 }
@@ -1225,7 +1227,7 @@ function prepareAssistantBashAnalyses(
 function collectAssistantBashAnalysisRequests(
   content: unknown[],
   cwd: string | undefined,
-  requests: Array<{ command: string; cwd?: string }>,
+  requests: BashAnalysisRequest[],
 ): void {
   for (const item of content) {
     if (
@@ -1233,33 +1235,32 @@ function collectAssistantBashAnalysisRequests(
       item.type === "toolCall" &&
       item.name === "bash"
     ) {
-      requests.push({ command: bashCommandArg(item.arguments), cwd });
+      requests.push({ args: item.arguments, cwd });
     }
   }
 }
 
-function prepareBashAnalyses(
-  requests: Array<{ command: string; cwd?: string }>,
-): Promise<void> | undefined {
-  const missing = requests.filter(({ command, cwd }) =>
-    command.length > 0 &&
-    cachedShellAnalysis(command, shellAnalysisOptions(cwd)) === undefined
-  );
-  if (missing.length === 0) return undefined;
+type BashAnalysisRequest = { args: unknown; cwd?: string };
 
-  return requestShellAnalyses(
-    missing.map(({ command, cwd }) => ({
-      command,
-      options: shellAnalysisOptions(cwd),
-    })),
-  ).then(() => undefined);
+function prepareBashAnalyses(requests: BashAnalysisRequest[]): Promise<void> | undefined {
+  const missing = requests.flatMap(({ args, cwd }) => {
+    const command = bashCommandArg(args);
+    const shell = shellArg(args);
+    if (!command || !shell) return [];
+    const options = shellAnalysisOptions(shell, cwd);
+    return cachedShellAnalysis(command, options) ? [] : [{ command, options }];
+  });
+  if (missing.length === 0) return undefined;
+  return requestShellAnalyses(missing).then(() => undefined);
 }
 
-function shellAnalysisOptions(cwd: string | undefined): {
+function shellAnalysisOptions(shell: Shell, cwd: string | undefined): {
+  shell: Shell;
   cwd: string;
   env: NodeJS.ProcessEnv;
 } {
   return {
+    shell,
     cwd: path.resolve(cwd ?? process.cwd()),
     env: process.env,
   };
@@ -1290,7 +1291,7 @@ function summarizeBashArgs(
 ): BashSummary {
   const command = bashCommandArg(args);
   const analysisCwd = path.resolve(cwd ?? process.cwd());
-  const analysis = analyzedBashCommand(command, toolCallId, analysisCwd);
+  const analysis = analyzedBashCommand(args, toolCallId, analysisCwd);
   const hasPatchOperations = declaresFiles(args) || (toolCallId && bashCallRecordById.get(toolCallId)?.hasPatchOperations);
   return {
     command,
@@ -1302,26 +1303,29 @@ function summarizeBashArgs(
 }
 
 function analyzedBashCommand(
-  command: string,
+  args: unknown,
   toolCallId: string | undefined,
   analysisCwd: string,
 ): ShellAnalysis {
   const record = toolCallId ? bashCallRecordById.get(toolCallId) : undefined;
   if (
-    record?.command === command &&
+    record?.command === bashCommandArg(args) &&
     !placeholderAnalyses.has(record.analysis) &&
+    shellArg(record.args) === shellArg(args) &&
     record.analysisCwd === analysisCwd
   ) {
     return record.analysis;
   }
-  return settledShellAnalysis(command, analysisCwd);
+  return settledShellAnalysis(args, analysisCwd);
 }
 
 /** Stand-ins for rows drawn before the worker answered: looked up again at the next frame. */
 const placeholderAnalyses = new WeakSet<ShellAnalysis>();
 
-function settledShellAnalysis(command: string, cwd: string): ShellAnalysis {
-  const settled = cachedShellAnalysis(command, { cwd, env: process.env });
+function settledShellAnalysis(args: unknown, cwd: string): ShellAnalysis {
+  const command = bashCommandArg(args);
+  const shell = shellArg(args);
+  const settled = shell && cachedShellAnalysis(command, shellAnalysisOptions(shell, cwd));
   if (settled) return settled;
   const placeholder = conservativeShellAnalysis(command);
   placeholderAnalyses.add(placeholder);
@@ -1335,7 +1339,7 @@ function refreshBashRecordAnalysis(
   const analysisCwd = path.resolve(cwd ?? process.cwd());
   if (record.analysisCwd === analysisCwd) return;
 
-  record.analysis = settledShellAnalysis(record.command, analysisCwd);
+  record.analysis = settledShellAnalysis(record.args, analysisCwd);
   record.analysisCwd = analysisCwd;
   const mutating = record.hasPatchOperations || declaresFiles(record.args);
   record.summarizable = !mutating && canSummarizeShellAnalysis(record.analysis);
@@ -1588,11 +1592,12 @@ function appendExploringTreeLines(
 
 function renderPlainCommandCallLines(
   command: string,
+  shell: Shell | undefined,
   active: boolean,
   timeout?: number,
   timing?: BashTiming,
 ): BashCallLine[] {
-  return [{ type: "plain_command", command, active, timeout, timing }];
+  return [{ type: "plain_command", command, shell, active, timeout, timing }];
 }
 
 function bulletLine(label: string, theme: ThemeLike): string {
@@ -1814,6 +1819,7 @@ function renderReadEvent(
   } else if (event.outputMapping === "unknown") {
     details.push("line mapping unknown");
   }
+  details.push(...queryDetails(event.query));
   return `${verb} ${target}${displayDetails(details, theme)}`;
 }
 
@@ -1834,6 +1840,7 @@ function renderSearchEvent(
     ...searchFilterDetails(event.filters),
     ...searchContextDetails(event),
     ...resultSelectionDetails(event.resultRecords),
+    ...queryDetails(event.query),
   ];
   const scopeText = scopes ? `${theme.fg("dim", " in ")}${scopes}` : "";
   return `${verb} ${patterns || event.tool}${scopeText}${displayDetails(details, theme)}`;
@@ -1854,8 +1861,13 @@ function renderListEvent(
   const details = [
     ...listFilterDetails(event.filters),
     ...resultSelectionDetails(event.resultRecords),
+    ...queryDetails(event.query),
   ];
   return `${verb} ${scopes}${displayDetails(details, theme)}`;
+}
+
+function queryDetails(query: string | undefined): string[] {
+  return query ? [visualizeShellControlChars(query)] : [];
 }
 
 function shellEventVerb(
@@ -2068,11 +2080,7 @@ function homePath(): string | undefined {
 
 function shouldSuppressBashOutput(context?: ShellContextLike): boolean {
   const cwd = path.resolve(context?.cwd ?? process.cwd());
-  const analysis = analyzedBashCommand(
-    bashCommandArg(context?.args),
-    context?.toolCallId,
-    cwd,
-  );
+  const analysis = analyzedBashCommand(context?.args, context?.toolCallId, cwd);
   return canSuppressShellOutput(analysis) && !cdFailedFor(analysis, context?.toolCallId);
 }
 
@@ -2124,10 +2132,11 @@ function shouldDelayBashCallRendering(args: unknown, context?: ShellContextLike)
   if (context?.isPartial !== true || context.argsComplete === true || context.executionStarted === true) return false;
 
   const command = bashCommandArg(args).trim();
-  if (!command) return true;
+  const shell = shellArg(args);
+  if (!command || !shell) return true;
 
   const cwd = path.resolve(context.cwd ?? process.cwd());
-  const analysis = analyzedBashCommand(command, context.toolCallId, cwd);
+  const analysis = analyzedBashCommand({ command, shell }, context.toolCallId, cwd);
   if (canSummarizeShellAnalysis(analysis)) return false;
 
   return couldStillBecomeExploratory(command);
@@ -2152,6 +2161,7 @@ const EXPLORATORY_COMMAND_NAMES = [
   "ls",
   "more",
   "nl",
+  "open",
   "printf",
   "pwd",
   "rg",
@@ -2165,7 +2175,7 @@ const EXPLORATORY_COMMAND_NAMES = [
 ];
 
 function couldStillBecomeExploratory(command: string): boolean {
-  const words = leadingCommandWords(command);
+  const words = leadingCommandWords(command.replace(/^\^/, ""));
   const head = words[0];
   if (!head) return true;
 
@@ -2195,12 +2205,12 @@ function bashCommandArg(args: unknown): string {
   return typeof command === "string" ? command : "";
 }
 
-function highlightBashCommand(command: string, theme: ThemeLike): string {
+function highlightShellCommand(command: string, shell: Shell | undefined, theme: ThemeLike): string {
   if (!command) return theme.fg("toolOutput", "...");
 
   const lines = command.split("\n");
   const styles = lines.map((line) => new Array<SyntaxCategory | undefined>(line.length));
-  for (const [row, tokens] of (syntaxTokens("bash", command) ?? []).entries()) {
+  for (const [row, tokens] of (syntaxTokens(shell, command) ?? []).entries()) {
     const line = lines[row] ?? "";
     const lineStyles = styles[row];
     if (!lineStyles) continue;

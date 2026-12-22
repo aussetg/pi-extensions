@@ -1,16 +1,17 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { bashCommandEnv, bashRunnerCommand } from "../src/rich-tools/bash-command.ts";
+import { bashCommandEnv, bashRunnerCommand, INSTALLED_SHELLS, shellArg } from "../src/rich-tools/bash-command.ts";
 
 /** Like Pi: one more `bash -c` around the spawn hook's command. */
-function run(command, wrapper = bashRunnerCommand()) {
+function run(command, wrapper = bashRunnerCommand(), shell = "bash", options = {}) {
   const result = spawnSync("/bin/bash", ["-c", wrapper], {
-    encoding: "utf8", env: { ...process.env, ...bashCommandEnv(command) }, timeout: 5_000,
+    encoding: "utf8", env: { ...process.env, ...bashCommandEnv(command, shell), ...options.env }, timeout: 5_000,
+    cwd: options.cwd, stdio: ["ignore", "pipe", "pipe"],
   });
   return { status: result.status, signal: result.signal, stdout: result.stdout, stderr: result.stderr };
 }
@@ -41,6 +42,53 @@ test("commands behave as with bash -c: status, quoting, line numbers, environmen
   assert.match(run("\nnosuchcommand_zq").stderr, /line 2: nosuchcommand_zq: command not found/);
   assert.equal(run("env | grep -c PI_BASH_COMMAND").stdout, "0\n");
   assert.equal(run(`: '${"a".repeat(120_000)}'; echo ok`).stdout, "ok\n");
+});
+
+test("shell: bash unless another known one is named", () => {
+  assert.equal(shellArg({ command: "ls" }), "bash");
+  assert.equal(shellArg({ shell: null }), "bash");
+  assert.equal(shellArg({ shell: "fish" }), "fish");
+  assert.equal(shellArg({ shell: "nushell" }), undefined);
+  assert.equal(INSTALLED_SHELLS[0], "bash");
+});
+
+const shellTest = (shell, name, body) => test(`${shell}: ${name}`, {
+  skip: INSTALLED_SHELLS.includes(shell) ? false : `${shell} is not installed`,
+}, (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), "bash-shell-"));
+  t.after(() => rmSync(root, { recursive: true }));
+  // A user's configuration that must not be read.
+  for (const [dir, file, text] of [["fish", "config.fish", "echo CONFIG"], ["nushell", "config.nu", "print CONFIG"]]) {
+    mkdirSync(path.join(root, "config", dir), { recursive: true });
+    writeFileSync(path.join(root, "config", dir, file), text);
+  }
+  const options = { cwd: root, env: { XDG_CONFIG_HOME: path.join(root, "config"), NO_COLOR: "1" } };
+  return body((command) => run(command, bashRunnerCommand(shell), shell, options), root);
+});
+
+shellTest("fish", "status, quoting, line numbers, hidden command, relative source", (fish, root) => {
+  assert.equal(fish("exit 7").status, 7);
+  assert.equal(fish("set x a b\nprintf '%s|' $x[2] \"it's\" '$HOME'").stdout, "b|it's|$HOME|");
+  assert.match(fish("\nnosuchcommand_zq").stderr, /line 2/);
+  assert.equal(fish(`pkill -f ${ABSENT}; echo reached`).stdout, "reached\n");
+  assert.equal(fish("env | grep -c PI_BASH_COMMAND").stdout, "0\n");
+  assert.equal(fish(`# ${"a".repeat(120_000)}\necho ok`).stdout, "ok\n");
+  writeFileSync(path.join(root, "lib.fish"), "echo sourced");
+  assert.equal(fish("source lib.fish").stdout, "sourced\n");
+});
+
+shellTest("nu", "status, structured data, line numbers, hidden command, relative use", (nu, root) => {
+  assert.equal(nu("exit 7").status, 7);
+  assert.equal(nu("[[a]; [1] [2]] | where a > 1 | to json -r").stdout.trim(), '[{"a":2}]');
+  assert.match(nu("\nnosuchcommand_zq").stderr, /:2:1\]/);
+  assert.notEqual(nu("^false; print after").status, 0);
+  assert.equal(nu("^false; print after").stdout, "");
+  assert.equal(nu(`^pkill -f ${ABSENT} | complete | get exit_code`).stdout, "1\n");
+  assert.equal(nu("'PI_BASH_COMMAND' in $env").stdout, "false\n");
+  assert.equal(nu(`# ${"a".repeat(120_000)}\nprint ok`).stdout, "ok\n");
+  writeFileSync(path.join(root, "lib.nu"), "export def hi [] { 'from module' }");
+  assert.equal(nu("use lib.nu; lib hi").stdout, "from module\n");
+  assert.equal(nu("use ./lib.nu; lib hi").stdout, "from module\n");
 });
 
 test("a failed inline Python script stops the command", () => {

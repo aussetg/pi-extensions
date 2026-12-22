@@ -46,6 +46,19 @@ const TURNS = {
     "const failed = await tools.edit({ path: 'go/e.go', edits: [{ oldText: 'missing', newText: 'y' }] }).then(() => 'resolved', (e) => e.message);",
     "return { files, colour, failed };",
   ].join("\n") }]]],
+  // fish and nu through the same wrapper: bridge, declared files, timeout, codemode.
+  shells: [
+    [["fish", "bash", {
+      shell: "fish", files: ["go/*.go"],
+      command: `set files go/a.go go/b.go\nsed -i 's/one/two/' $files[1]\necho ${quote(JSON.stringify([{ path: "go/b.go", edits: [{ oldText: "one", newText: "TWO" }] }]))} | apply_edit`,
+    }]],
+    [["nu", "bash", { shell: "nu", command: "ls go | where name =~ a.go | get name | to json -r" }]],
+    [["fish-read", "bash", { shell: "fish", command: "set f go/a.go; head -1 $f; and ls go" }],
+      ["nu-read", "bash", { shell: "nu", command: "open go/a.go | lines | first 1" }]],
+    [["nu-timeout", "bash", { shell: "nu", command: "print early; ^sleep 5; print late", timeout: 1 }]],
+    [["unknown", "bash", { shell: "zsh", command: "touch should-not-exist" }]],
+    [["script", "codemode", { code: "return await tools.bash({ shell: 'nu', command: '[1 2] | math sum' });" }]],
+  ],
   restore: [],
 };
 

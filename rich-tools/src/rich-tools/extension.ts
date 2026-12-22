@@ -17,7 +17,7 @@ import {
   requestShellAnalysis,
   shellAnalysisEnvironmentsMatch,
 } from "../shell-analysis/service.ts";
-import type { ShellAnalysis } from "../shell-analysis/types.ts";
+import type { Shell, ShellAnalysis } from "../shell-analysis/types.ts";
 import {
   beginBashCoalescingAssistantMessage,
   clearBashCoalescingState,
@@ -48,7 +48,15 @@ import {
   withInferredSuccessfulBashExitCode,
 } from "./bash-model-output.ts";
 import { hasAnsiEscapes } from "./shell-ansi.ts";
-import { bashCommandEnv, bashRunnerCommand, DEFAULT_BASH, FAILED_EDIT_GUIDANCE } from "./bash-command.ts";
+import {
+  bashCommandEnv,
+  bashRunnerCommand,
+  DEFAULT_BASH,
+  FAILED_EDIT_GUIDANCE,
+  INSTALLED_SHELLS,
+  SHELL_GUIDANCE,
+  shellArg,
+} from "./bash-command.ts";
 import { DEFAULT_BASH_TIMEOUT_SECONDS, explainBashTimeout } from "./bash-timeout.ts";
 import {
   cleanShellFullOutputFile,
@@ -84,14 +92,15 @@ function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
 
   const bash = createBashToolDefinition(cwd, {
     spawnHook(context: BashSpawnContextLike): BashSpawnContextLike {
+      const shell = preparedBashExecution.getStore()?.shell ?? "bash";
       const useColorPty = shouldUseColorPty(context);
       return {
         ...context,
-        command: useColorPty ? colorPtyCommand() : bashRunnerCommand(),
+        command: useColorPty ? colorPtyCommand(shell) : bashRunnerCommand(shell),
         env: {
           ...patchBridge.environment(useColorPty ? colorShellEnv(context.env) : plainShellEnv(context.env)),
           ...pinentry.environment(preparedBashExecution.getStore()?.toolCallId),
-          ...bashCommandEnv(context.command),
+          ...bashCommandEnv(context.command, shell),
         },
       };
     },
@@ -339,18 +348,24 @@ type BashSpawnContextLike = {
 };
 
 type PreparedBashExecution = {
+  shell: Shell;
   command: string;
   cwd: string;
   env: NodeJS.ProcessEnv;
   analysis: ShellAnalysis;
 };
 
-/** Pi's Bash gets neither the declared files nor the timeout: both are handled around it. */
+/** Pi's Bash gets only what it knows: shell, declared files and timeout are handled around it. */
 function shellParams<T>(params: T): T {
   if (!isRecord(params)) return params;
-  const { files: _files, format: _format, timeout: _timeout, ...rest } = params;
+  const { files: _files, format: _format, timeout: _timeout, shell: _shell, ...rest } = params;
   return rest as T;
 }
+
+/** Nothing to choose when only Bash is installed. */
+const SHELL_PARAMETER = INSTALLED_SHELLS.length === 1 ? {} : {
+  shell: Type.Unsafe<Shell>({ type: "string", enum: [...INSTALLED_SHELLS], description: SHELL_GUIDANCE }),
+};
 
 const DECLARED_FILES_PARAMETERS = {
   files: Type.Array(Type.String(), {
@@ -385,8 +400,9 @@ function bashOutputSchema<T>(schema: T): T {
 }
 
 /**
- * Pi's Bash parameters, with our default timeout and the declared-files mode.
- * The static type stays Pi's: files/format are read from the raw params only.
+ * Pi's Bash parameters, with the shell, our default timeout and the declared-files mode.
+ * The static type stays Pi's: ours are read from the raw params only. The shell comes
+ * first: a streamed command is then drawn in the right syntax from the start.
  */
 function bashParameters<T>(parameters: T): T {
   if (!isRecord(parameters) || !isRecord(parameters.properties)) return parameters;
@@ -396,6 +412,7 @@ function bashParameters<T>(parameters: T): T {
   return {
     ...parameters,
     properties: {
+      ...SHELL_PARAMETER,
       ...parameters.properties,
       timeout: {
         ...timeout,
@@ -408,8 +425,8 @@ function bashParameters<T>(parameters: T): T {
 }
 
 /** Only called when shouldUseColorPty found script(1). */
-function colorPtyCommand(): string {
-  return `/usr/bin/script -qefc ${shellSingleQuote(bashRunnerCommand())} /dev/null`;
+function colorPtyCommand(shell: Shell): string {
+  return `/usr/bin/script -qefc ${shellSingleQuote(bashRunnerCommand(shell))} /dev/null`;
 }
 
 function shouldUseColorPty(context: BashSpawnContextLike): boolean {
@@ -419,6 +436,8 @@ function shouldUseColorPty(context: BashSpawnContextLike): boolean {
   if (!existsSync("/usr/bin/script")) return false;
 
   const prepared = preparedBashExecution.getStore();
+  // On a terminal without a size, nu refuses to draw its tables.
+  if (prepared?.shell === "nu") return false;
   const analysis = prepared &&
       prepared.command === context.command &&
       prepared.cwd === path.resolve(context.cwd) &&
@@ -427,6 +446,7 @@ function shouldUseColorPty(context: BashSpawnContextLike): boolean {
     : cachedShellAnalysis(context.command, {
       cwd: context.cwd,
       env: context.env,
+      shell: prepared?.shell,
     });
   if (!analysis) return false;
   return canUseColorPty(analysis);
@@ -440,14 +460,18 @@ async function prepareBashExecution(
   const command = isRecord(params) && typeof params.command === "string"
     ? params.command
     : "";
+  const shell = shellArg(params);
+  if (!shell || !INSTALLED_SHELLS.includes(shell)) {
+    throw new Error(`Shell not available. Installed: ${INSTALLED_SHELLS.join(", ")}.`);
+  }
   const resolvedCwd = path.resolve(cwd);
   const env = { ...process.env };
   const analysis = await requestShellAnalysisUntilAbort(
     command,
-    { cwd: resolvedCwd, env },
+    { cwd: resolvedCwd, env, shell },
     signal,
   );
-  return { command, cwd: resolvedCwd, env, analysis };
+  return { shell, command, cwd: resolvedCwd, env, analysis };
 }
 
 function requestShellAnalysisUntilAbort(
@@ -455,6 +479,7 @@ function requestShellAnalysisUntilAbort(
   options: {
     cwd: string;
     env: NodeJS.ProcessEnv;
+    shell: Shell;
   },
   signal: AbortSignal | undefined,
 ): Promise<ShellAnalysis> {

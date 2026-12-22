@@ -24,6 +24,7 @@ useSynchronousShellAnalysisForTests();
 
 const { registerRichToolRenderers } = await import("../src/rich-tools/extension.ts");
 const { effectiveBashTimeoutSeconds, explainBashTimeout, holdBashDeadline, withBashDeadline } = await import("../src/rich-tools/bash-timeout.ts");
+const { INSTALLED_SHELLS } = await import("../src/rich-tools/bash-command.ts");
 const { clearBashCoalescingState } = await import("../src/rich-tools/bash-render.ts");
 const { registerViewImageTool } = await import("../src/view-image-tool.ts");
 const { registerToolProfileTools } = await import("../src/tool-profiles.ts");
@@ -132,6 +133,22 @@ test("Bash keeps the timeout to itself: Pi's own timer could not wait for a PIN"
   assert.equal(effectiveBashTimeoutSeconds({ timeout: 45 }), 45);
   assert.equal(effectiveBashTimeoutSeconds({}), 300);
   await assert.rejects(bash.execute("bash-zero-timeout", { command: "true", timeout: 0 }), /Invalid Bash timeout/);
+});
+
+test("the shell parameter offers what is installed and stays out of Pi's own parameters", async () => {
+  const tools = new Map();
+  registerRichToolRenderers({ registerTool(definition) { tools.set(definition.name, definition); }, on() {} });
+  const bash = tools.get("bash");
+  const { shell } = bash.parameters.properties;
+  assert.deepEqual(shell?.enum ?? ["bash"], INSTALLED_SHELLS);
+
+  const context = { cwd: process.cwd() };
+  await assert.rejects(bash.execute("shell-unknown", { command: "ls", shell: "zsh" }, undefined, undefined, context),
+    /Shell not available. Installed: bash/);
+  for (const name of INSTALLED_SHELLS) {
+    const result = await bash.execute(`shell-${name}`, { command: "ls", shell: name }, undefined, undefined, context);
+    assert.deepEqual(result.details.executeArgs[1], { command: "ls" });
+  }
 });
 
 test("a Bash deadline stands still while it is held", async () => {

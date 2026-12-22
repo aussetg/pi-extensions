@@ -8,6 +8,7 @@ import {
 } from "./analyze.ts";
 import { restoreShellAnalysisEventCwds } from "./normalize.ts";
 import type {
+  Shell,
   ShellAnalysis,
   ShellAnalysisLimits,
   ShellAnalysisOptions,
@@ -18,6 +19,7 @@ type TimerHandle = ReturnType<typeof setTimeout> & {
 };
 
 type NormalizedShellAnalysisOptions = {
+  shell: Shell;
   cwd: string;
   env: Record<string, string>;
   limits: ShellAnalysisLimits;
@@ -479,6 +481,7 @@ function normalizeOptions(
   }
 
   return {
+    shell: options.shell ?? "bash",
     cwd: path.resolve(options.cwd ?? process.cwd()),
     env,
     limits: resolveShellAnalysisLimits(options.limits),
@@ -494,6 +497,7 @@ function analysisKey(
   );
   return JSON.stringify([
     command,
+    options.shell,
     options.cwd,
     options.limits.maxCommandChars,
     options.limits.maxAstNodes,
@@ -565,7 +569,7 @@ function serviceState(): ShellAnalysisServiceState {
 function shellEnvironmentDependencies(command: string): Set<string> {
   const names = new Set(["HOME", "OLDPWD", "CDPATH", "IFS"]);
   for (const match of command.matchAll(
-    /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g,
+    /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|(?:env\.)?([A-Za-z_][A-Za-z0-9_]*))/g,
   )) {
     const name = match[1] ?? match[2];
     if (name) names.add(name);
