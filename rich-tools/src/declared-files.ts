@@ -62,7 +62,7 @@ export async function expandDeclared(cwd: string, entries: string[], signal?: Ab
       const pattern = negated ? entry.slice(1) : entry;
       if (!pattern || path.isAbsolute(pattern) || pattern.split("/").includes("..")) {
         throw new Error(`Glob '${entry}' must stay inside the working directory (no leading '/' or '..'). ` +
-          "Declare a directory or a literal path instead.");
+          "Leave throwaway files undeclared; for files the user should review, declare a directory or a literal path.");
       }
       globs.push(entry);
       continue;

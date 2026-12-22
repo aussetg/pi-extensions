@@ -92,12 +92,15 @@ function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
   });
   pi.registerTool({
     ...bash,
-    promptSnippet: "Run shell commands; declare `files` when a command edits files.",
+    promptSnippet: "Run shell commands; declare `files` when a command edits files the user should review.",
     description:
       `${bash.description} Commands time out after ${DEFAULT_BASH_TIMEOUT_SECONDS} seconds when timeout is omitted. ` +
       "Start servers and other jobs that must outlive the call with `setsid -f COMMAND > LOG 2>&1`: a timeout kills " +
       "other background jobs, and a job without a redirect loses its output pipe when the call returns. " +
-      "When a command edits files (ast-grep -U, comby -i, sed -i, scripts, generators, cargo fmt), declare them in `files`: " +
+      "`files` is for changes the user should review: when a command edits project files (ast-grep -U, comby -i, sed -i, " +
+      "scripts, generators, cargo fmt), declare them. Leave out throwaway files, logs, caches and build output, and omit " +
+      "`files` when nothing else changes. Files in /tmp are usually throwaway; declare them when their diff is worth " +
+      "reviewing, such as test code. " +
       "Pi snapshots them, then shows the user the net diff, formats the changed files unless `format` is false, " +
       "and reports their diagnostics, even if the command fails, times out or is aborted. Limits: writes to undeclared " +
       "files are not captured; other programs writing declared files during the call are attributed to it; " +
@@ -347,7 +350,8 @@ function shellParams<T>(params: T): T {
 
 const DECLARED_FILES_PARAMETERS = {
   files: Type.Array(Type.String(), {
-    description: "Files this command may create, change or delete: paths or globs relative to the working directory " +
+    description: "Files whose changes the user should review, rather than throwaway files or logs: those this command may " +
+      "create, change or delete, as paths or globs relative to the working directory " +
       "(globs follow .gitignore like `rg --files -g`, include hidden files, and `!glob` excludes; a directory means its " +
       "non-ignored files; a path that does not exist yet is a file the command may create). Their net changes are " +
       "shown, formatted and diagnosed.",

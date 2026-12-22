@@ -77,6 +77,9 @@ get the same treatment as a native edit:
 { "command": "ast-grep run -l rust -p 'HashMap::new()' -r 'HashMap::default()' -U crates/", "files": ["crates/**/*.rs"] }
 ```
 
+- Declare what the user should review, and leave out throwaway files, logs,
+  caches and build output. Files in `/tmp` are usually throwaway, but can be
+  declared when their diff is worth reviewing, such as test code.
 - `files`: paths or globs relative to the working directory. Globs are
   `rg --files -g` globs: `.gitignore` applies, hidden files are included,
   `.git` is not, and `!glob` excludes. A literal path is taken as given, even
