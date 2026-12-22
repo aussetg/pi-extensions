@@ -43,6 +43,7 @@ async function fixture(t, config) {
         calls.push({ selected, context, options });
         return {
           stopReason: "stop",
+          usage: USAGE,
           content: [
             { type: "thinking", thinking: "private reasoning" },
             { type: "text", text: "Image analysis." },
@@ -55,6 +56,7 @@ async function fixture(t, config) {
 }
 
 const params = { path: "image.png", prompt: "What is in the image?" };
+const USAGE = { input: 1200, output: 40, cost: { total: 0.0004 } };
 
 test("analyze_image requires a prompt and leaves activation to the tool policy", () => {
   const { tool, hooks } = registered();
@@ -83,6 +85,7 @@ test("image analysis defaults to zai/glm-5.3-flash through the session registry"
   assert.equal(result.details.visionProvider, "zai");
   assert.equal(result.details.visionModel, "glm-5.3-flash");
   assert.equal(result.details.resized, false);
+  assert.strictEqual(result.usage, USAGE, "the vision call counts toward the session cost");
 });
 
 test("explicit provider/model and image hints are honored", async (t) => {
@@ -105,6 +108,7 @@ test("an unavailable configured model fails without selecting another provider",
   const result = await tool.execute("test", params, undefined, undefined, ctx);
   assert.equal(calls.length, 1);
   assert.equal(result.isError, true);
+  assert.equal(result.usage, undefined);
   assert.match(result.content[0].text, /missing\/vision not found/);
 });
 
@@ -130,16 +134,17 @@ test("missing files and local payload limits fail before inference", async (t) =
 
 test("provider errors, thrown authentication errors and cancellation are tool errors", async (t) => {
   const { tool, ctx } = await fixture(t);
-  for (const [complete, expected] of [
-    [async () => ({ stopReason: "error", errorMessage: "429 overloaded" }), /429 overloaded/],
-    [async () => { throw new Error("No credentials"); }, /No credentials/],
-    [async () => ({ stopReason: "aborted" }), /cancelled/],
+  for (const [complete, expected, usage] of [
+    [async () => ({ stopReason: "error", errorMessage: "429 overloaded", usage: USAGE }), /429 overloaded/, USAGE],
+    [async () => { throw new Error("No credentials"); }, /No credentials/, undefined],
+    [async () => ({ stopReason: "aborted", usage: USAGE }), /cancelled/, USAGE],
   ]) {
     ctx.modelRegistry.complete = complete;
     const result = await tool.execute("test", params, undefined, undefined, ctx);
     assert.equal(result.isError, true);
     assert.equal(result.details.ok, false);
     assert.match(result.content[0].text, expected);
+    assert.strictEqual(result.usage, usage, "a failed call that reached the provider keeps its usage");
   }
 });
 

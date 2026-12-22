@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { Usage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { Text } from "@earendil-works/pi-tui";
 import * as fs from "node:fs";
@@ -466,11 +467,13 @@ function imageDetails(base: AnalyzeImageDetails, image?: PreparedImage): Analyze
   };
 }
 
-function analyzeImageErrorResult(text: string, details: Omit<AnalyzeImageDetails, "ok" | "error">) {
+// A failed vision call may still have been billed: keep its usage.
+function analyzeImageErrorResult(text: string, details: Omit<AnalyzeImageDetails, "ok" | "error">, usage?: Usage) {
   return {
     content: [{ type: "text" as const, text }],
     details: { ...details, ok: false, error: text } as AnalyzeImageDetails,
     isError: true,
+    usage,
   };
 }
 
@@ -616,7 +619,7 @@ export function registerImageVision(pi: ExtensionAPI): void {
             visionProvider: provider,
             imagePath: params.path,
             prompt: params.prompt,
-          }, preparedImage));
+          }, preparedImage), response.usage);
         }
 
         // Handle error stop reason
@@ -627,7 +630,7 @@ export function registerImageVision(pi: ExtensionAPI): void {
             visionProvider: provider,
             imagePath: params.path,
             prompt: params.prompt,
-          }, preparedImage));
+          }, preparedImage), response.usage);
         }
 
         // Extract text response
@@ -644,6 +647,8 @@ export function registerImageVision(pi: ExtensionAPI): void {
             imagePath: params.path,
             prompt: params.prompt,
           }, preparedImage) as AnalyzeImageDetails,
+          // Pi adds nested model usage to the session cost and /session totals.
+          usage: response.usage,
         };
       } catch (err) {
         const errorMsg = err instanceof Error ? err.message : String(err);
