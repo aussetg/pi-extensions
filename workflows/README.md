@@ -111,7 +111,7 @@ The runtime fails closed unless the required host facilities are available:
 - Node.js 22 or newer at `/usr/bin/node`;
 - `/usr/bin/systemd-run`, `/usr/bin/systemctl`, `/usr/bin/systemd-analyze`,
   and `/usr/bin/setpriv` for ordinary effects and schedule operation;
-- Pi `1.3.0` and `typebox` `1.3.27`, matching `package.json` (see
+- Pi `1.11.0` and `typebox` `1.3.27`, matching `package.json` (see
   [SDK version](#sdk-version));
 - enough local space for snapshots, proposal evidence, sessions, and
   artifacts.
@@ -241,7 +241,7 @@ refresh may finish to retain a rotated token. The worker has no refresh authorit
 
 ### SDK version
 
-Workers bundle `@earendil-works/pi-coding-agent` **1.3.0**, the same version
+Workers bundle `@earendil-works/pi-coding-agent` **1.11.0**, the same version
 as the installed Pi (`pi --version`). The host inference process and the
 interactive Pi share `auth.json` and its lock, so both sides must run the same
 SDK major. The release pins three SDK-derived values, and the build refuses
@@ -254,12 +254,14 @@ seals the worker's virtual modules (`scripts/build-runtime.mjs`).
 To follow a Pi upgrade, install the matching version and rebuild:
 
 ```fish
-npm install --save-exact -D @earendil-works/pi-coding-agent@X.Y.Z @earendil-works/pi-tui@X.Y.Z
+npm install --ignore-scripts --save-exact -D @earendil-works/pi-coding-agent@X.Y.Z @earendil-works/pi-tui@X.Y.Z
+# Update the pinned values above, then build and test:
 npm run check
 ```
 
-The project `.npmrc` sets `min-release-age=7`; add `--min-release-age=0` to
-follow a Pi release that is newer than seven days.
+The project `.npmrc` sets `min-release-age=7`. To follow a Pi release newer than
+seven days, exempt only Pi's packages:
+`'--min-release-age-exclude=@earendil-works/*'`.
 
 [CHANGELOG.md](CHANGELOG.md) records which suites were run against each SDK version.
 

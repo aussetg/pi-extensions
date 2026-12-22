@@ -6,6 +6,38 @@ describes the system as it is.
 
 ## Unreleased
 
+### Dependencies
+
+- Runtime: `acorn` 8.19.0, `amaro` 1.3.0 (type stripping now from SWC 1.16),
+  `ignore` 7.0.17. TypeScript stays on 6.0.3: the build uses the compiler API,
+  which TypeScript 7.0 does not ship.
+- Development: Vitest 5.1.2 (with Vite 8 as its peer), esbuild 0.28.2, and
+  `@types/node` 22, matching `/usr/bin/node`.
+- Dependency install scripts are denied in `allowScripts`; esbuild runs from
+  its platform package.
+- Validated: `npm run check` suites and `tests/lab/shared-auth.lab.ts`.
+
+### SDK 1.11.0
+
+- Workers bundle Pi 1.11.0. Only the capsule Pi version changes: the built-in
+  tool schema hashes and the extension-loader line the build patches are the same.
+- Validated on this host: `npm run check` suites and
+  `tests/lab/shared-auth.lab.ts` against the standalone Pi 1.11.0. Not validated
+  on 1.11.0: the kernel-lab suites and any live provider. The release is rebuilt
+  but not sealed.
+
+### SDK 1.8.0
+
+- Workers bundle Pi 1.8.0. The capsule Pi version and the `find` and `grep`
+  schema hashes follow it (Pi 1.6 made their path patterns relative to the
+  search directory); the extension-loader line the build patches is unchanged.
+- The receipt renderer trims a copy of Markdown output: Pi 1.6 returns cached,
+  read-only render arrays.
+- Validated on this host: `npm run check` and `tests/lab/shared-auth.lab.ts`
+  against the standalone Pi 1.8.0. Not yet validated on 1.8.0: the kernel-lab
+  suites (`host-inference.lab.ts`, `private-launcher.lab.ts`) and any live
+  provider. The installed release is rebuilt but not sealed.
+
 ### Prompt caching for agent inference
 
 - Host inference no longer sends `cacheRetention: "none"`. It uses short

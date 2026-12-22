@@ -652,9 +652,11 @@ function looksLikeMarkdown(text: string): boolean {
 /** Pi's own Markdown renderer at `width`; undefined outside a live theme. */
 function markdownLines(text: string, width: number): string[] | undefined {
   try {
-    const lines = new Markdown(text, 0, 0, getMarkdownTheme()).render(Math.max(8, width));
-    while (lines.length && !visibleWidth(lines.at(-1)!)) lines.pop();
-    return lines.length ? lines : undefined;
+    // render() returns Pi's cached array: trim a copy, never the cache.
+    const rendered = new Markdown(text, 0, 0, getMarkdownTheme()).render(Math.max(8, width));
+    let end = rendered.length;
+    while (end && !visibleWidth(rendered[end - 1]!)) end--;
+    return end ? rendered.slice(0, end) : undefined;
   } catch { return undefined; }
 }
 
