@@ -13,6 +13,7 @@ registerHooks({
 });
 
 const {
+  resetShellAnalysisServiceForTests,
   useSynchronousShellAnalysisForTests,
 } = await import("../src/shell-analysis/service.ts");
 useSynchronousShellAnalysisForTests();
@@ -1052,6 +1053,32 @@ test("streamed Bash calls are re-coloured as the command grows", () => {
   const text = updated.render(80).join("\n");
   assert.match(text, /\x1b\[31mprintf\x1b\[39m/);
   assert.match(text, /\x1b\[32m'%s'\x1b\[39m/);
+});
+
+test("a row drawn before the analysis worker answers is not stuck with that frame", async (t) => {
+  resetShellAnalysisServiceForTests();
+  t.after(() => {
+    resetShellAnalysisServiceForTests();
+    useSynchronousShellAnalysisForTests();
+    clearBashCoalescingState();
+  });
+  for (const args of [
+    { command: "f=package.json; cat $f" },
+  ]) {
+    clearBashCoalescingState();
+    startBashCoalescingRun();
+    beginBashCoalescingAssistantMessage();
+    const id = "early-bash";
+    const synced = syncBashCoalescingAssistantMessage(bashMessage([[id, args]]), true, process.cwd());
+    const row = liveBashRow(id, args, { executionStarted: false });
+    assert.match(row.text(), /Running/);
+    await synced;
+    await rememberToolExecutionStart("bash", id, args, process.cwd());
+    rememberToolExecutionEnd("bash", id, false);
+    endBashCoalescingRun();
+    row.update(args, { executionStarted: true, isPartial: false });
+    assert.match(row.text(), /Explored[\s\S]*Read package\.json/);
+  }
 });
 
 test("streamed exploratory calls keep their last stable frame while syntax is incomplete", () => {

@@ -1307,13 +1307,25 @@ function analyzedBashCommand(
   analysisCwd: string,
 ): ShellAnalysis {
   const record = toolCallId ? bashCallRecordById.get(toolCallId) : undefined;
-  if (record?.command === command && record.analysisCwd === analysisCwd) {
+  if (
+    record?.command === command &&
+    !placeholderAnalyses.has(record.analysis) &&
+    record.analysisCwd === analysisCwd
+  ) {
     return record.analysis;
   }
-  return cachedShellAnalysis(command, {
-    cwd: analysisCwd,
-    env: process.env,
-  }) ?? conservativeShellAnalysis(command);
+  return settledShellAnalysis(command, analysisCwd);
+}
+
+/** Stand-ins for rows drawn before the worker answered: looked up again at the next frame. */
+const placeholderAnalyses = new WeakSet<ShellAnalysis>();
+
+function settledShellAnalysis(command: string, cwd: string): ShellAnalysis {
+  const settled = cachedShellAnalysis(command, { cwd, env: process.env });
+  if (settled) return settled;
+  const placeholder = conservativeShellAnalysis(command);
+  placeholderAnalyses.add(placeholder);
+  return placeholder;
 }
 
 function refreshBashRecordAnalysis(
@@ -1323,10 +1335,7 @@ function refreshBashRecordAnalysis(
   const analysisCwd = path.resolve(cwd ?? process.cwd());
   if (record.analysisCwd === analysisCwd) return;
 
-  record.analysis = cachedShellAnalysis(record.command, {
-    cwd: analysisCwd,
-    env: process.env,
-  }) ?? conservativeShellAnalysis(record.command);
+  record.analysis = settledShellAnalysis(record.command, analysisCwd);
   record.analysisCwd = analysisCwd;
   const mutating = record.hasPatchOperations || declaresFiles(record.args);
   record.summarizable = !mutating && canSummarizeShellAnalysis(record.analysis);
