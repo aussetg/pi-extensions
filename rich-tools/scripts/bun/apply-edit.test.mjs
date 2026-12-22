@@ -250,16 +250,21 @@ test("a failed exchange mid-commit swaps earlier files back", async (t) => {
 test("a temp write failure touches nothing and leaves no temp files", async (t) => {
   const cwd = await workspace(t, { "a.txt": "alpha\n", "ro/b.txt": "beta\n" });
   await fs.chmod(path.join(cwd, "ro"), 0o555);
-  t.after(() => fs.chmod(path.join(cwd, "ro"), 0o755));
-  const before = await snapshot(cwd, ["a.txt", "ro/b.txt"]);
-  const result = await edits(cwd, [
-    { path: "a.txt", edits: [{ oldText: "alpha", newText: "ALPHA" }] },
-    { path: "ro/b.txt", edits: [{ oldText: "beta", newText: "BETA" }] },
-  ]);
-  assert.equal(result.mutation.outcome, "rejected", JSON.stringify(result.mutation));
-  assert.match(result.mutation.results[1].output, /EACCES.*no files were written/);
-  assert.deepEqual(await snapshot(cwd, ["a.txt", "ro/b.txt"]), before);
-  assert.deepEqual(await listing(cwd), ["a.txt", "ro"]);
+  // Restore here, not in t.after: Bun runs after-hooks in registration order,
+  // so the workspace removal would meet the read-only directory first.
+  try {
+    const before = await snapshot(cwd, ["a.txt", "ro/b.txt"]);
+    const result = await edits(cwd, [
+      { path: "a.txt", edits: [{ oldText: "alpha", newText: "ALPHA" }] },
+      { path: "ro/b.txt", edits: [{ oldText: "beta", newText: "BETA" }] },
+    ]);
+    assert.equal(result.mutation.outcome, "rejected", JSON.stringify(result.mutation));
+    assert.match(result.mutation.results[1].output, /EACCES.*no files were written/);
+    assert.deepEqual(await snapshot(cwd, ["a.txt", "ro/b.txt"]), before);
+    assert.deepEqual(await listing(cwd), ["a.txt", "ro"]);
+  } finally {
+    await fs.chmod(path.join(cwd, "ro"), 0o755);
+  }
 });
 
 test("apply_patch updates use the same compare-and-swap", async (t) => {
