@@ -1,7 +1,7 @@
 import fs from "node:fs";
 
 const result = JSON.parse(
-  fs.readFileSync("workflow-live-fixture/optimizer.json", "utf8"),
+  fs.readFileSync(process.env.WORKFLOW_BENCHMARK_SUBJECT ?? "workflow-live-fixture/optimizer.json", "utf8"),
 );
 
 process.stdout.write(

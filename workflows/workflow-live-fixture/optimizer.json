@@ -1,5 +1,5 @@
 {
-  "strategy": "smoke-test",
+  "strategy": "live-optimized",
   "cost": 0,
   "correctness": 1
 }
