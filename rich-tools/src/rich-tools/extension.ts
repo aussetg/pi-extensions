@@ -57,13 +57,14 @@ import {
 } from "./shell-full-output.ts";
 import { isRecord, type ShellContextLike, type ThemeLike, type ToolResultLike } from "./util.ts";
 import { registerPatchBridge } from "../patch-bridge/extension.ts";
+import { registerPinentry } from "../pinentry/extension.ts";
 import { createEditToolDefinition } from "../edit-tool.ts";
 import { hasPatchChildren } from "../patch-bridge/records.ts";
 import { MAX_DECLARED_FILES } from "../declared-files.ts";
 import { registerNestedViews } from "../nested-tools.ts";
 
 type RenderOptions = { expanded: boolean; isPartial: boolean };
-const preparedBashExecution = new AsyncLocalStorage<PreparedBashExecution>();
+const preparedBashExecution = new AsyncLocalStorage<PreparedBashExecution & { toolCallId: string }>();
 
 export function registerRichToolRenderers(pi: ExtensionAPI): void {
   registerDelegatingBuiltInToolOverrides(pi);
@@ -76,6 +77,7 @@ export function registerRichToolRenderers(pi: ExtensionAPI): void {
 function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
   const cwd = process.cwd();
   const patchBridge = registerPatchBridge(pi);
+  const pinentry = registerPinentry(pi);
 
   // Preserve Pi's preparation/execution metadata. The optional local patch
   // bridge wraps this existing shell backend, including PTY and timeout policy.
@@ -88,6 +90,7 @@ function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
         command: useColorPty ? colorPtyCommand() : bashRunnerCommand(),
         env: {
           ...patchBridge.environment(useColorPty ? colorShellEnv(context.env) : plainShellEnv(context.env)),
+          ...pinentry.environment(preparedBashExecution.getStore()?.toolCallId),
           ...bashCommandEnv(context.command),
         },
       };
@@ -101,6 +104,8 @@ function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
       "Start servers and other jobs that must outlive the call with `setsid -f COMMAND > LOG 2>&1`: a timeout kills " +
       "other background jobs, and a job without a redirect loses its output pipe when the call returns. " +
       FAILED_EDIT_GUIDANCE +
+      "When Git signs, the user may be asked for a PIN; that wait does not count toward the timeout. If signing fails or is " +
+      "cancelled, say so instead of committing unsigned. " +
       "`files` is for changes the user should review: when a command edits project files (ast-grep -U, comby -i, sed -i, " +
       "scripts, generators, cargo fmt), declare them. Leave out throwaway files, logs, caches and build output, and omit " +
       "`files` when nothing else changes. Files in /tmp are usually throwaway; declare them when their diff is worth " +
@@ -116,9 +121,9 @@ function registerDelegatingBuiltInToolOverrides(pi: ExtensionAPI): void {
       const prepared = await prepareBashExecution(params, contextCwd(ctx) ?? cwd, asAbortSignal(signal));
       // The bridge reads files/format; Pi's own Bash only sees its parameters.
       return patchBridge.run(
-        toolCallId, withDefaultBashTimeout(params), asAbortSignal(signal), onUpdate, ctx,
-        async (signal, update) => preparedBashExecution.run(prepared, () =>
-          bash.execute(toolCallId, withDefaultBashTimeout(shellParams(params)), signal, update, ctx),
+        toolCallId, params, asAbortSignal(signal), onUpdate, ctx,
+        async (signal, update) => preparedBashExecution.run({ ...prepared, toolCallId }, () =>
+          bash.execute(toolCallId, shellParams(params), signal, update, ctx),
         ),
       ).catch((error: unknown) => { throw explainBashTimeout(error); });
     },
@@ -340,15 +345,10 @@ type PreparedBashExecution = {
   analysis: ShellAnalysis;
 };
 
-function withDefaultBashTimeout<T>(params: T): T {
-  if (!isRecord(params) || params.timeout !== undefined) return params;
-  return { ...params, timeout: DEFAULT_BASH_TIMEOUT_SECONDS };
-}
-
-/** Drop the declared-files parameters before delegating to Pi's Bash. */
+/** Pi's Bash gets neither the declared files nor the timeout: both are handled around it. */
 function shellParams<T>(params: T): T {
-  if (!isRecord(params) || (!("files" in params) && !("format" in params))) return params;
-  const { files: _files, format: _format, ...rest } = params;
+  if (!isRecord(params)) return params;
+  const { files: _files, format: _format, timeout: _timeout, ...rest } = params;
   return rest as T;
 }
 

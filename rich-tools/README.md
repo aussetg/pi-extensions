@@ -243,6 +243,32 @@ Performance notes:
   `shellAnalysisServiceStats()` reports worker restarts, timeouts, crashes, and non-cacheable
   transport fallback batches/jobs alongside normal activity and cache counters.
 
+## GPG prompts in Pi
+
+When a command started by Pi's Bash needs a GPG key, such as `git commit` with
+signing on, Pi asks for the PIN or passphrase in the editor's place. It shows
+the command that needs the key and GnuPG's own text, with the attempts left on
+a smartcard. Everything else keeps the `pinentry-gnome3` prompt.
+
+Needs `socat` and this line in `~/.gnupg/gpg-agent.conf`, instead of the current
+`pinentry-program`, then `gpgconf --reload gpg-agent`:
+
+```
+pinentry-program /home/aussetg/.pi/agent/extensions/rich-tools/bin/pinentry-pi
+```
+
+- The secret goes from the dialog to gpg-agent over a private socket. It is not
+  logged, saved in the session or shown to the model.
+- Each PIN sent is one the user typed: nothing is remembered or sent again. A
+  smartcard locks after a few wrong ones, so when the prompt opens while the
+  user is typing, it ignores keys until they pause for a second.
+- The Bash timeout stands still while the prompt is open, and the prompt itself
+  never expires. A `timeout` inside the command still counts.
+- Escape cancels: signing fails at once. When the command is killed, the prompt
+  closes.
+- SSH keys served by gpg-agent still ask on the desktop: ssh does not pass on
+  where it was started.
+
 ## Kagi authentication
 
 Put the API key in `~/.pi/agent/kagi.json`:

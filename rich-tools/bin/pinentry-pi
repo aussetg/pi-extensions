@@ -1,0 +1,14 @@
+#!/bin/sh
+# pinentry-program for gpg-agent. Commands started by Pi's Bash ask in Pi's TUI;
+# everything else, or a Pi that is gone, gets the desktop prompt.
+# PINENTRY_USER_DATA is pi:SOCKET:CALL (see src/pinentry/extension.ts).
+case ${PINENTRY_USER_DATA-} in
+pi:*:*)
+	socket=${PINENTRY_USER_DATA#pi:}
+	socket=${socket%:*}
+	if /usr/bin/socat -u /dev/null "UNIX-CONNECT:$socket" 2>/dev/null; then
+		exec /usr/bin/socat STDIO "UNIX-CONNECT:$socket"
+	fi
+	;;
+esac
+exec /usr/bin/pinentry-gnome3 "$@"

@@ -23,7 +23,7 @@ const {
 useSynchronousShellAnalysisForTests();
 
 const { registerRichToolRenderers } = await import("../src/rich-tools/extension.ts");
-const { explainBashTimeout } = await import("../src/rich-tools/bash-timeout.ts");
+const { effectiveBashTimeoutSeconds, explainBashTimeout, holdBashDeadline, withBashDeadline } = await import("../src/rich-tools/bash-timeout.ts");
 const { clearBashCoalescingState } = await import("../src/rich-tools/bash-render.ts");
 const { registerViewImageTool } = await import("../src/view-image-tool.ts");
 const { registerToolProfileTools } = await import("../src/tool-profiles.ts");
@@ -89,7 +89,7 @@ test("the public self-shell contract suppresses hidden Bash continuation rows", 
   assert.deepEqual(row.render(80), []);
 });
 
-test("Bash defaults to a 300-second timeout without overriding explicit timeouts", async () => {
+test("Bash keeps the timeout to itself: Pi's own timer could not wait for a PIN", async () => {
   const tools = new Map();
   registerRichToolRenderers({
     registerTool(definition) {
@@ -107,18 +107,12 @@ test("Bash defaults to a 300-second timeout without overriding explicit timeouts
   );
 
   const params = { command: "sleep 1" };
-  const signal = new AbortController().signal;
   const onUpdate = () => {};
   const context = { cwd: process.cwd() };
-  const defaulted = await bash.execute("bash-default-timeout", params, signal, onUpdate, context);
-  assert.deepEqual(defaulted.details.executeArgs, [
-    "bash-default-timeout",
-    { command: "sleep 1", timeout: 300 },
-    signal,
-    onUpdate,
-    context,
-  ]);
-  assert.deepEqual(params, { command: "sleep 1" });
+  const defaulted = await bash.execute("bash-default-timeout", params, undefined, onUpdate, context);
+  const [id, passed, signal, ...rest] = defaulted.details.executeArgs;
+  assert.deepEqual([id, passed, ...rest], ["bash-default-timeout", { command: "sleep 1" }, onUpdate, context]);
+  assert.equal(signal.aborted, false);
 
   const compoundCommand = "printf '%s\\n' \"$HOME\" && cat -- ./input";
   const compound = await bash.execute(
@@ -133,8 +127,30 @@ test("Bash defaults to a 300-second timeout without overriding explicit timeouts
   );
   assert.deepEqual(explicit.details.executeArgs.slice(0, 2), [
     "bash-explicit-timeout",
-    { command: "sleep 1", timeout: 45 },
+    { command: "sleep 1" },
   ]);
+  assert.equal(effectiveBashTimeoutSeconds({ timeout: 45 }), 45);
+  assert.equal(effectiveBashTimeoutSeconds({}), 300);
+  await assert.rejects(bash.execute("bash-zero-timeout", { command: "true", timeout: 0 }), /Invalid Bash timeout/);
+});
+
+test("a Bash deadline stands still while it is held", async () => {
+  const until = (signal) => new Promise((_, reject) =>
+    signal.addEventListener("abort", () => reject(new Error("Command aborted"))));
+  const started = Date.now();
+  const run = withBashDeadline("held", 0.1, undefined, until);
+  const first = holdBashDeadline("held"), second = holdBashDeadline("held");
+  setTimeout(() => { first(); first(); }, 100);
+  setTimeout(second, 300);
+  await assert.rejects(run, { message: "Command aborted\nCommand timed out after 0.1 seconds" });
+  assert(Date.now() - started >= 380, `${Date.now() - started} ms`);
+  holdBashDeadline("held")(); // ended: nothing to hold
+
+  const user = new AbortController();
+  const aborted = withBashDeadline("aborted", 60, user.signal, until);
+  user.abort();
+  await assert.rejects(aborted, { message: "Command aborted" });
+  assert.equal(await withBashDeadline("done", 60, undefined, async () => 7), 7);
 });
 
 test("a Bash timeout says what it killed; other failures are untouched", () => {

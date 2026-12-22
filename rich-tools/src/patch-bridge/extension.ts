@@ -6,7 +6,7 @@ import { PatchBridgeServer, type BridgeInvocation } from "./server.ts";
 import { discoverPatchFeedback } from "../patch-feedback.ts";
 import { addPromptSection } from "../prompt-section.ts";
 import { BIN_ENV, BRIDGE_TOOLS, CAPABILITY_ENV, SOCKET_ENV, TOOL_GATES, boundedText } from "./protocol.ts";
-import { effectiveBashTimeoutSeconds } from "../rich-tools/bash-timeout.ts";
+import { BashDeadline, bashTimeoutMessage, effectiveBashTimeoutSeconds, withBashDeadline } from "../rich-tools/bash-timeout.ts";
 import {
   buildPatchReceipt, PATCH_RECORD_TYPE, PatchHistory, readPatchRecord,
 } from "./records.ts";
@@ -164,11 +164,11 @@ export function registerPatchBridge(pi: ExtensionAPI) {
       // Invalid files/format: a tool error before anything runs.
       const declared = declaredFiles(params);
       const bridged = enabled() && toolActive() && ctx.isProjectTrusted();
-      if (!bridged && !declared) return execute(signal, update);
       const seconds = effectiveBashTimeoutSeconds(params);
       if (seconds === undefined || !Number.isFinite(seconds) || seconds <= 0 || seconds * 1000 > 2_147_483_647) {
-        throw new Error("Invalid Bash timeout for patch bridge invocation.");
+        throw new Error("Invalid Bash timeout: must be a positive number of seconds.");
       }
+      if (!bridged && !declared) return withBashDeadline(id, seconds, signal, (signal) => execute(signal, update));
       if (signal?.aborted) throw new Error("Command aborted");
       let shell: Update = { content: [], details: undefined };
       const running = new Map<string, { operationId: string; cwd: string; progress: string; tool: ChildTool }>();
@@ -225,9 +225,9 @@ export function registerPatchBridge(pi: ExtensionAPI) {
       const abort = () => server.cancel(inv, "abort");
       signal?.addEventListener("abort", abort, { once: true });
       if (signal?.aborted) abort();
-      let timer: ReturnType<typeof setTimeout> | undefined;
+      let deadline: BashDeadline | undefined;
       const runShell = async () => {
-        timer = setTimeout(() => server.cancel(inv, "deadline"), seconds * 1000);
+        deadline = new BashDeadline(id, seconds, () => server.cancel(inv, "deadline"));
         const command = () => execute(inv.controller.signal, (value) => {
           shell = value;
           emit();
@@ -297,13 +297,13 @@ export function registerPatchBridge(pi: ExtensionAPI) {
         return declared ? await observe(declared) : await runShell();
       } catch (error) {
         if (inv.interruptedBy === "deadline") {
-          throw new Error(`${error instanceof Error ? error.message : String(error)}\nCommand timed out after ${seconds} seconds`);
+          throw new Error(bashTimeoutMessage(error, seconds));
         }
         throw error;
       } finally {
         await server.finish(inv);
         if (updateTimer) clearTimeout(updateTimer);
-        clearTimeout(timer);
+        deadline?.stop();
         signal?.removeEventListener("abort", abort);
         if (!shuttingDown && inv.receipts.length) finished.set(id, inv);
         else history.finishParent(id);
