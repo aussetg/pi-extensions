@@ -19,7 +19,7 @@ bundles it into its sealed runtime.
 
 | Extension | Purpose |
 | --- | --- |
-| `codex` | OpenAI Codex model routing and quota reporting |
+| `codex` | OpenAI Codex quota reporting |
 | `code-feedback` | LSP diagnostics and automatic formatter feedback |
 | `helpers` | Runtime profiling |
 | `herdr` | herdr-core (`hc`) integration: `<hc>` messages and notes shown as `[hc]` blocks with a per-agent color bar |

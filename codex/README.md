@@ -1,17 +1,12 @@
 # Codex
 
-OpenAI Codex model routing and quota reporting.
+OpenAI Codex quota reporting.
 
 ## /quota
 
 Shows ChatGPT plan usage, window state, and reset times. Works from any active model: auth
 resolves through any registered codex model, so it can answer "has it reset yet?" while the
 session runs on another provider.
-
-## Autoswitch
-
-`openai/*` and `opencode/*` models that also exist under `openai-codex` are shadowed and
-redirected to the codex variant when subscription auth is available.
 
 ## Compaction
 
